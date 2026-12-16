@@ -8,7 +8,8 @@ const security = @import("security.zig");
 pub const ListenOptions = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 8080,
-    /// Hard cap on any request body (H-06). Per-path limits (`App.max_rpc_bytes`, `App.max_upload_bytes`) apply first.
+    /// Hard cap on any request body (H-06). The per-path limit from `App.bodyLimitFor` applies when smaller:
+    /// `app.rpc.max_body_bytes` (1 MiB) for `/_lyn/rpc`, `app.max_upload_bytes` (10 MiB) for everything else.
     max_body_bytes: usize = 32 * 1024 * 1024,
     /// Maximum concurrent connections (one thread each); more are refused with 503.
     max_connections: u32 = 512,

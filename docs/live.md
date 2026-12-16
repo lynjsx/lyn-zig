@@ -71,14 +71,9 @@ fn guardOwnUserChannel(_: ?*anyopaque, req: *const lyn.Request, ch_name: []const
     return std.mem.eql(u8, ch_name[5..], uid);
 }
 
-pub fn wireLiveHub(
-    allocator: std.mem.Allocator,
-    app: *lyn.App,
-    conn: *lyn.db.Connection,
-) !lyn.live.LiveHub {
-    var hub = lyn.live.LiveHub.init(allocator);
-    errdefer hub.deinit();
-
+// The caller owns `hub`: the app keeps a pointer to it, so it must outlive the server.
+// (Returning a LiveHub by value would leave the app pointing at a dead stack copy.)
+pub fn wireLiveHub(app: *lyn.App, hub: *lyn.live.LiveHub, conn: *lyn.db.Connection) !void {
     // 1. Authorize public and guarded channels (supports exact match or trailing `*`)
     try hub.channel("orders", null, null);                 // public channel
     try hub.channel("orders:*", null, null);               // row-scoped channels like orders:42
@@ -90,9 +85,13 @@ pub fn wireLiveHub(
     hub.bindDb(conn);
 
     // 3. Mount at GET /_lyn/live
-    app.mountLive(lyn.live.LiveHub.handleHttp, &hub);
-    return hub;
+    app.mountLive(lyn.live.LiveHub.handleHttp, hub);
 }
+
+// In main(), next to the App:
+//   var hub = lyn.live.LiveHub.init(allocator);
+//   defer hub.deinit();
+//   try wireLiveHub(&app, &hub, &conn);
 ```
 
 ### Triggering Notifications Manually
