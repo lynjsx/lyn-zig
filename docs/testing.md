@@ -78,7 +78,8 @@ fn createTaskRpc(
     var qb = conn.table("tasks");
     defer qb.deinit();
     const id = try qb.insertGetId(&.{"title"}, &.{.{ .text = title }});
-    return .{ .ok_json = try std.fmt.allocPrint(allocator, "{{\"id\":{d},\"title\":\"{s}\"}}", .{ id, title }) };
+    // Encode with std.json so quotes, backslashes and control characters in the title stay valid JSON
+    return .{ .ok_json = try std.json.Stringify.valueAlloc(allocator, .{ .id = id, .title = title }, .{}) };
 }
 
 test "board SSR permissions, SQLite RPC, LiveHub auto-watch, and validation error" {
