@@ -125,7 +125,7 @@ The helpers do what the server's Zig does with the same data. `tests/parity_test
 | Helper | Signature | Behavior |
 | --- | --- | --- |
 | `len` | `len(v)` | Byte length of a string (UTF-8, as `s.len`), array length, or map key count (`0` for `null`/`undefined`). |
-| `eql` | `eql(a, b)` | Deep equality for strings, arrays, and scalars. Two maps are equal when they have the same keys with equal values, in any order. `1` and `"1"` are not equal. |
+| `eql` | `eql(a, b)` | Deep equality for strings, arrays, and scalars. Two maps are equal when they have the same keys with equal values, in any order. `1` and `"1"` are not equal. Anything else (a DOM element, an event, a `Date`) is equal only to itself. |
 | `append` | `append(slice, ...items)` | Returns a new copied array with `items` appended (non-mutating). |
 | `slice` | `slice(v, start, end)` | Slices arrays, or strings by byte offsets (`s[start..end]`). |
 | `concat` | `concat(a, b)` | Concatenates arrays or strings. |

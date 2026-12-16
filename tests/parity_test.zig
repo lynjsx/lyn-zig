@@ -263,6 +263,18 @@ const cases = [_]Case{
         }
     }.f },
 
+    .{ .name = "browser objects (DOM nodes, events, Dates) compare by identity", .js = "(() => { class El {} const a = new El(), b = new El(); return [Z.eql(a, b), Z.eql(a, a), Z.contains([a], b), Z.contains([a], a), Z.unique([a, b, a]).length, Z.eql(new Date(0), new Date(0)), Z.eql(a, {})]; })()", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            // Two elements are the same only when they are one element (e.target == e.currentTarget)
+            return list(a, &.{ .{ .bool = false }, .{ .bool = true }, .{ .bool = false }, .{ .bool = true }, int(2), .{ .bool = false }, .{ .bool = false } });
+        }
+    }.f },
+    .{ .name = "a __proto__ key is a key: keys, eql, jsonStringify", .js = "(() => { const m = P('{\"__proto__\":{\"x\":1},\"2\":2}'); return [Z.keys(m), Z.eql(m, P('{\"2\":2,\"__proto__\":{\"x\":1}}')), Z.eql(m, P('{\"2\":2}')), Z.jsonStringify(m), Object.getPrototypeOf(m) === Object.prototype]; })()", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            return list(a, &.{ try list(a, &.{ str("__proto__"), str("2") }), .{ .bool = true }, .{ .bool = false }, str("{\"__proto__\":{\"x\":1},\"2\":2}"), .{ .bool = true } });
+        }
+    }.f },
+
     // What goes back to the server
     .{ .name = "state sent back as it came", .sends = sendNested, .js = "J(D)", .back = true, .server = same },
     .{ .name = "state edited through the reactive proxy, sent back", .sends = sendMixed, .back = true, .js = "(() => { const s = S(D); s['7'] = 5; s.b = 9; delete s.a; s.a = 6; s['10'] = 0; return J(s); })()", .server = struct {
