@@ -10,6 +10,7 @@ const router_mod = @import("router.zig");
 const middleware = @import("middleware.zig");
 const rpc_mod = @import("rpc.zig");
 const context_mod = @import("../core/context.zig");
+const security = @import("security.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -44,8 +45,16 @@ pub const App = struct {
     spa: bool = true,
     hot: bool = false,
     debug: bool = false,
-    max_upload_bytes: usize = 32 * 1024 * 1024, // 32 MiB
+    /// Production mode (H-02): set from `LYN_ENV`/`APP_ENV` (see `security.isProductionEnv`). Turns off Studio,
+    /// HMR and error details regardless of `debug`/`hot`.
+    production: bool = false,
+    /// Body limit for endpoints and uploads (H-06); `/_lyn/rpc` uses `rpc.max_body_bytes` (1 MiB).
+    max_upload_bytes: usize = 10 * 1024 * 1024, // 10 MiB
     trusted_origins: []const []const u8 = &.{},
+    /// Proxies whose `X-Forwarded-For`/`X-Forwarded-Proto` are believed (exact IPs, or prefixes ending in "." or ":").
+    trusted_proxies: []const []const u8 = &.{},
+    /// Default security headers on every response (H-05); null turns them off.
+    security_headers: ?middleware.SecurityHeaders = .{},
 
     routes: router_mod.RouteTable,
     rpc: rpc_mod.ServerRegistry,
@@ -121,10 +130,37 @@ pub const App = struct {
         return 1700000000;
     }
 
+    /// Error names in 500 responses only in development (H-02).
+    pub fn showErrorDetails(self: *const App) bool {
+        return !self.production and (self.debug or self.hot);
+    }
+
+    /// Body limit for a request path (H-06): RPC/JSON calls are small, endpoints/uploads larger.
+    pub fn bodyLimitFor(self: *const App, path: []const u8) usize {
+        if (std.mem.eql(u8, path, "/_lyn/rpc")) return self.rpc.max_body_bytes;
+        return self.max_upload_bytes;
+    }
+
     pub fn handle(self: *App, req: *Request) !Response {
         const start_ns: i96 = if (self.io) |io| std.Io.Clock.awake.now(io).nanoseconds else 0;
         var kind: []const u8 = "page";
 
+        // Client IP and scheme: forwarded values only from a trusted proxy (H-12)
+        if (req.peer_ip == null) req.peer_ip = req.remote_ip;
+        if (self.trusted_proxies.len > 0) {
+            req.remote_ip = security.clientIpFromForwarded(req.peer_ip.?, req.header("x-forwarded-for"), self.trusted_proxies);
+            if (!std.mem.eql(u8, req.remote_ip, req.peer_ip.?)) {
+                if (req.header("x-forwarded-proto")) |proto| req.is_https = std.ascii.eqlIgnoreCase(std.mem.trim(u8, proto, " "), "https");
+            }
+        }
+
+        var res = try self.handleInner(req, start_ns, &kind);
+        errdefer res.deinit();
+        if (self.security_headers) |*sh| try sh.apply(req, &res);
+        return res;
+    }
+
+    fn handleInner(self: *App, req: *Request, start_ns: i96, kind: *[]const u8) !Response {
         // Admin Console & Studio bypass global CORS middleware (Admin strips CORS & sets DENY)
         if (self.admin) |adm| {
             if (matchesPrefix(req.path, adm.prefix)) {
@@ -133,17 +169,18 @@ pub const App = struct {
                 return res;
             }
         }
+        // Studio is development tooling: never served in production (H-01/H-02)
         if (self.studio) |stu| {
-            if (matchesPrefix(req.path, stu.prefix)) {
+            if (matchesPrefix(req.path, stu.prefix) and !self.production) {
                 const res = try stu.handler(stu.ctx, req);
                 self.recordProfile(req, res.status, "studio", start_ns);
                 return res;
             }
         }
 
-        var dispatch_ctx = DispatchCtx{ .app = self, .kind = &kind };
+        var dispatch_ctx = DispatchCtx{ .app = self, .kind = kind };
         const res = try self.pipeline.run(req, dispatchCore, &dispatch_ctx);
-        self.recordProfile(req, res.status, kind, start_ns);
+        self.recordProfile(req, res.status, kind.*, start_ns);
         return res;
     }
 
@@ -198,9 +235,9 @@ pub const App = struct {
             }
         }
 
-        // 4. HMR SSE hub (/_lyn/hmr)
+        // 4. HMR SSE hub (/_lyn/hmr): development only
         if (self.hmr) |h| {
-            if (matchesPrefix(req.path, h.prefix)) {
+            if (matchesPrefix(req.path, h.prefix) and !self.production) {
                 dctx.kind.* = "hmr";
                 return h.handler(h.ctx, req);
             }
@@ -233,8 +270,8 @@ pub const App = struct {
                 if (req.body.len > self.max_upload_bytes) {
                     return Response.jsonRaw(req.allocator, 413, "{\"error\":\"Payload Too Large\"}");
                 }
-                const has_auth = req.header("authorization") != null;
-                if (!has_auth and !middleware.verifySameOrigin(req, self.trusted_origins)) {
+                // Only a Bearer token exempts the request from the cross-site check (H-07)
+                if (!middleware.hasBearerAuthorization(req) and !middleware.verifySameOrigin(req, self.trusted_origins)) {
                     return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Cross-site request blocked\"}");
                 }
             }
@@ -253,11 +290,15 @@ pub const App = struct {
                 }
             }
 
-            // Route-level auth / permission check via RPC guard hook (shared auth layer)
+            // Route-level auth / permission check via RPC guard hook (shared auth layer). Fails closed (H-13):
+            // an ability or permission with no guard registered to check it is denied, never skipped.
             if (route.auth_required or route.auth_ability != null or route.permission_key != null) {
                 var ok = req.user_id != null;
                 if (self.rpc.guard_fn) |guard| {
                     ok = guard(self.rpc.guard_ctx, req, route.name, route.auth_required, route.auth_ability, route.permission_key);
+                } else if (route.auth_ability != null or route.permission_key != null) {
+                    if (!@import("builtin").is_test) std.log.warn("route {s} needs an ability/permission but no guard is registered (app.rpc.setGuard): denied", .{route.pattern});
+                    ok = false;
                 }
                 if (!ok) {
                     if (route.kind == .page) {
@@ -310,6 +351,10 @@ pub const App = struct {
 
         const full = try std.fs.path.join(req.allocator, &.{ self.base_dir, self.public_dir, rel });
         defer req.allocator.free(full);
+        const root = try std.fs.path.join(req.allocator, &.{ self.base_dir, self.public_dir });
+        defer req.allocator.free(root);
+        // Symlinks that resolve outside public/ are not followed (H-10)
+        if (!security.pathWithinRoot(io, req.allocator, root, full)) return null;
 
         const data = std.Io.Dir.cwd().readFileAlloc(io, full, req.allocator, .limited(16 * 1024 * 1024)) catch return null;
         var res = Response.init(req.allocator, 200);
@@ -326,11 +371,16 @@ pub fn matchesPrefix(path: []const u8, prefix: []const u8) bool {
     return path.len > prefix.len and std.mem.startsWith(u8, path, prefix) and path[prefix.len] == '/';
 }
 
+/// A public/ path that may be served (H-10): no traversal, backslashes or control bytes, and no dotfiles or
+/// dot-directories (`.env`, `.git/`), except `/.well-known/`.
 pub fn isSafeRelativePath(rel: []const u8) bool {
     if (rel.len == 0 or rel[0] == '/' or rel[0] == '\\') return false;
     var segs = std.mem.splitScalar(u8, rel, '/');
+    var first = true;
     while (segs.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".")) return false;
+        defer first = false;
+        if (seg.len == 0) return false;
+        if (seg[0] == '.' and !(first and std.mem.eql(u8, seg, ".well-known"))) return false;
         for (seg) |c| {
             if (c == '\\' or c == 0 or c < 0x20) return false;
         }
@@ -387,4 +437,62 @@ test "App routes pages, embedded runtime assets, and 404s" {
     var res3 = try app.handle(&req3);
     defer res3.deinit();
     try std.testing.expectEqual(@as(u16, 404), res3.status);
+}
+
+fn guardedPage(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.text(req.allocator, 200, "admin-only");
+}
+
+test "App fails closed without a guard, sends default security headers, honours trusted proxies (H-05/H-12/H-13)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/admin", .kind = .page, .name = "Admin", .handler = guardedPage, .auth_ability = "admin" });
+    try app.routes.addPage("/", "Index", homePage, null);
+
+    var req = try Request.init(allocator, "GET", "/admin");
+    defer req.deinit();
+    req.user_id = "member-without-guard";
+    var res = try app.handle(&req);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 403), res.status);
+
+    var req2 = try Request.init(allocator, "GET", "/");
+    defer req2.deinit();
+    var res2 = try app.handle(&req2);
+    defer res2.deinit();
+    try std.testing.expectEqualStrings("nosniff", res2.getHeader("X-Content-Type-Options").?);
+    try std.testing.expectEqualStrings("SAMEORIGIN", res2.getHeader("X-Frame-Options").?);
+    try std.testing.expectEqualStrings("strict-origin-when-cross-origin", res2.getHeader("Referrer-Policy").?);
+    try std.testing.expectEqualStrings("same-origin", res2.getHeader("Cross-Origin-Opener-Policy").?);
+    try std.testing.expect(res2.getHeader("Strict-Transport-Security") == null);
+
+    // X-Forwarded-For ignored from an untrusted peer, used from a trusted one
+    var req3 = try Request.init(allocator, "GET", "/");
+    defer req3.deinit();
+    req3.remote_ip = "198.51.100.7";
+    try req3.addHeader("X-Forwarded-For", "203.0.113.9");
+    var res3 = try app.handle(&req3);
+    defer res3.deinit();
+    try std.testing.expectEqualStrings("198.51.100.7", req3.remote_ip);
+
+    app.trusted_proxies = &.{"127.0.0.1"};
+    var req4 = try Request.init(allocator, "GET", "/");
+    defer req4.deinit();
+    try req4.addHeader("X-Forwarded-For", "203.0.113.9");
+    try req4.addHeader("X-Forwarded-Proto", "https");
+    var res4 = try app.handle(&req4);
+    defer res4.deinit();
+    try std.testing.expectEqualStrings("203.0.113.9", req4.remote_ip);
+    try std.testing.expect(req4.is_https);
+    try std.testing.expect(!req4.isLoopback());
+}
+
+test "static paths refuse dotfiles and traversal (H-10)" {
+    try std.testing.expect(!isSafeRelativePath(".env"));
+    try std.testing.expect(!isSafeRelativePath("assets/.git/config"));
+    try std.testing.expect(!isSafeRelativePath("../etc/passwd"));
+    try std.testing.expect(!isSafeRelativePath("a//b"));
+    try std.testing.expect(isSafeRelativePath(".well-known/security.txt"));
+    try std.testing.expect(isSafeRelativePath("css/site.css"));
 }

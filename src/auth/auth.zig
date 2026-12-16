@@ -2,6 +2,15 @@
 //! Stateless HMAC-SHA256 API Tokens, Gates (delegating to Granular RBAC), and OAuth 2.0 PKCE S256.
 const std = @import("std");
 const perms_mod = @import("permissions.zig");
+const security = @import("../http/security.zig");
+const sync_mod = @import("../core/sync.zig");
+
+/// PBKDF2-HMAC-SHA256 iterations for new hashes (OWASP 2023 minimum for SHA-256) (H-15).
+pub const default_password_rounds: u32 = 600_000;
+/// Iteration counts read from a stored hash are only accepted in this range, so a tampered or hostile hash
+/// can't make verification run for minutes.
+pub const min_password_rounds: u32 = 1_000;
+pub const max_password_rounds: u32 = 10_000_000;
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -41,10 +50,34 @@ pub const SessionData = struct {
 
 /// Hashes a password using PBKDF2-HMAC-SHA256 with a random 16-byte salt.
 /// Output format: `pbkdf2_sha256$<rounds>$<salt_hex>$<dk_hex>`.
+/// The salt comes from the OS CSPRNG with no fallback (H-16).
 pub fn hashPassword(allocator: std.mem.Allocator, io: std.Io, password: []const u8, rounds: u32) ![]u8 {
+    if (rounds < min_password_rounds or rounds > max_password_rounds) return error.WeakParameters;
     var salt: [16]u8 = undefined;
-    io.random(&salt);
+    try io.randomSecure(&salt);
     return hashPasswordWithSalt(allocator, password, &salt, rounds);
+}
+
+/// Hashes with `default_password_rounds`.
+pub fn hashPasswordDefault(allocator: std.mem.Allocator, io: std.Io, password: []const u8) ![]u8 {
+    return hashPassword(allocator, io, password, default_password_rounds);
+}
+
+/// True when `encoded` was made with other parameters than the current default: re-hash after a successful login.
+pub fn needsRehash(encoded: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, encoded, '$');
+    const algo = parts.next() orelse return true;
+    if (!std.mem.eql(u8, algo, "pbkdf2_sha256")) return true;
+    const rounds = std.fmt.parseInt(u32, parts.next() orelse return true, 10) catch return true;
+    return rounds != default_password_rounds;
+}
+
+/// A fixed hash at the default cost: verify against it when the user does not exist, so a login for an unknown
+/// account takes as long as one for a known account (no user enumeration by timing).
+pub const dummy_password_hash = "pbkdf2_sha256$600000$6c796e2d64756d6d792d73616c742121$0000000000000000000000000000000000000000000000000000000000000000";
+
+pub fn verifyDummy(password: []const u8) void {
+    _ = verifyPassword(password, dummy_password_hash);
 }
 
 pub fn hashPasswordWithSalt(allocator: std.mem.Allocator, password: []const u8, salt: []const u8, rounds: u32) ![]u8 {
@@ -66,6 +99,7 @@ pub fn verifyPassword(password: []const u8, encoded: []const u8) bool {
     const dk_hex = parts.next() orelse return false;
 
     const rounds = std.fmt.parseInt(u32, rounds_str, 10) catch return false;
+    if (rounds < min_password_rounds or rounds > max_password_rounds) return false;
     if (salt_hex.len == 0 or salt_hex.len > 64 or salt_hex.len % 2 != 0 or dk_hex.len != 64) return false;
 
     var salt: [32]u8 = undefined;
@@ -114,6 +148,8 @@ pub const GateFn = *const fn (ctx: ?*anyopaque, user_id: []const u8, ability: []
 
 pub const AuthManager = struct {
     allocator: std.mem.Allocator,
+    /// Guards `sessions` and the revocation maps: the HTTP server runs one thread per connection.
+    mu: sync_mod.Mutex = .{},
     secret: []u8,
     permissions: ?*perms_mod.Permissions = null,
     sessions: std.StringHashMapUnmanaged(SessionData) = .empty,
@@ -121,7 +157,10 @@ pub const AuthManager = struct {
     revoked_user_before: std.StringHashMapUnmanaged(i64) = .empty,
     gates: std.StringHashMapUnmanaged(struct { fn_ptr: GateFn, ctx: ?*anyopaque }) = .empty,
 
+    /// `secret` must be at least 32 bytes (H-03): there is no default and no short key. In development generate
+    /// one with `randomSecretHex`; in production set `APP_SECRET`.
     pub fn init(allocator: std.mem.Allocator, secret: []const u8) !AuthManager {
+        try security.requireSecret(secret);
         return .{
             .allocator = allocator,
             .secret = try allocator.dupe(u8, secret),
@@ -165,22 +204,29 @@ pub const AuthManager = struct {
         return false;
     }
 
+    /// Session ids and CSRF tokens come from the OS CSPRNG, no fallback (H-16).
     pub fn createSession(self: *AuthManager, io: std.Io, user_id: ?[]const u8, ttl_sec: i64, now_sec: i64) ![]u8 {
-        var sid_raw: [24]u8 = undefined;
-        io.random(&sid_raw);
+        var sid_raw: [32]u8 = undefined;
+        try io.randomSecure(&sid_raw);
         const sid_hex = std.fmt.bytesToHex(sid_raw, .lower);
 
-        var csrf_raw: [16]u8 = undefined;
-        io.random(&csrf_raw);
+        var csrf_raw: [32]u8 = undefined;
+        try io.randomSecure(&csrf_raw);
         const csrf_hex = std.fmt.bytesToHex(csrf_raw, .lower);
 
         const sid = try self.allocator.dupe(u8, &sid_hex);
         errdefer self.allocator.free(sid);
+        const uid = if (user_id) |u| try self.allocator.dupe(u8, u) else null;
+        errdefer if (uid) |u| self.allocator.free(u);
+        const csrf = try self.allocator.dupe(u8, &csrf_hex);
+        errdefer self.allocator.free(csrf);
 
+        self.mu.lock();
+        defer self.mu.unlock();
         try self.sessions.put(self.allocator, sid, .{
             .id = sid,
-            .user_id = if (user_id) |u| try self.allocator.dupe(u8, u) else null,
-            .csrf_token = try self.allocator.dupe(u8, &csrf_hex),
+            .user_id = uid,
+            .csrf_token = csrf,
             .expires_at_sec = now_sec + ttl_sec,
         });
 
@@ -189,9 +235,31 @@ pub const AuthManager = struct {
 
     pub fn lookupSession(self: *AuthManager, signed_cookie: []const u8, now_sec: i64) ?*SessionData {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return null;
+        self.mu.lock();
+        defer self.mu.unlock();
         const sess = self.sessions.getPtr(sid) orelse return null;
         if (now_sec > sess.expires_at_sec) return null;
         return sess;
+    }
+
+    /// Ends a session on the server (logout) (H-11). Returns whether it existed.
+    pub fn destroySession(self: *AuthManager, signed_cookie: []const u8) bool {
+        const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.sessions.fetchRemove(sid)) |kv| {
+            var sess = kv.value;
+            sess.deinit(self.allocator);
+            return true;
+        }
+        return false;
+    }
+
+    /// Rotates the session id on login or privilege change (H-11): a new id (and CSRF token) for the same session
+    /// data, signed into a new cookie; the old cookie stops working. `user_id` replaces the session's user.
+    pub fn regenerateSession(self: *AuthManager, io: std.Io, signed_cookie: ?[]const u8, user_id: ?[]const u8, ttl_sec: i64, now_sec: i64) ![]u8 {
+        if (signed_cookie) |old| _ = self.destroySession(old);
+        return self.createSession(io, user_id, ttl_sec, now_sec);
     }
 
     pub fn startImpersonation(self: *AuthManager, sess: *SessionData, target_user_id: []const u8) !void {
@@ -207,6 +275,8 @@ pub const AuthManager = struct {
     }
 
     pub fn pruneExpired(self: *AuthManager, now_sec: i64) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
         var to_remove: std.ArrayList([]const u8) = .empty;
         defer to_remove.deinit(self.allocator);
         var it = self.sessions.iterator();
@@ -234,7 +304,9 @@ pub const AuthManager = struct {
     }
 
     /// Verifies a Bearer token's signature, expiration, and revocation status, returning `user_id`.
-    pub fn verifyToken(self: *const AuthManager, token: []const u8, now_sec: i64) ?[]const u8 {
+    pub fn verifyToken(self: *AuthManager, token: []const u8, now_sec: i64) ?[]const u8 {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.revoked_tokens.contains(token)) return null;
         const payload = verifyHmac(self.secret, "lyn.api.token.v1", token) orelse return null;
         var it = std.mem.splitScalar(u8, payload, ':');
@@ -253,12 +325,16 @@ pub const AuthManager = struct {
     }
 
     pub fn revokeToken(self: *AuthManager, token: []const u8) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.revoked_tokens.contains(token)) return;
         const k = try self.allocator.dupe(u8, token);
         try self.revoked_tokens.put(self.allocator, k, {});
     }
 
     pub fn revokeUserTokens(self: *AuthManager, user_id: []const u8, now_sec: i64) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.revoked_user_before.getPtr(user_id)) |v| {
             v.* = now_sec;
             return;
@@ -341,16 +417,46 @@ pub const OAuthProvider = struct {
         return buf;
     }
 
+    /// Every query value is percent-encoded (H-31), so a state or redirect URI can't add parameters.
     pub fn authorizationUrl(self: OAuthProvider, allocator: std.mem.Allocator, state_tok: []const u8, code_verifier: []const u8) ![]u8 {
         const challenge = try pkceChallengeS256(allocator, code_verifier);
         defer allocator.free(challenge);
-        return std.fmt.allocPrint(
-            allocator,
-            "{s}?response_type=code&client_id={s}&redirect_uri={s}&scope={s}&state={s}&code_challenge={s}&code_challenge_method=S256",
-            .{ self.auth_url, self.client_id, self.redirect_uri, self.default_scope, state_tok, challenge },
-        );
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+        try w.writeAll(self.auth_url);
+        try w.writeAll("?response_type=code&client_id=");
+        try percentEncode(w, self.client_id);
+        try w.writeAll("&redirect_uri=");
+        try percentEncode(w, self.redirect_uri);
+        try w.writeAll("&scope=");
+        try percentEncode(w, self.default_scope);
+        try w.writeAll("&state=");
+        try percentEncode(w, state_tok);
+        try w.writeAll("&code_challenge=");
+        try percentEncode(w, challenge);
+        try w.writeAll("&code_challenge_method=S256");
+        return out.toOwnedSlice();
     }
 };
+
+/// RFC 3986 percent-encoding of everything but unreserved characters.
+pub fn percentEncode(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~') {
+            try w.writeByte(c);
+        } else {
+            try w.print("%{X:0>2}", .{c});
+        }
+    }
+}
+
+/// A random 32-byte secret as 64 hex characters, from the OS CSPRNG (for development keys and tests).
+pub fn randomSecretHex(io: std.Io) ![64]u8 {
+    var raw: [32]u8 = undefined;
+    try io.randomSecure(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
 
 fn bytesToLowerHex(buf: []u8, bytes: []const u8) []const u8 {
     const alphabet = "0123456789abcdef";
@@ -369,7 +475,7 @@ test "pbkdf2 password hashing, signed sessions, token revocation, and OAuth PKCE
     try std.testing.expect(verifyPassword("correct-horse-battery", hash));
     try std.testing.expect(!verifyPassword("wrong-password", hash));
 
-    var mgr = try AuthManager.init(allocator, "super-secret-signing-key");
+    var mgr = try AuthManager.init(allocator, "super-secret-signing-key-0123456789abcdef");
     defer mgr.deinit();
 
     const cookie = try mgr.createSession(std.testing.io, "u1", 3600, 1000);
@@ -392,4 +498,35 @@ test "pbkdf2 password hashing, signed sessions, token revocation, and OAuth PKCE
     const challenge = try OAuthProvider.pkceChallengeS256(allocator, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
     defer allocator.free(challenge);
     try std.testing.expectEqualStrings("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", challenge);
+}
+
+test "secrets, session rotation and logout, password policy, OAuth encoding (H-03/H-11/H-15/H-31)" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.WeakSecret, AuthManager.init(allocator, "super-secret-signing-key"));
+    try std.testing.expectError(error.WeakSecret, AuthManager.init(allocator, ""));
+
+    const key = try randomSecretHex(std.testing.io);
+    var mgr = try AuthManager.init(allocator, &key);
+    defer mgr.deinit();
+    const c1 = try mgr.createSession(std.testing.io, null, 3600, 1000);
+    defer allocator.free(c1);
+    const c2 = try mgr.regenerateSession(std.testing.io, c1, "u1", 3600, 1000);
+    defer allocator.free(c2);
+    try std.testing.expect(mgr.lookupSession(c1, 1001) == null);
+    try std.testing.expectEqualStrings("u1", mgr.lookupSession(c2, 1001).?.user_id.?);
+    try std.testing.expect(mgr.destroySession(c2));
+    try std.testing.expect(mgr.lookupSession(c2, 1001) == null);
+
+    try std.testing.expect(needsRehash("pbkdf2_sha256$1000$00$00"));
+    try std.testing.expect(!needsRehash("pbkdf2_sha256$600000$00$00"));
+    try std.testing.expectError(error.WeakParameters, hashPassword(allocator, std.testing.io, "pw", 1));
+    // A stored hash asking for 4 billion rounds is refused instead of running for hours
+    try std.testing.expect(!verifyPassword("pw", "pbkdf2_sha256$4000000000$00$0000000000000000000000000000000000000000000000000000000000000000"));
+
+    const gh = OAuthProvider.github("id", "secret", "https://app.example/cb?x=1&y=2");
+    const url = try gh.authorizationUrl(allocator, "st&evil=1", "verifier-verifier-verifier-verifier-verifier");
+    defer allocator.free(url);
+    try std.testing.expect(std.mem.indexOf(u8, url, "&evil=1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, url, "state=st%26evil%3D1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, url, "redirect_uri=https%3A%2F%2Fapp.example%2Fcb%3Fx%3D1%26y%3D2") != null);
 }

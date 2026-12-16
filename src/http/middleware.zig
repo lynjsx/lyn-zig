@@ -62,35 +62,44 @@ pub const Pipeline = struct {
     }
 };
 
+/// Default security headers (H-05). `App` applies these to every response unless `app.security_headers` is null;
+/// a header the handler already set is kept. Set a field to null to drop that header.
 pub const SecurityHeaders = struct {
-    frame_options: []const u8 = "SAMEORIGIN",
-    referrer_policy: []const u8 = "strict-origin-when-cross-origin",
+    frame_options: ?[]const u8 = "SAMEORIGIN",
+    referrer_policy: ?[]const u8 = "strict-origin-when-cross-origin",
+    /// `same-origin` can break OAuth/payment popups that use window.opener: use "same-origin-allow-popups" then.
+    cross_origin_opener_policy: ?[]const u8 = "same-origin",
     content_security_policy: ?[]const u8 = null,
+    /// Opt-in. Only sent on requests that arrived over HTTPS (`X-Forwarded-Proto: https` from a trusted proxy is
+    /// reflected in `Request.is_https`), so a plain-HTTP development server never pins HSTS on localhost.
     hsts_max_age: ?u64 = null,
 
-    pub fn handle(mw_ctx: ?*anyopaque, req: *Request, next: NextFn, next_ctx: ?*anyopaque) anyerror!Response {
-        const cfg: *const SecurityHeaders = if (mw_ctx) |p| @ptrCast(@alignCast(p)) else &SecurityHeaders{};
-        var res = try next(next_ctx, req);
-        errdefer res.deinit();
+    pub fn apply(cfg: *const SecurityHeaders, req: *const Request, res: *Response) !void {
         if (res.getHeader("X-Content-Type-Options") == null) {
             try res.setHeader("X-Content-Type-Options", "nosniff");
         }
-        if (res.getHeader("X-Frame-Options") == null) {
-            try res.setHeader("X-Frame-Options", cfg.frame_options);
-        }
-        if (res.getHeader("Referrer-Policy") == null) {
-            try res.setHeader("Referrer-Policy", cfg.referrer_policy);
-        }
+        if (cfg.frame_options) |v| if (res.getHeader("X-Frame-Options") == null) try res.setHeader("X-Frame-Options", v);
+        if (cfg.referrer_policy) |v| if (res.getHeader("Referrer-Policy") == null) try res.setHeader("Referrer-Policy", v);
+        if (cfg.cross_origin_opener_policy) |v| if (res.getHeader("Cross-Origin-Opener-Policy") == null) try res.setHeader("Cross-Origin-Opener-Policy", v);
         if (cfg.content_security_policy) |csp| {
             if (res.getHeader("Content-Security-Policy") == null) {
                 try res.setHeader("Content-Security-Policy", csp);
             }
         }
         if (cfg.hsts_max_age) |age| {
-            var buf: [64]u8 = undefined;
-            const val = std.fmt.bufPrint(&buf, "max-age={d}; includeSubDomains", .{age}) catch unreachable;
-            try res.setHeader("Strict-Transport-Security", val);
+            if (req.is_https) {
+                var buf: [64]u8 = undefined;
+                const val = std.fmt.bufPrint(&buf, "max-age={d}; includeSubDomains", .{age}) catch unreachable;
+                try res.setHeader("Strict-Transport-Security", val);
+            }
         }
+    }
+
+    pub fn handle(mw_ctx: ?*anyopaque, req: *Request, next: NextFn, next_ctx: ?*anyopaque) anyerror!Response {
+        const cfg: *const SecurityHeaders = if (mw_ctx) |p| @ptrCast(@alignCast(p)) else &SecurityHeaders{};
+        var res = try next(next_ctx, req);
+        errdefer res.deinit();
+        try cfg.apply(req, &res);
         return res;
     }
 };
@@ -102,9 +111,15 @@ pub const Cors = struct {
     allow_credentials: bool = false,
     max_age: u32 = 86400,
 
+    /// With `allow_credentials`, a wildcard never matches: credentialed CORS needs an explicit origin list
+    /// (otherwise every site could read responses and send credentialed requests).
     pub fn isOriginAllowed(self: *const Cors, origin: []const u8) bool {
         for (self.allowed_origins) |o| {
-            if (std.mem.eql(u8, o, "*") or std.ascii.eqlIgnoreCase(o, origin)) return true;
+            if (std.mem.eql(u8, o, "*")) {
+                if (!self.allow_credentials) return true;
+                continue;
+            }
+            if (std.ascii.eqlIgnoreCase(o, origin)) return true;
         }
         return false;
     }
@@ -140,6 +155,14 @@ pub const Cors = struct {
         return res;
     }
 };
+
+/// Only a Bearer (or other non-Basic, non-cookie) Authorization scheme exempts a request from the CSRF check (H-07):
+/// browsers attach Basic credentials cross-site, and an arbitrary header value proves nothing.
+pub fn hasBearerAuthorization(req: *const Request) bool {
+    const v = std.mem.trim(u8, req.header("authorization") orelse return false, " \t");
+    if (v.len < 8 or !std.ascii.eqlIgnoreCase(v[0..7], "bearer ")) return false;
+    return std.mem.trim(u8, v[7..], " \t").len >= 16;
+}
 
 /// Same-origin / CSRF verifier used by RPC, unsafe endpoints, Studio, and Admin API.
 pub fn verifySameOrigin(req: *const Request, trusted_origins: []const []const u8) bool {
@@ -180,6 +203,11 @@ pub const RateLimiter = struct {
     allocator: std.mem.Allocator,
     mu: sync_mod.Mutex = .{},
     buckets: std.StringHashMapUnmanaged(RateLimitBucket) = .empty,
+    /// Bounded memory (H-14): expired buckets are swept every `sweep_every` hits, and when `max_buckets` is
+    /// reached the map is swept and, if still full, the soonest-expiring buckets are dropped.
+    max_buckets: usize = 100_000,
+    sweep_every: u32 = 1024,
+    hits_since_sweep: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) RateLimiter {
         return .{ .allocator = allocator };
@@ -204,6 +232,12 @@ pub const RateLimiter = struct {
         self.mu.lock();
         defer self.mu.unlock();
 
+        self.hits_since_sweep += 1;
+        if (self.hits_since_sweep >= self.sweep_every) {
+            self.hits_since_sweep = 0;
+            self.sweepLocked(now_sec);
+        }
+
         if (self.buckets.getPtr(key)) |bucket| {
             if (now_sec >= bucket.reset_at_sec) {
                 bucket.count = 1;
@@ -221,6 +255,10 @@ pub const RateLimiter = struct {
             return .{ .allowed = true, .remaining = max_requests - bucket.count, .retry_after_sec = 0 };
         }
 
+        if (self.buckets.count() >= self.max_buckets) {
+            self.sweepLocked(now_sec);
+            if (self.buckets.count() >= self.max_buckets) self.evictLocked(self.max_buckets / 10 + 1);
+        }
         const kcopy = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(kcopy);
         try self.buckets.put(self.allocator, kcopy, .{
@@ -228,6 +266,41 @@ pub const RateLimiter = struct {
             .reset_at_sec = now_sec + decay_seconds,
         });
         return .{ .allowed = true, .remaining = max_requests - 1, .retry_after_sec = 0 };
+    }
+
+    fn sweepLocked(self: *RateLimiter, now_sec: i64) void {
+        while (true) {
+            var it = self.buckets.iterator();
+            const victim: ?[]const u8 = while (it.next()) |e| {
+                if (now_sec >= e.value_ptr.reset_at_sec) break e.key_ptr.*;
+            } else null;
+            const k = victim orelse return;
+            _ = self.buckets.remove(k);
+            self.allocator.free(k);
+        }
+    }
+
+    fn evictLocked(self: *RateLimiter, n: usize) void {
+        var removed: usize = 0;
+        while (removed < n and self.buckets.count() > 0) : (removed += 1) {
+            var it = self.buckets.iterator();
+            var oldest_key: []const u8 = undefined;
+            var oldest_at: i64 = std.math.maxInt(i64);
+            while (it.next()) |e| {
+                if (e.value_ptr.reset_at_sec < oldest_at) {
+                    oldest_at = e.value_ptr.reset_at_sec;
+                    oldest_key = e.key_ptr.*;
+                }
+            }
+            _ = self.buckets.remove(oldest_key);
+            self.allocator.free(oldest_key);
+        }
+    }
+
+    pub fn count(self: *RateLimiter) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.buckets.count();
     }
 
     pub fn reset(self: *RateLimiter) void {
@@ -274,4 +347,45 @@ test "middleware pipeline, security headers, cors, same-origin, and rate limiter
     try std.testing.expect((try rl.hit("ip:1", 2, 60, 1005)).allowed);
     try std.testing.expect(!(try rl.hit("ip:1", 2, 60, 1010)).allowed);
     try std.testing.expect((try rl.hit("ip:1", 2, 60, 1061)).allowed);
+}
+
+test "rate limiter memory is bounded and expired buckets are swept (H-14)" {
+    const allocator = std.testing.allocator;
+    var rl = RateLimiter.init(allocator);
+    defer rl.deinit();
+    rl.max_buckets = 500;
+    rl.sweep_every = 100;
+    var buf: [32]u8 = undefined;
+    for (0..2000) |i| {
+        const k = try std.fmt.bufPrint(&buf, "ip:{d}", .{i});
+        _ = try rl.hit(k, 5, 60, 1000);
+    }
+    try std.testing.expect(rl.count() <= 500);
+    // An hour later every old bucket has expired and is swept on the next sweep
+    for (0..100) |i| {
+        const k = try std.fmt.bufPrint(&buf, "late:{d}", .{i});
+        _ = try rl.hit(k, 5, 60, 5000);
+    }
+    try std.testing.expect(rl.count() <= 100);
+}
+
+test "cors never reflects a wildcard with credentials; bearer-only CSRF exemption (H-07)" {
+    const allocator = std.testing.allocator;
+    const cors: Cors = .{ .allow_credentials = true };
+    try std.testing.expect(!cors.isOriginAllowed("https://evil.example"));
+    const cors_list: Cors = .{ .allowed_origins = &.{"https://app.example.com"}, .allow_credentials = true };
+    try std.testing.expect(cors_list.isOriginAllowed("https://app.example.com"));
+
+    var req = try Request.init(allocator, "POST", "/_lyn/rpc");
+    defer req.deinit();
+    try req.addHeader("Authorization", "x");
+    try std.testing.expect(!hasBearerAuthorization(&req));
+    var req2 = try Request.init(allocator, "POST", "/_lyn/rpc");
+    defer req2.deinit();
+    try req2.addHeader("Authorization", "Basic dXNlcjpwYXNz");
+    try std.testing.expect(!hasBearerAuthorization(&req2));
+    var req3 = try Request.init(allocator, "POST", "/_lyn/rpc");
+    defer req3.deinit();
+    try req3.addHeader("Authorization", "Bearer api:u1:1:2.0123456789abcdef");
+    try std.testing.expect(hasBearerAuthorization(&req3));
 }

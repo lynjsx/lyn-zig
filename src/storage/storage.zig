@@ -2,6 +2,7 @@
 //! `MemoryDisk` (testing), and pure-Zig AWS SigV4 `S3Disk` (Amazon S3, Cloudflare R2, MinIO).
 const std = @import("std");
 const auth = @import("../auth/auth.zig");
+const security = @import("../http/security.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -11,6 +12,9 @@ pub const StorageError = error{
     NotFound,
     OutOfMemory,
 };
+
+/// Largest file `LocalDisk.get` reads into memory.
+pub const max_read_bytes: usize = 64 * 1024 * 1024;
 
 pub fn validateStorageKey(key: []const u8) StorageError!void {
     if (key.len == 0 or key[0] == '/' or key[0] == '\\') return error.InvalidPath;
@@ -27,31 +31,58 @@ pub fn validateStorageKey(key: []const u8) StorageError!void {
     }
 }
 
+/// Files are written 0600 and directories 0700, and no path component under `root_dir` may be a symlink (H-30):
+/// a symlink planted in the storage tree can't redirect a write or a read outside it.
 pub const LocalDisk = struct {
     allocator: std.mem.Allocator,
     root_dir: []const u8,
     base_url: []const u8 = "/storage",
-    signing_secret: []const u8 = "lyn-local-storage-secret",
+    /// Required, at least 32 bytes (H-03): there is no built-in default key.
+    signing_secret: []const u8,
+
+    /// Refuses the key when the root or any existing component below it is a symlink.
+    fn checkNoSymlinks(self: LocalDisk, io: std.Io, key: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        if (cwd.statFile(io, self.root_dir, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return error.InvalidPath;
+        } else |_| return;
+        var end: usize = 0;
+        while (end < key.len) {
+            end = if (std.mem.indexOfScalarPos(u8, key, end, '/')) |i| i else key.len;
+            const sub = try std.fs.path.join(self.allocator, &.{ self.root_dir, key[0..end] });
+            defer self.allocator.free(sub);
+            const st = cwd.statFile(io, sub, .{ .follow_symlinks = false }) catch return;
+            if (st.kind == .sym_link) return error.InvalidPath;
+            end += 1;
+        }
+    }
 
     pub fn put(self: LocalDisk, io: std.Io, key: []const u8, data: []const u8) !void {
         try validateStorageKey(key);
+        try self.checkNoSymlinks(io, key);
         const full = try std.fs.path.join(self.allocator, &.{ self.root_dir, key });
         defer self.allocator.free(full);
         if (std.fs.path.dirname(full)) |parent| {
-            try std.Io.Dir.cwd().createDirPath(io, parent);
+            _ = try std.Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
         }
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = data });
+        // Check again after creating directories, then write a fresh 0600 file
+        try self.checkNoSymlinks(io, key);
+        var file = try std.Io.Dir.cwd().createFile(io, full, .{ .permissions = .fromMode(0o600) });
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
     }
 
     pub fn get(self: LocalDisk, io: std.Io, allocator: std.mem.Allocator, key: []const u8) ![]u8 {
         try validateStorageKey(key);
+        self.checkNoSymlinks(io, key) catch return error.NotFound;
         const full = try std.fs.path.join(self.allocator, &.{ self.root_dir, key });
         defer self.allocator.free(full);
-        return std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(64 * 1024 * 1024)) catch error.NotFound;
+        return std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(max_read_bytes)) catch error.NotFound;
     }
 
     pub fn exists(self: LocalDisk, io: std.Io, key: []const u8) bool {
         validateStorageKey(key) catch return false;
+        self.checkNoSymlinks(io, key) catch return false;
         const full = std.fs.path.join(self.allocator, &.{ self.root_dir, key }) catch return false;
         defer self.allocator.free(full);
         std.Io.Dir.cwd().access(io, full, .{}) catch return false;
@@ -60,12 +91,14 @@ pub const LocalDisk = struct {
 
     pub fn delete(self: LocalDisk, io: std.Io, key: []const u8) !void {
         try validateStorageKey(key);
+        try self.checkNoSymlinks(io, key);
         const full = try std.fs.path.join(self.allocator, &.{ self.root_dir, key });
         defer self.allocator.free(full);
         std.Io.Dir.cwd().deleteFile(io, full) catch {};
     }
 
     pub fn temporaryUrl(self: LocalDisk, allocator: std.mem.Allocator, key: []const u8, expires_at_sec: i64) ![]u8 {
+        try security.requireSecret(self.signing_secret);
         try validateStorageKey(key);
         const payload = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ key, expires_at_sec });
         defer allocator.free(payload);
@@ -80,6 +113,8 @@ pub const LocalDisk = struct {
 
     pub fn verifyTemporaryUrl(self: LocalDisk, allocator: std.mem.Allocator, key: []const u8, expires_at_sec: i64, sig_hex: []const u8, now_sec: i64) bool {
         if (now_sec > expires_at_sec) return false;
+        security.requireSecret(self.signing_secret) catch return false;
+        validateStorageKey(key) catch return false;
         const candidate = std.fmt.allocPrint(allocator, "{s}:{d}.{s}", .{ key, expires_at_sec, sig_hex }) catch return false;
         defer allocator.free(candidate);
         return auth.verifyHmac(self.signing_secret, "lyn.storage.tmp.v1", candidate) != null;
@@ -158,7 +193,7 @@ pub const S3Disk = struct {
         const payload_hex = std.fmt.bytesToHex(payload_hash, .lower);
 
         const host = extractHost(self.endpoint);
-        const canonical_uri = try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ self.bucket, key });
+        const canonical_uri = try canonicalUri(allocator, self.bucket, key);
         defer allocator.free(canonical_uri);
 
         const canonical_headers = try std.fmt.allocPrint(
@@ -225,16 +260,20 @@ pub const S3Disk = struct {
         try validateStorageKey(key);
         const date_stamp = amz_date[0..8];
         const host = extractHost(self.endpoint);
-        const canonical_uri = try std.fmt.allocPrint(allocator, "/{s}/{s}", .{ self.bucket, key });
+        const canonical_uri = try canonicalUri(allocator, self.bucket, key);
         defer allocator.free(canonical_uri);
 
         const scope = try std.fmt.allocPrint(allocator, "{s}/{s}/s3/aws4_request", .{ date_stamp, self.region });
         defer allocator.free(scope);
 
+        const access_enc = try uriEncodeAlloc(allocator, self.access_key, true);
+        defer allocator.free(access_enc);
+        const region_enc = try uriEncodeAlloc(allocator, self.region, true);
+        defer allocator.free(region_enc);
         const query = try std.fmt.allocPrint(
             allocator,
             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={s}%2F{s}%2F{s}%2Fs3%2Faws4_request&X-Amz-Date={s}&X-Amz-Expires={d}&X-Amz-SignedHeaders=host",
-            .{ self.access_key, date_stamp, self.region, amz_date, expires_sec },
+            .{ access_enc, date_stamp, region_enc, amz_date, @min(expires_sec, 604_800) },
         );
         defer allocator.free(query);
 
@@ -267,6 +306,31 @@ pub const S3Disk = struct {
     }
 };
 
+/// SigV4 URI-encoding (H-30): every byte except A-Z a-z 0-9 - . _ ~ is percent-encoded; `/` too unless
+/// `encode_slash` is false. Without it a key with a space, `+`, `%` or `?` signs one path and requests another.
+pub fn uriEncodeAlloc(allocator: std.mem.Allocator, s: []const u8, encode_slash: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == '_' or c == '~' or (c == '/' and !encode_slash)) {
+            try out.append(allocator, c);
+        } else {
+            var buf: [3]u8 = undefined;
+            _ = std.fmt.bufPrint(&buf, "%{X:0>2}", .{c}) catch unreachable;
+            try out.appendSlice(allocator, &buf);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn canonicalUri(allocator: std.mem.Allocator, bucket: []const u8, key: []const u8) ![]u8 {
+    const b = try uriEncodeAlloc(allocator, bucket, true);
+    defer allocator.free(b);
+    const k = try uriEncodeAlloc(allocator, key, false);
+    defer allocator.free(k);
+    return std.fmt.allocPrint(allocator, "/{s}/{s}", .{ b, k });
+}
+
 fn deriveSigningKey(allocator: std.mem.Allocator, secret: []const u8, date_stamp: []const u8, region: []const u8, service: []const u8) ![32]u8 {
     const k_secret = try std.fmt.allocPrint(allocator, "AWS4{s}", .{secret});
     defer allocator.free(k_secret);
@@ -293,7 +357,7 @@ test "storage path hardening, signed temporary URLs, and AWS SigV4 signing" {
     try std.testing.expectError(error.InvalidPath, validateStorageKey("a\\b.txt"));
     try validateStorageKey("avatars/user-1.png");
 
-    const disk = LocalDisk{ .allocator = allocator, .root_dir = "/tmp/lyn-test", .signing_secret = "sec123" };
+    const disk = LocalDisk{ .allocator = allocator, .root_dir = "/tmp/lyn-test", .signing_secret = "storage-signing-secret-0123456789abcdef" };
     const url = try disk.temporaryUrl(allocator, "docs/report.pdf", 2000);
     defer allocator.free(url);
     const sig_idx = std.mem.indexOf(u8, url, "&sig=").?;
@@ -315,4 +379,40 @@ test "storage path hardening, signed temporary URLs, and AWS SigV4 signing" {
     const pre = try s3.presignedUrl(allocator, "GET", "hello.txt", 300, "20261216T093000Z".*);
     defer allocator.free(pre);
     try std.testing.expect(std.mem.indexOf(u8, pre, "X-Amz-Signature=") != null);
+}
+
+test "LocalDisk: required secret, 0600 files, symlink refusal; S3 keys are URI-encoded (H-03/H-30)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const weak = LocalDisk{ .allocator = allocator, .root_dir = "unused", .signing_secret = "sec123" };
+    try std.testing.expectError(error.WeakSecret, weak.temporaryUrl(allocator, "a.txt", 10));
+    try std.testing.expect(!weak.verifyTemporaryUrl(allocator, "a.txt", 10, "00", 1));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+
+    const disk = LocalDisk{ .allocator = allocator, .root_dir = root, .signing_secret = "storage-signing-secret-0123456789abcdef" };
+    try disk.put(io, "docs/a.txt", "hello");
+    const full = try std.fs.path.join(allocator, &.{ root, "docs/a.txt" });
+    defer allocator.free(full);
+    const st = try std.Io.Dir.cwd().statFile(io, full, .{});
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+    }
+
+    // A symlink planted inside the storage tree pointing elsewhere is refused for reads and writes
+    if (@import("builtin").os.tag != .windows) {
+        try tmp.dir.symLink(io, "/etc", "evil", .{ .is_directory = true });
+        try std.testing.expectError(error.InvalidPath, disk.put(io, "evil/owned.txt", "x"));
+        try std.testing.expectError(error.NotFound, disk.get(io, allocator, "evil/hosts"));
+        try std.testing.expect(!disk.exists(io, "evil/hosts"));
+    }
+
+    const s3 = S3Disk{ .endpoint = "https://s3.example", .bucket = "b", .access_key = "AK", .secret_key = "SK" };
+    const pre = try s3.presignedUrl(allocator, "GET", "dir/my file+v1.txt", 300, "20261216T093000Z".*);
+    defer allocator.free(pre);
+    try std.testing.expect(std.mem.indexOf(u8, pre, "/b/dir/my%20file%2Bv1.txt?") != null);
 }

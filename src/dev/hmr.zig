@@ -13,6 +13,7 @@
 const std = @import("std");
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
+const security = @import("../http/security.zig");
 const project_mod = @import("../compiler/project.zig");
 
 pub const PATH = "/_lyn/hmr";
@@ -492,6 +493,10 @@ pub const HmrHub = struct {
     /// When `Accept: text/event-stream` is handled by `HttpServer`, `streamSse()` streams live events.
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *HmrHub = @ptrCast(@alignCast(raw_ctx.?));
+        // Development tooling: local requests only (H-01), same gate as Studio
+        if (!security.isDevRequestAllowed(req)) {
+            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn HMR is restricted to localhost in development mode\"}");
+        }
         if (std.ascii.eqlIgnoreCase(req.method, "OPTIONS")) {
             var res = Response.noContent(req.allocator);
             try res.setHeader("Cache-Control", "no-store");
@@ -659,23 +664,41 @@ fn relativeDisplay(allocator: std.mem.Allocator, full: []const u8, base: []const
     return allocator.dupe(u8, full);
 }
 
+var tmp_paths: std.ArrayList([]u8) = .empty;
+
+/// Test helper: tmp_root ++ suffix (freed by `freeTmpPaths`).
+fn pathJoinTmp(allocator: std.mem.Allocator, root: []const u8, suffix: []const u8) ![]const u8 {
+    const p = try std.mem.concat(allocator, u8, &.{ root, suffix });
+    try tmp_paths.append(allocator, p);
+    return p;
+}
+
+fn freeTmpPaths(allocator: std.mem.Allocator) void {
+    for (tmp_paths.items) |p| allocator.free(p);
+    tmp_paths.deinit(allocator);
+    tmp_paths = .empty;
+}
+
 test "HMR watcher detects .lynz code edits and .css-only edits separately with exact fingerprints" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // Create a temp project under /tmp for isolated filesystem watch testing
-    const tmp_root = "/tmp/lyn_zig_hmr_unit_test";
-    std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, tmp_root) catch {};
+    // Isolated temp project (a unique directory per run, so parallel CI jobs never share it)
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root_owned = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    defer allocator.free(tmp_root_owned);
+    defer freeTmpPaths(allocator);
+    const tmp_root = tmp_root_owned;
 
-    try std.Io.Dir.cwd().createDirPath(io, tmp_root ++ "/ui/pages");
-    try std.Io.Dir.cwd().createDirPath(io, tmp_root ++ "/public");
+    try std.Io.Dir.cwd().createDirPath(io, try pathJoinTmp(allocator, tmp_root, "/ui/pages"));
+    try std.Io.Dir.cwd().createDirPath(io, try pathJoinTmp(allocator, tmp_root, "/public"));
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/ui/pages/index.lynz",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/ui/pages/index.lynz"),
         .data = "pub fn Index() lyn.Node { return (<h1>v1</h1>); }\n",
     });
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/public/app.css",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/public/app.css"),
         .data = "body{color:black}\n",
     });
 
@@ -691,7 +714,7 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
 
     // 1. Edit CSS only -> css fingerprint changes, code fingerprint stays identical!
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/public/app.css",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/public/app.css"),
         .data = "body{color:amber}\n",
     });
     try std.testing.expect(try hub.pollOnce(io, &snap));
@@ -703,7 +726,7 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
     // 2. Edit .lynz code -> code fingerprint changes, css fingerprint stays identical!
     const css_after_step1 = hub.last.css;
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/ui/pages/index.lynz",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/ui/pages/index.lynz"),
         .data = "pub fn Index() lyn.Node { return (<h1>v2</h1>); }\n",
     });
     try std.testing.expect(try hub.pollOnce(io, &snap));
@@ -730,7 +753,7 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
 
     // 5. Invalid .lynz triggers error state for browser overlay, and fixing clears it!
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/ui/pages/index.lynz",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/ui/pages/index.lynz"),
         .data = "pub fn Index() lyn.Node { return (<div html={x}><span>bad</span></div>); }\n",
     });
     try std.testing.expect(try hub.pollOnce(io, &snap));
@@ -740,9 +763,33 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
     try std.testing.expect(std.mem.indexOf(u8, err_opt.?, "LYNZ002") != null);
 
     try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = tmp_root ++ "/ui/pages/index.lynz",
+        .sub_path = try pathJoinTmp(allocator, tmp_root, "/ui/pages/index.lynz"),
         .data = "pub fn Index() lyn.Node { return (<div html={x}></div>); }\n",
     });
     try std.testing.expect(try hub.pollOnce(io, &snap));
     try std.testing.expect((try hub.currentErrorCopy(allocator)) == null);
+}
+
+test "HMR endpoint is local-only (H-01)" {
+    const allocator = std.testing.allocator;
+    var hub = HmrHub.init(allocator, null);
+    defer hub.deinit();
+    var remote = try Request.init(allocator, "GET", "/_lyn/hmr");
+    defer remote.deinit();
+    remote.remote_ip = "203.0.113.5";
+    var r1 = try HmrHub.handleHttp(&hub, &remote);
+    defer r1.deinit();
+    try std.testing.expectEqual(@as(u16, 403), r1.status);
+    var rebind = try Request.init(allocator, "GET", "/_lyn/hmr");
+    defer rebind.deinit();
+    try rebind.addHeader("Host", "evil.example");
+    var r2 = try HmrHub.handleHttp(&hub, &rebind);
+    defer r2.deinit();
+    try std.testing.expectEqual(@as(u16, 403), r2.status);
+    var local = try Request.init(allocator, "GET", "/_lyn/hmr");
+    defer local.deinit();
+    try local.addHeader("Host", "localhost:8080");
+    var r3 = try HmrHub.handleHttp(&hub, &local);
+    defer r3.deinit();
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
 }

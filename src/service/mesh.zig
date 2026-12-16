@@ -4,43 +4,149 @@
 //! `LYN_SERVICE` + `LYN_SPLIT_SERVICES` boot wiring, and `lynz split:plan` topology output.
 const std = @import("std");
 const auth = @import("../auth/auth.zig");
+const security = @import("../http/security.zig");
+const sync_mod = @import("../core/sync.zig");
 
 pub const MAX_HOPS: u8 = 8;
 
+/// Service-to-service tokens (H-18). A token is bound to one request: it signs the HTTP method, the path and a
+/// SHA-256 of the body, carries a random `jti` that a `ReplayCache` accepts once, and lives at most
+/// `max_ttl_sec`. The key must be at least 32 bytes.
 pub const ServiceAuth = struct {
-    /// Signs a short-lived service-to-service token (`svc:<service>:<user_id>:<exp>.<sig>`).
+    pub const max_ttl_sec: i64 = 300;
+    const context = "lyn.service.mesh.v2";
+
+    fn validField(s: []const u8) bool {
+        if (s.len == 0 or s.len > 256) return false;
+        for (s) |c| if (c == ':' or c < 0x21 or c == 0x7f) return false;
+        return true;
+    }
+
+    fn requestHash(method: []const u8, path: []const u8, body: []const u8) [64]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var body_hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(body, &body_hash, .{});
+        h.update(method);
+        h.update("\n");
+        h.update(path);
+        h.update("\n");
+        h.update(&body_hash);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.fmt.bytesToHex(out, .lower);
+    }
+
+    /// Signs `svc2:<service>:<user_id>:<exp>:<jti>:<request hash>`.
     pub fn issue(
         allocator: std.mem.Allocator,
+        io: std.Io,
         secret: []const u8,
         service_name: []const u8,
         user_id: []const u8,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
         ttl_sec: i64,
         now_sec: i64,
     ) ![]u8 {
-        const payload = try std.fmt.allocPrint(allocator, "svc:{s}:{s}:{d}", .{
-            service_name, user_id, now_sec + ttl_sec,
+        try security.requireSecret(secret);
+        if (!validField(service_name) or !validField(user_id)) return error.InvalidClaim;
+        if (ttl_sec <= 0 or ttl_sec > max_ttl_sec) return error.InvalidTtl;
+        var jti_raw: [16]u8 = undefined;
+        try io.randomSecure(&jti_raw);
+        const jti = std.fmt.bytesToHex(jti_raw, .lower);
+        const rh = requestHash(method, path, body);
+        const payload = try std.fmt.allocPrint(allocator, "svc2:{s}:{s}:{d}:{s}:{s}", .{
+            service_name, user_id, now_sec + ttl_sec, jti, rh,
         });
         defer allocator.free(payload);
-        return auth.signHmac(allocator, secret, "lyn.service.mesh.v1", payload);
+        return auth.signHmac(allocator, secret, context, payload);
     }
 
     pub const Claims = struct {
         service: []const u8,
         user_id: []const u8,
         exp: i64,
+        jti: []const u8,
     };
 
-    pub fn verify(secret: []const u8, token: []const u8, now_sec: i64) ?Claims {
-        const payload = auth.verifyHmac(secret, "lyn.service.mesh.v1", token) orelse return null;
+    /// Verifies the signature, expiry, request binding and (when `replay` is given) that the `jti` is new.
+    pub fn verify(
+        secret: []const u8,
+        token: []const u8,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
+        now_sec: i64,
+        replay: ?*ReplayCache,
+    ) ?Claims {
+        security.requireSecret(secret) catch return null;
+        const payload = auth.verifyHmac(secret, context, token) orelse return null;
         var it = std.mem.splitScalar(u8, payload, ':');
         const tag = it.next() orelse return null;
-        if (!std.mem.eql(u8, tag, "svc")) return null;
+        if (!std.mem.eql(u8, tag, "svc2")) return null;
         const svc = it.next() orelse return null;
         const uid = it.next() orelse return null;
         const exp_s = it.next() orelse return null;
+        const jti = it.next() orelse return null;
+        const rh = it.next() orelse return null;
+        if (it.next() != null) return null;
         const exp = std.fmt.parseInt(i64, exp_s, 10) catch return null;
-        if (now_sec > exp) return null;
-        return .{ .service = svc, .user_id = uid, .exp = exp };
+        if (now_sec > exp or exp - now_sec > max_ttl_sec) return null;
+        const want = requestHash(method, path, body);
+        if (!security.constantTimeEql(rh, &want)) return null;
+        if (replay) |rc| {
+            if (!rc.accept(jti, exp, now_sec)) return null;
+        }
+        return .{ .service = svc, .user_id = uid, .exp = exp, .jti = jti };
+    }
+};
+
+/// Remembers token ids until they expire, so a captured mesh token can't be replayed. Bounded: when full it
+/// refuses new tokens rather than forgetting live ones.
+pub const ReplayCache = struct {
+    allocator: std.mem.Allocator,
+    mu: sync_mod.Mutex = .{},
+    seen: std.StringHashMapUnmanaged(i64) = .empty,
+    max_entries: usize = 100_000,
+
+    pub fn init(allocator: std.mem.Allocator) ReplayCache {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ReplayCache) void {
+        var it = self.seen.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.seen.deinit(self.allocator);
+    }
+
+    fn pruneLocked(self: *ReplayCache, now_sec: i64) void {
+        var it = self.seen.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.* < now_sec) {
+                const k = e.key_ptr.*;
+                self.seen.removeByPtr(e.key_ptr);
+                self.allocator.free(k);
+                it = self.seen.iterator();
+            }
+        }
+    }
+
+    /// True the first time `jti` is seen (and remembered until `exp`); false for a replay or when full.
+    pub fn accept(self: *ReplayCache, jti: []const u8, exp: i64, now_sec: i64) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.seen.contains(jti)) return false;
+        if (self.seen.count() >= self.max_entries) {
+            self.pruneLocked(now_sec);
+            if (self.seen.count() >= self.max_entries) return false;
+        }
+        const k = self.allocator.dupe(u8, jti) catch return false;
+        self.seen.put(self.allocator, k, exp) catch {
+            self.allocator.free(k);
+            return false;
+        };
+        return true;
     }
 };
 
@@ -69,7 +175,9 @@ pub const Mesh = struct {
     internal_key: []u8,
     services: std.StringArrayHashMapUnmanaged(ServiceEndpoint) = .empty,
 
+    /// `internal_key` (INTERNAL_SERVICE_KEY) must be at least 32 bytes.
     pub fn init(allocator: std.mem.Allocator, internal_key: []const u8) !Mesh {
+        try security.requireSecret(internal_key);
         return .{
             .allocator = allocator,
             .internal_key = try allocator.dupe(u8, internal_key),
@@ -189,17 +297,18 @@ pub const Mesh = struct {
 
 test "service mesh round-robin, hop loop guard, HMAC auth, and split plan" {
     const allocator = std.testing.allocator;
-    const tok = try ServiceAuth.issue(allocator, "mesh-secret", "billing", "user-7", 60, 1000);
+    const key = "mesh-secret-0123456789abcdef0123456789";
+    const tok = try ServiceAuth.issue(allocator, std.testing.io, key, "billing", "user-7", "POST", "/_lyn/rpc", "{}", 60, 1000);
     defer allocator.free(tok);
-    const claims = ServiceAuth.verify("mesh-secret", tok, 1010).?;
+    const claims = ServiceAuth.verify(key, tok, "POST", "/_lyn/rpc", "{}", 1010, null).?;
     try std.testing.expectEqualStrings("billing", claims.service);
     try std.testing.expectEqualStrings("user-7", claims.user_id);
-    try std.testing.expect(ServiceAuth.verify("mesh-secret", tok, 1090) == null);
+    try std.testing.expect(ServiceAuth.verify(key, tok, "POST", "/_lyn/rpc", "{}", 1090, null) == null);
 
     try std.testing.expectError(error.LoopDetected, Mesh.checkHopCount("8"));
     try std.testing.expectEqual(@as(u8, 3), try Mesh.checkHopCount("2"));
 
-    var mesh = try Mesh.init(allocator, "mesh-secret");
+    var mesh = try Mesh.init(allocator, key);
     defer mesh.deinit();
     try mesh.loadFromSplitSpec("billing=http://127.0.0.1:8081,http://127.0.0.1:8082");
     try std.testing.expectEqualStrings("http://127.0.0.1:8081", mesh.nextReplicaUrl("billing").?);
@@ -209,4 +318,27 @@ test "service mesh round-robin, hop loop guard, HMAC auth, and split plan" {
     const plan = try Mesh.generateSplitPlan(allocator, &.{ "billing", "search" }, 8080, 2);
     defer allocator.free(plan);
     try std.testing.expect(std.mem.indexOf(u8, plan, "LYN_SPLIT_SERVICES=\"billing=http://127.0.0.1:8081,http://127.0.0.1:8082;search=http://127.0.0.1:8083,http://127.0.0.1:8084\"") != null);
+}
+
+test "mesh tokens: key length, request binding, single use (H-18)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expectError(error.WeakSecret, Mesh.init(allocator, "mesh-secret"));
+    try std.testing.expectError(error.WeakSecret, ServiceAuth.issue(allocator, io, "mesh-secret", "a", "u", "GET", "/", "", 60, 0));
+
+    const key = "mesh-secret-0123456789abcdef0123456789";
+    try std.testing.expectError(error.InvalidClaim, ServiceAuth.issue(allocator, io, key, "a:b", "u", "GET", "/", "", 60, 0));
+    try std.testing.expectError(error.InvalidTtl, ServiceAuth.issue(allocator, io, key, "a", "u", "GET", "/", "", 86400, 0));
+
+    const tok = try ServiceAuth.issue(allocator, io, key, "billing", "u1", "POST", "/charge", "{\"amount\":5}", 60, 1000);
+    defer allocator.free(tok);
+    // Bound to method, path and body
+    try std.testing.expect(ServiceAuth.verify(key, tok, "POST", "/charge", "{\"amount\":500}", 1001, null) == null);
+    try std.testing.expect(ServiceAuth.verify(key, tok, "POST", "/refund", "{\"amount\":5}", 1001, null) == null);
+    try std.testing.expect(ServiceAuth.verify(key, tok, "GET", "/charge", "{\"amount\":5}", 1001, null) == null);
+    // Single use
+    var cache = ReplayCache.init(allocator);
+    defer cache.deinit();
+    try std.testing.expect(ServiceAuth.verify(key, tok, "POST", "/charge", "{\"amount\":5}", 1001, &cache) != null);
+    try std.testing.expect(ServiceAuth.verify(key, tok, "POST", "/charge", "{\"amount\":5}", 1002, &cache) == null);
 }
