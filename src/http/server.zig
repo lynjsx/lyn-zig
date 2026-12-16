@@ -21,6 +21,8 @@ pub const HttpServer = struct {
     opts: ListenOptions,
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// The port actually bound (useful with `port = 0`); 0 until listening.
+    bound_port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, app: *App, opts: ListenOptions) HttpServer {
         app.io = io;
@@ -41,6 +43,7 @@ pub const HttpServer = struct {
         const addr = try std.Io.net.IpAddress.parse(self.opts.host, self.opts.port);
         var tcp_server = try addr.listen(self.io, .{ .reuse_address = true });
         defer tcp_server.deinit(self.io);
+        self.bound_port.store(tcp_server.socket.address.getPort(), .release);
 
         while (!self.stop_flag.load(.acquire)) {
             const stream = tcp_server.accept(self.io) catch |err| {
@@ -234,4 +237,55 @@ test "formatRemoteIp keeps IPv6 peers distinct and maps IPv4-mapped addresses (H
     const mapped_lo = try formatRemoteIp(a, try std.Io.net.IpAddress.parse("::ffff:127.0.0.1", 443));
     defer a.free(mapped_lo);
     try std.testing.expect(isLoopback(mapped_lo));
+}
+
+fn testRoundTrip(io: std.Io, port: u16, request: []const u8, out: []u8) ![]const u8 {
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    if (request.len > 0) {
+        var wbuf: [1024]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.writeAll(request);
+        try w.interface.flush();
+    }
+    var rbuf: [4096]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    const n = try r.interface.readSliceShort(out);
+    return out[0..n];
+}
+
+test "bodies over the limit get 413 before they are read; connections are capped (H-06)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var srv = HttpServer.init(allocator, io, &app, .{ .host = "127.0.0.1", .port = 0, .max_body_bytes = 1024 });
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(s: *HttpServer) void {
+            s.listenAndServe() catch {};
+        }
+    }.run, .{&srv});
+    var waited: usize = 0;
+    while (srv.bound_port.load(.acquire) == 0 and waited < 500) : (waited += 1) {
+        std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(10), .clock = .awake }, io) catch {};
+    }
+    const port = srv.bound_port.load(.acquire);
+    try std.testing.expect(port != 0);
+
+    var buf: [2048]u8 = undefined;
+    // Declares 10 MB and sends nothing: answered at once with 413 (it used to wait for and buffer the body)
+    const big = try testRoundTrip(io, port, "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10000000\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, big, "HTTP/1.1 413"));
+
+    // With the connection cap reached, a new connection gets 503 straight away. Nothing is sent first: the
+    // server closes without reading, and unread request bytes would turn the close into a reset.
+    srv.opts.max_connections = 0;
+    const busy = try testRoundTrip(io, port, "", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, busy, "HTTP/1.1 503"));
+
+    srv.stop();
+    // Wake the accept loop so it sees the stop flag
+    _ = testRoundTrip(io, port, "", &buf) catch {};
+    t.join();
 }

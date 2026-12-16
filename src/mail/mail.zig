@@ -249,7 +249,6 @@ pub fn smtpDialog(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Wr
     try w.flush();
 }
 
-
 pub const TransportKind = enum {
     array,
     log,

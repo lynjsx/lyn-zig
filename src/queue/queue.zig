@@ -3,6 +3,7 @@
 const std = @import("std");
 const db_mod = @import("../db/db.zig");
 const build_options = @import("lyn_build_options");
+const sync_mod = @import("../core/sync.zig");
 
 pub const JobStatus = enum {
     pending,
@@ -78,8 +79,10 @@ pub const QueueStats = struct {
     failed: usize = 0,
 };
 
+/// Thread-safe: `mu` guards jobs and progress; handlers and the progress listener run without it held.
 pub const Queue = struct {
     allocator: std.mem.Allocator,
+    mu: sync_mod.Mutex = .{},
     db: ?*db_mod.Connection = null,
     next_id: u64 = 1,
     handlers: std.StringHashMapUnmanaged(struct { fn_ptr: JobHandlerFn, ctx: ?*anyopaque }) = .empty,
@@ -129,6 +132,9 @@ pub const Queue = struct {
         opts: DispatchOptions,
         now_sec: i64,
     ) !u64 {
+        self.mu.lock();
+        var locked = true;
+        defer if (locked) self.mu.unlock();
         // Deduplicate active jobs sharing the same unique_key
         if (opts.unique_key) |uk| {
             for (self.jobs.items) |j| {
@@ -177,27 +183,55 @@ pub const Queue = struct {
             // Release the job when the transaction commits; drop it if it rolls back
             try self.db.?.afterTransaction(onTransactionEnd, self, id);
         } else {
-            try self.reportProgress(id, 0, "Queued", .pending, null);
+            try self.setProgressLocked(id, 0, "Queued", .pending, null);
+            self.mu.unlock();
+            locked = false;
+            self.notifyProgress(id, 0, "Queued");
         }
         return id;
     }
 
     fn onTransactionEnd(raw: ?*anyopaque, job_id: u64, committed: bool) void {
         const self: *Queue = @ptrCast(@alignCast(raw.?));
+        self.mu.lock();
         for (self.jobs.items, 0..) |*j, idx| {
             if (j.id != job_id) continue;
             if (committed) {
                 j.held = false;
-                self.reportProgress(job_id, 0, "Queued", .pending, null) catch {};
+                self.setProgressLocked(job_id, 0, "Queued", .pending, null) catch {};
+                self.mu.unlock();
+                self.notifyProgress(job_id, 0, "Queued");
             } else {
                 var gone = self.jobs.orderedRemove(idx);
                 gone.deinit(self.allocator);
+                self.mu.unlock();
             }
             return;
         }
+        self.mu.unlock();
+    }
+
+    fn notifyProgress(self: *Queue, job_id: u64, pct: u8, message: []const u8) void {
+        if (self.on_progress) |cb| cb(self.on_progress_ctx, job_id, @min(pct, 100), message);
     }
 
     pub fn reportProgress(
+        self: *Queue,
+        job_id: u64,
+        pct: u8,
+        message: []const u8,
+        status: JobStatus,
+        result_json: ?[]const u8,
+    ) !void {
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            try self.setProgressLocked(job_id, pct, message, status, result_json);
+        }
+        self.notifyProgress(job_id, pct, message);
+    }
+
+    fn setProgressLocked(
         self: *Queue,
         job_id: u64,
         pct: u8,
@@ -222,17 +256,17 @@ pub const Queue = struct {
                 .result_json = if (result_json) |r| try self.allocator.dupe(u8, r) else null,
             });
         }
-        if (self.on_progress) |cb| {
-            cb(self.on_progress_ctx, job_id, clamped, message);
-        }
     }
 
     pub fn jobProgress(self: *const Queue, job_id: u64) ?JobProgress {
         return self.progress_map.get(job_id);
     }
 
-    /// Claims and executes the highest-priority ready job in `queue_name`.
+    /// Claims and executes the highest-priority ready job in `queue_name`. The handler runs without the lock.
     pub fn workNext(self: *Queue, queue_name: []const u8, now_sec: i64) !bool {
+        self.mu.lock();
+        var locked = true;
+        defer if (locked) self.mu.unlock();
         var best_idx: ?usize = null;
         for (self.jobs.items, 0..) |j, idx| {
             if (!std.mem.eql(u8, j.queue, queue_name)) continue;
@@ -251,44 +285,68 @@ pub const Queue = struct {
         job.attempts += 1;
         job.reserved_until_sec = now_sec + 300; // 5 min lease
 
+        const job_id = job.id;
         const handler = self.handlers.get(job.name) orelse {
             job.status = .failed;
             if (job.last_error) |e| self.allocator.free(e);
             job.last_error = try self.allocator.dupe(u8, "No handler registered");
-            try self.reportProgress(job.id, 0, "Failed: missing handler", .failed, null);
+            self.mu.unlock();
+            locked = false;
+            try self.reportProgress(job_id, 0, "Failed: missing handler", .failed, null);
             return true;
         };
+
+        // The jobs array can grow while the handler runs: work on a copy of the payload, find the job again after
+        const payload = try self.allocator.dupe(u8, job.payload_json);
+        defer self.allocator.free(payload);
+        self.mu.unlock();
+        locked = false;
 
         var jctx = JobContext{
             .queue_mgr = self,
-            .job_id = job.id,
-            .payload_json = job.payload_json,
+            .job_id = job_id,
+            .payload_json = payload,
         };
+        const outcome = handler.fn_ptr(handler.ctx, &jctx);
 
-        handler.fn_ptr(handler.ctx, &jctx) catch |err| {
-            if (job.last_error) |e| self.allocator.free(e);
-            job.last_error = try self.allocator.dupe(u8, @errorName(err));
-            if (job.attempts < job.max_attempts) {
-                // Exponential backoff: 2^attempts seconds
-                const backoff: i64 = @as(i64, 1) << @intCast(@min(job.attempts, 10));
-                job.status = .pending;
-                job.available_at_sec = now_sec + backoff;
-                job.reserved_until_sec = 0;
-                try self.reportProgress(job.id, 0, "Retrying with backoff", .pending, null);
-            } else {
-                job.status = .failed;
-                try self.reportProgress(job.id, 0, "Dead-lettered after max retries", .failed, null);
-            }
+        self.mu.lock();
+        const j = self.findLocked(job_id) orelse {
+            self.mu.unlock();
             return true;
         };
-
-        job.status = .completed;
-        job.reserved_until_sec = 0;
-        try self.reportProgress(job.id, 100, "Completed", .completed, null);
+        if (outcome) |_| {
+            j.status = .completed;
+            j.reserved_until_sec = 0;
+            self.mu.unlock();
+            try self.reportProgress(job_id, 100, "Completed", .completed, null);
+        } else |err| {
+            if (j.last_error) |e| self.allocator.free(e);
+            j.last_error = self.allocator.dupe(u8, @errorName(err)) catch null;
+            if (j.attempts < j.max_attempts) {
+                // Exponential backoff: 2^attempts seconds
+                const backoff: i64 = @as(i64, 1) << @intCast(@min(j.attempts, 10));
+                j.status = .pending;
+                j.available_at_sec = now_sec + backoff;
+                j.reserved_until_sec = 0;
+                self.mu.unlock();
+                try self.reportProgress(job_id, 0, "Retrying with backoff", .pending, null);
+            } else {
+                j.status = .failed;
+                self.mu.unlock();
+                try self.reportProgress(job_id, 0, "Dead-lettered after max retries", .failed, null);
+            }
+        }
         return true;
     }
 
+    fn findLocked(self: *Queue, job_id: u64) ?*Job {
+        for (self.jobs.items) |*j| if (j.id == job_id) return j;
+        return null;
+    }
+
     pub fn retryFailed(self: *Queue, job_id: ?u64, now_sec: i64) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
         var count: usize = 0;
         for (self.jobs.items) |*j| {
             if (j.status != .failed) continue;
@@ -301,7 +359,9 @@ pub const Queue = struct {
         return count;
     }
 
-    pub fn stats(self: *const Queue, now_sec: i64) QueueStats {
+    pub fn stats(self: *Queue, now_sec: i64) QueueStats {
+        self.mu.lock();
+        defer self.mu.unlock();
         var st = QueueStats{};
         for (self.jobs.items) |j| {
             if (j.held) continue;
