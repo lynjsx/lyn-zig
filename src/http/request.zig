@@ -31,6 +31,7 @@ pub const UploadedFile = struct {
         return self.data.len;
     }
 
+    /// The extension of the CLIENT's file name. Never use it to name stored files: see `sniffedExtension`.
     pub fn extension(self: UploadedFile) []const u8 {
         const dot = std.mem.lastIndexOfScalar(u8, self.filename, '.') orelse return "";
         if (dot + 1 >= self.filename.len) return "";
@@ -53,21 +54,76 @@ pub const UploadedFile = struct {
         return false;
     }
 
+    /// The type of the content, from its magic bytes (H-29). Content that is not a recognised binary format is
+    /// `text/plain` when it is valid UTF-8 without NUL, else `application/octet-stream`: a client-declared
+    /// `image/png` on a PHP script does not make it an image.
+    pub fn sniffedMime(self: UploadedFile) []const u8 {
+        const d = self.data;
+        if (d.len >= 8 and std.mem.eql(u8, d[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
+        if (d.len >= 3 and d[0] == 0xFF and d[1] == 0xD8 and d[2] == 0xFF) return "image/jpeg";
+        if (d.len >= 6 and (std.mem.eql(u8, d[0..6], "GIF87a") or std.mem.eql(u8, d[0..6], "GIF89a"))) return "image/gif";
+        if (d.len >= 12 and std.mem.eql(u8, d[0..4], "RIFF") and std.mem.eql(u8, d[8..12], "WEBP")) return "image/webp";
+        if (d.len >= 5 and std.mem.eql(u8, d[0..5], "%PDF-")) return "application/pdf";
+        if (d.len >= 4 and std.mem.eql(u8, d[0..4], "PK\x03\x04")) return "application/zip";
+        if (std.mem.indexOfScalar(u8, d, 0) == null and std.unicode.utf8ValidateSlice(d)) return "text/plain";
+        return "application/octet-stream";
+    }
+
+    /// Extension for storing the file, derived from the sniffed content type, never from the client name.
+    pub fn sniffedExtension(self: UploadedFile) []const u8 {
+        const m = self.sniffedMime();
+        if (std.mem.eql(u8, m, "image/png")) return "png";
+        if (std.mem.eql(u8, m, "image/jpeg")) return "jpg";
+        if (std.mem.eql(u8, m, "image/gif")) return "gif";
+        if (std.mem.eql(u8, m, "image/webp")) return "webp";
+        if (std.mem.eql(u8, m, "application/pdf")) return "pdf";
+        if (std.mem.eql(u8, m, "application/zip")) return "zip";
+        if (std.mem.eql(u8, m, "text/plain")) return "txt";
+        return "bin";
+    }
+
+    /// A random file name for storage: 32 hex characters + the sniffed extension (H-29).
+    pub fn safeStoredName(self: UploadedFile, allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+        var raw: [16]u8 = undefined;
+        try io.randomSecure(&raw);
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        return std.fmt.allocPrint(allocator, "{s}.{s}", .{ &hex, self.sniffedExtension() });
+    }
+
+    /// The client file name reduced to a safe display name: path, NUL/control characters and leading dots
+    /// removed, at most 200 bytes. For showing to users, not for storage paths.
+    pub fn safeFilename(self: UploadedFile, allocator: std.mem.Allocator) ![]u8 {
+        var base = self.filename;
+        if (std.mem.lastIndexOfAny(u8, base, "/\\")) |i| base = base[i + 1 ..];
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (base) |c| {
+            if (c < 0x20 or c == 0x7f or c == '"' or c == ':') continue;
+            if (out.items.len == 0 and (c == '.' or c == ' ')) continue;
+            if (out.items.len >= 200) break;
+            try out.append(allocator, c);
+        }
+        if (out.items.len == 0) try out.appendSlice(allocator, "file");
+        return out.toOwnedSlice(allocator);
+    }
+
     pub fn validate(self: UploadedFile, rules: UploadRules) UploadValidationError!void {
         if (self.data.len == 0) return error.EmptyFile;
         if (rules.max_bytes > 0 and self.data.len > rules.max_bytes) return error.FileTooLarge;
 
         if (rules.allowed_mimes.len > 0) {
+            // Checked against the sniffed type (H-29); the client's Content-Type is not trusted.
+            const actual = self.sniffedMime();
             var matched = false;
             for (rules.allowed_mimes) |m| {
-                if (std.ascii.eqlIgnoreCase(self.content_type, m)) {
+                if (std.ascii.eqlIgnoreCase(actual, m)) {
                     matched = true;
                     break;
                 }
                 // Support wildcard like "image/*"
                 if (std.mem.endsWith(u8, m, "/*")) {
                     const prefix = m[0 .. m.len - 1];
-                    if (self.content_type.len >= prefix.len and std.ascii.eqlIgnoreCase(self.content_type[0..prefix.len], prefix)) {
+                    if (actual.len >= prefix.len and std.ascii.eqlIgnoreCase(actual[0..prefix.len], prefix)) {
                         matched = true;
                         break;
                     }
@@ -94,15 +150,29 @@ pub const UploadedFile = struct {
         }
     }
 
+    /// Writes the file to `dest_path`, which must be a path the application chose (see `safeStoredName`):
+    /// `..` segments, NUL and control characters are refused. Created 0600.
     pub fn saveTo(self: UploadedFile, io: std.Io, dest_path: []const u8) !void {
+        if (dest_path.len == 0) return error.InvalidPath;
+        var segs = std.mem.splitAny(u8, dest_path, "/\\");
+        while (segs.next()) |seg| {
+            if (std.mem.eql(u8, seg, "..")) return error.InvalidPath;
+            for (seg) |c| if (c < 0x20 or c == 0x7f) return error.InvalidPath;
+        }
         if (std.fs.path.dirname(dest_path)) |parent| {
             if (parent.len > 0) {
                 try std.Io.Dir.cwd().createDirPath(io, parent);
             }
         }
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest_path, .data = self.data });
+        var f = try std.Io.Dir.cwd().createFile(io, dest_path, .{ .permissions = .fromMode(0o600) });
+        defer f.close(io);
+        try f.writeStreamingAll(io, self.data);
     }
 };
+
+/// Limits on multipart bodies (H-06).
+pub const max_multipart_parts: usize = 100;
+pub const max_multipart_fields: usize = 1000;
 
 pub const MultipartData = struct {
     allocator: std.mem.Allocator,
@@ -130,7 +200,13 @@ pub const Request = struct {
     query_string: []const u8 = "",
     headers: std.ArrayList(Header) = .empty,
     body: []const u8 = "",
+    /// The socket peer address, or the client address from `X-Forwarded-For` when the peer is one of
+    /// `App.trusted_proxies` (H-12). Never taken from headers otherwise.
     remote_ip: []const u8 = "127.0.0.1",
+    /// The socket peer address as accepted (before any trusted-proxy resolution).
+    peer_ip: ?[]const u8 = null,
+    /// The request arrived over HTTPS (set by `App` from `X-Forwarded-Proto` of a trusted proxy, or by a TLS server).
+    is_https: bool = false,
     params: std.StringHashMapUnmanaged([]const u8) = .empty,
     query_params: std.StringHashMapUnmanaged([]u8) = .empty,
     cookies: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -212,6 +288,8 @@ pub const Request = struct {
         return self.cookies.get(name);
     }
 
+    /// The client is loopback: the socket peer, or the forwarded client when the peer is a trusted proxy.
+    /// Forwarding headers from untrusted peers never change this.
     pub fn isLoopback(self: *const Request) bool {
         return isLoopbackAddress(self.remote_ip);
     }
@@ -255,7 +333,10 @@ pub const Request = struct {
         defer allocator.free(delim);
 
         var pos: usize = 0;
+        var parts: usize = 0;
         while (std.mem.indexOfPos(u8, self.body, pos, delim)) |start| {
+            parts += 1;
+            if (parts > max_multipart_fields) return error.TooManyParts;
             var part_start = start + delim.len;
             if (part_start + 2 <= self.body.len and std.mem.eql(u8, self.body[part_start .. part_start + 2], "--")) {
                 break; // closing boundary
@@ -308,6 +389,7 @@ pub const Request = struct {
             }
 
             if (filename) |fnm| {
+                if (result.files.items.len >= max_multipart_parts) return error.TooManyParts;
                 try result.files.append(allocator, .{
                     .field_name = field_name,
                     .filename = fnm,
@@ -400,12 +482,18 @@ fn hexVal(c: u8) ?u8 {
     };
 }
 
+/// The socket peer is loopback: 127.0.0.0/8, ::1, or IPv4-mapped 127.x.
 pub fn isLoopbackAddress(ip: []const u8) bool {
     const clean = std.mem.trim(u8, ip, " []");
-    return std.mem.eql(u8, clean, "127.0.0.1") or
-        std.mem.eql(u8, clean, "::1") or
-        std.mem.eql(u8, clean, "localhost") or
-        std.mem.startsWith(u8, clean, "127.");
+    if (std.mem.eql(u8, clean, "::1") or std.mem.eql(u8, clean, "0:0:0:0:0:0:0:1")) return true;
+    const v4 = if (std.ascii.startsWithIgnoreCase(clean, "::ffff:")) clean[7..] else clean;
+    if (!std.mem.startsWith(u8, v4, "127.")) return false;
+    var it = std.mem.splitScalar(u8, v4, '.');
+    var n: usize = 0;
+    while (it.next()) |oct| : (n += 1) {
+        _ = std.fmt.parseInt(u8, oct, 10) catch return false;
+    }
+    return n == 4;
 }
 
 test "request query, cookie, and multipart upload parsing + validation" {
@@ -437,4 +525,34 @@ test "request query, cookie, and multipart upload parsing + validation" {
     try std.testing.expectEqualStrings("pic.png", f.filename);
     try std.testing.expectEqualStrings("png", f.extension());
     try f.validate(.{ .max_bytes = 1024, .allowed_mimes = &.{"image/*"}, .allowed_extensions = &.{"png"}, .require_image = true });
+}
+
+test "uploads: content sniffing beats client name and MIME (H-29), multipart caps (H-06)" {
+    const allocator = std.testing.allocator;
+    const php = UploadedFile{ .field_name = "f", .filename = "../../evil.php.png", .content_type = "image/png", .data = "<?php system($_GET[c]); ?>" };
+    try std.testing.expectError(error.DisallowedMimeType, php.validate(.{ .allowed_mimes = &.{"image/*"}, .allowed_extensions = &.{"png"} }));
+    try std.testing.expectEqualStrings("txt", php.sniffedExtension());
+    const name = try php.safeFilename(allocator);
+    defer allocator.free(name);
+    try std.testing.expectEqualStrings("evil.php.png", name);
+    const stored = try php.safeStoredName(allocator, std.testing.io);
+    defer allocator.free(stored);
+    try std.testing.expect(std.mem.endsWith(u8, stored, ".txt") and stored.len == 36);
+    try std.testing.expectError(error.InvalidPath, php.saveTo(std.testing.io, "uploads/../../etc/x"));
+
+    var req = try Request.init(allocator, "POST", "/up");
+    defer req.deinit();
+    try req.addHeader("Content-Type", "multipart/form-data; boundary=B");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    for (0..max_multipart_fields + 1) |i| {
+        try body.print(allocator, "--B\r\nContent-Disposition: form-data; name=\"f{d}\"\r\n\r\nx\r\n", .{i});
+    }
+    try body.appendSlice(allocator, "--B--\r\n");
+    req.body = body.items;
+    try std.testing.expectError(error.TooManyParts, req.parseMultipart(allocator));
+
+    try std.testing.expect(isLoopbackAddress("::ffff:127.0.0.1"));
+    try std.testing.expect(!isLoopbackAddress("127.evil"));
+    try std.testing.expect(!isLoopbackAddress("2001:db8:0:0:0:0:0:7"));
 }

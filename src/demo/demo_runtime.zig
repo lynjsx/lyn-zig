@@ -869,7 +869,8 @@ fn argInt(args: std.json.Value, idx: usize, default_val: i64) i64 {
     if (args == .array and args.array.items.len > idx) {
         return switch (args.array.items[idx]) {
             .integer => |n| n,
-            .float => |f| @intFromFloat(f),
+            // Never @intFromFloat on client data: 1e300 or NaN would panic the server (H-24)
+            .float => |f| rpc_mod.floatToInt(i64, f) catch default_val,
             .string => |s| std.fmt.parseInt(i64, s, 10) catch default_val,
             else => default_val,
         };
@@ -883,6 +884,16 @@ fn jsonQuote(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var jw: std.json.Stringify = .{ .writer = &w.writer };
     try jw.write(s);
     return w.toOwnedSlice();
+}
+
+test "demo RPC argument conversion never panics on out-of-range floats (H-24)" {
+    const allocator = std.testing.allocator;
+    var p = try std.json.parseFromSlice(std.json.Value, allocator, "[1e300, -1e300, 2.0, 2.5]", .{});
+    defer p.deinit();
+    try std.testing.expectEqual(@as(i64, 1000), argInt(p.value, 0, 1000));
+    try std.testing.expectEqual(@as(i64, 1000), argInt(p.value, 1, 1000));
+    try std.testing.expectEqual(@as(i64, 2), argInt(p.value, 2, 1000));
+    try std.testing.expectEqual(@as(i64, 1000), argInt(p.value, 3, 1000));
 }
 
 test "DemoRuntime persists cart, tasks, roster shifts, and coop savings/loans in SQLite" {

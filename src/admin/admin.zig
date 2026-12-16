@@ -18,6 +18,15 @@ const directives = @import("../compiler/directives.zig");
 const auth_mod = @import("../auth/auth.zig");
 const perms_mod = @import("../auth/permissions.zig");
 const sync_mod = @import("../core/sync.zig");
+const security = @import("../http/security.zig");
+
+/// Admin session lifetime (server-side; the cookie gets the same Max-Age).
+pub const admin_session_ttl_sec: i64 = 8 * 3600;
+
+pub const AdminSession = struct {
+    identity: []u8,
+    expires_at_sec: i64,
+};
 
 const ADMIN_HTML_TPL = @embedFile("admin.html");
 const ADMIN_LOGIN_TPL = @embedFile("login.html");
@@ -86,7 +95,11 @@ pub const AdminPanel = struct {
     groups: std.ArrayList(AdminGroupMeta) = .empty,
     items: std.ArrayList(AdminItem) = .empty,
     login_limiter: middleware.RateLimiter,
-    sessions: std.StringHashMapUnmanaged([]u8) = .empty, // token -> identity
+    /// token (64 hex chars from the CSPRNG) -> session. Deleted on logout and on expiry (H-11).
+    sessions: std.StringHashMapUnmanaged(AdminSession) = .empty,
+    /// Needed for CSPRNG session tokens and the clock; set by the server (`lynz serve` sets it).
+    io: ?std.Io = null,
+    now_sec_override: ?i64 = null,
 
     pub fn init(allocator: std.mem.Allocator, opts: AdminOptions) AdminPanel {
         return .{
@@ -103,7 +116,7 @@ pub const AdminPanel = struct {
         var sit = self.sessions.iterator();
         while (sit.next()) |e| {
             self.allocator.free(e.key_ptr.*);
-            self.allocator.free(e.value_ptr.*);
+            self.allocator.free(e.value_ptr.identity);
         }
         self.sessions.deinit(self.allocator);
     }
@@ -126,6 +139,20 @@ pub const AdminPanel = struct {
             self.opts.ability != null or
             (self.opts.admin_password != null and self.opts.admin_password.?.len > 0) or
             (self.opts.admin_password_hash != null and self.opts.admin_password_hash.?.len > 0);
+    }
+
+    fn nowSec(self: *const AdminPanel) i64 {
+        if (self.now_sec_override) |v| return v;
+        if (self.io) |io| {
+            const ts = std.Io.Clock.real.now(io);
+            return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_s));
+        }
+        return 0;
+    }
+
+    /// Dev mode (no credentials configured, not production): only local requests (H-01).
+    fn devModeActive(self: *const AdminPanel) bool {
+        return !self.opts.production and !self.isConfiguredForProduction() and self.opts.allow_loopback_dev;
     }
 
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
@@ -164,8 +191,9 @@ pub const AdminPanel = struct {
             if (!ok) return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Host not allowed for Lyn Admin\"}");
         }
 
-        // Loopback enforcement when in dev-loopback mode with no explicit auth
-        if (!self.isConfiguredForProduction() and self.opts.allow_loopback_dev and !req.isLoopback()) {
+        // Loopback enforcement when in dev-loopback mode with no explicit auth: loopback peer, loopback Host
+        // (DNS rebinding), no proxy headers, not cross-site (H-01)
+        if (!self.isConfiguredForProduction() and self.opts.allow_loopback_dev and !security.isDevRequestAllowed(req)) {
             return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn Admin dev mode is restricted to localhost\"}");
         }
 
@@ -180,12 +208,22 @@ pub const AdminPanel = struct {
             return self.handleLogin(req);
         }
         if ((std.mem.eql(u8, sub, "/logout") or std.mem.eql(u8, sub, "/api/logout")) and std.ascii.eqlIgnoreCase(req.method, "POST")) {
+            if (!middleware.verifySameOrigin(req, &.{})) {
+                return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Cross-origin admin request blocked\"}");
+            }
+            // Logout ends the session on the server, not only in the browser (H-11)
+            if (req.cookie("_lyn_admin")) |tok| {
+                if (self.sessions.fetchRemove(tok)) |kv| {
+                    self.allocator.free(kv.key);
+                    self.allocator.free(kv.value.identity);
+                }
+            }
             var res = try Response.jsonRaw(req.allocator, 200, "{\"ok\":true}");
-            try res.setCookie("_lyn_admin", "", .{ .max_age = 0, .http_only = true, .same_site = "Strict" });
+            try res.setCookie("_lyn_admin", "", .{ .max_age = 0, .http_only = true, .same_site = "Strict", .secure = self.opts.production or req.is_https });
             return res;
         }
         if (std.mem.eql(u8, sub, "/api/dev-login") and std.ascii.eqlIgnoreCase(req.method, "POST")) {
-            if (self.opts.production or !req.isLoopback()) {
+            if (self.opts.production or !security.isDevRequestAllowed(req)) {
                 return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Dev quick login is only available on localhost in development\"}");
             }
             return self.issueAdminSession(req, "dev-admin@localhost");
@@ -232,9 +270,11 @@ pub const AdminPanel = struct {
             }
         }
         if (req.cookie("_lyn_admin")) |tok| {
-            if (self.sessions.contains(tok)) return true;
+            if (self.sessions.get(tok)) |sess| {
+                if (self.nowSec() < sess.expires_at_sec) return true;
+            }
         }
-        if (!self.opts.production and !self.isConfiguredForProduction() and self.opts.allow_loopback_dev and req.isLoopback()) {
+        if (self.devModeActive() and security.isDevRequestAllowed(req)) {
             return true;
         }
         return false;
@@ -243,7 +283,8 @@ pub const AdminPanel = struct {
     fn handleLogin(self: *AdminPanel, req: *Request) !Response {
         const rl_key = try std.fmt.allocPrint(req.allocator, "admin-login:{s}", .{req.remote_ip});
         defer req.allocator.free(rl_key);
-        const chk = try self.login_limiter.hit(rl_key, 10, 60, 1700000000);
+        // Real clock, so a locked-out client is let in again after the window (H-14)
+        const chk = try self.login_limiter.hit(rl_key, 10, 60, self.nowSec());
         if (!chk.allowed) {
             return Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too many admin login attempts\"}");
         }
@@ -260,7 +301,8 @@ pub const AdminPanel = struct {
         if (self.opts.admin_password_hash) |hash| {
             valid = auth_mod.verifyPassword(pw_val.string, hash);
         } else if (self.opts.admin_password) |plain| {
-            valid = pw_val.string.len == plain.len and std.mem.eql(u8, pw_val.string, plain);
+            // Constant time, length included (H-16)
+            valid = security.constantTimeEql(pw_val.string, plain);
         }
 
         if (!valid) {
@@ -270,17 +312,42 @@ pub const AdminPanel = struct {
         return self.issueAdminSession(req, ident);
     }
 
+    /// New session with a 256-bit token from the OS CSPRNG (H-11/H-16). Expired sessions are pruned here.
     fn issueAdminSession(self: *AdminPanel, req: *Request, identity: []const u8) !Response {
-        var buf: [48]u8 = undefined;
-        const tok_raw = std.fmt.bufPrint(&buf, "adm_{d}_{d}", .{ self.sessions.count() + 1, identity.len }) catch "adm_1";
-        const tok_copy = try self.allocator.dupe(u8, tok_raw);
+        const io = self.io orelse return error.AdminPanelIoRequired;
+        const now = self.nowSec();
+        self.pruneExpiredSessions(now);
+
+        var raw: [32]u8 = undefined;
+        try io.randomSecure(&raw);
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        const tok_copy = try self.allocator.dupe(u8, &hex);
         errdefer self.allocator.free(tok_copy);
         const id_copy = try self.allocator.dupe(u8, identity);
-        try self.sessions.put(self.allocator, tok_copy, id_copy);
+        errdefer self.allocator.free(id_copy);
+        try self.sessions.put(self.allocator, tok_copy, .{ .identity = id_copy, .expires_at_sec = now + admin_session_ttl_sec });
 
         var res = try Response.jsonValue(req.allocator, 200, .{ .ok = true, .identity = identity });
-        try res.setCookie("_lyn_admin", tok_copy, .{ .http_only = true, .same_site = "Strict", .max_age = 28800 });
+        try res.setCookie("_lyn_admin", tok_copy, .{
+            .http_only = true,
+            .same_site = "Strict",
+            .max_age = admin_session_ttl_sec,
+            .secure = self.opts.production or req.is_https,
+        });
         return res;
+    }
+
+    fn pruneExpiredSessions(self: *AdminPanel, now: i64) void {
+        while (true) {
+            var it = self.sessions.iterator();
+            const victim: ?[]const u8 = while (it.next()) |e| {
+                if (now >= e.value_ptr.expires_at_sec) break e.key_ptr.*;
+            } else null;
+            const k = victim orelse return;
+            const kv = self.sessions.fetchRemove(k).?;
+            self.allocator.free(kv.key);
+            self.allocator.free(kv.value.identity);
+        }
     }
 
     fn apiSchema(self: *const AdminPanel, req: *Request) !Response {
@@ -572,11 +639,11 @@ pub const AdminPanel = struct {
 
         for (self.items.items) |item| {
             if (std.mem.eql(u8, item.id, id_val.string)) {
+                // Fails closed (H-13): an item ability with no AuthManager attached to check it is denied
                 if (item.ability) |ab| {
-                    if (self.auth) |mgr| {
-                        if (!mgr.can(req.user_id, ab)) {
-                            return Response.jsonRaw(req.allocator, 403, "{\"ok\":false,\"error\":\"Missing required ability for admin item\"}");
-                        }
+                    const allowed = if (self.auth) |mgr| mgr.can(req.user_id, ab) else false;
+                    if (!allowed) {
+                        return Response.jsonRaw(req.allocator, 403, "{\"ok\":false,\"error\":\"Missing required ability for admin item\"}");
                     }
                 }
                 const result_json = try item.handler(item.ctx, req.allocator, req, params_val);
@@ -1240,4 +1307,105 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     try std.testing.expectEqual(@as(usize, 2), csv.items.len);
     try std.testing.expectEqualStrings("Ada, Countess", csv.items[1].items[0]);
     try std.testing.expectEqualStrings("Likes \"Zig\"", csv.items[1].items[1]);
+}
+
+fn noopPanel(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror![]u8 {
+    return allocator.dupe(u8, "{}");
+}
+
+test "admin sessions: random tokens, server-side logout, expiry, dev gate, fail-closed abilities (H-01/H-11/H-13)" {
+    const allocator = std.testing.allocator;
+    var adm = AdminPanel.init(allocator, .{ .production = true, .admin_password = "correct horse battery staple" });
+    defer adm.deinit();
+    adm.io = std.testing.io;
+    adm.now_sec_override = 1000;
+    try adm.register(.{ .id = "secret_action", .group = "Ops", .panel_type = .action, .title = "Danger", .ability = "ops.run", .handler = noopPanel });
+
+    var login = try Request.init(allocator, "POST", "/_lyn/admin/api/login");
+    defer login.deinit();
+    login.remote_ip = "203.0.113.9";
+    login.body = "{\"password\":\"correct horse battery staple\"}";
+    var lres = try AdminPanel.handleHttp(&adm, &login);
+    defer lres.deinit();
+    try std.testing.expectEqual(@as(u16, 200), lres.status);
+    const set_cookie = lres.getHeader("Set-Cookie").?;
+    try std.testing.expect(std.mem.indexOf(u8, set_cookie, "; Secure") != null);
+    const tok = set_cookie["_lyn_admin=".len..std.mem.indexOfScalar(u8, set_cookie, ';').?];
+    try std.testing.expectEqual(@as(usize, 64), tok.len);
+
+    // The old guessable token no longer works
+    var forged = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
+    defer forged.deinit();
+    forged.remote_ip = "198.51.100.7";
+    try forged.addHeader("X-Lyn-Admin", "1");
+    try forged.addHeader("Cookie", "_lyn_admin=adm_1_5");
+    var fres = try AdminPanel.handleHttp(&adm, &forged);
+    defer fres.deinit();
+    try std.testing.expectEqual(@as(u16, 401), fres.status);
+
+    const cookie_hdr = try std.fmt.allocPrint(allocator, "_lyn_admin={s}", .{tok});
+    defer allocator.free(cookie_hdr);
+
+    // An item ability with no AuthManager attached is denied, not skipped
+    var inv = try Request.init(allocator, "POST", "/_lyn/admin/api/invoke");
+    defer inv.deinit();
+    try inv.addHeader("X-Lyn-Admin", "1");
+    try inv.addHeader("Cookie", cookie_hdr);
+    inv.body = "{\"id\":\"secret_action\",\"args\":{}}";
+    var ires = try AdminPanel.handleHttp(&adm, &inv);
+    defer ires.deinit();
+    try std.testing.expectEqual(@as(u16, 403), ires.status);
+
+    // Logout deletes the server-side session
+    var lo = try Request.init(allocator, "POST", "/_lyn/admin/api/logout");
+    defer lo.deinit();
+    try lo.addHeader("Cookie", cookie_hdr);
+    var lores = try AdminPanel.handleHttp(&adm, &lo);
+    defer lores.deinit();
+    var after = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
+    defer after.deinit();
+    try after.addHeader("X-Lyn-Admin", "1");
+    try after.addHeader("Cookie", cookie_hdr);
+    var ares = try AdminPanel.handleHttp(&adm, &after);
+    defer ares.deinit();
+    try std.testing.expectEqual(@as(u16, 401), ares.status);
+
+    // Dev mode: DNS-rebinding Host and proxied requests are refused even from the loopback peer
+    var dev = AdminPanel.init(allocator, .{ .production = false });
+    defer dev.deinit();
+    dev.io = std.testing.io;
+    var rebind = try Request.init(allocator, "POST", "/_lyn/admin/api/dev-login");
+    defer rebind.deinit();
+    try rebind.addHeader("Host", "evil.example:8080");
+    try rebind.addHeader("Origin", "http://evil.example:8080");
+    var rres = try AdminPanel.handleHttp(&dev, &rebind);
+    defer rres.deinit();
+    try std.testing.expectEqual(@as(u16, 403), rres.status);
+    var proxied = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
+    defer proxied.deinit();
+    try proxied.addHeader("Host", "localhost:8080");
+    try proxied.addHeader("X-Forwarded-For", "203.0.113.9");
+    try proxied.addHeader("X-Lyn-Admin", "1");
+    var pres = try AdminPanel.handleHttp(&dev, &proxied);
+    defer pres.deinit();
+    try std.testing.expectEqual(@as(u16, 403), pres.status);
+
+    // Login lockout uses the real clock: after the window it resets
+    var i: usize = 0;
+    while (i < 11) : (i += 1) {
+        var bad = try Request.init(allocator, "POST", "/_lyn/admin/api/login");
+        defer bad.deinit();
+        bad.remote_ip = "192.0.2.1";
+        bad.body = "{\"password\":\"nope\"}";
+        var bres = try AdminPanel.handleHttp(&adm, &bad);
+        bres.deinit();
+    }
+    adm.now_sec_override = 1000 + 120;
+    var again = try Request.init(allocator, "POST", "/_lyn/admin/api/login");
+    defer again.deinit();
+    again.remote_ip = "192.0.2.1";
+    again.body = "{\"password\":\"nope\"}";
+    var agres = try AdminPanel.handleHttp(&adm, &again);
+    defer agres.deinit();
+    try std.testing.expectEqual(@as(u16, 401), agres.status);
 }

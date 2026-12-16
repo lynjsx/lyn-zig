@@ -99,10 +99,7 @@ pub const ContextRegistry = struct {
             if (!self.canExposeToClient(name)) continue;
             const val = self.get(name) orelse "null";
             if (count > 0) try out.append(allocator, ',');
-            try out.append(allocator, '"');
-            try out.appendSlice(allocator, name);
-            try out.appendSlice(allocator, "\":");
-            try out.appendSlice(allocator, val);
+            try appendEntry(allocator, &out, name, val);
             count += 1;
         }
 
@@ -113,10 +110,7 @@ pub const ContextRegistry = struct {
                 const name = e.key_ptr.*;
                 if (self.defs.contains(name)) continue;
                 if (count > 0) try out.append(allocator, ',');
-                try out.append(allocator, '"');
-                try out.appendSlice(allocator, name);
-                try out.appendSlice(allocator, "\":");
-                try out.appendSlice(allocator, e.value_ptr.*);
+                try appendEntry(allocator, &out, name, e.value_ptr.*);
                 count += 1;
             }
         }
@@ -125,6 +119,20 @@ pub const ContextRegistry = struct {
         return out.toOwnedSlice(allocator);
     }
 };
+
+/// `"name":value` with the name JSON-escaped and a value that isn't valid JSON exported as `null` (H-27).
+fn appendEntry(allocator: std.mem.Allocator, out: *std.ArrayList(u8), name: []const u8, val: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(allocator);
+    defer w.deinit();
+    try std.json.Stringify.value(name, .{}, &w.writer);
+    try out.appendSlice(allocator, w.written());
+    try out.append(allocator, ':');
+    if (try std.json.validate(allocator, val)) {
+        try out.appendSlice(allocator, val);
+    } else {
+        try out.appendSlice(allocator, "null");
+    }
+}
 
 fn guardNonEmpty(_: ?*anyopaque, _: []const u8, val: []const u8) bool {
     return !std.mem.eql(u8, val, "null") and val.len > 2;
@@ -145,4 +153,16 @@ test "context policies protect server-only values from client export" {
     try std.testing.expect(std.mem.indexOf(u8, exported, "db_secret") == null);
     try std.testing.expect(std.mem.indexOf(u8, exported, "\"theme\":\"dark\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, exported, "\"cart\":[1,2]") != null);
+}
+
+test "client context export escapes names and drops values that aren't JSON (H-27)" {
+    const allocator = std.testing.allocator;
+    var reg = ContextRegistry.init(allocator);
+    defer reg.deinit();
+    try reg.set("a\":1,\"admin", "true");
+    try reg.set("b", "1};alert(1);{");
+    const json = try reg.exportClientJson(allocator);
+    defer allocator.free(json);
+    try std.testing.expect(try std.json.validate(allocator, json));
+    try std.testing.expect(std.mem.indexOf(u8, json, "alert") == null);
 }

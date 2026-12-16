@@ -120,11 +120,11 @@ pub fn validate(
                     break;
                 };
             } else if (std.mem.eql(u8, rname, "numeric")) {
-                _ = std.fmt.parseFloat(f64, val) catch {
+                if (parseDecimal(val) == null) {
                     try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
                     field_ok = false;
                     break;
-                };
+                }
             } else if (std.mem.eql(u8, rname, "bool") or std.mem.eql(u8, rname, "boolean")) {
                 const valid = std.ascii.eqlIgnoreCase(val, "true") or
                     std.ascii.eqlIgnoreCase(val, "false") or
@@ -177,7 +177,12 @@ pub fn validate(
             } else if (std.mem.eql(u8, rname, "min")) {
                 const limit = std.fmt.parseFloat(f64, rarg) catch return error.UnknownValidationRule;
                 if (is_numeric_field) {
-                    const num = std.fmt.parseFloat(f64, val) catch 0;
+                    // NaN, inf and non-decimal forms fail instead of passing every comparison (H-23)
+                    const num = parseDecimal(val) orelse {
+                        try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
+                        field_ok = false;
+                        break;
+                    };
                     if (num < limit) {
                         try addErr(&outcome, rs.field, "{s} must be at least {s}", .{ rs.field, rarg });
                         field_ok = false;
@@ -191,7 +196,11 @@ pub fn validate(
             } else if (std.mem.eql(u8, rname, "max")) {
                 const limit = std.fmt.parseFloat(f64, rarg) catch return error.UnknownValidationRule;
                 if (is_numeric_field) {
-                    const num = std.fmt.parseFloat(f64, val) catch 0;
+                    const num = parseDecimal(val) orelse {
+                        try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
+                        field_ok = false;
+                        break;
+                    };
                     if (num > limit) {
                         try addErr(&outcome, rs.field, "{s} must not exceed {s}", .{ rs.field, rarg });
                         field_ok = false;
@@ -206,7 +215,11 @@ pub fn validate(
                 const comma = std.mem.indexOfScalar(u8, rarg, ',') orelse return error.UnknownValidationRule;
                 const lo = std.fmt.parseFloat(f64, rarg[0..comma]) catch return error.UnknownValidationRule;
                 const hi = std.fmt.parseFloat(f64, rarg[comma + 1 ..]) catch return error.UnknownValidationRule;
-                const measure = if (is_numeric_field) (std.fmt.parseFloat(f64, val) catch 0) else @as(f64, @floatFromInt(val.len));
+                const measure = if (is_numeric_field) (parseDecimal(val) orelse {
+                    try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
+                    field_ok = false;
+                    break;
+                }) else @as(f64, @floatFromInt(val.len));
                 if (measure < lo or measure > hi) {
                     try addErr(&outcome, rs.field, "{s} must be between {s}", .{ rs.field, rarg });
                     field_ok = false;
@@ -297,6 +310,34 @@ fn isValidUuid(s: []const u8) bool {
     return true;
 }
 
+/// A plain finite decimal (`-12`, `3.5`, `1e3`): no NaN, inf, hex or underscores.
+pub fn parseDecimal(s: []const u8) ?f64 {
+    if (s.len == 0 or s.len > 64) return null;
+    var i: usize = 0;
+    if (s[i] == '+' or s[i] == '-') i += 1;
+    const int_start = i;
+    while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+    var digits = i - int_start;
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+        digits += i - frac_start;
+    }
+    if (digits == 0) return null;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+        if (i == exp_start) return null;
+    }
+    if (i != s.len) return null;
+    const f = std.fmt.parseFloat(f64, s) catch return null;
+    if (std.math.isNan(f) or std.math.isInf(f)) return null;
+    return f;
+}
+
 fn isValidIsoDate(s: []const u8) bool {
     if (s.len != 10 or s[4] != '-' or s[7] != '-') return false;
     const y = std.fmt.parseInt(u16, s[0..4], 10) catch return false;
@@ -340,4 +381,19 @@ test "validator enforces rules, returns only validated keys, and fails closed on
     }, &.{
         .{ .field = "x", .rules = "nonexistent_rule" },
     }));
+}
+
+test "numeric rules refuse NaN, inf and non-decimal forms (H-23)" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "nan", "NaN", "inf", "-inf", "1e999", "0x10", "1_000" }) |v| {
+        var r = try validate(allocator, &.{.{ .name = "qty", .value = v }}, &.{.{ .field = "qty", .rules = "numeric|min:1|max:10" }});
+        defer r.deinit();
+        try std.testing.expect(!r.ok());
+        var b = try validate(allocator, &.{.{ .name = "qty", .value = v }}, &.{.{ .field = "qty", .rules = "numeric|between:1,10" }});
+        defer b.deinit();
+        try std.testing.expect(!b.ok());
+    }
+    var ok = try validate(allocator, &.{.{ .name = "qty", .value = "2.5" }}, &.{.{ .field = "qty", .rules = "numeric|min:1|max:10" }});
+    defer ok.deinit();
+    try std.testing.expect(ok.ok());
 }

@@ -1,0 +1,15 @@
+# Weekly dependency update checks for every ecosystem in this repository.
+# The Zig package has no dependencies (build.zig.zon), and SQLite comes from the OS.
+version: 2
+updates:
+  # Tooling that builds the browser runtime (runtime/*.js -> runtime/dist): terser, pinned exactly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Actions used by .github/workflows
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

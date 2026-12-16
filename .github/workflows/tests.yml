@@ -1,0 +1,71 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  zig:
+    name: zig ${{ matrix.zig }} / ${{ matrix.os }} / sqlite=${{ matrix.sqlite }}
+    runs-on: ${{ matrix.os }}
+    # The Zig master leg only shows upcoming breakage early: it never blocks a merge
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # build.zig.zon minimum_zig_version; the std APIs used are 0.17-only
+        zig: ['0.17.1']
+        sqlite: [true]
+        experimental: [false]
+        include:
+          - { os: ubuntu-latest, zig: '0.17.1', sqlite: false, experimental: false }
+          - { os: ubuntu-latest, zig: master, sqlite: true, experimental: true }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ matrix.zig }}
+
+      - name: Install SQLite
+        if: runner.os == 'Linux' && matrix.sqlite
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - name: Unit and end-to-end tests
+        run: zig build test -Dsqlite=${{ matrix.sqlite }} --summary all
+
+      - name: Release build smoke test
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dsqlite=${{ matrix.sqlite }}
+          ./zig-out/bin/lynz version
+          ./zig-out/bin/lynz check examples/site
+
+  runtime:
+    name: browser runtime (dist up to date)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm audit --audit-level=high
+
+      - name: runtime/dist matches runtime/*.js
+        run: |
+          node runtime/build.mjs
+          git diff --exit-code -- runtime/dist

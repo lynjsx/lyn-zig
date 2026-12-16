@@ -4,6 +4,9 @@
 const std = @import("std");
 const build_options = @import("lyn_build_options");
 
+/// False when built with `-Dsqlite=false`: tests that need a database skip themselves.
+pub const sqlite_enabled = build_options.enable_sqlite;
+
 // Direct SQLite3 C ABI declarations (zero fragile @cImport header paths; works on macOS/Linux/BSD)
 const sqlite3 = opaque {};
 const sqlite3_stmt = opaque {};
@@ -40,6 +43,7 @@ extern "c" fn sqlite3_column_bytes(pStmt: *sqlite3_stmt, iCol: c_int) c_int;
 extern "c" fn sqlite3_changes(db: *sqlite3) c_int;
 extern "c" fn sqlite3_last_insert_rowid(db: *sqlite3) i64;
 extern "c" fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
+extern "c" fn sqlite3_get_autocommit(db: *sqlite3) c_int;
 
 pub const Dialect = enum {
     sqlite,
@@ -47,13 +51,25 @@ pub const Dialect = enum {
     mysql,
     sqlsrv,
 
+    /// Quotes an identifier, doubling any closing quote character inside it (H-22), so a column name from
+    /// user input stays one identifier. Empty names and NUL bytes are refused.
     pub fn quoteIdent(self: Dialect, allocator: std.mem.Allocator, ident: []const u8) ![]u8 {
         if (std.mem.eql(u8, ident, "*")) return try allocator.dupe(u8, "*");
-        return switch (self) {
-            .sqlite, .postgres => std.fmt.allocPrint(allocator, "\"{s}\"", .{ident}),
-            .mysql => std.fmt.allocPrint(allocator, "`{s}`", .{ident}),
-            .sqlsrv => std.fmt.allocPrint(allocator, "[{s}]", .{ident}),
+        if (ident.len == 0 or std.mem.indexOfScalar(u8, ident, 0) != null) return error.InvalidIdentifier;
+        const open: u8, const close: u8 = switch (self) {
+            .sqlite, .postgres => .{ '"', '"' },
+            .mysql => .{ '`', '`' },
+            .sqlsrv => .{ '[', ']' },
         };
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        try out.append(allocator, open);
+        for (ident) |c| {
+            if (c == close) try out.append(allocator, close);
+            try out.append(allocator, c);
+        }
+        try out.append(allocator, close);
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn placeholder(self: Dialect, allocator: std.mem.Allocator, index_1based: usize) ![]u8 {
@@ -178,6 +194,14 @@ pub const WriteEvent = struct {
 
 pub const ReadHookFn = *const fn (ctx: ?*anyopaque, ev: ReadEvent) void;
 pub const WriteHookFn = *const fn (ctx: ?*anyopaque, ev: WriteEvent) void;
+/// Called once the transaction an action was taken in ends: `committed` is false after a rollback.
+pub const TxCallbackFn = *const fn (ctx: ?*anyopaque, token: u64, committed: bool) void;
+
+/// Work held until the surrounding transaction ends (B1): write-hook events and after-commit callbacks.
+const TxPending = union(enum) {
+    write: struct { table: []u8, action: []const u8, row_id: ?i64 },
+    callback: struct { cb: TxCallbackFn, ctx: ?*anyopaque, token: u64 },
+};
 
 pub const QueryLogEntry = struct {
     sql: []u8,
@@ -199,6 +223,10 @@ pub const Connection = struct {
     read_hook_ctx: ?*anyopaque = null,
     write_hook: ?WriteHookFn = null,
     write_hook_ctx: ?*anyopaque = null,
+    /// Write events and callbacks from inside a transaction, run on the outermost COMMIT, dropped on ROLLBACK (B1).
+    tx_pending: std.ArrayList(TxPending) = .empty,
+    /// `tx_pending.items.len` at each SAVEPOINT, so ROLLBACK TO drops only what came after it.
+    tx_marks: std.ArrayList(usize) = .empty,
 
 fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     const buf = try allocator.allocSentinel(u8, s.len, 0);
@@ -247,7 +275,80 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
             if (entry.err_msg) |m| self.allocator.free(m);
         }
         self.query_log.deinit(self.allocator);
+        // No callbacks from deinit: their owners may already be gone
+        for (self.tx_pending.items) |item| if (item == .write) self.allocator.free(item.write.table);
+        self.tx_pending.deinit(self.allocator);
+        self.tx_marks.deinit(self.allocator);
         self.allocator.free(self.dsn);
+    }
+
+    /// True inside `begin()` or a raw `BEGIN` (SQLite autocommit off).
+    pub fn inTransaction(self: *const Connection) bool {
+        if (self.tx_depth > 0) return true;
+        if (comptime build_options.enable_sqlite) {
+            if (self.handle) |h| return sqlite3_get_autocommit(h) == 0;
+        }
+        return false;
+    }
+
+    /// Reports a write to the write hook: now, or (inside a transaction) after it commits. A rolled-back write
+    /// never reaches live subscribers (B1).
+    pub fn notifyWrite(self: *Connection, ev: WriteEvent) void {
+        const hook = self.write_hook orelse return;
+        if (!self.inTransaction()) {
+            hook(self.write_hook_ctx, ev);
+            return;
+        }
+        const t = self.allocator.dupe(u8, ev.table) catch return;
+        self.tx_pending.append(self.allocator, .{ .write = .{ .table = t, .action = ev.action, .row_id = ev.row_id } }) catch {
+            self.allocator.free(t);
+        };
+    }
+
+    /// Runs `cb(ctx, token, committed)` when the current transaction ends, or right away (committed) outside one.
+    pub fn afterTransaction(self: *Connection, cb: TxCallbackFn, ctx: ?*anyopaque, token: u64) !void {
+        if (!self.inTransaction()) {
+            cb(ctx, token, true);
+            return;
+        }
+        try self.tx_pending.append(self.allocator, .{ .callback = .{ .cb = cb, .ctx = ctx, .token = token } });
+    }
+
+    fn flushPending(self: *Connection) void {
+        const items = self.tx_pending.toOwnedSlice(self.allocator) catch return;
+        defer self.allocator.free(items);
+        for (items) |item| switch (item) {
+            .write => |w| {
+                if (self.write_hook) |hook| hook(self.write_hook_ctx, .{ .table = w.table, .action = w.action, .row_id = w.row_id });
+                self.allocator.free(w.table);
+            },
+            .callback => |c| c.cb(c.ctx, c.token, true),
+        };
+    }
+
+    /// Drops held work from index `from` on (a rollback): writes are forgotten, callbacks hear `committed=false`.
+    fn discardPending(self: *Connection, from: usize) void {
+        if (from >= self.tx_pending.items.len) return;
+        var i = self.tx_pending.items.len;
+        while (i > from) {
+            i -= 1;
+            switch (self.tx_pending.items[i]) {
+                .write => |w| self.allocator.free(w.table),
+                .callback => |c| c.cb(c.ctx, c.token, false),
+            }
+        }
+        self.tx_pending.shrinkRetainingCapacity(from);
+    }
+
+    /// After a raw statement outside `begin()`: a raw COMMIT/END flushes held work, a raw ROLLBACK drops it.
+    fn afterRawStatement(self: *Connection, sql: []const u8) void {
+        if (self.tx_depth > 0 or self.tx_pending.items.len == 0 or self.inTransaction()) return;
+        const t = std.mem.trimStart(u8, sql, " \t\r\n;");
+        if (t.len >= 8 and std.ascii.eqlIgnoreCase(t[0..8], "ROLLBACK")) {
+            self.discardPending(0);
+        } else {
+            self.flushPending();
+        }
     }
 
     pub fn setReadHook(self: *Connection, hook: ?ReadHookFn, ctx: ?*anyopaque) void {
@@ -294,6 +395,7 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
             return error.SqlExecFailed;
         }
         self.recordQuery(sql, 0, null);
+        self.afterRawStatement(sql);
     }
 
     pub fn execute(self: *Connection, sql: []const u8, args: []const Value) !i64 {
@@ -313,7 +415,9 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
             return error.SqlStepFailed;
         }
         self.recordQuery(sql, args.len, null);
-        return @intCast(sqlite3_changes(db));
+        const changes: i64 = @intCast(sqlite3_changes(db));
+        self.afterRawStatement(sql);
+        return changes;
     }
 
     pub fn lastInsertId(self: *const Connection) i64 {
@@ -375,6 +479,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     }
 
     pub fn begin(self: *Connection, immediate: bool) !void {
+        try self.tx_marks.append(self.allocator, self.tx_pending.items.len);
+        errdefer _ = self.tx_marks.pop();
         if (self.tx_depth == 0) {
             try self.exec(if (immediate and self.dialect == .sqlite) "BEGIN IMMEDIATE" else "BEGIN");
         } else {
@@ -388,8 +494,14 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     pub fn commit(self: *Connection) !void {
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
+        _ = self.tx_marks.pop();
         if (self.tx_depth == 0) {
-            try self.exec("COMMIT");
+            self.exec("COMMIT") catch |err| {
+                // A failed COMMIT leaves SQLite to roll back; nothing held may be reported as committed
+                if (!self.inTransaction()) self.discardPending(0);
+                return err;
+            };
+            self.flushPending();
         } else {
             var buf: [48]u8 = undefined;
             const sql = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
@@ -400,12 +512,17 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     pub fn rollback(self: *Connection) !void {
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
+        const mark = self.tx_marks.pop() orelse 0;
+        self.discardPending(mark);
         if (self.tx_depth == 0) {
             try self.exec("ROLLBACK");
         } else {
             var buf: [64]u8 = undefined;
             const sql = std.fmt.bufPrint(&buf, "ROLLBACK TO SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
             try self.exec(sql);
+            // ROLLBACK TO keeps the savepoint open; release it so the nesting matches tx_depth
+            const rel = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
+            try self.exec(rel);
         }
     }
 
@@ -445,6 +562,10 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 };
 
 fn bindValues(stmt: *sqlite3_stmt, args: []const Value) !void {
+    for (args) |arg| {
+        // NUL in text is refused: other drivers and C APIs truncate at it (H-22)
+        if (arg == .text and std.mem.indexOfScalar(u8, arg.text, 0) != null) return error.InvalidText;
+    }
     for (args, 0..) |arg, i| {
         const idx: c_int = @intCast(i + 1);
         const rc = switch (arg) {
@@ -456,6 +577,14 @@ fn bindValues(stmt: *sqlite3_stmt, args: []const Value) !void {
         };
         if (rc != SQLITE_OK) return error.SqlBindFailed;
     }
+}
+
+/// Comparison operators `whereOp`/`orWhere` accept (H-22); anything else is `error.InvalidOperator`.
+pub fn canonicalOp(op: []const u8) ![]const u8 {
+    const ops = [_][]const u8{ "=", "!=", "<>", "<", "<=", ">", ">=", "LIKE", "NOT LIKE" };
+    const t = std.mem.trim(u8, op, " ");
+    for (ops) |o| if (std.ascii.eqlIgnoreCase(t, o)) return o;
+    return error.InvalidOperator;
 }
 
 pub const WhereClause = struct {
@@ -485,9 +614,27 @@ pub const QueryBuilder = struct {
         self.wheres.deinit(self.allocator);
     }
 
+    /// Raw SQL select list (`"id, name"`, `"COUNT(*) AS n"`): never pass user input here; use
+    /// `selectColumns` for names that come from a request.
     pub fn select(self: *QueryBuilder, cols: []const u8) *QueryBuilder {
         self.select_cols = cols;
         return self;
+    }
+
+    /// Select list of quoted column names. The returned SQL fragment is owned by the caller and must
+    /// outlive the builder.
+    pub fn selectColumns(self: *QueryBuilder, allocator: std.mem.Allocator, cols: []const []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (cols, 0..) |c, i| {
+            if (i > 0) try out.appendSlice(allocator, ", ");
+            const q = try self.conn.dialect.quoteIdent(allocator, c);
+            defer allocator.free(q);
+            try out.appendSlice(allocator, q);
+        }
+        const owned = try out.toOwnedSlice(allocator);
+        self.select_cols = owned;
+        return owned;
     }
 
     pub fn where(self: *QueryBuilder, col: []const u8, val: Value) !*QueryBuilder {
@@ -496,12 +643,12 @@ pub const QueryBuilder = struct {
     }
 
     pub fn whereOp(self: *QueryBuilder, col: []const u8, op: []const u8, val: Value) !*QueryBuilder {
-        try self.wheres.append(self.allocator, .{ .col = col, .op = op, .val = val });
+        try self.wheres.append(self.allocator, .{ .col = col, .op = try canonicalOp(op), .val = val });
         return self;
     }
 
     pub fn orWhere(self: *QueryBuilder, col: []const u8, op: []const u8, val: Value) !*QueryBuilder {
-        try self.wheres.append(self.allocator, .{ .col = col, .op = op, .val = val, .is_or = true });
+        try self.wheres.append(self.allocator, .{ .col = col, .op = try canonicalOp(op), .val = val, .is_or = true });
         return self;
     }
 
@@ -622,9 +769,7 @@ pub const QueryBuilder = struct {
 
         _ = try self.conn.execute(sql.items, vals);
         const row_id = self.conn.lastInsertId();
-        if (self.conn.write_hook) |hook| {
-            hook(self.conn.write_hook_ctx, .{ .table = self.table_name, .action = "insert", .row_id = row_id });
-        }
+        self.conn.notifyWrite(.{ .table = self.table_name, .action = "insert", .row_id = row_id });
         return row_id;
     }
 
@@ -653,9 +798,7 @@ pub const QueryBuilder = struct {
         }
         try self.appendWhereSql(self.allocator, &sql, &args);
         const changed = try self.conn.execute(sql.items, args.items);
-        if (self.conn.write_hook) |hook| {
-            hook(self.conn.write_hook_ctx, .{ .table = self.table_name, .action = "update" });
-        }
+        self.conn.notifyWrite(.{ .table = self.table_name, .action = "update" });
         return changed;
     }
 
@@ -672,9 +815,7 @@ pub const QueryBuilder = struct {
         try sql.appendSlice(self.allocator, qtable);
         try self.appendWhereSql(self.allocator, &sql, &args);
         const changed = try self.conn.execute(sql.items, args.items);
-        if (self.conn.write_hook) |hook| {
-            hook(self.conn.write_hook_ctx, .{ .table = self.table_name, .action = "delete" });
-        }
+        self.conn.notifyWrite(.{ .table = self.table_name, .action = "delete" });
         return changed;
     }
 
@@ -715,9 +856,7 @@ pub const QueryBuilder = struct {
             ucount += 1;
         }
         const changed = try self.conn.execute(sql.items, vals);
-        if (self.conn.write_hook) |hook| {
-            hook(self.conn.write_hook_ctx, .{ .table = self.table_name, .action = "upsert" });
-        }
+        self.conn.notifyWrite(.{ .table = self.table_name, .action = "upsert" });
         return changed;
     }
 
@@ -975,6 +1114,7 @@ pub const ModelRepo = struct {
 };
 
 test "sqlite3 connection, schema, migrator, query builder, transactions, upsert, and model repo" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
     const allocator = std.testing.allocator;
     var conn = try Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();
@@ -1016,4 +1156,82 @@ test "sqlite3 connection, schema, migrator, query builder, transactions, upsert,
 
     try std.testing.expectEqual(@as(usize, 1), try mig.rollback(1));
     try std.testing.expect(!conn.hasTable("tasks"));
+}
+
+const B1Counter = struct {
+    hits: usize = 0,
+    fn hook(ctx: ?*anyopaque, _: WriteEvent) void {
+        const self: *B1Counter = @ptrCast(@alignCast(ctx.?));
+        self.hits += 1;
+    }
+};
+
+test "write hooks fire only after the outermost COMMIT, never for rolled-back writes (B1)" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    var counter = B1Counter{};
+    conn.setWriteHook(B1Counter.hook, &counter);
+
+    var qb = conn.table("t");
+    defer qb.deinit();
+
+    try conn.begin(false);
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "a" }});
+    try std.testing.expectEqual(@as(usize, 0), counter.hits);
+    try conn.rollback();
+    try std.testing.expectEqual(@as(usize, 0), counter.hits);
+
+    // Nested: the inner savepoint's write is dropped, the outer one is reported at COMMIT
+    try conn.begin(false);
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "b" }});
+    try conn.begin(false);
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "c" }});
+    try conn.rollback();
+    try std.testing.expectEqual(@as(usize, 0), counter.hits);
+    try conn.commit();
+    try std.testing.expectEqual(@as(usize, 1), counter.hits);
+
+    // Raw BEGIN/ROLLBACK and BEGIN/COMMIT
+    try conn.exec("BEGIN");
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "d" }});
+    try conn.exec("ROLLBACK");
+    try std.testing.expectEqual(@as(usize, 1), counter.hits);
+    try conn.exec("BEGIN");
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "e" }});
+    try std.testing.expectEqual(@as(usize, 1), counter.hits);
+    try conn.exec("COMMIT");
+    try std.testing.expectEqual(@as(usize, 2), counter.hits);
+
+    // Outside a transaction: immediately
+    _ = try qb.insertGetId(&.{"v"}, &.{.{ .text = "f" }});
+    try std.testing.expectEqual(@as(usize, 3), counter.hits);
+}
+
+test "identifiers are quoted safely, operators allow-listed, NUL refused (H-22)" {
+    const allocator = std.testing.allocator;
+    const q = try Dialect.sqlite.quoteIdent(allocator, "name\" DESC, (SELECT 1)--");
+    defer allocator.free(q);
+    try std.testing.expectEqualStrings("\"name\"\" DESC, (SELECT 1)--\"", q);
+    const m = try Dialect.mysql.quoteIdent(allocator, "a`b");
+    defer allocator.free(m);
+    try std.testing.expectEqualStrings("`a``b`", m);
+    const ms = try Dialect.sqlsrv.quoteIdent(allocator, "a]b");
+    defer allocator.free(ms);
+    try std.testing.expectEqualStrings("[a]]b]", ms);
+    try std.testing.expectError(error.InvalidIdentifier, Dialect.sqlite.quoteIdent(allocator, "a\x00b"));
+
+    try std.testing.expectEqualStrings("LIKE", try canonicalOp("like"));
+    try std.testing.expectError(error.InvalidOperator, canonicalOp("= 1 OR 1=1 --"));
+
+    if (comptime !build_options.enable_sqlite) return;
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+    try std.testing.expectError(error.InvalidText, conn.execute("INSERT INTO t (v) VALUES (?)", &.{.{ .text = "a\x00b" }}));
+    var qb = conn.table("t");
+    defer qb.deinit();
+    try std.testing.expectError(error.InvalidOperator, qb.whereOp("id", "= 1 OR 1=1 --", .{ .int = 1 }));
 }

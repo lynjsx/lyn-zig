@@ -11,11 +11,13 @@ const FILES = ['lyn', 'nav', 'hmr', 'blocks', 'components', 'context', 'live', '
 const SERVED = new Set(['lyn', 'nav', 'hmr']);
 const OPTIONS = { ecma: 2020, compress: { passes: 2 }, mangle: true, format: { comments: false } };
 
+// terser is pinned to an exact version in package.json/package-lock.json (run `npm ci` first), so the same sources
+// always give the same runtime/dist: CI rebuilds it and fails when the committed files differ.
 let minify;
 try {
   ({ minify } = await import('terser'));
 } catch {
-  ({ minify } = await import('../../phpeir/node_modules/terser/dist/bundle.min.js'));
+  throw new Error('terser is not installed: run `npm ci` in the repository root first');
 }
 
 const banner = (name) => `/*! Lyn-Zig runtime${name === 'lyn' ? '' : ': ' + name} | MIT | https://github.com/lynjsx/lyn-zig */\n`;

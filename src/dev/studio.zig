@@ -8,6 +8,7 @@ const Response = @import("../http/response.zig").Response;
 const App = @import("../http/app.zig").App;
 const RequestProfile = @import("../http/app.zig").RequestProfile;
 const middleware = @import("../http/middleware.zig");
+const security = @import("../http/security.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
 const queue_mod = @import("../queue/queue.zig");
@@ -104,7 +105,9 @@ pub const Studio = struct {
 
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *Studio = @ptrCast(@alignCast(raw_ctx.?));
-        if (!self.enabled or !req.isLoopback()) {
+        // Development only, and only for local requests: loopback peer, loopback Host (no DNS rebinding), no proxy
+        // forwarding headers, not cross-site (H-01). `App` never routes here in production.
+        if (!self.enabled or self.app.production or !security.isDevRequestAllowed(req)) {
             return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn Studio is restricted to localhost in development mode\"}");
         }
 
@@ -562,7 +565,8 @@ pub const Studio = struct {
         defer self.unlockDb();
         if (!conn.hasTable(table)) return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown table\"}");
 
-        const page: usize = @max(@as(usize, 1), std.fmt.parseInt(usize, req.query("page") orelse "1", 10) catch 1);
+        // Bounded so the offset can't overflow (a huge ?page= used to panic the server)
+        const page: usize = @min(@as(usize, 1_000_000), @max(@as(usize, 1), std.fmt.parseInt(usize, req.query("page") orelse "1", 10) catch 1));
         const per_page: usize = @min(@as(usize, 100), @max(@as(usize, 1), std.fmt.parseInt(usize, req.query("perPage") orelse "25", 10) catch 25));
         const offset = (page - 1) * per_page;
 
@@ -857,8 +861,22 @@ fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
+fn escapeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try @import("../core/node.zig").escapeHtml(allocator, &out, raw);
+    return out.toOwnedSlice(allocator);
+}
+
 /// Renders a developer-friendly `.lynz`-mapped HTML error page in debug/dev mode.
-pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name: []const u8, file: []const u8, line: usize, message: []const u8) ![]u8 {
+pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name_raw: []const u8, file_raw: []const u8, line: usize, message_raw: []const u8) ![]u8 {
+    // Error text can contain source snippets or request data: always HTML-escaped
+    const err_name = try escapeAlloc(allocator, err_name_raw);
+    defer allocator.free(err_name);
+    const file = try escapeAlloc(allocator, file_raw);
+    defer allocator.free(file);
+    const message = try escapeAlloc(allocator, message_raw);
+    defer allocator.free(message);
     return std.fmt.allocPrint(
         allocator,
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Lyn-Zig Error: {s}</title>" ++
@@ -917,4 +935,48 @@ test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP pari
     defer svc_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), svc_res.status);
     try std.testing.expect(std.mem.indexOf(u8, svc_res.body, "\"services\":[{\"name\":\"analytics\"") != null);
+}
+
+test "Studio refuses DNS rebinding, proxied requests and production; dev error page escapes (H-01/H-02)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var studio = Studio.init(allocator, &app, &prof);
+    defer studio.deinit();
+
+    var rebind = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
+    defer rebind.deinit();
+    try rebind.addHeader("Host", "evil.example:18731");
+    var r1 = try Studio.handleHttp(&studio, &rebind);
+    defer r1.deinit();
+    try std.testing.expectEqual(@as(u16, 403), r1.status);
+
+    var proxied = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
+    defer proxied.deinit();
+    try proxied.addHeader("Host", "localhost:8080");
+    try proxied.addHeader("X-Forwarded-For", "203.0.113.5");
+    var r2 = try Studio.handleHttp(&studio, &proxied);
+    defer r2.deinit();
+    try std.testing.expectEqual(@as(u16, 403), r2.status);
+
+    var ok = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
+    defer ok.deinit();
+    try ok.addHeader("Host", "localhost:8080");
+    var r3 = try Studio.handleHttp(&studio, &ok);
+    defer r3.deinit();
+    try std.testing.expectEqual(@as(u16, 200), r3.status);
+
+    app.production = true;
+    var prod = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
+    defer prod.deinit();
+    var r4 = try app.handle(&prod);
+    defer r4.deinit();
+    try std.testing.expect(r4.status == 404 or r4.status == 403);
+    app.production = false;
+
+    const page = try renderDevErrorPage(allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
+    defer allocator.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
 }

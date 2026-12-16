@@ -25,8 +25,15 @@ const queue_mod = @import("../queue/queue.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
 const demo_mod = @import("../demo/demo_runtime.zig");
+const security = @import("../http/security.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    return runWithEnv(allocator, io, args, out, null);
+}
+
+/// Like `run`, with the process environment (for `LYN_ENV`/`APP_ENV`, `APP_SECRET`, `ADMIN_PASSWORD...`).
+/// `main` passes `init.environ_map`; values in the project's `.env` file are used when a variable is unset.
+pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     if (args.len < 2) {
         try printHelp(out);
         return 0;
@@ -49,7 +56,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     if (std.mem.eql(u8, cmd, "compile") or std.mem.eql(u8, cmd, "cache")) return cmdCompile(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "clear")) return cmdClear(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "build")) return cmdBuild(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "serve")) return cmdServe(allocator, io, rest, out);
+    if (std.mem.eql(u8, cmd, "serve")) return cmdServe(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "split:plan")) return cmdSplitPlan(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "lsp")) return cmdLsp(allocator, io);
     if (std.mem.eql(u8, cmd, "ui:list")) return cmdUiList(out);
@@ -170,12 +177,28 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
         \\
     , force);
 
-    try writeScaffoldFile(allocator, io, dir, ".env",
+    // A fresh random APP_SECRET per project (H-03), never a shared placeholder; .env is gitignored below
+    const app_secret = try auth_secretHex(io);
+    const env_file = try std.fmt.allocPrint(allocator,
         \\APP_NAME="My Lyn-Zig App"
         \\APP_ENV=development
         \\APP_PORT=8080
         \\DB_PATH=app.db
-        \\APP_SECRET=change-me-in-production
+        \\APP_SECRET={s}
+        \\
+    , .{&app_secret});
+    defer allocator.free(env_file);
+    try writeScaffoldFile(allocator, io, dir, ".env", env_file, force);
+
+    try writeScaffoldFile(allocator, io, dir, ".gitignore",
+        \\.env
+        \\.env.*
+        \\!.env.example
+        \\.lyn-cache/
+        \\.lyn-demo.db*
+        \\*.db
+        \\*.sqlite*
+        \\storage/
         \\
     , force);
 
@@ -223,6 +246,53 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
     try out.print("Scaffolded Lyn-Zig ({s}) project in ./{s}\nRun:\n  cd {s}\n  lynz check\n  lynz serve\n", .{ preset, dir, dir });
     return 0;
 }
+
+fn auth_secretHex(io: std.Io) ![64]u8 {
+    var raw: [32]u8 = undefined;
+    try io.randomSecure(&raw);
+    return std.fmt.bytesToHex(raw, .lower);
+}
+
+/// The HMR compile-error page. The error text quotes source code, so it is HTML-escaped (H-27).
+pub fn devErrorHtml(allocator: std.mem.Allocator, err_text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Lyn error</title></head><body><pre>");
+    try node_mod.escapeHtml(allocator, &out, err_text);
+    try out.appendSlice(allocator, "</pre></body></html>");
+    return out.toOwnedSlice(allocator);
+}
+
+/// How `lynz serve` runs, decided from the process environment first, then the project's `.env` (H-02).
+pub const ServeMode = struct {
+    production: bool,
+    secret: ?[]const u8,
+    admin_password: ?[]const u8,
+    admin_password_hash: ?[]const u8,
+
+    pub fn resolve(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env) ServeMode {
+        const lookup = struct {
+            fn f(e: ?*const std.process.Environ.Map, file: *const env_mod.Env, key: []const u8) ?[]const u8 {
+                if (e) |m| if (m.get(key)) |v| return v;
+                return file.get(key);
+            }
+        }.f;
+        const production = security.isProductionValue(lookup(environ, env, "LYN_ENV")) or
+            security.isProductionValue(lookup(environ, env, "APP_ENV"));
+        return .{
+            .production = production,
+            .secret = lookup(environ, env, "APP_SECRET"),
+            .admin_password = lookup(environ, env, "ADMIN_PASSWORD"),
+            .admin_password_hash = lookup(environ, env, "ADMIN_PASSWORD_HASH"),
+        };
+    }
+
+    /// Production refuses to start without a strong APP_SECRET.
+    pub fn check(self: ServeMode) !void {
+        if (!self.production) return;
+        try security.requireSecret(self.secret orelse return error.WeakSecret);
+    }
+};
 
 fn writeScaffoldFile(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8, data: []const u8, force: bool) !void {
     const full = try std.fs.path.join(allocator, &.{ dir, rel });
@@ -774,11 +844,7 @@ pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_m
     if (ctx.hmr_hub) |hub| {
         if (try hub.currentErrorCopy(req.allocator)) |err_text| {
             defer req.allocator.free(err_text);
-            const html_err = try std.fmt.allocPrint(
-                req.allocator,
-                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Lyn error</title></head><body><pre>{s}</pre></body></html>",
-                .{err_text},
-            );
+            const html_err = try devErrorHtml(req.allocator, err_text);
             return res_mod.Response.htmlOwned(req.allocator, 500, html_err);
         }
     }
@@ -858,15 +924,23 @@ pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_m
                 try rstate.renderElem(&page_buf, elem, is_interactive, ctx.symbol);
 
                 if (is_interactive) {
-                    try page_buf.appendSlice(req.allocator, "\n<script type=\"application/json\" data-pe-state=\"isl-0\">{\"state\":{");
+                    // State values can hold database text: escape them for a <script> element (H-27)
+                    var state_json: std.ArrayList(u8) = .empty;
+                    defer state_json.deinit(req.allocator);
+                    try state_json.appendSlice(req.allocator, "{\"state\":{");
                     for (state_names.items, 0..) |sn, idx| {
-                        if (idx > 0) try page_buf.append(req.allocator, ',');
-                        try page_buf.append(req.allocator, '"');
-                        try page_buf.appendSlice(req.allocator, sn);
-                        try page_buf.appendSlice(req.allocator, "\":");
-                        try page_buf.appendSlice(req.allocator, state_inits.items[idx]);
+                        if (idx > 0) try state_json.append(req.allocator, ',');
+                        var key_w: std.Io.Writer.Allocating = .init(req.allocator);
+                        defer key_w.deinit();
+                        try std.json.Stringify.value(sn, .{}, &key_w.writer);
+                        try state_json.appendSlice(req.allocator, key_w.written());
+                        try state_json.append(req.allocator, ':');
+                        try state_json.appendSlice(req.allocator, state_inits.items[idx]);
                     }
-                    try page_buf.appendSlice(req.allocator, "},\"props\":{}}</script>\n");
+                    try state_json.appendSlice(req.allocator, "},\"props\":{}}");
+                    try page_buf.appendSlice(req.allocator, "\n<script type=\"application/json\" data-pe-state=\"isl-0\">");
+                    try security.appendScriptJson(req.allocator, &page_buf, state_json.items);
+                    try page_buf.appendSlice(req.allocator, "</script>\n");
 
                     pg.features.server = compiled.server_rpcs.items.len > 0;
                     const island_js = try std.fmt.allocPrint(
@@ -931,12 +1005,11 @@ fn devAdminStats(_: ?*anyopaque, allocator: std.mem.Allocator, _: *req_mod.Reque
     return allocator.dupe(u8, "{\"engine\":\"lyn-zig\",\"healthy\":true,\"zeroNodeRuntime\":true}");
 }
 
-fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const target = firstPositional(args, ".");
     const host = flagValue(args, "--host") orelse "127.0.0.1";
     const port_str = flagValue(args, "--port") orelse "8080";
     const port = std.fmt.parseInt(u16, port_str, 10) catch 8080;
-    const hot = !hasFlag(args, "--no-hot");
     const poll_mode = hasFlag(args, "--poll");
 
     var scan = try project.ProjectScan.scan(allocator, io, target);
@@ -948,6 +1021,19 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     const env_path = try std.fs.path.join(allocator, &.{ target, ".env" });
     defer allocator.free(env_path);
     try env.loadFile(io, env_path);
+
+    // Production (LYN_ENV/APP_ENV=production): no Studio, no HMR, no debug output, admin fails closed (H-02)
+    const mode = ServeMode.resolve(environ, &env);
+    mode.check() catch {
+        try out.writeAll("APP_SECRET must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n");
+        try out.flush();
+        return 1;
+    };
+    const production = mode.production;
+    const hot = !production and !hasFlag(args, "--no-hot");
+    if (!production and !security.isLoopbackHost(host)) {
+        try out.print("warning: the dev server is bound to {s}; Studio, HMR and the admin dev login only answer loopback requests\n", .{host});
+    }
 
     const db_path = try std.fs.path.join(allocator, &.{ target, ".lyn-demo.db" });
     defer allocator.free(db_path);
@@ -965,7 +1051,8 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     app.io = io;
     app.base_dir = target;
     app.hot = hot;
-    app.debug = true;
+    app.debug = !production;
+    app.production = production;
 
     var profiler = studio_mod.Profiler.init(allocator);
     defer profiler.deinit();
@@ -998,8 +1085,15 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     }
     try demo_mod.seedDemoRbac(&perms, target);
 
-    var adm = admin_mod.AdminPanel.init(allocator, .{ .title = "Lyn-Zig Admin", .production = false });
+    var adm = admin_mod.AdminPanel.init(allocator, .{
+        .title = "Lyn-Zig Admin",
+        .production = production,
+        .admin_password = if (production) mode.admin_password else null,
+        .admin_password_hash = if (production) mode.admin_password_hash else null,
+        .studio_url = if (production) null else "/_lyn/studio",
+    });
     defer adm.deinit();
+    adm.io = io;
     adm.permissions = &perms;
 
     var endpoint_ctxs: std.ArrayList(demo_mod.EndpointDispatchCtx) = .empty;
@@ -1090,7 +1184,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     stu.components_count = comp_count;
     stu.interactive_count = inter_count;
     stu.services = svc_list.items;
-    app.mountStudio(studio_mod.Studio.handleHttp, &stu);
+    if (!production) app.mountStudio(studio_mod.Studio.handleHttp, &stu);
 
     var page_ctxs: std.ArrayList(DevPageCtx) = .empty;
     defer page_ctxs.deinit(allocator);
@@ -1157,7 +1251,10 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     }
 
     const hmr_mode_str = if (!hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
-    try out.print(
+    if (production) try out.print(
+        "Lyn-Zig server listening on http://{s}:{d} (production: Studio and HMR off)\n  App:    http://{s}:{d}/\n  Admin:  http://{s}:{d}/_lyn/admin\n",
+        .{ host, port, host, port, host, port },
+    ) else try out.print(
         "Lyn-Zig dev server listening on http://{s}:{d} (HMR: {s})\n  App:    http://{s}:{d}/\n  Studio: http://{s}:{d}/_lyn/studio\n  Admin:  http://{s}:{d}/_lyn/admin\n",
         .{ host, port, hmr_mode_str, host, port, host, port, host, port },
     );
@@ -1461,4 +1558,60 @@ test "cli version, help, ui:list, and check commands" {
     try std.testing.expectEqual(@as(u16, 200), about_res.status);
     try std.testing.expect(std.mem.indexOf(u8, about_res.body, "__lyn.register") == null);
     try std.testing.expect(std.mem.indexOf(u8, about_res.body, "data-pe-id=") == null);
+}
+
+test "serve mode: production from env or .env, strong secret required; dev error page and island state are escaped (H-02/H-27)" {
+    const allocator = std.testing.allocator;
+    var env = env_mod.Env.init(allocator);
+    defer env.deinit();
+    try env.parse("APP_ENV=production\nAPP_SECRET=change-me-in-production\n");
+    const mode = ServeMode.resolve(null, &env);
+    try std.testing.expect(mode.production);
+    try std.testing.expectError(error.WeakSecret, mode.check());
+
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    try env_map.put("APP_ENV", "development");
+    try std.testing.expect(!ServeMode.resolve(&env_map, &env).production);
+    try env_map.put("LYN_ENV", "prod");
+    try env_map.put("APP_SECRET", "0123456789abcdef0123456789abcdef");
+    const m2 = ServeMode.resolve(&env_map, &env);
+    try std.testing.expect(m2.production);
+    try m2.check();
+
+    const html = try devErrorHtml(allocator, "unexpected token near <img src=x onerror=alert(1)>");
+    defer allocator.free(html);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<img") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "&lt;img") != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "x.lynz", .data =
+        \\pub fn Index() lyn.Node {
+        \\    var msg = lyn.state("</script><img src=x onerror=alert(1)>");
+        \\    return (<div><p>{msg}</p><button onClick={msg = ""}>x</button></div>);
+        \\}
+        \\
+    });
+    const src_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/x.lynz", .{tmp.sub_path});
+    defer allocator.free(src_path);
+    const ctx = DevPageCtx{
+        .io = std.testing.io,
+        .project_name = "x",
+        .route_path = "/",
+        .symbol = "Index",
+        .source_file = src_path,
+        .layout_file = null,
+        .stylesheet_href = "/app.css",
+        .hot = false,
+    };
+    var req = try req_mod.Request.init(allocator, "GET", "/");
+    defer req.deinit();
+    var res = try renderDevPage(@constCast(&ctx), &req);
+    defer res.deinit();
+    const state_at = std.mem.indexOf(u8, res.body, "data-pe-state=\"isl-0\">").?;
+    const close = std.mem.indexOfPos(u8, res.body, state_at, "</script>").?;
+    // The state JSON ends at the real closing tag: the value's "</script>" did not end it early
+    try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "\\u003c/script") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "<img") == null);
 }

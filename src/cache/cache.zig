@@ -189,6 +189,11 @@ test "memory cache TTL/tags, database cache, and RESP2 encoding" {
     try std.testing.expectEqual(@as(i64, 5), try mc.increment("hits", 5, 1000));
     try std.testing.expectEqual(@as(i64, 8), try mc.increment("hits", 3, 1000));
 
+    const wire = try RedisResp2.encodeCommand(allocator, &.{ "SET", "foo", "bar" });
+    defer allocator.free(wire);
+    try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", wire);
+
+    if (comptime !db_mod.sqlite_enabled) return; // -Dsqlite=false (B5)
     var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();
     const dbc = DatabaseCache{ .conn = &conn };
@@ -196,8 +201,4 @@ test "memory cache TTL/tags, database cache, and RESP2 encoding" {
     const got = (try dbc.get(allocator, "k1", 1010)).?;
     defer allocator.free(got);
     try std.testing.expectEqualStrings("v1", got);
-
-    const wire = try RedisResp2.encodeCommand(allocator, &.{ "SET", "foo", "bar" });
-    defer allocator.free(wire);
-    try std.testing.expectEqualStrings("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n", wire);
 }

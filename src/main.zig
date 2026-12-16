@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buf: [8192]u8 = undefined;
     var stdout_w: std.Io.File.Writer = .init(.stdout(), init.io, &stdout_buf);
 
-    const code = try lyn.cli.run(gpa, init.io, args, &stdout_w.interface);
+    const code = try lyn.cli.runWithEnv(gpa, init.io, args, &stdout_w.interface, init.environ_map);
     try stdout_w.interface.flush();
 
     if (code != 0) {

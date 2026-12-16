@@ -241,7 +241,7 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady }) =>
    */
   async function navigate(href, options) {
     const opts = options || {};
-    const url = pageUrl(href);
+    const url = pageUrl(href, opts.sameOrigin);
     if (!url) return;
     if (opts.shallow && !opts.reload && url.origin === global.location.origin) {
       if (!emit('lyn:navigate', { url: url.href, shallow: true }, true)) return;

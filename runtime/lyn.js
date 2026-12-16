@@ -21,7 +21,9 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite']);
+  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'srcset']);
+  // Where data:image/ URLs are kept: attributes that load an image, never ones the browser goes to (href, action)
+  const IMAGE_ATTRS = new Set(['src', 'poster', 'srcset']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
   const STRING_BOOLEANS = new Set(['draggable', 'spellcheck', 'contenteditable']);
 
@@ -102,12 +104,20 @@
    * url, or about:blank when its scheme could run script on the page (javascript:) or open a page of its own
    * (data:text/html): as Lyn\Runtime\Html::safeUrl(), which says what is kept.
    */
-  function safeUrl(url) {
+  function safeUrl(url, attr) {
+    if (attr === 'srcset') {
+      // Each candidate is "URL [descriptor]"; one unsafe URL blanks the whole list
+      const ok = url.split(',').every((c) => {
+        const u = c.trim().split(/[\t\n\f\r ]+/)[0] || '';
+        return safeUrl(u, 'src') === u;
+      });
+      return ok ? url : 'about:blank';
+    }
     const bare = url.replace(/^[\x00-\x20]+/, '').replace(/[\t\n\r]/g, '');
     const m = /^([a-z][a-z0-9+.-]*):/i.exec(bare);
     if (!m) return url;
     const scheme = m[1].toLowerCase();
-    return SAFE_SCHEMES.has(scheme) || (scheme === 'data' && /^data:image\//i.test(bare)) ? url : 'about:blank';
+    return SAFE_SCHEMES.has(scheme) || (scheme === 'data' && IMAGE_ATTRS.has(attr) && /^data:image\//i.test(bare)) ? url : 'about:blank';
   }
 
   /** A ; { or } in a style value stays part of it (as Lyn\Runtime\Html::cssEscape()). */
@@ -164,6 +174,10 @@
       return;
     }
 
+    // Inline handlers and srcdoc run script or render markup: never bound from data. Event props such as
+    // onClick={fn} are listeners (blocks.js isEvent) and never reach here; a string or null under on* does.
+    if (lower.startsWith('on') || lower === 'srcdoc') return;
+
     if (typeof val === 'boolean' && (STRING_BOOLEANS.has(lower) || lower.startsWith('aria-'))) {
       el.setAttribute(attrName, val ? 'true' : 'false');
       return;
@@ -205,7 +219,7 @@
       el.setAttribute(attrName, '');
     } else {
       const str = isArrayLike(val) ? tokenList(val) : php.strval(val);
-      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrl(str) : str);
+      el.setAttribute(attrName, URL_ATTRS.has(lower) ? safeUrl(str, lower) : str);
     }
   }
 
@@ -964,7 +978,7 @@
               const dest = php.strval(val);
               if (slot.last !== dest) {
                 slot.last = dest;
-                lyn.navigate(dest, { replace: true });
+                lyn.navigate(dest, { replace: true, sameOrigin: true });
               }
             } else {
               slot.last = undefined;
@@ -1056,11 +1070,16 @@
   /**
    * href as a URL navigate() may go to, or null (reported): one a link could go to (see safeUrl), or this page's own
    * scheme on its origin. A javascript: URL would run as script on the page, and a handler that calls
-   * Page::redirect($next) with ?next= from a link someone sent is how one gets there.
+   * Page::redirect($next) with ?next= from a link someone sent is how one gets there. With sameOrigin (what
+   * Page::redirect() asks for unless external: true), only this page's origin: no open redirect either.
    */
-  function pageUrl(href) {
+  function pageUrl(href, sameOrigin) {
     const here = new URL(global.location.href);
     const url = new URL(href, here.href);
+    if (sameOrigin && url.origin !== here.origin) {
+      report(new Error('Page::redirect() to another site (' + url.origin + '): pass external: true when that is meant'), null, 'navigate()');
+      return null;
+    }
     if (safeUrl(url.href) === url.href || (url.protocol === here.protocol && url.origin === here.origin)) return url;
     report(new Error('a ' + url.protocol + ' URL is not a page to go to'), null, 'navigate()');
     return null;
@@ -1102,7 +1121,7 @@
     navigate(href, options) {
       const opts = options || {};
       const here = new URL(global.location.href);
-      const url = pageUrl(href);
+      const url = pageUrl(href, opts.sameOrigin);
       if (!url) return;
       if (opts.shallow && !opts.reload && url.origin === here.origin && global.history) {
         const state = Object.assign({}, global.history.state || {}, { lyn: true, shallow: true });

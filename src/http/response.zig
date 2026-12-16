@@ -1,6 +1,10 @@
 //! HTTP Response builder supporting HTML, JSON, text, redirects, cookies, ETag 304, and SSE.
 const std = @import("std");
 const Header = @import("request.zig").Header;
+const security = @import("security.zig");
+
+/// Header names/values containing CR, LF or NUL are refused (H-08), so user data can never split a response.
+pub const HeaderError = error{ InvalidHeaderName, InvalidHeaderValue, UnsafeRedirect };
 
 pub const CookieOptions = struct {
     path: []const u8 = "/",
@@ -37,7 +41,13 @@ pub const Response = struct {
         self.headers.deinit(self.allocator);
     }
 
+    fn checkHeader(name: []const u8, value: []const u8) HeaderError!void {
+        if (!security.isToken(name)) return error.InvalidHeaderName;
+        if (!security.isSafeHeaderValue(value)) return error.InvalidHeaderValue;
+    }
+
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !void {
+        try checkHeader(name, value);
         const vcopy = try self.allocator.dupe(u8, value);
         try self.owned_strings.append(self.allocator, vcopy);
         for (self.headers.items) |*h| {
@@ -52,6 +62,7 @@ pub const Response = struct {
     }
 
     pub fn addHeader(self: *Response, name: []const u8, value: []const u8) !void {
+        try checkHeader(name, value);
         const ncopy = try self.allocator.dupe(u8, name);
         try self.owned_strings.append(self.allocator, ncopy);
         const vcopy = try self.allocator.dupe(u8, value);
@@ -78,6 +89,14 @@ pub const Response = struct {
     }
 
     pub fn setCookie(self: *Response, name: []const u8, value: []const u8, opts: CookieOptions) !void {
+        if (!security.isToken(name)) return error.InvalidHeaderName;
+        for (value) |c| {
+            // RFC 6265 cookie-octet: no CTLs, whitespace, DQUOTE, comma, semicolon or backslash
+            if (c < 0x21 or c == 0x7f or c == '"' or c == ',' or c == ';' or c == '\\') return error.InvalidHeaderValue;
+        }
+        for ([_][]const u8{ opts.path, opts.domain orelse "", opts.same_site }) |attr| {
+            if (!security.isSafeHeaderValue(attr) or std.mem.indexOfScalar(u8, attr, ';') != null) return error.InvalidHeaderValue;
+        }
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
         try buf.appendSlice(self.allocator, name);
@@ -160,7 +179,15 @@ pub const Response = struct {
         return res;
     }
 
+    /// Redirects within this site only (H-09): `location` must be a local path ("/x"); `//host`, `/\host` and
+    /// absolute URLs return `error.UnsafeRedirect`. Use `redirectExternal` for an intended other site.
     pub fn redirect(allocator: std.mem.Allocator, location: []const u8, status: u16) !Response {
+        if (!security.isLocalRedirect(location)) return error.UnsafeRedirect;
+        return redirectExternal(allocator, location, status);
+    }
+
+    /// Redirects to any URL the application chose (never pass user input here without an allow-list).
+    pub fn redirectExternal(allocator: std.mem.Allocator, location: []const u8, status: u16) !Response {
         var res = Response.init(allocator, if (status == 0) 302 else status);
         errdefer res.deinit();
         try res.setHeader("Location", location);
@@ -228,4 +255,24 @@ test "response builders, json serialization, and cookies" {
     try std.testing.expectEqualStrings("{\"ok\":true,\"count\":3}", res.body);
     try std.testing.expect(std.mem.indexOf(u8, res.getHeader("Set-Cookie").?, "HttpOnly") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.getHeader("Set-Cookie").?, "SameSite=Strict") != null);
+}
+
+test "response refuses header splitting and off-site redirects (H-08, H-09)" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, "/next\r\nSet-Cookie: pwn=1", 302));
+    try std.testing.expectError(error.InvalidHeaderValue, Response.redirectExternal(allocator, "https://x.example/\r\nSet-Cookie: pwn=1", 302));
+    try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, "//evil.example/x", 302));
+    try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, "https://evil.example/", 302));
+    var ok = try Response.redirect(allocator, "/dashboard", 302);
+    defer ok.deinit();
+    try std.testing.expectEqualStrings("/dashboard", ok.getHeader("Location").?);
+
+    var res = Response.init(allocator, 200);
+    defer res.deinit();
+    try std.testing.expectError(error.InvalidHeaderValue, res.setHeader("X-A", "a\nb"));
+    try std.testing.expectError(error.InvalidHeaderValue, res.setHeader("X-A", "a\x00b"));
+    try std.testing.expectError(error.InvalidHeaderName, res.addHeader("X-A\r\nX-B", "v"));
+    try std.testing.expectError(error.InvalidHeaderValue, res.setCookie("sid", "v\r\nX-Evil: 1", .{}));
+    try std.testing.expectError(error.InvalidHeaderValue, res.setCookie("sid", "v; Domain=evil", .{}));
+    try std.testing.expectEqual(@as(usize, 0), res.headers.items.len);
 }

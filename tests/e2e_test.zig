@@ -49,6 +49,7 @@ fn adminTaskCount(ctx: ?*anyopaque, allocator: std.mem.Allocator, _: *lyn.Reques
 }
 
 test "full-stack E2E: SSR RBAC + RPC + SQLite + LiveHub + Admin + Studio + Profiler" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
     const allocator = std.testing.allocator;
 
     // 1. Database + Schema + Migration
@@ -226,6 +227,7 @@ test "all 4 standard demo apps render layouts, SPA slots, clean entities, hydrat
 }
 
 test "all 4 standard demo apps RPCs, CSV import, Admin panels, and RBAC work end-to-end" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
     const allocator = std.testing.allocator;
     var demo = try lyn.demo.DemoRuntime.init(allocator, ":memory:");
     defer demo.deinit();
