@@ -1,0 +1,343 @@
+//! Declarative Request & Payload Validator returning HTTP 422 structured field errors.
+//! Fails closed on unknown validation rules (`error.UnknownValidationRule`) and returns
+//! only explicitly validated keys (preventing mass-assignment vulnerabilities).
+const std = @import("std");
+
+pub const FieldSpec = struct {
+    name: []const u8,
+    value: ?[]const u8,
+};
+
+pub const RuleSpec = struct {
+    field: []const u8,
+    rules: []const u8, // pipe-delimited, e.g. "required|string|min:2|max:120"
+};
+
+pub const FieldError = struct {
+    field: []const u8,
+    message: []u8,
+};
+
+pub const ValidationOutcome = struct {
+    allocator: std.mem.Allocator,
+    validated: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    errors: std.ArrayList(FieldError) = .empty,
+
+    pub fn deinit(self: *ValidationOutcome) void {
+        self.validated.deinit(self.allocator);
+        for (self.errors.items) |e| self.allocator.free(e.message);
+        self.errors.deinit(self.allocator);
+    }
+
+    pub fn ok(self: *const ValidationOutcome) bool {
+        return self.errors.items.len == 0;
+    }
+
+    pub fn toErrorJson(self: *const ValidationOutcome, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("error");
+        try jw.write("Validation failed");
+        try jw.objectField("errors");
+        try jw.beginObject();
+        for (self.errors.items) |e| {
+            try jw.objectField(e.field);
+            try jw.write(e.message);
+        }
+        try jw.endObject();
+        try jw.endObject();
+        return out.toOwnedSlice();
+    }
+};
+
+pub const ValidateError = error{
+    UnknownValidationRule,
+    OutOfMemory,
+};
+
+pub fn validate(
+    allocator: std.mem.Allocator,
+    data: []const FieldSpec,
+    rules: []const RuleSpec,
+) ValidateError!ValidationOutcome {
+    var outcome = ValidationOutcome{ .allocator = allocator };
+    errdefer outcome.deinit();
+
+    var data_map: std.StringHashMapUnmanaged(?[]const u8) = .empty;
+    defer data_map.deinit(allocator);
+    for (data) |item| {
+        try data_map.put(allocator, item.name, item.value);
+    }
+
+    for (rules) |rs| {
+        const raw_opt = data_map.get(rs.field) orelse null;
+        const val = if (raw_opt) |s| s else "";
+        const is_missing = raw_opt == null or std.mem.trim(u8, val, " \t\r\n").len == 0;
+
+        var is_nullable = false;
+        var is_numeric_field = false;
+        {
+            var pre = std.mem.splitScalar(u8, rs.rules, '|');
+            while (pre.next()) |r| {
+                const tr = std.mem.trim(u8, r, " \t");
+                if (std.mem.eql(u8, tr, "nullable")) is_nullable = true;
+                if (std.mem.eql(u8, tr, "int") or std.mem.eql(u8, tr, "integer") or std.mem.eql(u8, tr, "numeric")) {
+                    is_numeric_field = true;
+                }
+            }
+        }
+
+        var field_ok = true;
+        var rit = std.mem.splitScalar(u8, rs.rules, '|');
+        while (rit.next()) |raw_rule| {
+            const rule = std.mem.trim(u8, raw_rule, " \t");
+            if (rule.len == 0) continue;
+
+            const colon = std.mem.indexOfScalar(u8, rule, ':');
+            const rname = if (colon) |c| rule[0..c] else rule;
+            const rarg = if (colon) |c| rule[c + 1 ..] else "";
+
+            if (std.mem.eql(u8, rname, "nullable")) continue;
+            if (std.mem.eql(u8, rname, "required")) {
+                if (is_missing) {
+                    try addErr(&outcome, rs.field, "{s} is required", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+                continue;
+            }
+            if (is_missing and is_nullable) continue;
+            if (is_missing) continue;
+
+            if (std.mem.eql(u8, rname, "string")) {
+                // always string in FieldSpec
+            } else if (std.mem.eql(u8, rname, "int") or std.mem.eql(u8, rname, "integer")) {
+                _ = std.fmt.parseInt(i64, val, 10) catch {
+                    try addErr(&outcome, rs.field, "{s} must be an integer", .{rs.field});
+                    field_ok = false;
+                    break;
+                };
+            } else if (std.mem.eql(u8, rname, "numeric")) {
+                _ = std.fmt.parseFloat(f64, val) catch {
+                    try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
+                    field_ok = false;
+                    break;
+                };
+            } else if (std.mem.eql(u8, rname, "bool") or std.mem.eql(u8, rname, "boolean")) {
+                const valid = std.ascii.eqlIgnoreCase(val, "true") or
+                    std.ascii.eqlIgnoreCase(val, "false") or
+                    std.mem.eql(u8, val, "1") or std.mem.eql(u8, val, "0");
+                if (!valid) {
+                    try addErr(&outcome, rs.field, "{s} must be a boolean", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "email")) {
+                if (!isValidEmail(val)) {
+                    try addErr(&outcome, rs.field, "{s} must be a valid email address", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "url")) {
+                if (!(std.mem.startsWith(u8, val, "http://") or std.mem.startsWith(u8, val, "https://"))) {
+                    try addErr(&outcome, rs.field, "{s} must be a valid http(s) URL", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "alpha")) {
+                var ok = true;
+                for (val) |c| if (!std.ascii.isAlphabetic(c)) { ok = false; break; };
+                if (!ok) {
+                    try addErr(&outcome, rs.field, "{s} may only contain letters", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "alpha_num")) {
+                var ok = true;
+                for (val) |c| if (!std.ascii.isAlphanumeric(c)) { ok = false; break; };
+                if (!ok) {
+                    try addErr(&outcome, rs.field, "{s} may only contain letters and digits", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "uuid")) {
+                if (!isValidUuid(val)) {
+                    try addErr(&outcome, rs.field, "{s} must be a valid UUID", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "date")) {
+                if (!isValidIsoDate(val)) {
+                    try addErr(&outcome, rs.field, "{s} must be a valid YYYY-MM-DD date", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "min")) {
+                const limit = std.fmt.parseFloat(f64, rarg) catch return error.UnknownValidationRule;
+                if (is_numeric_field) {
+                    const num = std.fmt.parseFloat(f64, val) catch 0;
+                    if (num < limit) {
+                        try addErr(&outcome, rs.field, "{s} must be at least {s}", .{ rs.field, rarg });
+                        field_ok = false;
+                        break;
+                    }
+                } else if (@as(f64, @floatFromInt(val.len)) < limit) {
+                    try addErr(&outcome, rs.field, "{s} must be at least {s} characters", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "max")) {
+                const limit = std.fmt.parseFloat(f64, rarg) catch return error.UnknownValidationRule;
+                if (is_numeric_field) {
+                    const num = std.fmt.parseFloat(f64, val) catch 0;
+                    if (num > limit) {
+                        try addErr(&outcome, rs.field, "{s} must not exceed {s}", .{ rs.field, rarg });
+                        field_ok = false;
+                        break;
+                    }
+                } else if (@as(f64, @floatFromInt(val.len)) > limit) {
+                    try addErr(&outcome, rs.field, "{s} must not exceed {s} characters", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "between")) {
+                const comma = std.mem.indexOfScalar(u8, rarg, ',') orelse return error.UnknownValidationRule;
+                const lo = std.fmt.parseFloat(f64, rarg[0..comma]) catch return error.UnknownValidationRule;
+                const hi = std.fmt.parseFloat(f64, rarg[comma + 1 ..]) catch return error.UnknownValidationRule;
+                const measure = if (is_numeric_field) (std.fmt.parseFloat(f64, val) catch 0) else @as(f64, @floatFromInt(val.len));
+                if (measure < lo or measure > hi) {
+                    try addErr(&outcome, rs.field, "{s} must be between {s}", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "in")) {
+                var matched = false;
+                var opts = std.mem.splitScalar(u8, rarg, ',');
+                while (opts.next()) |opt| {
+                    if (std.mem.eql(u8, val, std.mem.trim(u8, opt, " \t"))) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    try addErr(&outcome, rs.field, "{s} must be one of: {s}", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "not_in")) {
+                var opts = std.mem.splitScalar(u8, rarg, ',');
+                while (opts.next()) |opt| {
+                    if (std.mem.eql(u8, val, std.mem.trim(u8, opt, " \t"))) {
+                        try addErr(&outcome, rs.field, "{s} contains a disallowed value", .{rs.field});
+                        field_ok = false;
+                        break;
+                    }
+                }
+                if (!field_ok) break;
+            } else if (std.mem.eql(u8, rname, "confirmed")) {
+                const conf_key = try std.fmt.allocPrint(allocator, "{s}_confirmation", .{rs.field});
+                defer allocator.free(conf_key);
+                const conf_val = (data_map.get(conf_key) orelse null) orelse "";
+                if (!std.mem.eql(u8, val, conf_val)) {
+                    try addErr(&outcome, rs.field, "{s} confirmation does not match", .{rs.field});
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "starts_with")) {
+                if (!std.mem.startsWith(u8, val, rarg)) {
+                    try addErr(&outcome, rs.field, "{s} must start with {s}", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else if (std.mem.eql(u8, rname, "ends_with")) {
+                if (!std.mem.endsWith(u8, val, rarg)) {
+                    try addErr(&outcome, rs.field, "{s} must end with {s}", .{ rs.field, rarg });
+                    field_ok = false;
+                    break;
+                }
+            } else {
+                // Fail-closed: unknown rule name never silently passes
+                return error.UnknownValidationRule;
+            }
+        }
+
+        if (field_ok and raw_opt != null) {
+            try outcome.validated.put(allocator, rs.field, val);
+        }
+    }
+
+    return outcome;
+}
+
+fn addErr(outcome: *ValidationOutcome, field: []const u8, comptime fmt: []const u8, args: anytype) !void {
+    const msg = try std.fmt.allocPrint(outcome.allocator, fmt, args);
+    try outcome.errors.append(outcome.allocator, .{ .field = field, .message = msg });
+}
+
+fn isValidEmail(s: []const u8) bool {
+    const at = std.mem.indexOfScalar(u8, s, '@') orelse return false;
+    if (at == 0 or at + 3 >= s.len) return false;
+    if (std.mem.indexOfScalarPos(u8, s, at + 1, '@') != null) return false;
+    const domain = s[at + 1 ..];
+    const dot = std.mem.lastIndexOfScalar(u8, domain, '.') orelse return false;
+    return dot > 0 and dot + 1 < domain.len;
+}
+
+fn isValidUuid(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |c, idx| {
+        if (idx == 8 or idx == 13 or idx == 18 or idx == 23) {
+            if (c != '-') return false;
+        } else if (!std.ascii.isHex(c)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isValidIsoDate(s: []const u8) bool {
+    if (s.len != 10 or s[4] != '-' or s[7] != '-') return false;
+    const y = std.fmt.parseInt(u16, s[0..4], 10) catch return false;
+    const m = std.fmt.parseInt(u8, s[5..7], 10) catch return false;
+    const d = std.fmt.parseInt(u8, s[8..10], 10) catch return false;
+    return y >= 1900 and m >= 1 and m <= 12 and d >= 1 and d <= 31;
+}
+
+test "validator enforces rules, returns only validated keys, and fails closed on unknown rule" {
+    const allocator = std.testing.allocator;
+    var ok_res = try validate(allocator, &.{
+        .{ .name = "email", .value = "ada@lynjsx.com" },
+        .{ .name = "age", .value = "28" },
+        .{ .name = "role", .value = "admin" },
+        .{ .name = "extra_untrusted", .value = "hack" },
+    }, &.{
+        .{ .field = "email", .rules = "required|email" },
+        .{ .field = "age", .rules = "required|int|min:18|max:120" },
+        .{ .field = "role", .rules = "required|in:member,lead,admin" },
+    });
+    defer ok_res.deinit();
+    try std.testing.expect(ok_res.ok());
+    try std.testing.expectEqualStrings("ada@lynjsx.com", ok_res.validated.get("email").?);
+    try std.testing.expect(ok_res.validated.get("extra_untrusted") == null);
+
+    var bad_res = try validate(allocator, &.{
+        .{ .name = "email", .value = "not-an-email" },
+        .{ .name = "age", .value = "12" },
+    }, &.{
+        .{ .field = "email", .rules = "required|email" },
+        .{ .field = "age", .rules = "required|int|min:18" },
+    });
+    defer bad_res.deinit();
+    try std.testing.expect(!bad_res.ok());
+    const err_json = try bad_res.toErrorJson(allocator);
+    defer allocator.free(err_json);
+    try std.testing.expect(std.mem.indexOf(u8, err_json, "\"email\"") != null);
+
+    try std.testing.expectError(error.UnknownValidationRule, validate(allocator, &.{
+        .{ .name = "x", .value = "1" },
+    }, &.{
+        .{ .field = "x", .rules = "nonexistent_rule" },
+    }));
+}

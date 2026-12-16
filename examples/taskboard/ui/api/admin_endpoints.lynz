@@ -1,0 +1,29 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/admin/kpis
+//lyn:admin group=Dashboard type=stats title="TaskBoard KPIs" order=1
+pub fn taskboardKpis() ![]const u8 {
+    return "{\"openTasks\":4,\"completedTasks\":2,\"velocity\":26}";
+}
+
+//lyn:route GET /api/admin/tasks
+//lyn:admin group=Tasks type=table title="All Tasks" order=1 columns=id,title,priority,col
+pub fn listAdminTasks() ![]const u8 {
+    return "{\"items\":[]}";
+}
+
+//lyn:route POST /api/admin/tasks/import
+//lyn:admin group=Tasks type=import title="Import Tasks CSV" order=2 columns=title,priority,col
+//lyn:auth admin
+//lyn:permission tasks.import label="Import Tasks CSV" group="Tasks"
+pub fn importTasksCsv(file: lyn.UploadedFile) ![]const u8 {
+    _ = file;
+    return "{\"imported\":0}";
+}
+
+//lyn:route POST /api/admin/tasks/reset
+//lyn:admin group=Maintenance type=action title="Reset Demo Board" danger=true confirm="Restore default demo tasks?"
+//lyn:auth admin
+pub fn resetTaskboard() ![]const u8 {
+    return "{\"reset\":true}";
+}

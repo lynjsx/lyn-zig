@@ -1,0 +1,13 @@
+const lyn = @import("lyn");
+
+pub fn NotFound() lyn.Node {
+    return (
+        <div class="site-container page-stack">
+            <section class="card">
+                <h1>404 — Tea Not Found</h1>
+                <p>We could not find that harvest or vessel.</p>
+                <a href="/" class="btn btn-primary">Return Home</a>
+            </section>
+        </div>
+    );
+}

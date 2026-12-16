@@ -1,0 +1,19 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/v1/summary
+//lyn:admin group=Dashboard type=stats title="BayaniCoop KPIs" order=1
+pub fn coopSummary() ![]const u8 {
+    return "{\"members\":342,\"totalSavingsPhp\":4820000,\"activeLoans\":47,\"pendingApprovals\":2}";
+}
+
+//lyn:route GET /api/v1/members
+//lyn:admin group=Members type=table title="Cooperative Members" order=1 columns=code,name,role,savings_php
+pub fn listCoopMembers() ![]const u8 {
+    return "{\"items\":[]}";
+}
+
+//lyn:route GET /api/admin/loans
+//lyn:admin group=Loans type=table title="Loan Applications" order=1 columns=id,member,principal_php,months,status
+pub fn listCoopLoans() ![]const u8 {
+    return "{\"items\":[]}";
+}

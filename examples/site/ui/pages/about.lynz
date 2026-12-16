@@ -1,0 +1,21 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /about
+pub fn About() lyn.Node {
+    return (
+        <div class="site-container page-stack">
+            <section class="card">
+                <h1>Our Craft Story (0 Bytes JS)</h1>
+                <p>
+                    This page has no reactive state and no event handlers — Lyn-Zig compiles it to pure server-rendered
+                    HTML with zero component JavaScript shipped to the browser.
+                </p>
+                <p>
+                    Built on Zig 0.17 with native SQLite3, zero external package dependencies, built-in push SSE HMR,
+                    Lyn Studio (<code>/_lyn/studio</code>), and Application Admin Console (<code>/_lyn/admin</code>).
+                </p>
+                <a href="/products" class="btn btn-primary">Browse Teas &amp; Ceramics</a>
+            </section>
+        </div>
+    );
+}

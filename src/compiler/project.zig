@@ -1,0 +1,335 @@
+//! Cross-file Lyn-Zig Project Scanner, `lyn.json` Config Loader, Symbol Table,
+//! Cache Code Generator (`.lyn-cache/gen/`), and Diagnostic Formatter (`text|github|json`).
+const std = @import("std");
+const jsx = @import("jsx_parser.zig");
+const compiler = @import("compiler.zig");
+const directives = @import("directives.zig");
+const router = @import("../http/router.zig");
+
+pub const ProjectConfig = struct {
+    sources_dir: []u8,
+    cache_dir: []u8,
+    pages_dir: []u8,
+    public_dir: []u8,
+    navigation: []u8, // "spa" or "ssr"
+    bootstrap: ?[]u8 = null,
+
+    pub fn deinit(self: *ProjectConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.sources_dir);
+        allocator.free(self.cache_dir);
+        allocator.free(self.pages_dir);
+        allocator.free(self.public_dir);
+        allocator.free(self.navigation);
+        if (self.bootstrap) |b| allocator.free(b);
+    }
+
+    pub fn loadOrDefault(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectConfig {
+        var cfg = ProjectConfig{
+            .sources_dir = try allocator.dupe(u8, "ui"),
+            .cache_dir = try allocator.dupe(u8, ".lyn-cache"),
+            .pages_dir = try allocator.dupe(u8, "ui/pages"),
+            .public_dir = try allocator.dupe(u8, "public"),
+            .navigation = try allocator.dupe(u8, "spa"),
+            .bootstrap = null,
+        };
+        errdefer cfg.deinit(allocator);
+
+        const cfg_path = try std.fs.path.join(allocator, &.{ project_root, "lyn.json" });
+        defer allocator.free(cfg_path);
+
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch return cfg;
+        defer allocator.free(bytes);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return cfg;
+        defer parsed.deinit();
+
+        if (parsed.value != .object) return cfg;
+        const obj = parsed.value.object;
+        if (obj.get("cache")) |v| if (v == .string) {
+            allocator.free(cfg.cache_dir);
+            cfg.cache_dir = try allocator.dupe(u8, v.string);
+        };
+        if (obj.get("pages")) |v| if (v == .string) {
+            allocator.free(cfg.pages_dir);
+            cfg.pages_dir = try allocator.dupe(u8, v.string);
+        };
+        if (obj.get("public")) |v| if (v == .string) {
+            allocator.free(cfg.public_dir);
+            cfg.public_dir = try allocator.dupe(u8, v.string);
+        };
+        if (obj.get("navigation")) |v| if (v == .string) {
+            allocator.free(cfg.navigation);
+            cfg.navigation = try allocator.dupe(u8, v.string);
+        };
+        if (obj.get("bootstrap")) |v| if (v == .string) {
+            cfg.bootstrap = try allocator.dupe(u8, v.string);
+        };
+        if (obj.get("sources")) |sv| {
+            if (sv == .string) {
+                allocator.free(cfg.sources_dir);
+                cfg.sources_dir = try allocator.dupe(u8, sv.string);
+            } else if (sv == .object) {
+                var it = sv.object.iterator();
+                if (it.next()) |first| {
+                    allocator.free(cfg.sources_dir);
+                    cfg.sources_dir = try allocator.dupe(u8, first.key_ptr.*);
+                }
+            }
+        }
+        return cfg;
+    }
+};
+
+pub const DiscoveredRoute = struct {
+    method: []u8,
+    path: []u8,
+    kind: []const u8, // "page" | "endpoint"
+    symbol: []u8,
+    source_file: []u8,
+    auth_ability: ?[]u8 = null,
+    service: ?[]u8 = null,
+};
+
+pub const ProjectScan = struct {
+    allocator: std.mem.Allocator,
+    root: []u8,
+    config: ProjectConfig,
+    files: std.ArrayList(compiler.CompiledFile) = .empty,
+    sources_owned: std.ArrayList([]u8) = .empty,
+    paths_owned: std.ArrayList([]u8) = .empty,
+    routes: std.ArrayList(DiscoveredRoute) = .empty,
+    diagnostics: std.ArrayList(jsx.Diagnostic) = .empty,
+
+    pub fn deinit(self: *ProjectScan) void {
+        for (self.files.items) |*f| f.deinit();
+        self.files.deinit(self.allocator);
+        for (self.sources_owned.items) |s| self.allocator.free(s);
+        self.sources_owned.deinit(self.allocator);
+        for (self.paths_owned.items) |p| self.allocator.free(p);
+        self.paths_owned.deinit(self.allocator);
+        for (self.routes.items) |r| {
+            self.allocator.free(r.method);
+            self.allocator.free(r.path);
+            self.allocator.free(r.symbol);
+            self.allocator.free(r.source_file);
+            if (r.auth_ability) |a| self.allocator.free(a);
+            if (r.service) |s| self.allocator.free(s);
+        }
+        self.routes.deinit(self.allocator);
+        self.diagnostics.deinit(self.allocator);
+        self.config.deinit(self.allocator);
+        self.allocator.free(self.root);
+    }
+
+    pub fn hasErrors(self: *const ProjectScan) bool {
+        for (self.diagnostics.items) |d| {
+            if (d.severity == .err) return true;
+        }
+        return false;
+    }
+
+    pub fn scan(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectScan {
+        const cfg = try ProjectConfig.loadOrDefault(allocator, io, project_root);
+        var result = ProjectScan{
+            .allocator = allocator,
+            .root = try allocator.dupe(u8, project_root),
+            .config = cfg,
+        };
+        errdefer result.deinit();
+
+        const src_root = try std.fs.path.join(allocator, &.{ project_root, result.config.sources_dir });
+        defer allocator.free(src_root);
+
+        var dir_handle = std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true }) catch return result;
+        defer dir_handle.close(io);
+
+        var walker = try dir_handle.walk(allocator);
+        defer walker.deinit();
+
+        var route_seen: std.StringHashMapUnmanaged([]const u8) = .empty;
+        defer {
+            var rit = route_seen.keyIterator();
+            while (rit.next()) |k| allocator.free(k.*);
+            route_seen.deinit(allocator);
+        }
+
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".lynz")) continue;
+
+            const full_path = try std.fs.path.join(allocator, &.{ src_root, entry.path });
+            try result.paths_owned.append(allocator, full_path);
+
+            const content = try std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(8 * 1024 * 1024));
+            try result.sources_owned.append(allocator, content);
+
+            const compiled = try compiler.compileSource(allocator, content, full_path);
+            try result.files.append(allocator, compiled);
+            const compiled_ref = &result.files.items[result.files.items.len - 1];
+
+            for (compiled_ref.diagnostics.items) |d| {
+                try result.diagnostics.append(allocator, d);
+            }
+
+            // Discover routes from file-based pages/ and explicit //lyn:route directives
+            const is_in_pages = std.mem.startsWith(u8, entry.path, "pages/") or std.mem.startsWith(u8, entry.path, "Pages/");
+            for (compiled_ref.functions.items) |f| {
+                if (f.directives.route) |rd| {
+                    const kind = if (f.is_component) "page" else "endpoint";
+                    try result.routes.append(allocator, .{
+                        .method = try allocator.dupe(u8, rd.method),
+                        .path = try allocator.dupe(u8, rd.path),
+                        .kind = kind,
+                        .symbol = try allocator.dupe(u8, f.name),
+                        .source_file = try allocator.dupe(u8, full_path),
+                        .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
+                        .service = if (f.directives.service) |s| try allocator.dupe(u8, s) else null,
+                    });
+                    const rk = try std.fmt.allocPrint(allocator, "{s} {s}", .{ rd.method, rd.path });
+                    if (route_seen.contains(rk)) {
+                        allocator.free(rk);
+                        try result.diagnostics.append(allocator, .{
+                            .file = full_path,
+                            .line = f.line,
+                            .col = 1,
+                            .severity = .err,
+                            .code = "LYNZ010",
+                            .message = "Duplicate route definition detected",
+                        });
+                    } else {
+                        try route_seen.put(allocator, rk, full_path);
+                    }
+                } else if (is_in_pages and f.is_component and
+                    !std.ascii.eqlIgnoreCase(f.name, "Layout") and
+                    !std.ascii.eqlIgnoreCase(f.name, "NotFound"))
+                {
+                    const rel_page = entry.path[6..]; // strip "pages/"
+                    const inferred = try router.RouteTable.filePathToRoute(allocator, rel_page);
+                    try result.routes.append(allocator, .{
+                        .method = try allocator.dupe(u8, "GET"),
+                        .path = inferred,
+                        .kind = "page",
+                        .symbol = try allocator.dupe(u8, f.name),
+                        .source_file = try allocator.dupe(u8, full_path),
+                        .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
+                    });
+                }
+            }
+        }
+
+        return result;
+    }
+
+    /// Emits compiled Zig + JS outputs into `<project>/<cache>/gen/`.
+    pub fn emitCache(self: *const ProjectScan, io: std.Io) !usize {
+        const gen_dir = try std.fs.path.join(self.allocator, &.{ self.root, self.config.cache_dir, "gen" });
+        defer self.allocator.free(gen_dir);
+        try std.Io.Dir.cwd().createDirPath(io, gen_dir);
+
+        var written: usize = 0;
+        for (self.files.items, 0..) |f, idx| {
+            const base = std.fs.path.basename(f.source_path);
+            const stem = if (std.mem.endsWith(u8, base, ".lynz")) base[0 .. base.len - 5] else base;
+            const out_zig = try std.fmt.allocPrint(self.allocator, "{s}/{d}_{s}.zig", .{ gen_dir, idx, stem });
+            defer self.allocator.free(out_zig);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_zig, .data = f.zig_code });
+            written += 1;
+
+            if (f.js_code.len > 0) {
+                const out_js = try std.fmt.allocPrint(self.allocator, "{s}/{d}_{s}.js", .{ gen_dir, idx, stem });
+                defer self.allocator.free(out_js);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_js, .data = f.js_code });
+            }
+        }
+        return written;
+    }
+};
+
+pub const DiagFormat = enum { text, github, json };
+
+pub fn formatDiagnostics(
+    allocator: std.mem.Allocator,
+    diags: []const jsx.Diagnostic,
+    format: DiagFormat,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    switch (format) {
+        .text => {
+            if (diags.len == 0) {
+                try out.appendSlice(allocator, "OK: 0 diagnostics found.\n");
+            } else {
+                for (diags) |d| {
+                    const sev = switch (d.severity) {
+                        .err => "error",
+                        .warning => "warning",
+                        .info => "info",
+                    };
+                    const line = try std.fmt.allocPrint(allocator, "{s}:{d}:{d}: {s}[{s}]: {s}\n", .{
+                        d.file, d.line, d.col, sev, d.code, d.message,
+                    });
+                    defer allocator.free(line);
+                    try out.appendSlice(allocator, line);
+                    if (d.hint) |h| {
+                        const hline = try std.fmt.allocPrint(allocator, "  hint: {s}\n", .{h});
+                        defer allocator.free(hline);
+                        try out.appendSlice(allocator, hline);
+                    }
+                }
+            }
+        },
+        .github => {
+            for (diags) |d| {
+                const sev = if (d.severity == .err) "error" else "warning";
+                const line = try std.fmt.allocPrint(allocator, "::{s} file={s},line={d},col={d}::[{s}] {s}\n", .{
+                    sev, d.file, d.line, d.col, d.code, d.message,
+                });
+                defer allocator.free(line);
+                try out.appendSlice(allocator, line);
+            }
+        },
+        .json => {
+            var w: std.Io.Writer.Allocating = .init(allocator);
+            errdefer w.deinit();
+            var jw: std.json.Stringify = .{ .writer = &w.writer };
+            try jw.beginArray();
+            for (diags) |d| {
+                try jw.beginObject();
+                try jw.objectField("file");
+                try jw.write(d.file);
+                try jw.objectField("line");
+                try jw.write(d.line);
+                try jw.objectField("col");
+                try jw.write(d.col);
+                try jw.objectField("severity");
+                try jw.write(@tagName(d.severity));
+                try jw.objectField("code");
+                try jw.write(d.code);
+                try jw.objectField("message");
+                try jw.write(d.message);
+                try jw.endObject();
+            }
+            try jw.endArray();
+            const json_bytes = try w.toOwnedSlice();
+            defer allocator.free(json_bytes);
+            try out.appendSlice(allocator, json_bytes);
+            try out.append(allocator, '\n');
+        },
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "diagnostic formatting in text, github, and json" {
+    const allocator = std.testing.allocator;
+    const diags = [_]jsx.Diagnostic{
+        .{ .file = "ui/Index.lynz", .line = 12, .col = 5, .code = "LYNZ003", .message = "state inside if" },
+    };
+    const gh = try formatDiagnostics(allocator, &diags, .github);
+    defer allocator.free(gh);
+    try std.testing.expect(std.mem.indexOf(u8, gh, "::error file=ui/Index.lynz,line=12,col=5::") != null);
+
+    const js = try formatDiagnostics(allocator, &diags, .json);
+    defer allocator.free(js);
+    try std.testing.expect(std.mem.indexOf(u8, js, "\"code\":\"LYNZ003\"") != null);
+}

@@ -1,0 +1,16 @@
+const lyn = @import("lyn");
+
+//lyn:route POST /api/admin/tasks/import
+//lyn:admin group=Tasks type=import title="Import Tasks CSV" columns=title,col,priority
+//lyn:auth admin
+//lyn:permission tasks.import label="Bulk Import Tasks" group="Tasks"
+pub fn importTasksCsv(file: lyn.UploadedFile) ![]const u8 {
+    _ = file;
+    return "{\"imported\":0}";
+}
+
+//lyn:route GET /api/admin/kpis
+//lyn:admin group=Dashboard type=stats title="Sprint KPIs" order=1
+pub fn sprintKpis() ![]const u8 {
+    return "{\"openTasks\":12,\"completedThisWeek\":34,\"wipAlert\":false}";
+}

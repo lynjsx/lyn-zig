@@ -1,0 +1,12 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/health
+pub fn health() ![]const u8 {
+    return "{\"ok\":true,\"app\":\"taskboard\",\"engine\":\"lyn-zig\"}";
+}
+
+//lyn:route POST /api/upload
+pub fn uploadAttachment(file: lyn.UploadedFile) ![]const u8 {
+    _ = file;
+    return "{\"uploaded\":true}";
+}

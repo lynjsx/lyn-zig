@@ -1,0 +1,24 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /staff
+pub fn Staff() lyn.Node {
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <h1>Clinical Staff Directory (0 Bytes JS)</h1>
+                <p class="muted">Active clinicians across Emergency, ICU, Pediatrics, and Surgery.</p>
+            </header>
+            <section class="card">
+                <table>
+                    <thead><tr><th>Clinician</th><th>Unit</th><th>Role</th><th>Weekly Cap</th></tr></thead>
+                    <tbody>
+                        <tr><td>Dr. Elena Vance</td><td>ER</td><td>Operations Manager</td><td>40 hrs</td></tr>
+                        <tr><td>Marcus Chen, RN</td><td>ER</td><td>Charge Nurse</td><td>36 hrs</td></tr>
+                        <tr><td>Priya Patel, RN</td><td>ICU</td><td>Critical Care Specialist</td><td>36 hrs</td></tr>
+                        <tr><td>Dr. Mateo Alvarez</td><td>PEDS</td><td>Attending Physician</td><td>40 hrs</td></tr>
+                    </tbody>
+                </table>
+            </section>
+        </div>
+    );
+}

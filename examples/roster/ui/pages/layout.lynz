@@ -1,0 +1,24 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    return (
+        <div class="app-shell">
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-copy">
+                        <strong>ShiftGrid</strong>
+                        <span>Hospital Roster (.lynz)</span>
+                    </span>
+                </a>
+                <nav class="nav-list" aria-label="Roster navigation">
+                    <a href="/" class="nav-item"><span>Weekly Schedule</span></a>
+                    <a href="/requests" class="nav-item"><span>Swaps &amp; Approvals</span></a>
+                    <a href="/staff" class="nav-item"><span>Staff Directory</span></a>
+                    <a href="/_lyn/studio" data-reload class="nav-item"><span>Lyn Studio</span></a>
+                    <a href="/_lyn/admin" data-reload class="nav-item"><span>Admin Console</span></a>
+                </nav>
+            </aside>
+            <main class="main-content">{children}</main>
+        </div>
+    );
+}

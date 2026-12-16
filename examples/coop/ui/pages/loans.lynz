@@ -1,0 +1,36 @@
+const lyn = @import("lyn");
+
+pub fn coopApplyLoan(principal: i64, months: i64) ![]const u8 {
+    _ = principal;
+    _ = months;
+    return "Submitted";
+}
+
+//lyn:route GET /loans
+pub fn Loans() lyn.Node {
+    var principal = lyn.state(20000);
+    var months = lyn.state(12);
+    var receipt = lyn.state("Select principal and term to submit a loan application");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <h1>Loans &amp; Co-Maker Calculator</h1>
+                <p class="muted">0.75% monthly diminishing interest · Co-maker verified</p>
+            </header>
+            <section class="card">
+                <p>Principal: <strong>PHP {principal}</strong> · Term: <strong>{months} months</strong></p>
+                <div class="head-actions">
+                    <button class="btn btn-secondary" onClick={() => principal = 10000}>PHP 10,000</button>
+                    <button class="btn btn-secondary" onClick={() => principal = 20000}>PHP 20,000</button>
+                    <button class="btn btn-secondary" onClick={() => principal = 50000}>PHP 50,000</button>
+                    <button class="btn btn-secondary" onClick={() => months = 6}>6 mo</button>
+                    <button class="btn btn-secondary" onClick={() => months = 12}>12 mo</button>
+                    <button class="btn btn-secondary" onClick={() => months = 24}>24 mo</button>
+                </div>
+                <button class="btn btn-primary" onClick={() => receipt = coopApplyLoan(principal, months)}>Submit Loan Application</button>
+                <p class="muted">{receipt}</p>
+            </section>
+        </div>
+    );
+}

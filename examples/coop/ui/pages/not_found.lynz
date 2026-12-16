@@ -1,0 +1,10 @@
+const lyn = @import("lyn");
+
+pub fn NotFound() lyn.Node {
+    return (
+        <section class="card">
+            <h1>404 — BayaniCoop Page Not Found</h1>
+            <a href="/" class="btn btn-primary">Return to Dashboard</a>
+        </section>
+    );
+}

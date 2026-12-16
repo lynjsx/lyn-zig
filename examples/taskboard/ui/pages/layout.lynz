@@ -1,0 +1,21 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    return (
+        <div>
+            <header class="topbar">
+                <a class="brand" href="/">
+                    <span class="pill">.lynz</span>
+                    <span>Zig TaskBoard</span>
+                </a>
+                <nav>
+                    <a href="/">Board</a>
+                    <a href="/about">About (0 JS)</a>
+                    <a href="/_lyn/studio" data-reload>Lyn Studio</a>
+                    <a href="/_lyn/admin" data-reload>Admin</a>
+                </nav>
+            </header>
+            <main>{children}</main>
+        </div>
+    );
+}

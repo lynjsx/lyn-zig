@@ -1,0 +1,28 @@
+const lyn = @import("lyn");
+
+pub fn siteAddToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
+
+//lyn:route GET /products/{slug}
+pub fn ProductDetail() lyn.Node {
+    var qty = lyn.state(1);
+    var inCart = lyn.state(0);
+    return (
+        <div class="site-container page-stack">
+            <a href="/products" class="text-link">Back to Catalog</a>
+            <article class="card">
+                <h1>Single-Origin Selection</h1>
+                <p>Harvested in small batches and packed in nitrogen-flushed tins.</p>
+                <p>Quantity: {qty}</p>
+                <div class="hero-links">
+                    <button class="btn btn-secondary" onClick={() => qty = @max(1, qty - 1)}>-</button>
+                    <button class="btn btn-secondary" onClick={() => qty += 1}>+</button>
+                    <button class="btn btn-primary" onClick={() => inCart = siteAddToCart("uji-matcha", qty)}>Add to Cart</button>
+                </div>
+                <p>{inCart} item(s) in cart</p>
+            </article>
+        </div>
+    );
+}

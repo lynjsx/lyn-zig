@@ -1,0 +1,29 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    return (
+        <div class="coop-shell">
+            <aside class="sidebar">
+                <a href="/" class="brand">
+                    <span class="brand-copy">
+                        <strong>BayaniCoop</strong>
+                        <span>Member Portal (.lynz)</span>
+                    </span>
+                </a>
+                <div class="nav-group">
+                    <span class="nav-label">Member Workspace</span>
+                    <nav class="nav-list" aria-label="BayaniCoop navigation">
+                        <a href="/" class="nav-link"><span class="nav-left"><span>Dashboard</span></span></a>
+                        <a href="/savings" class="nav-link"><span class="nav-left"><span>Savings &amp; CBU</span></span></a>
+                        <a href="/loans" class="nav-link"><span class="nav-left"><span>Loans &amp; Co-Maker</span></span></a>
+                        <a href="/approvals" class="nav-link"><span class="nav-left"><span>Approvals Queue</span></span></a>
+                        <a href="/login" class="nav-link"><span class="nav-left"><span>Sign In</span></span></a>
+                        <a href="/_lyn/studio" data-reload class="nav-link"><span class="nav-left"><span>Lyn Studio</span></span></a>
+                        <a href="/_lyn/admin" data-reload class="nav-link"><span class="nav-left"><span>Admin Console</span></span></a>
+                    </nav>
+                </div>
+            </aside>
+            <main class="main-content">{children}</main>
+        </div>
+    );
+}

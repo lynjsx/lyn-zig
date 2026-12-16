@@ -1,0 +1,80 @@
+const lyn = @import("lyn");
+
+pub fn rosterClaimShift(shift_id: i64) ![]const u8 {
+    _ = shift_id;
+    return "Claimed shift";
+}
+
+pub fn rosterAddShift(dept: []const u8, shift_type: []const u8) ![]const u8 {
+    _ = shift_type;
+    return dept;
+}
+
+//lyn:route GET /
+//lyn:permission roster.view label="View Shift Schedule" group="Roster"
+//lyn:permission roster.manage label="Manage Hospital Roster" group="Roster"
+pub fn Index() lyn.Node {
+    var deptFilter = lyn.state("ALL");
+    var openShifts = lyn.state(3);
+    var assignedShifts = lyn.state(18);
+    var notice = lyn.state("Active Week: Dec 14 – Dec 20 · All compliance checks passing");
+    var newDept = lyn.state("ER");
+    var newShiftType = lyn.state("day");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <h1>ShiftGrid Weekly Roster</h1>
+                    <p class="muted">Department filter: <strong>{deptFilter}</strong> · Assigned: <strong>{assignedShifts}</strong> · Open shifts: <strong>{openShifts}</strong></p>
+                </div>
+                <div class="toolbar">
+                    <button class="btn" onClick={() => deptFilter = "ALL"}>All Units</button>
+                    <button class="btn" onClick={() => deptFilter = "ER"}>ER</button>
+                    <button class="btn" onClick={() => deptFilter = "ICU"}>ICU</button>
+                    <button class="btn" onClick={() => deptFilter = "PEDS"}>Pediatrics</button>
+                </div>
+            </header>
+
+            <section class="card">
+                <p><strong>Status:</strong> {notice}</p>
+            </section>
+
+            <section class="card">
+                <h2>Open Shifts Requiring Coverage</h2>
+                <div class="shift-list">
+                    <article class="shift-row">
+                        <div><strong>ER — Night Shift (23:00–07:00)</strong> · Trauma Triage Nurse</div>
+                        <button class="btn btn-primary" onClick={() => { notice = rosterClaimShift(101); openShifts = @max(0, openShifts - 1); assignedShifts += 1; }}>Claim Open Shift</button>
+                    </article>
+                    <article class="shift-row">
+                        <div><strong>ICU — Day Shift (07:00–15:00)</strong> · Critical Care RN</div>
+                        <button class="btn btn-primary" onClick={() => { notice = rosterClaimShift(102); openShifts = @max(0, openShifts - 1); assignedShifts += 1; }}>Claim Open Shift</button>
+                    </article>
+                    <article class="shift-row">
+                        <div><strong>PEDS — Evening Shift (15:00–23:00)</strong> · Pediatric Specialist</div>
+                        <button class="btn btn-primary" onClick={() => { notice = rosterClaimShift(103); openShifts = @max(0, openShifts - 1); assignedShifts += 1; }}>Claim Open Shift</button>
+                    </article>
+                </div>
+            </section>
+
+            <section class="card" permission="roster.manage">
+                <h2>Add Scheduled Shift</h2>
+                <div class="toolbar">
+                    <select value={newDept} onChange={(e) => newDept = e.target.value}>
+                        <option value="ER">Emergency (ER)</option>
+                        <option value="ICU">Intensive Care (ICU)</option>
+                        <option value="PEDS">Pediatrics (PEDS)</option>
+                        <option value="SURG">Surgery (SURG)</option>
+                    </select>
+                    <select value={newShiftType} onChange={(e) => newShiftType = e.target.value}>
+                        <option value="day">Day (07:00–15:00)</option>
+                        <option value="evening">Evening (15:00–23:00)</option>
+                        <option value="night">Night (23:00–07:00)</option>
+                    </select>
+                    <button class="btn btn-primary" onClick={() => { notice = rosterAddShift(newDept, newShiftType); openShifts += 1; }}>Publish Shift</button>
+                </div>
+            </section>
+        </div>
+    );
+}

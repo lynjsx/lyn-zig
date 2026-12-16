@@ -1,0 +1,18 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/health
+pub fn rosterHealth() ![]const u8 {
+    return "{\"ok\":true,\"app\":\"roster\",\"engine\":\"lyn-zig\"}";
+}
+
+//lyn:route GET /api/roster/forecast
+//lyn:admin group=Dashboard type=stats title="Coverage Forecast" order=1
+pub fn rosterForecast() ![]const u8 {
+    return "{\"coveragePct\":91,\"openShifts\":3,\"overtimeAlerts\":0}";
+}
+
+//lyn:route GET /api/admin/shifts
+//lyn:admin group=Roster type=table title="Scheduled Shifts" order=1 columns=id,dept,shift_type,status
+pub fn listAdminShifts() ![]const u8 {
+    return "{\"items\":[]}";
+}

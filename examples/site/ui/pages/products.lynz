@@ -1,0 +1,36 @@
+const lyn = @import("lyn");
+
+pub fn siteAddToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
+
+//lyn:route GET /products
+pub fn Products() lyn.Node {
+    var cartCount = lyn.state(0);
+    return (
+        <div class="site-container page-stack">
+            <header>
+                <h1>Tea &amp; Ceramics Catalog</h1>
+                <p>Cart total: <strong>{cartCount}</strong> item(s)</p>
+            </header>
+            <section class="product-grid">
+                <article class="product-card">
+                    <h3><a href="/products/uji-matcha">Ceremonial Uji Matcha</a></h3>
+                    <p>First-harvest shade-grown tencha stone-milled in Kyoto · $29.00</p>
+                    <button class="btn btn-primary" onClick={() => cartCount = siteAddToCart("uji-matcha", 1)}>Quick Add</button>
+                </article>
+                <article class="product-card">
+                    <h3><a href="/products/wazuka-sencha">Wazuka Spring Sencha</a></h3>
+                    <p>Crisp umami steamed green tea from misty hillside gardens · $22.00</p>
+                    <button class="btn btn-primary" onClick={() => cartCount = siteAddToCart("wazuka-sencha", 1)}>Quick Add</button>
+                </article>
+                <article class="product-card">
+                    <h3><a href="/products/tokoname-kyusu">Tokoname Clay Kyusu</a></h3>
+                    <p>Hand-thrown 240ml unglazed red clay teapot with ceramic mesh · $68.00</p>
+                    <button class="btn btn-primary" onClick={() => cartCount = siteAddToCart("tokoname-kyusu", 1)}>Quick Add</button>
+                </article>
+            </section>
+        </div>
+    );
+}

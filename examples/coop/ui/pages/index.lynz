@@ -1,0 +1,64 @@
+const lyn = @import("lyn");
+
+pub fn coopSwitchPersona(member_id: i64) ![]const u8 {
+    _ = member_id;
+    return "Switched member session";
+}
+
+//lyn:route GET /
+//lyn:permission coop.member label="Access Member Portal" group="Coop"
+pub fn Index() lyn.Node {
+    var memberName = lyn.state("Maria Santos");
+    var shareCapital = lyn.state(45000);
+    var savingsBalance = lyn.state(28500);
+    var loanBalance = lyn.state(15000);
+    var note = lyn.state("Active session: Maria Santos (BC-1042 · Credit Committee)");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <div>
+                    <span class="eyebrow">Multi-Purpose Cooperative · Lyn-Zig</span>
+                    <h1>Welcome back, {memberName}</h1>
+                    <p class="muted">{note}</p>
+                </div>
+                <div class="head-actions">
+                    <a href="/savings" class="btn btn-primary">Deposit / Withdraw</a>
+                    <a href="/loans" class="btn btn-secondary">Apply for Loan</a>
+                </div>
+            </header>
+
+            <section class="kpi-grid">
+                <div class="kpi-card">
+                    <span class="kpi-label">Share Capital (CBU)</span>
+                    <strong class="kpi-value">PHP {shareCapital}</strong>
+                    <span class="kpi-note">Paid-up cooperative equity</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Savings Balance</span>
+                    <strong class="kpi-value">PHP {savingsBalance}</strong>
+                    <span class="kpi-note">Liquid withdrawable deposit</span>
+                </div>
+                <div class="kpi-card">
+                    <span class="kpi-label">Active Loan Balance</span>
+                    <strong class="kpi-value">PHP {loanBalance}</strong>
+                    <span class="kpi-note">Remaining principal</span>
+                </div>
+                <div class="kpi-card kpi-highlight">
+                    <span class="kpi-label">Estimated Dividend</span>
+                    <strong class="kpi-value">PHP 4,537.50</strong>
+                    <span class="kpi-note">8.5% CBU + 2.5% savings yield</span>
+                </div>
+            </section>
+
+            <section class="card">
+                <h2>Quick Persona Switcher</h2>
+                <div class="head-actions">
+                    <button class="btn btn-secondary" onClick={() => { note = coopSwitchPersona(1); memberName = "Maria Santos"; shareCapital = 45000; savingsBalance = 28500; }}>Maria Santos (Committee)</button>
+                    <button class="btn btn-secondary" onClick={() => { note = coopSwitchPersona(2); memberName = "Juan Dela Cruz"; shareCapital = 22000; savingsBalance = 14200; }}>Juan Dela Cruz (Member)</button>
+                    <button class="btn btn-secondary" onClick={() => { note = coopSwitchPersona(3); memberName = "Elena Reyes"; shareCapital = 80000; savingsBalance = 64000; }}>Elena Reyes (Treasurer)</button>
+                </div>
+            </section>
+        </div>
+    );
+}

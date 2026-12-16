@@ -1,0 +1,15 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /about
+pub fn About() lyn.Node {
+    return (
+        <section class="card">
+            <h1>About Zig TaskBoard (0 Bytes JS)</h1>
+            <p>
+                Built 100% with Lyn-Zig (<code>.lynz</code>) — native Zig 0.17 SSR, SQLite3, push SSE HMR,
+                HTML5 Drag-and-Drop, microservice <code>//lyn:service</code> offload, Lyn Studio, and Admin Console RBAC.
+            </p>
+            <a href="/" class="btn primary">Back to Board</a>
+        </section>
+    );
+}

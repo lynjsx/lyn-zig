@@ -1,0 +1,51 @@
+const lyn = @import("lyn");
+
+pub fn listTasks() ![]const u8 {
+    return "[{\"id\":1,\"title\":\"Compile .lynz to native Zig\",\"col\":\"doing\"}]";
+}
+
+pub fn createTask(title: []const u8) ![]const u8 {
+    return title;
+}
+
+pub fn moveTask(id: i64, col: []const u8) ![]const u8 {
+    _ = id;
+    return col;
+}
+
+//lyn:service analytics
+pub fn computeSprintVelocity(sprint_id: i64) !i64 {
+    return sprint_id * 13;
+}
+
+//lyn:route GET /
+//lyn:permission tasks.view label="View Kanban Board" group="Tasks"
+//lyn:permission tasks.create label="Create Tasks" group="Tasks"
+//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"
+pub fn Index() lyn.Node {
+    var tasks = lyn.live(listTasks());
+    var draft = lyn.state("");
+    var upload = lyn.call("/api/attachments", .{ .method = "POST", .lazy = true });
+    var velocity = lyn.state(0);
+
+    return (
+        <main class="kanban">
+            <header>
+                <h1>SprintFlow Kanban (Zero-JS Zig)</h1>
+                <input value={draft} onInput={(e) => draft = e.target.value} placeholder="New task..." />
+                <button permission="tasks.create" onClick={() => { createTask(draft); draft = ""; }}>Add Task</button>
+                <button onClick={() => velocity = computeSprintVelocity(1)}>Velocity ({velocity})</button>
+            </header>
+            <section class="columns">
+                <div class="col" onDragOver={(e) => e.preventDefault()} onDrop={() => moveTask(1, "done")}>
+                    <h2>Doing ({tasks})</h2>
+                    <article draggable="true" onDragStart={() => moveTask(1, "doing")}>
+                        <span>Compile .lynz to native Zig</span>
+                        <button permission="tasks.delete" onClick={() => moveTask(1, "archived")}>Archive</button>
+                    </article>
+                </div>
+            </section>
+            <footer>Upload progress: {upload}</footer>
+        </main>
+    );
+}

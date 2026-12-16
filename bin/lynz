@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/zig-out/bin/lynz"
+if [[ ! -x "$BIN" ]]; then
+  (cd "$ROOT" && zig build)
+fi
+exec "$BIN" "$@"

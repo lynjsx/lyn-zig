@@ -1,0 +1,21 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/admin/kpis
+//lyn:admin group=Dashboard type=stats title="Store KPIs" order=1
+pub fn storeKpis() ![]const u8 {
+    return "{\"orders\":128,\"revenueUsd\":4820,\"healthy\":true}";
+}
+
+//lyn:route GET /api/admin/products
+//lyn:admin group=Catalog type=table title="Products" order=1 columns=sku,name,price,stock
+//lyn:permission catalog.manage label="Manage Products" group="Catalog"
+pub fn listProducts() ![]const u8 {
+    return "{\"items\":[{\"sku\":\"uji-matcha\",\"name\":\"Uji Matcha\",\"price\":29.0,\"stock\":44}]}";
+}
+
+//lyn:route POST /api/admin/cache/flush
+//lyn:admin group=Maintenance type=action title="Flush Store Cache" danger=true confirm="Flush all cached catalog items?"
+//lyn:auth admin
+pub fn flushStoreCache() ![]const u8 {
+    return "{\"flushed\":true}";
+}

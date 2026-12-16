@@ -1,0 +1,43 @@
+const lyn = @import("lyn");
+
+pub fn rosterApproveRequest(req_id: i64) ![]const u8 {
+    _ = req_id;
+    return "Approved";
+}
+
+pub fn rosterRejectRequest(req_id: i64) ![]const u8 {
+    _ = req_id;
+    return "Declined";
+}
+
+//lyn:route GET /requests
+//lyn:permission roster.approve label="Approve Shift Swaps" group="Roster"
+pub fn Requests() lyn.Node {
+    var pending = lyn.state(2);
+    var decision = lyn.state("2 requests awaiting manager review");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <h1>Shift Swaps &amp; Time-Off Approvals</h1>
+                <p class="muted">Pending requests: <strong>{pending}</strong> · {decision}</p>
+            </header>
+            <section class="card">
+                <article class="shift-row">
+                    <div><strong>Dr. Elena Vance (ER)</strong> requests swap with <strong>Nurse Marcus Chen</strong> (Tue Night)</div>
+                    <div class="toolbar">
+                        <button class="btn btn-primary" permission="roster.approve" onClick={() => { decision = rosterApproveRequest(1); pending = @max(0, pending - 1); }}>Approve</button>
+                        <button class="btn" permission="roster.approve" onClick={() => { decision = rosterRejectRequest(1); pending = @max(0, pending - 1); }}>Decline</button>
+                    </div>
+                </article>
+                <article class="shift-row">
+                    <div><strong>Nurse Priya Patel (ICU)</strong> requests PTO (Fri Day Shift)</div>
+                    <div class="toolbar">
+                        <button class="btn btn-primary" permission="roster.approve" onClick={() => { decision = rosterApproveRequest(2); pending = @max(0, pending - 1); }}>Approve</button>
+                        <button class="btn" permission="roster.approve" onClick={() => { decision = rosterRejectRequest(2); pending = @max(0, pending - 1); }}>Decline</button>
+                    </div>
+                </article>
+            </section>
+        </div>
+    );
+}

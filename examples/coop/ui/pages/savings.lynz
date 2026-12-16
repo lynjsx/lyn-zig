@@ -1,0 +1,39 @@
+const lyn = @import("lyn");
+
+pub fn coopDeposit(amount: i64) !i64 {
+    return amount;
+}
+
+pub fn coopWithdraw(amount: i64) !i64 {
+    return amount;
+}
+
+//lyn:route GET /savings
+//lyn:permission coop.savings label="Manage Savings & CBU" group="Coop"
+pub fn Savings() lyn.Node {
+    var balance = lyn.state(28500);
+    var amount = lyn.state(1000);
+    var status = lyn.state("Ready for deposit or withdrawal");
+
+    return (
+        <div class="page-stack">
+            <header class="page-head">
+                <h1>Savings &amp; Share Capital (CBU)</h1>
+                <p class="muted">Current liquid savings: <strong>PHP {balance}</strong></p>
+            </header>
+            <section class="card">
+                <p>Transaction amount (PHP): <strong>{amount}</strong></p>
+                <div class="head-actions">
+                    <button class="btn btn-secondary" onClick={() => amount = 500}>PHP 500</button>
+                    <button class="btn btn-secondary" onClick={() => amount = 1000}>PHP 1,000</button>
+                    <button class="btn btn-secondary" onClick={() => amount = 5000}>PHP 5,000</button>
+                </div>
+                <div class="head-actions">
+                    <button class="btn btn-primary" onClick={() => { balance = coopDeposit(amount); status = "Deposited into savings"; }}>Deposit</button>
+                    <button class="btn btn-secondary" onClick={() => { balance = coopWithdraw(amount); status = "Withdrawn from savings"; }}>Withdraw</button>
+                </div>
+                <p class="muted">{status}</p>
+            </section>
+        </div>
+    );
+}

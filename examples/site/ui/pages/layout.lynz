@@ -1,0 +1,26 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    return (
+        <div class="site-shell">
+            <header class="site-header">
+                <div class="site-container header-inner">
+                    <a class="brand" href="/">
+                        <span class="brand-text">
+                            <strong>Kumo Tea &amp; Craft</strong>
+                            <span>Kyoto Leaf &amp; Kiln Goods (.lynz)</span>
+                        </span>
+                    </a>
+                    <nav class="site-nav" aria-label="Primary">
+                        <a href="/" class="nav-link">Home</a>
+                        <a href="/products" class="nav-link">Catalog</a>
+                        <a href="/about" class="nav-link">About</a>
+                        <a href="/_lyn/studio" data-reload class="nav-link">Studio</a>
+                        <a href="/_lyn/admin" data-reload class="nav-link">Admin</a>
+                    </nav>
+                </div>
+            </header>
+            <main>{children}</main>
+        </div>
+    );
+}

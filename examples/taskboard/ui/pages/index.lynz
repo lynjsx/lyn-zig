@@ -1,0 +1,108 @@
+const lyn = @import("lyn");
+
+pub fn createTask(title: []const u8, priority: []const u8) ![]const u8 {
+    _ = priority;
+    return title;
+}
+
+pub fn moveTask(task_id: i64, col: []const u8) ![]const u8 {
+    _ = task_id;
+    return col;
+}
+
+pub fn deleteTask(task_id: i64) !i64 {
+    return task_id;
+}
+
+//lyn:service analytics
+pub fn computeSprintVelocity(sprint_id: i64) !i64 {
+    return sprint_id * 13;
+}
+
+//lyn:route GET /
+//lyn:permission tasks.view label="View TaskBoard" group="Tasks"
+//lyn:permission tasks.create label="Create Tasks" group="Tasks"
+//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"
+pub fn Index() lyn.Node {
+    var draft = lyn.state("");
+    var priority = lyn.state("medium");
+    var filterPrio = lyn.state("all");
+    var statusMsg = lyn.state("Ready — drag cards or create a task");
+    var velocity = lyn.state(26);
+    var openCount = lyn.state(4);
+    var doneCount = lyn.state(2);
+
+    return (
+        <section class="page-stack">
+            <header class="board-head">
+                <div>
+                    <h1>Zig TaskBoard</h1>
+                    <p class="muted">Open tasks: <strong>{openCount}</strong> · Completed: <strong>{doneCount}</strong> · Velocity: <strong>{velocity}</strong> pts</p>
+                </div>
+                <div class="toolbar">
+                    <input value={draft} onInput={(e) => draft = e.target.value} placeholder="Add a new sprint task..." />
+                    <select value={priority} onChange={(e) => priority = e.target.value}>
+                        <option value="high">High</option>
+                        <option value="medium">Medium</option>
+                        <option value="low">Low</option>
+                    </select>
+                    <button class="btn primary" permission="tasks.create" onClick={() => { statusMsg = createTask(draft, priority); openCount += 1; draft = ""; }}>Add Task</button>
+                    <button class="btn" onClick={() => velocity = computeSprintVelocity(3)}>Recalc Velocity</button>
+                </div>
+            </header>
+
+            <div class="filter-bar">
+                <span>Filter: <strong>{filterPrio}</strong></span>
+                <button class="chip" onClick={() => filterPrio = "all"}>All</button>
+                <button class="chip" onClick={() => filterPrio = "high"}>High</button>
+                <button class="chip" onClick={() => filterPrio = "medium"}>Medium</button>
+                <button class="chip" onClick={() => filterPrio = "low"}>Low</button>
+                <span class="status-pill">{statusMsg}</span>
+            </div>
+
+            <div class="board">
+                <div class="column" onDragOver={(e) => e.preventDefault()} onDrop={() => { statusMsg = moveTask(1, "todo"); }}>
+                    <h2>To Do</h2>
+                    <article class="task-card" draggable="true" onDragStart={() => statusMsg = "Dragging #1..."}>
+                        <strong>Compile .lynz JSX to native Zig</strong>
+                        <span class="badge high">high</span>
+                        <div class="card-actions">
+                            <button onClick={() => { statusMsg = moveTask(1, "doing"); }}>Start</button>
+                            <button permission="tasks.delete" onClick={() => { deleteTask(1); openCount = @max(0, openCount - 1); statusMsg = "Archived task #1"; }}>Delete</button>
+                        </div>
+                    </article>
+                    <article class="task-card" draggable="true" onDragStart={() => statusMsg = "Dragging #2..."}>
+                        <strong>Add SQLite WAL migration runner</strong>
+                        <span class="badge medium">medium</span>
+                        <div class="card-actions">
+                            <button onClick={() => { statusMsg = moveTask(2, "doing"); }}>Start</button>
+                        </div>
+                    </article>
+                </div>
+
+                <div class="column" onDragOver={(e) => e.preventDefault()} onDrop={() => { statusMsg = moveTask(1, "doing"); }}>
+                    <h2>In Progress</h2>
+                    <article class="task-card" draggable="true" onDragStart={() => statusMsg = "Dragging #3..."}>
+                        <strong>Stream push SSE HMR on save</strong>
+                        <span class="badge high">high</span>
+                        <div class="card-actions">
+                            <button onClick={() => { statusMsg = moveTask(3, "done"); openCount = @max(0, openCount - 1); doneCount += 1; }}>Complete</button>
+                        </div>
+                    </article>
+                </div>
+
+                <div class="column" onDragOver={(e) => e.preventDefault()} onDrop={() => { statusMsg = moveTask(3, "done"); openCount = @max(0, openCount - 1); doneCount += 1; }}>
+                    <h2>Done</h2>
+                    <article class="task-card">
+                        <strong>Zero-dependency AWS SigV4 S3Disk</strong>
+                        <span class="badge low">low</span>
+                    </article>
+                    <article class="task-card">
+                        <strong>Granular RBAC 7 SQL tables &amp; Admin UI</strong>
+                        <span class="badge medium">medium</span>
+                    </article>
+                </div>
+            </div>
+        </section>
+    );
+}

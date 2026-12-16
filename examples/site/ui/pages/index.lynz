@@ -1,0 +1,45 @@
+const lyn = @import("lyn");
+
+pub fn siteAddToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
+
+//lyn:route GET /
+//lyn:permission shop.view label="Browse Tea Catalog" group="Shop"
+pub fn Index() lyn.Node {
+    var qty = lyn.state(1);
+    var inCart = lyn.state(0);
+    var query = lyn.state("");
+    return (
+        <div class="site-container page-stack">
+            <section class="hero">
+                <div class="hero-copy">
+                    <span class="eyebrow">Spring Harvest &amp; Wood-Fired Studio · Zig 0.17</span>
+                    <h1>Quiet rituals in single-origin leaf and hand-thrown stoneware.</h1>
+                    <p class="hero-lead">
+                        Direct-trade first-flush harvests from Uji, Wazuka, and Alishan paired with small-batch
+                        Tokoname kyusu and Bizen stoneware — rendered natively by Lyn-Zig.
+                    </p>
+                    <div class="hero-links">
+                        <a href="/products" class="btn btn-primary">Explore Catalog</a>
+                        <a href="/products/uji-matcha" class="btn btn-secondary">Ceremonial Uji Matcha</a>
+                        <a href="/about" class="text-link">Our Craft Story (0 JS)</a>
+                    </div>
+                </div>
+            </section>
+            <section class="card" permission="shop.view">
+                <h2>Featured: Ceremonial Uji Matcha ($29.00)</h2>
+                <p>Filter note: {query}</p>
+                <input value={query} onInput={(e) => query = e.target.value} placeholder="Gift note or tasting preference..." />
+                <p>Quantity: {qty}</p>
+                <div class="hero-links">
+                    <button class="btn btn-secondary" onClick={() => qty = @max(1, qty - 1)}>-</button>
+                    <button class="btn btn-secondary" onClick={() => qty += 1}>+</button>
+                    <button class="btn btn-primary" onClick={() => inCart = siteAddToCart("uji-matcha", qty)}>Add to Cart</button>
+                </div>
+                <p><strong>{inCart}</strong> item(s) in your cart</p>
+            </section>
+        </div>
+    );
+}

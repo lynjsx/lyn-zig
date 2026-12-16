@@ -1,0 +1,17 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /login
+pub fn Login() lyn.Node {
+    var email = lyn.state("maria@bayanicoop.ph");
+    var msg = lyn.state("");
+    return (
+        <div class="page-stack">
+            <section class="card">
+                <h1>Member Sign In</h1>
+                <input value={email} onInput={(e) => email = e.target.value} placeholder="Member email" />
+                <button class="btn btn-primary" onClick={() => msg = "Signed in as " + email}>Sign In</button>
+                <p class="muted">{msg}</p>
+            </section>
+        </div>
+    );
+}

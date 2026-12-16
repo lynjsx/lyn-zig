@@ -1,0 +1,105 @@
+# Lyn Zig (.lynz · v0.1.0)
+
+> Version: v0.1.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Systems-grade speed meets full-stack JSX ergonomics. Lyn-Zig is a zero-dependency full-stack Zig 0.17+ framework for interactive web apps: components are typed Zig functions returning `lyn.Node` with JSX in `.lynz` files. Static components ship 0 bytes of JS; interactive islands compile to minimal JavaScript on top of an embedded runtime (`@embedFile`); Zig server functions called from event handlers become typed RPC endpoints at `POST /_lyn/rpc` automatically. Zero external Zig package dependencies; Node.js is not required.
+
+## Verification Loop
+
+```bash
+# 1. Build the lynz CLI and run all unit & integration tests
+zig build && zig build test
+
+# 2. Static-check all .lynz files (text, github, or machine-readable json)
+./bin/lynz check --format=json
+
+# 3. Inspect routes, RPCs, Permission Objects, and microservice topology
+./bin/lynz list --json
+./bin/lynz split:plan --replicas=2 --port=8080
+
+# 4. Compile .lynz templates into .lyn-cache/gen/ and launch any of the 4 standard demo apps
+./bin/lynz compile examples/site
+./bin/lynz serve examples/site --port 8080       # Kumo Tea & Craft storefront
+./bin/lynz serve examples/taskboard --port 8080  # Zig TaskBoard (DnD, CSV Import, --split)
+./bin/lynz serve examples/roster --port 8080     # ShiftGrid Hospital Roster
+./bin/lynz serve examples/coop --port 8080       # BayaniCoop Member Portal
+```
+
+## Project Configuration (`lyn.json`)
+
+```json
+{
+  "sources": { "ui": "app" },
+  "cache": ".lyn-cache",
+  "pages": "ui/pages",
+  "public": "public",
+  "navigation": "spa"
+}
+```
+
+## Writing `.lynz` Files
+
+```zig
+const lyn = @import("lyn");
+
+pub fn saveName(name: []const u8) ![]const u8 {
+    return name;
+}
+
+//lyn:route GET /
+//lyn:permission profile.edit label="Edit Profile" group="Profile"
+pub fn Index() lyn.Node {
+    var name = lyn.state("");
+    var status = lyn.state("");
+    return (
+        <main>
+            <h1>Hello, {name}!</h1>
+            <input value={name} onInput={(e) => name = e.target.value} />
+            <button permission="profile.edit" onClick={() => status = saveName(name)}>Save</button>
+            <p>{status}</p>
+        </main>
+    );
+}
+```
+
+## Rules That Matter
+
+- **Components vs Server Functions**: Top-level `pub fn` returning `lyn.Node` is a Component (rendered as `<Name prop={...} />`). Any other `pub fn` is plain/server Zig — calling it from a browser event handler automatically compiles to `await __lyn.rpc("fnName", [...])` with zero `async`/`await` boilerplate.
+- **0 Bytes JS on Static Components**: Components with no `lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`, or event handlers emit zero browser JavaScript.
+- **Top-Level Reactive Declarations Only**: `lyn.state(...)`, `lyn.context("key", ...)`, `lyn.live(...)`, `lyn.liveChannel("ch", ...)`, and `lyn.call(...)` must appear at the top level of a component function (nesting inside `if`/`for`/`while` emits `LYNZ003`).
+- **Trusted HTML**: `{text}` is always HTML-escaped. For trusted raw HTML use `<div html={trusted}></div>` with no children (children with `html=` emits `LYNZ002`).
+- **Directives** (both `//lyn:...` and `/// @...` supported):
+  - `//lyn:route [METHOD] /path/{param}`
+  - `//lyn:auth [ability] [redirect=/login]`
+  - `//lyn:permission <key> [label="..."] [group="..."] [description="..."]`
+  - `//lyn:admin group=<Tab> type=<stats|table|chart|log|detail|form|import|action|custom> [title="..."] [order=N] [columns=a,b] [confirm="..."] [danger=true] [hidden=true] [ability="..."]`
+  - `//lyn:ratelimit <max> <decay> [key=name]`
+  - `//lyn:middleware Name1,Name2`
+  - `//lyn:service <name>`
+- **Granular RBAC & Permission Objects**: Define permissions via `<div permission="key">`, `<Comp permission="key" />`, `//lyn:permission`, `isAllowed("key")` / `is_allowed("key")`, or `Permissions.define(...)`. Enforced identically in SSR and browser hydration via `<meta name="lyn-permissions">` without leaking `permission=` into DOM HTML. Persists to 7 `lyn_*` SQLite tables (`lyn_permission_objects`, `lyn_roles`, `lyn_role_permissions`, `lyn_user_groups`, `lyn_user_group_members`, `lyn_group_roles`, `lyn_user_roles`) with automatic in-memory fallback. Supports `*`, `prefix.*`, `prefix:*`, and `a|b`.
+- **Full-Stack Zero-Dependency Modules (`src/`)**:
+  - `lyn.node`, `lyn.page`, `lyn.context`, `lyn.zindex`: SSR HTML5 rendering, `safeUrl()`, `cssEscape()`, `<lyn-slot>` SPA layout, context access policies (`server_only`/`allow`/`guard`/`strict`), semantic ZIndex (`base`..`tooltip`).
+  - `lyn.request`, `lyn.response`, `lyn.router`, `lyn.middleware`, `lyn.rpc`, `lyn.app`, `lyn.server`: Native multi-threaded HTTP/1.1 TCP server (`std.Io.net` + `std.http.Server`), multipart `UploadedFile`, `SecurityHeaders`, `Cors`, `RateLimiter`, same-origin CSRF verification.
+  - `lyn.env`, `lyn.validator`: `.env` parser with `${VAR:-default}` & secret redaction; fail-closed `validate()` returning HTTP 422 JSON errors.
+  - `lyn.db`: Native SQLite3 C-ABI driver (WAL mode, prepared statements), multi-dialect SQL (`sqlite`/`postgres`/`mysql`/`sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT` transactions, `lockForUpdate()`, `upsert()`, `TableBuilder`, `Migrator`, `ModelRepo` (`fillable`, `soft_deletes`), read/write hooks & SQL profiler.
+  - `lyn.auth`, `lyn.permissions`: PBKDF2-HMAC-SHA256, signed `HttpOnly` sessions + impersonation, revocable Bearer tokens, OAuth 2.0 PKCE S256 (GitHub/Google/Discord/Microsoft/OIDC), Granular RBAC.
+  - `lyn.cache`, `lyn.storage`, `lyn.mail`: Memory/DB/TCP RESP2 Redis cache; path-hardened `LocalDisk` (HMAC temp URLs) + pure-Zig AWS SigV4 `S3Disk` (S3/R2/MinIO); `.lynz` Node HTML emails, MIME/attachments, CRLF guard, TCP SMTP & Resend/Postmark/Mailgun.
+  - `lyn.queue`, `lyn.schedule`: Durable job queue with priority, delay, `unique_key` dedup, leases, exponential backoff, dead-letter retry, and live `job_ctx.progress()`; 5-field `CronExpression` + `Scheduler` with `noOverlap()`.
+  - `lyn.live`, `lyn.events`, `lyn.service`: Realtime `LiveHub` (deny-by-default `channel()`, DB `watch()`, ETag `304`, SSE `?stream=1`), `EventBus`, `BroadcastHub` (`/_lyn/events`), and `--split` microservice `Mesh` (`ServiceAuth`, `X-Lyn-Hops` 508, round-robin failover, `SplitPlan`).
+  - `lyn.admin`, `lyn.studio`, `lyn.lsp`, `lyn.uikit`, `lyn.testing`: Application Admin Console (`/_lyn/admin` — fail-closed in prod, 9 typed renderers, RFC-4180 CSV import/export, RBAC UI, 9-guide Docs dock), dev-only Lyn Studio (`/_lyn/studio`), HMR (`/_lyn/hmr`), LSP 3.17 stdio server (`lynz lsp`), 5 built-in UI Kit `.lynz` components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`), and `AppTester` + `BrowserSession` CDP.
+
+## Security Defaults
+
+- Unsafe endpoints (`POST`/`PUT`/`PATCH`/`DELETE`) and `POST /_lyn/rpc` reject cross-site browser requests with HTTP 403 unless same-origin, carrying `Authorization`, or listed in `app.trusted_origins`.
+- URLs with `javascript:`, `vbscript:`, or non-image `data:` schemes sanitize to `about:blank` in both SSR and browser runtime.
+- `AdminPanel` fails closed (HTTP 403) in production unless `guard`, `ability`, or `admin_password`/`admin_password_hash` is configured, strips CORS, sets `X-Frame-Options: DENY` + `frame-ancestors 'none'`, and requires `X-Lyn-Admin: 1` on `/api/*`.
+- `Studio` is strictly loopback-only in dev mode and requires `X-Lyn-Studio: 1` on mutating API requests.
+- `Validator` fails closed (`error.UnknownValidationRule`) on unknown rules; `Storage` rejects `..`, `\`, `?`, `#`, and control characters (`error.InvalidPath`).
+
+## Docs
+
+- [Docs Index](docs/README.md) · [Getting Started](docs/getting-started.md) · [Snippets](docs/snippets.md) · [CLI](docs/cli.md)
+- [Components](docs/components.md) · [Zig in the Browser](docs/zig-in-the-browser.md) · [Pages](docs/pages.md) · [Context](docs/context.md) · [UI Components](docs/ui-components.md)
+- [Endpoints](docs/endpoints.md) · [Database & ORM](docs/database.md) · [Cache](docs/cache.md) · [Uploads & Storage](docs/uploads-and-storage.md) · [Mail](docs/mail.md)
+- [Queue](docs/queue.md) · [Schedule](docs/schedule.md) · [Live Realtime](docs/live.md) · [Microservices](docs/microservices.md)
+- [Auth & Middleware](docs/auth-and-middleware.md) · [Admin Console & RBAC](docs/admin.md) · [Studio](docs/studio.md)
+- [Testing](docs/testing.md) · [Editors & LSP](docs/editors.md) · [Hot Reloading](docs/hot-reloading.md) · [Projects](docs/projects.md) · [Teams](docs/teams.md) · [Standalone](docs/standalone.md) · [Limits](docs/limits.md) · [Contributing](docs/contributing.md)
