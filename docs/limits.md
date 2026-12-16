@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the six current architectural limits of Lyn-Zig `v0.1.0`, why each exists, and the cleanest workaround today.
+Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the seven current architectural limits of Lyn-Zig `v0.1.0`, why each exists, and the cleanest workaround today.
 
 ---
 
@@ -62,6 +62,23 @@ Honest engineering documentation tells you clearly what a framework does well **
 
 ---
 
+## 7. Numbers and Maps Crossing into the Browser
+
+Island state, RPC results and live events reach the browser as JSON, and browser code sends JSON back. The browser keeps each map's key order and key type, so iterating a map there gives the order the server wrote. `tests/parity_test.zig` checks this against the server's Zig on every `zig build test`. A few differences come from JavaScript itself:
+
+- **Current Limit**:
+  - **Integers past 2^53.** A JavaScript number is an `f64`, so an integer beyond plus or minus 9007199254740991 loses precision in the browser. This covers a large `u64` or `i64`, or a `comptime_int` such as `1 << 60`. For example, `std.math.maxInt(u64)` arrives as `18446744073709552000`.
+  - **A whole float is an integer in the browser.** `std.json` writes `@as(f64, 2.0)` as `2` (and `1e21` as `1000000000000000000000`), so browser code cannot tell an `f64` 2.0 from an `i64` 2. The server's own `std.json.Value` reads it back as `.integer` too. A float with a fraction (`2.5`, `0.1`, an `f32`) and `-0.0` arrive as floats.
+  - **`fmt` width on a signed integer.** Zig writes `{d:4}` of an `i64` 42 as `" +42"`. The browser cannot tell signed from unsigned, so it writes `"  42"`.
+  - **NaN and infinity.** `std.json` writes NaN as the string `"nan"` and infinity as a bare `inf`, which is not valid JSON, so the island cannot read its state. Keep them out of state.
+  - **Maps without an order.** The browser keeps the order the server wrote. `std.json.ObjectMap`, `std.json.ArrayHashMap` and structs write theirs in insertion or declaration order (`@"10"` fields included). `std.HashMap` and `std.StringHashMap` have no defined order, and `std.json` cannot write them. If you write one yourself by iterating it, the browser keeps that iteration order, which is not the insertion order.
+  - **Removing keys.** A key deleted in the browser leaves the others in place, as `orderedRemove` does. `swapRemove` on the server moves the last key into the gap, so the two orders differ after a removal.
+  - **Bytes that are not UTF-8.** Browser strings are Unicode text. Bytes that are not valid UTF-8, including a `slice` that cuts a multi-byte character, read as U+FFFD in the browser.
+- **Why**: JSON has one number type, and the browser reads it as an `f64`. JavaScript strings are UTF-16 text, not bytes.
+- **Workaround**: Send large IDs and counters as strings. `std.json.Stringify` option `.emit_nonportable_numbers_as_strings = true` writes every integer past 2^53 as a string. Format floats for display with `fmt("{d:.2}", x)`. Use `std.json.ArrayHashMap` or `std.json.ObjectMap` for maps whose order matters, and `orderedRemove` to remove keys.
+
+---
+
 ## Summary Comparison Table
 
 | Area | Available Today (`v0.1.0`) | Planned Roadmap |
@@ -84,6 +101,7 @@ Honest engineering documentation tells you clearly what a framework does well **
 | Native SQLite3 vs. Postgres/MySQL wire drivers | Yes | No | Use WAL SQLite3 natively; scale out with `--split` + `RedisResp2` + `S3Disk`. |
 | JSON-serializable state (`lyn.state` / `lyn.context`) | Initial serialization | Hydration & updates | Keep handles in server `ctx`; pass scalar IDs and display structs across JSON. |
 | Browser expression lowering (`__pe.zig.*`) | No (full Zig works in SSR & RPCs) | Yes | Keep UI formatting in handlers; call a top-level `pub fn` RPC for systems Zig. |
+| Integers past 2^53, whole floats, unordered hash maps | Serialization | Hydration & updates | Send big integers as strings; use `ArrayHashMap`/`ObjectMap` and `orderedRemove` for ordered maps. |
 | HTTPS / TLS termination | Yes (`lyn.HttpServer` is HTTP/1.1) | Browser sees HTTPS | Put Caddy, Nginx, or Cloudflare Tunnel in front, set `app.trusted_proxies`, and enable HSTS. |
 | Outbound SMTP / Redis (no TLS, no timeouts) | Yes | No | Use a local relay or TLS tunnel on `127.0.0.1`; send mail from queue jobs. |
 

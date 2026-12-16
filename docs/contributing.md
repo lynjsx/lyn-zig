@@ -100,6 +100,8 @@ Keep terser pinned to an exact version (no `^` or `~`). A different terser produ
 
 `runtime/assets.zig` embeds `runtime/dist/*` via `@embedFile`, so `zig build test` immediately validates the updated embedded scripts and tree-shaking graph (`src/runtime/embed.zig`).
 
+`zig build test` also runs the server/browser parity test (`tests/parity_test.zig`; `zig build parity` runs it alone). It sends Zig-built JSON (`std.json.ObjectMap`, `std.json.ArrayHashMap`, structs, every integer width and float) to the embedded runtime running in Node, runs each `runtime/zig.js` helper on it, and compares the result with what the server's Zig gives, listing every value's type and every map's key order. When you change a helper, add a case there. The test is skipped when `node` is not installed.
+
 ---
 
 ## Step 4: Coding & Documentation Conventions

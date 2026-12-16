@@ -1,10 +1,118 @@
 // Zig standard library & Lyn helpers available in browser-compiled expressions & handlers.
-// Tree-shaken per page into __pe.zig.extend(...) via runtime/dist/zig.json.
-(({ php, global, raw, isPlainObject, isArrayLike, valuesOf, entriesOf, keysOf, utf8Length }) => {
+// Tree-shaken per page into __pe.zig.extend(...) via runtime/dist/zig.json. Here `php` is __pe.zig itself.
+//
+// They do what the server's Zig does with the same data (tests/parity_test.zig checks it):
+//  - a map (a JSON object: std.json.ObjectMap, std.json.ArrayHashMap, a struct) keeps its keys in the order the
+//    server wrote them, integer-like ones ("10", "2") included, and its keys are strings, as in Zig;
+//  - strings are measured, searched and sliced in UTF-8 bytes, as []const u8 is;
+//  - case changes and whitespace are ASCII (std.ascii), and strings sort by bytes (std.mem.order);
+//  - numbers print and round as std.fmt and @round do.
+(({ php, global, raw, isPlainObject, isArrayLike, valuesOf, entriesOf, keysOf, utf8Length, ownKeys, toJson, parseJson }) => {
   function padStr(str, width, ch, left) {
-    if (!width || str.length >= width) return str;
-    const fill = ch.repeat(width - str.length);
+    const len = utf8Length(str);
+    if (!width || len >= width) return str;
+    const fill = ch.repeat(width - len);
     return left ? str + fill : fill + str;
+  }
+
+  /** s's UTF-8 bytes. */
+  function utf8Bytes(s) {
+    return new TextEncoder().encode(s);
+  }
+
+  /** The bytes [start, end) of s, as s[start..end] in Zig (a cut UTF-8 sequence reads as U+FFFD). */
+  function byteSlice(s, start, end) {
+    const b = utf8Bytes(s);
+    return new TextDecoder().decode(b.subarray(start, end === undefined ? b.length : end));
+  }
+
+  /** The byte index of needle in s, or -1 (std.mem.indexOf). */
+  function byteIndexOf(s, needle) {
+    const idx = s.indexOf(needle);
+    return idx === -1 ? -1 : utf8Length(s.slice(0, idx));
+  }
+
+  /** std.ascii.whitespace, which std.mem.trim is given to trim whitespace. */
+  function isAsciiSpace(c) {
+    return c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\x0b' || c === '\x0c';
+  }
+
+  /** Strips the characters of chars (ASCII whitespace by default) from the start and/or the end of str. */
+  function trimSet(str, chars, start, end) {
+    const strip = chars === undefined ? isAsciiSpace : ((set) => (c) => set.has(c))(new Set(String(chars)));
+    let a = 0, b = str.length;
+    if (start) while (a < b && strip(str[a])) a++;
+    if (end) while (b > a && strip(str[b - 1])) b--;
+    return str.slice(a, b);
+  }
+
+  /** Strings in UTF-8 byte order (std.mem.order): UTF-16 order, with surrogates moved above U+E000..U+FFFF. */
+  function byteOrder(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+      let x = a.charCodeAt(i);
+      let y = b.charCodeAt(i);
+      if (x === y) continue;
+      if (x >= 0xd800 && y >= 0xd800) {
+        x += x >= 0xe000 ? -0x800 : 0x2000;
+        y += y >= 0xe000 ? -0x800 : 0x2000;
+      }
+      return x < y ? -1 : 1;
+    }
+    return a.length - b.length;
+  }
+
+  /** A number as std.fmt's {d} writes it: decimal digits, never an exponent ("0.0000001", "-0", "inf"). */
+  function decimal(v) {
+    const n = Number(v);
+    if (Number.isNaN(n)) return 'nan';
+    if (!Number.isFinite(n)) return n > 0 ? 'inf' : '-inf';
+    if (Object.is(n, -0)) return '-0';
+    const [mant, e] = n.toExponential().split('e');
+    return shift(mant, Number(e));
+  }
+
+  /** The decimal digits of mantissa ("-1.25") times 10^exp, without an exponent. */
+  function shift(mant, exp) {
+    const neg = mant[0] === '-';
+    const digits = mant.replace(/^-/, '').replace('.', '');
+    const point = 1 + exp; // digits before the point
+    let out;
+    if (point <= 0) out = '0.' + '0'.repeat(-point) + digits;
+    else if (point >= digits.length) out = digits + '0'.repeat(point - digits.length);
+    else out = digits.slice(0, point) + '.' + digits.slice(point);
+    return (neg ? '-' : '') + out;
+  }
+
+  /** v with `places` decimals as std.fmt's {d:.N}: its shortest digits rounded half away from zero (2.675 -> "2.68"). */
+  function fixed(v, places) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return decimal(n);
+    const neg = n < 0 || Object.is(n, -0);
+    const [mant, e] = Math.abs(n).toExponential().split('e');
+    const digits = mant.replace('.', '').split('').map(Number);
+    let point = 1 + Number(e); // digits before the point
+    const keep = point + places; // digits kept
+    if (keep < 0) return (neg ? '-' : '') + (places > 0 ? '0.' + '0'.repeat(places) : '0');
+    let kept = digits.slice(0, keep);
+    while (kept.length < keep) kept.push(0);
+    if (digits[keep] >= 5) {
+      let i = kept.length - 1;
+      while (i >= 0 && kept[i] === 9) kept[i--] = 0;
+      if (i >= 0) kept[i]++;
+      else { kept.unshift(1); point++; }
+    }
+    while (point <= 0) { kept.unshift(0); point++; } // 0.05 -> digits after a leading 0
+    const whole = kept.slice(0, point).join('') || '0';
+    const frac = kept.slice(point).join('');
+    return (neg ? '-' : '') + whole + (places > 0 ? '.' + frac : '');
+  }
+
+  /** An integer as std.fmt writes it in base radix: a sign, then the digits ("-ff"). */
+  function inBase(v, radix, upper) {
+    const n = Math.trunc(Number(v) || 0);
+    const out = n.toString(radix);
+    return upper ? out.toUpperCase() : out;
   }
 
   function zState() {
@@ -62,15 +170,21 @@
       return 0;
     },
     eql(a, b) {
-      const ra = raw(a), rb = raw(b);
+      const ra = raw(a) ?? null, rb = raw(b) ?? null;
       if (ra === rb) return true;
-      if (typeof ra === 'string' && typeof rb === 'string') return ra === rb;
-      if (Array.isArray(ra) && Array.isArray(rb)) {
-        if (ra.length !== rb.length) return false;
+      if (Array.isArray(ra) || Array.isArray(rb)) {
+        if (!Array.isArray(ra) || !Array.isArray(rb) || ra.length !== rb.length) return false;
         for (let i = 0; i < ra.length; i++) if (!php.eql(ra[i], rb[i])) return false;
         return true;
       }
-      return JSON.stringify(ra) === JSON.stringify(rb);
+      if (isPlainObject(ra) && isPlainObject(rb)) {
+        // Maps: the same keys with equal values, in any order
+        const ka = Object.keys(ra);
+        if (ka.length !== Object.keys(rb).length) return false;
+        for (const k of ka) if (!Object.prototype.hasOwnProperty.call(rb, k) || !php.eql(ra[k], rb[k])) return false;
+        return true;
+      }
+      return false;
     },
     append(slice, ...items) {
       const r = raw(slice);
@@ -79,7 +193,7 @@
       return base;
     },
     slice(v, start, end) {
-      if (typeof v === 'string') return v.slice(start, end);
+      if (typeof v === 'string') return byteSlice(v, start, end);
       const r = raw(v);
       if (Array.isArray(r)) return r.slice(start, end);
       return [];
@@ -125,17 +239,21 @@
     sort(arr, fn) {
       const copy = valuesOf(arr).slice();
       if (typeof fn === 'function') return copy.sort(fn);
-      return copy.sort((a, b) => (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b))));
+      return copy.sort((a, b) => (typeof a === 'number' && typeof b === 'number' ? a - b : byteOrder(String(a), String(b))));
     },
     reverse(arr) {
       return valuesOf(arr).slice().reverse();
     },
     unique(arr) {
       const out = [];
-      const seen = new Set();
+      const seen = new Set(); // scalars: 1 and "1" stay two
       for (const item of valuesOf(arr)) {
-        const k = typeof item === 'object' && item !== null ? JSON.stringify(raw(item)) : String(item);
-        if (!seen.has(k)) { seen.add(k); out.push(item); }
+        if (item !== null && typeof item === 'object') {
+          if (!out.some((x) => x !== null && typeof x === 'object' && php.eql(x, item))) out.push(item);
+        } else if (!seen.has(item)) {
+          seen.add(item);
+          out.push(item);
+        }
       }
       return out;
     },
@@ -147,13 +265,15 @@
       return out;
     },
     keys(obj) {
-      return keysOf(obj);
+      const r = raw(obj);
+      return Array.isArray(r) ? keysOf(r) : isPlainObject(r) ? ownKeys(r) : []; // a map's keys are strings, in order
     },
     values(obj) {
       return valuesOf(obj);
     },
     entries(obj) {
-      return entriesOf(obj);
+      const r = raw(obj);
+      return Array.isArray(r) ? entriesOf(r) : isPlainObject(r) ? ownKeys(r).map((k) => [k, r[k]]) : [];
     },
     removeAt(arr, idx) {
       const copy = valuesOf(arr).slice();
@@ -163,39 +283,23 @@
 
     // --- String helpers (std.mem / std.ascii / std.fmt equivalents)
     trim(s, chars) {
-      const str = String(s ?? '');
-      if (chars === undefined) return str.trim();
-      const set = new Set(String(chars));
-      let a = 0, b = str.length;
-      while (a < b && set.has(str[a])) a++;
-      while (b > a && set.has(str[b - 1])) b--;
-      return str.slice(a, b);
+      return trimSet(String(s ?? ''), chars, true, true);
     },
     trimLeft(s, chars) {
-      const str = String(s ?? '');
-      if (chars === undefined) return str.trimStart();
-      const set = new Set(String(chars));
-      let a = 0;
-      while (a < str.length && set.has(str[a])) a++;
-      return str.slice(a);
+      return trimSet(String(s ?? ''), chars, true, false);
     },
     trimRight(s, chars) {
-      const str = String(s ?? '');
-      if (chars === undefined) return str.trimEnd();
-      const set = new Set(String(chars));
-      let b = str.length;
-      while (b > 0 && set.has(str[b - 1])) b--;
-      return str.slice(0, b);
+      return trimSet(String(s ?? ''), chars, false, true);
     },
     toLower(s) {
-      return String(s ?? '').toLowerCase();
+      return String(s ?? '').replace(/[A-Z]+/g, (m) => m.toLowerCase()); // ASCII only, as std.ascii.lowerString
     },
     toUpper(s) {
-      return String(s ?? '').toUpperCase();
+      return String(s ?? '').replace(/[a-z]+/g, (m) => m.toUpperCase());
     },
     capitalize(s) {
       const str = String(s ?? '');
-      return str.length ? str[0].toUpperCase() + str.slice(1) : '';
+      return str.length ? str[0].replace(/[a-z]/, (c) => c.toUpperCase()) + str.slice(1) : '';
     },
     startsWith(haystack, needle) {
       return String(haystack ?? '').startsWith(String(needle ?? ''));
@@ -214,7 +318,7 @@
         const idx = r.findIndex((x) => php.eql(x, needle));
         return idx === -1 ? null : idx;
       }
-      const idx = String(r ?? '').indexOf(String(needle ?? ''));
+      const idx = byteIndexOf(String(r ?? ''), String(needle ?? ''));
       return idx === -1 ? null : idx;
     },
     split(s, delim) {
@@ -231,8 +335,9 @@
     },
     substr(s, start, length) {
       const str = String(s ?? '');
-      const st = start < 0 ? Math.max(0, str.length + start) : start;
-      return length === undefined ? str.slice(st) : str.slice(st, st + Math.max(0, length));
+      const n = utf8Length(str);
+      const st = start < 0 ? Math.max(0, n + start) : start;
+      return length === undefined ? byteSlice(str, st) : byteSlice(str, st, st + Math.max(0, length));
     },
     padLeft(s, width, ch) {
       return padStr(String(s ?? ''), width, ch || ' ', false);
@@ -246,17 +351,29 @@
 
     // --- Formatting & Parsing (std.fmt equivalents)
     fmt(template, ...args) {
+      // std.fmt: {s} {d} {x} {X} {b} {o} {any}, then :[fill][<^>][width][.precision]; {{ and }} are braces
       let i = 0;
-      return String(template ?? '').replace(/\{([^}]*)\}/g, (match, spec) => {
-        if (i >= args.length) return match;
+      return String(template ?? '').replace(/\{\{|\}\}|\{([^{}]*)\}/g, (match, spec) => {
+        if (match === '{{') return '{';
+        if (match === '}}') return '}';
+        const m = /^([a-zA-Z]*)(?::(?:([^<^>]?)([<^>]))?(\d+)?(?:\.(\d+))?)?$/.exec(spec) || /^()()()()\.(\d+)$/.exec(spec);
+        if (!m || i >= args.length) return match;
+        const [, kind, fill, align, width, prec] = m;
         const v = args[i++];
-        if (spec === 's' || spec === 'any' || spec === '') return String(v ?? '');
-        if (spec === 'd') return String(Math.trunc(Number(v) || 0));
-        if (spec === 'x') return (Math.trunc(Number(v) || 0) >>> 0).toString(16);
-        if (spec === 'X') return (Math.trunc(Number(v) || 0) >>> 0).toString(16).toUpperCase();
-        const fm = /^d?:?\.(\d+)$/.exec(spec) || /^\.(\d+)$/.exec(spec);
-        if (fm) return (Number(v) || 0).toFixed(Number(fm[1]));
-        return String(v ?? '');
+        let out;
+        if (typeof v === 'number' && (kind === 'x' || kind === 'X')) out = inBase(v, 16, kind === 'X');
+        else if (typeof v === 'number' && kind === 'b') out = inBase(v, 2);
+        else if (typeof v === 'number' && kind === 'o') out = inBase(v, 8);
+        else if (typeof v === 'number') out = prec !== undefined ? fixed(v, Number(prec)) : decimal(v);
+        else if (v === null || v === undefined) out = kind === 'any' ? 'null' : '';
+        else out = String(v);
+        const pad = Number(width || 0) - utf8Length(out);
+        if (pad <= 0) return out;
+        const ch = fill || ' ';
+        const side = align || (typeof v === 'number' ? '>' : '<'); // numbers right, the rest left
+        if (side === '<') return out + ch.repeat(pad);
+        if (side === '>') return ch.repeat(pad) + out;
+        return ch.repeat(Math.floor(pad / 2)) + out + ch.repeat(Math.ceil(pad / 2));
       });
     },
     formatNumber(val, decimals) {
@@ -268,15 +385,31 @@
       return parts.join('.');
     },
     parseInt(s, radix) {
-      const n = Number.parseInt(String(s ?? '').trim(), radix || 10);
-      return Number.isNaN(n) ? 0 : n;
+      // std.fmt.parseInt(i64, s, radix) catch 0: the whole string (trimmed), a sign, digits with _ between them
+      const base = radix || 10;
+      const str = trimSet(String(s ?? ''), undefined, true, true);
+      const m = /^([+-]?)([0-9a-zA-Z]+(?:_[0-9a-zA-Z]+)*)$/.exec(str);
+      if (!m || base < 2 || base > 36) return 0;
+      let n = 0n;
+      for (const c of m[2].replace(/_/g, '').toLowerCase()) {
+        const d = parseInt(c, 36);
+        if (d >= base) return 0;
+        n = n * BigInt(base) + BigInt(d);
+      }
+      if (m[1] === '-') n = -n;
+      if (n > 9223372036854775807n || n < -9223372036854775808n) return 0; // error.Overflow
+      return Number(n);
     },
     parseFloat(s) {
-      const n = Number.parseFloat(String(s ?? '').trim());
-      return Number.isNaN(n) ? 0 : n;
+      // std.fmt.parseFloat(f64, s) catch 0: the whole string (trimmed); inf and nan too
+      const str = trimSet(String(s ?? ''), undefined, true, true);
+      if (/^[+-]?(inf|infinity)$/i.test(str)) return str[0] === '-' ? -Infinity : Infinity;
+      if (/^[+-]?nan$/i.test(str)) return NaN;
+      if (!/^[+-]?(\d+(_\d+)*(\.(\d+(_\d+)*)?)?|\.\d+(_\d+)*)([eE][+-]?\d+)?$/.test(str)) return 0;
+      return Number(str.replace(/_/g, ''));
     },
     str(v) {
-      return String(v ?? '');
+      return typeof v === 'number' ? decimal(v) : String(v ?? ''); // numbers as {d}
     },
     int(v) {
       return Math.trunc(Number(v) || 0);
@@ -305,10 +438,10 @@
       return Math.ceil(Number(v) || 0);
     },
     round(v, decimals) {
+      // @round: halves away from zero (-2.5 is -3)
       const n = Number(v) || 0;
-      if (!decimals) return Math.round(n);
-      const factor = Math.pow(10, decimals);
-      return Math.round(n * factor) / factor;
+      if (!decimals) return Math.sign(n) * Math.round(Math.abs(n));
+      return Number(fixed(n, decimals));
     },
     sqrt(v) {
       return Math.sqrt(Number(v) || 0);
@@ -322,10 +455,10 @@
 
     // --- JSON & URL
     jsonStringify(v) {
-      return JSON.stringify(raw(v));
+      return toJson(raw(v)); // maps' keys in their order
     },
     jsonParse(s) {
-      try { return JSON.parse(String(s ?? 'null')); } catch (_) { return null; }
+      try { return parseJson(String(s ?? 'null')); } catch (_) { return null; }
     },
     urlEncode(s) {
       return encodeURIComponent(String(s ?? ''));

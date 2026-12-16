@@ -59,7 +59,7 @@ pub fn bundleZigHelpers(allocator: std.mem.Allocator, used_names: []const []cons
     defer parsed.deinit();
 
     const root = parsed.value.object;
-    const params = if (root.get("params")) |p| p.string else "{php,global,raw,isPlainObject,isArrayLike,valuesOf,entriesOf,keysOf,utf8Length}";
+    const params = if (root.get("params")) |p| p.string else "{php,global,raw,isPlainObject,isArrayLike,valuesOf,entriesOf,keysOf,utf8Length,ownKeys,toJson,parseJson}";
     const helpers_obj = root.get("helpers").?.object;
     const funcs_obj = root.get("functions").?.object;
     const needs_obj = root.get("needs").?.object;
@@ -106,7 +106,8 @@ pub fn bundleZigHelpers(allocator: std.mem.Allocator, used_names: []const []cons
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    try out.appendSlice(allocator, "__pe.php.extend((");
+    // Onto __pe.zig (whose prototype is __pe.php): a Zig helper named as a PHP one (keys, append...) wins there
+    try out.appendSlice(allocator, "__pe.zig.extend((");
     try out.appendSlice(allocator, params);
     try out.appendSlice(allocator, ")=>{");
     for (wanted_helpers.keys()) |hname| {
@@ -178,7 +179,7 @@ test "embedded runtime assets and tree-shaking" {
     // Tree-shaking isAllowed should pull in permList and permMatch helpers automatically
     const js = try bundleZigHelpers(allocator, &.{ "isAllowed", "zIndexNext", "formatNumber" });
     defer allocator.free(js);
-    try std.testing.expect(std.mem.indexOf(u8, js, "__pe.php.extend(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "__pe.zig.extend(") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "isAllowed") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "permList") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "zState") != null);

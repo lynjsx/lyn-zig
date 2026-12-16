@@ -83,8 +83,29 @@ pub fn build(b: *std.Build) void {
     }
     const run_e2e_tests = b.addRunArtifact(e2e_tests);
 
+    // Server/browser parity: runs the browser runtime in Node (skipped without node)
+    const parity_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/parity_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = enable_sqlite,
+            .imports = &.{
+                .{ .name = "lyn", .module = lyn_mod },
+            },
+        }),
+    });
+    if (enable_sqlite) {
+        parity_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    }
+    const run_parity_tests = b.addRunArtifact(parity_tests);
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
+    test_step.dependOn(&run_parity_tests.step);
+
+    const parity_step = b.step("parity", "Run only the server/browser parity test (needs node)");
+    parity_step.dependOn(&run_parity_tests.step);
 }
