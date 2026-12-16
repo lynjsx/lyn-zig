@@ -122,7 +122,7 @@ pub fn queryExamples(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !vo
     // 2. SELECT with WHERE, ORDER BY, LIMIT, OFFSET
     var sel = conn.table("tasks");
     defer sel.deinit();
-    _ = sel.select("id, title, priority");
+    _ = sel.select("id, title, priority"); // raw SQL: never put user input here (see selectColumns below)
     _ = try sel.where("done", .{ .int = 0 });
     _ = try sel.whereNull("deleted_at");
     _ = sel.orderBy("id", "DESC").limit(20).offset(0);
@@ -209,6 +209,27 @@ try conn.rollback(); // ROLLBACK TO SAVEPOINT lyn_sp_1
 try conn.commit(); // COMMIT outer transaction
 ```
 
+`rollback()` on an inner level runs `ROLLBACK TO SAVEPOINT lyn_sp_1` and then `RELEASE SAVEPOINT lyn_sp_1`, so the savepoint is closed and the nesting depth stays correct.
+
+### Notifications Wait for `COMMIT`
+
+Write hooks (and therefore `LiveHub` updates) and jobs you `dispatch` to the queue inside a transaction are **held until the outermost `COMMIT`**. If the transaction rolls back, they are dropped: a browser is never told about a row that was never saved, and a job never runs for an order that doesn't exist. This also works for raw `conn.exec("BEGIN")` / `conn.exec("COMMIT")` / `conn.exec("ROLLBACK")`, and `ROLLBACK TO` a savepoint drops only what happened after that savepoint.
+
+You can hook your own work onto the end of a transaction with `conn.afterTransaction(callback, ctx, token)`. The callback gets `committed = true` after a commit and `false` after a rollback; outside a transaction it runs right away with `true`:
+
+```zig
+fn sendReceiptWhenSaved(ctx: ?*anyopaque, order_id: u64, committed: bool) void {
+    _ = ctx;
+    if (committed) std.log.info("order {d} saved: send the receipt now", .{order_id});
+}
+
+try conn.begin(true);
+errdefer conn.rollback() catch {};
+// ... insert order 42 ...
+try conn.afterTransaction(sendReceiptWhenSaved, null, 42);
+try conn.commit(); // sendReceiptWhenSaved(null, 42, true) runs here
+```
+
 ---
 
 ## Step 5: ActiveRecord `ModelRepo` (`fillable`, `hidden`, `soft_deletes`)
@@ -248,6 +269,8 @@ _ = try tasks_repo.softDelete(id);
 
 `QueryBuilder` quotes identifiers and formats parameter placeholders according to `conn.dialect`:
 
+Identifier quoting doubles any closing quote inside the name (`a"b` becomes `"a""b"`), so a column name always stays one name. Empty names and names containing NUL return `error.InvalidIdentifier`.
+
 | Dialect | Identifier Quoting | Placeholder Format | `lockForUpdate()` |
 | --- | --- | --- | --- |
 | `.sqlite` | `"column"` | `?` | No-op (use `BEGIN IMMEDIATE`) |
@@ -258,7 +281,7 @@ _ = try tasks_repo.softDelete(id);
 ### Read/Write Hooks & Built-In Query Log
 
 - `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`.
-- `conn.setWriteHook(hook, ctx)` fires on every `insertGetId`, `update`, `delete`, and `upsert` with `{ .table, .action, .row_id }` — this is how `LiveHub.bindDb(&conn)` automatically pushes live UI updates!
+- `conn.setWriteHook(hook, ctx)` fires on every `insertGetId`, `update`, `delete`, and `upsert` with `{ .table, .action, .row_id }` — this is how `LiveHub.bindDb(&conn)` automatically pushes live UI updates! Inside a transaction it fires after `COMMIT` (see Step 4).
 - `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`) for profiling and debugging.
 
 ---
@@ -302,6 +325,21 @@ defer res.deinit();
 ### 4. Calling `where` with `=` vs custom operators
 
 `qb.where("age", .{ .int = 20 })` always uses `=`. For `>`, `<`, `>=`, `LIKE`, or `!=`, call `qb.whereOp("age", ">=", .{ .int = 18 })` or `qb.orWhere("role", "=", .{ .text = "admin" })`.
+
+Only these operators are accepted: `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE` (any case). Anything else (for example `"= 1 OR 1=1 --"`) returns `error.InvalidOperator`, so an operator taken from a request can't inject SQL.
+
+### 5. Letting users pick columns (`?sort=` or `?fields=`)
+
+`qb.select("...")` is raw SQL. For column names that come from a request, use `selectColumns`, which quotes each name (and better still, check the name against a list of allowed columns first):
+
+```zig
+const cols = try qb.selectColumns(allocator, &.{ "id", user_chosen_column });
+defer allocator.free(cols); // keep it alive until the query has run
+```
+
+### 6. `error.InvalidText` when inserting a string
+
+The text value contains a NUL byte (`0x00`). Other drivers and C APIs cut strings at NUL, so Lyn refuses them. Strip NUL bytes from user input, or store binary data encoded (for example as hex or base64 text).
 
 ---
 

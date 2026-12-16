@@ -174,7 +174,9 @@ try app.routes.add(.{
 
 | Method / Field | Return Type | Purpose |
 | --- | --- | --- |
-| `req.method`, `req.path`, `req.target`, `req.body`, `req.remote_ip` | `[]const u8` | Core HTTP request metadata and body bytes. |
+| `req.method`, `req.path`, `req.target`, `req.body`, `req.remote_ip` | `[]const u8` | Core HTTP request metadata and body bytes. `remote_ip` is the real client address (IPv6 included); behind a proxy it comes from `X-Forwarded-For` only if the proxy is in `app.trusted_proxies`. |
+| `req.peer_ip` | `?[]const u8` | The socket peer, before any proxy header was applied. |
+| `req.is_https` | `bool` | `true` when a trusted proxy sent `X-Forwarded-Proto: https`. |
 | `req.user_id`, `req.user_email`, `req.user_role`, `req.session_id`, `req.impersonated_by` | `?[]const u8` | Populated by authentication middleware / `AppTester.actingAs`. |
 | `req.param("id")` | `?[]const u8` | Matched URL path segment from `/api/tasks/{id}`. |
 | `req.query("q")` | `?[]const u8` | URL-decoded query string parameter (`+` and `%XX` decoded). |
@@ -185,9 +187,9 @@ try app.routes.add(.{
 | `req.host()` / `req.contentType()` | `[]const u8` | Convenience getters with safe defaults. |
 | `req.isJsonRequest()` | `bool` | Checks `Content-Type` or `Accept` for `application/json`. |
 | `req.isSafeMethod()` | `bool` | `true` for `GET`, `HEAD`, `OPTIONS`. |
-| `req.isLoopback()` | `bool` | `true` for `127.0.0.1`, `127.*`, `::1`, `localhost`. |
+| `req.isLoopback()` | `bool` | `true` when the peer address is loopback: `127.x.x.x`, `::1` or `::ffff:127.x.x.x`. |
 | `req.parseJsonBody(allocator)` | `!std.json.Parsed(std.json.Value)` | Parses `req.body` as JSON (empty body becomes `{}`). Always `defer parsed.deinit();`. |
-| `req.parseMultipart(allocator)` | `!MultipartData` | Parses `multipart/form-data` text fields and `UploadedFile` entries. Always `defer mp.deinit();`. |
+| `req.parseMultipart(allocator)` | `!MultipartData` | Parses `multipart/form-data` text fields and `UploadedFile` entries (at most 100 files and 1000 fields, else `error.TooManyParts`). Always `defer mp.deinit();`. |
 
 ### `lyn.Response` (`src/http/response.zig`)
 
@@ -198,12 +200,13 @@ try app.routes.add(.{
 | `Response.text(allocator, status, slice)` | `text/plain; charset=utf-8` | Copies plain text body. |
 | `Response.jsonRaw(allocator, status, raw_json)` | `application/json; charset=utf-8` | Sends a pre-formatted JSON string. |
 | `Response.jsonValue(allocator, status, value)` | `application/json; charset=utf-8` | Serializes any Zig struct, tuple, slice, or primitive using `std.json.Stringify`. |
-| `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects browser or client. |
+| `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects to a path **on your own site** (`/dashboard?tab=2`). Anything else (`https://…`, `//evil.example`, `/\evil.example`) returns `error.UnsafeRedirect`, so a `?next=` value from a URL can't send users to another site. |
+| `Response.redirectExternal(allocator, location, status)` | `302` (if `0`) + `Location` | Deliberate off-site redirect (OAuth provider, payment page). Still refuses CR/LF. Never feed it user input. |
 | `Response.noContent(allocator)` | `204 No Content` | Empty body response (great for `DELETE` or `OPTIONS`). |
 | `Response.notModified(allocator, etag)` | `304 Not Modified` | Sets `ETag` header with empty body. |
 | `Response.sse(allocator, payload)` | `text/event-stream; charset=utf-8` | Sets `Cache-Control: no-cache` and `Connection: keep-alive`. |
-| `res.setHeader(name, val)` / `addHeader` / `removeHeader` | updates response headers | Case-insensitive header management. |
-| `res.setCookie(name, val, opts)` | appends `Set-Cookie` | Defaults: `path = "/"`, `http_only = true`, `secure = false`, `same_site = "Lax"`. |
+| `res.setHeader(name, val)` / `addHeader` / `removeHeader` | updates response headers | Case-insensitive header management. A value with CR, LF or NUL returns `error.InvalidHeaderValue`; a name that isn't a plain token returns `error.InvalidHeaderName`. |
+| `res.setCookie(name, val, opts)` | appends `Set-Cookie` | Defaults: `path = "/"`, `http_only = true`, `secure = false`, `same_site = "Lax"`. Name, value, path, domain and SameSite are checked (no spaces, `;`, `,`, quotes or control characters in the value). |
 
 ---
 
@@ -211,10 +214,10 @@ try app.routes.add(.{
 
 Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), `lyn.App` automatically enforces four protections **before** your handler runs:
 
-1. **Payload Size Cap**: Bodies larger than `app.max_upload_bytes` (default **32 MiB**) return HTTP `413 Payload Too Large`.
-2. **Same-Origin / CSRF Protection**: Unless the request carries an `Authorization` header (e.g., mobile app Bearer token) or matches `app.trusted_origins`, cross-site requests (`Sec-Fetch-Site: cross-site` or mismatched `Origin` vs `Host`) are rejected with HTTP `403`.
+1. **Payload Size Cap**: Bodies larger than `app.max_upload_bytes` (default **10 MiB**) return HTTP `413 Payload Too Large`. The HTTP server checks `Content-Length` before reading the body and closes the connection afterwards.
+2. **Same-Origin / CSRF Protection**: Unless the request carries `Authorization: Bearer <token>` (a token of at least 16 characters, e.g. from a mobile app) or matches `app.trusted_origins`, cross-site requests (`Sec-Fetch-Site: cross-site` or mismatched `Origin` vs `Host`) are rejected with HTTP `403`. Other `Authorization` values (`Basic …`, a bare token) do **not** skip this check.
 3. **Route-Level Rate Limiting**: When `//lyn:ratelimit <max> <decay>` (or `route.rate_limit_max > 0`) is set, excess requests return HTTP `429 Too Many Requests` with a `Retry-After` header.
-4. **Auth & Permission Guards**: When `//lyn:auth` or `//lyn:permission` is set, unauthenticated calls get HTTP `401 Unauthorized` JSON and unauthorized calls get HTTP `403 Forbidden` JSON.
+4. **Auth & Permission Guards**: When `//lyn:auth` or `//lyn:permission` is set, unauthenticated calls get HTTP `401 Unauthorized` JSON and unauthorized calls get HTTP `403 Forbidden` JSON. An ability (`//lyn:auth admin`) or permission needs a guard registered with `app.rpc.setGuard(...)`; **without one the call is always denied** (see [Auth & Middleware](auth-and-middleware.md)).
 
 ---
 
@@ -230,7 +233,8 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 ### What Reaches the Browser (Security)
 
 - Only the `lyn.Response` status, headers, and body you return leave the server.
-- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production builds (`app.debug = false`, `app.hot = false`) return a generic `"Internal Server Error"` text body instead of leaking internal Zig error names.
+- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production (`app.production = true`, or `app.debug` and `app.hot` both off) returns a generic `"Internal Server Error"` text body instead of leaking internal Zig error names. The error name is written to the server log instead.
+- Every response also carries the default security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`) unless your handler set its own.
 
 ---
 
@@ -240,9 +244,13 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 
 If a separate frontend domain (for example `https://partner.example.com`) posts to your API without an `Authorization: Bearer ...` header, `verifySameOrigin` blocks it by default.
 
-**Fix:** Either send an `Authorization` Bearer token (recommended for APIs) or explicitly allow that origin via `app.trusted_origins = &.{"https://partner.example.com"};` and configure `lyn.middleware.Cors`.
+**Fix:** Either send an `Authorization: Bearer <token>` header with a token of at least 16 characters (recommended for APIs) or explicitly allow that origin via `app.trusted_origins = &.{"https://partner.example.com"};` and configure `lyn.middleware.Cors`.
 
-### 2. Memory leak from `parseJsonBody` or `parseMultipart`
+### 2. A handler fails with `error.UnsafeRedirect`
+
+You passed an absolute URL (or `//host`) to `Response.redirect`. Use a local path, or `Response.redirectExternal` if leaving your site is really intended.
+
+### 3. Memory leak from `parseJsonBody` or `parseMultipart`
 
 ```zig
 // WRONG: leaks JSON parse tree on every request in unit tests
@@ -253,11 +261,11 @@ var parsed = try req.parseJsonBody(req.allocator);
 defer parsed.deinit();
 ```
 
-### 3. Returning `404` HTML instead of JSON for unknown API routes
+### 4. Returning `404` HTML instead of JSON for unknown API routes
 
 `App` checks `req.isJsonRequest()` when formatting a `404`. Send `Accept: application/json` (or `Content-Type: application/json`) from API clients so `404` responses return `{"error":"Not Found"}`.
 
-### 4. Unknown validation rule causes a `500` error (`error.UnknownValidationRule`)
+### 5. Unknown validation rule causes a `500` error (`error.UnknownValidationRule`)
 
 `lyn.validator.validate` **fails closed** on typos like `"requried"` instead of silently skipping validation. Check your rule string spelling against the full list in [Auth & Middleware](auth-and-middleware.md).
 

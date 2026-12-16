@@ -190,7 +190,7 @@ Browser handlers run in JavaScript, not native OS threads. You cannot open files
 
 If you contribute a new helper to `runtime/zig.js`, your Zig binary embeds `runtime/dist/zig.json` (not `runtime/zig.js` directly).
 
-**Fix:** Run `node runtime/build.mjs && zig build test` so `runtime/dist/*` is regenerated and verified.
+**Fix:** Run `npm ci` once (it installs the pinned minifier), then `node runtime/build.mjs && zig build test` so `runtime/dist/*` is regenerated and verified.
 
 ### 3. Expecting a helper to appear when it isn't referenced
 
@@ -207,4 +207,4 @@ If you contribute a new helper to `runtime/zig.js`, your Zig binary embeds `runt
 
 - [Components, State & Server Functions](components.md) — learn how handlers trigger Server RPCs.
 - [UI Components & Z-Index](ui-components.md) — see `zIndexNext` and `zIndexRelease` inside the built-in `Modal` component.
-- [Standalone Native Zig Binaries](standalone.md) — ship everything in a single `ReleaseFast` executable.
+- [Standalone Native Zig Binaries](standalone.md) — ship everything in a single `ReleaseSafe` executable.

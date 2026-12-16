@@ -199,7 +199,7 @@ fn productPage(ctx: ?*anyopaque, req: *lyn.Request) !lyn.Response {
 | `setTitle(t)` | `void` | Sets HTML-escaped `<title>...</title>`. |
 | `addMeta(name, content)` | `!void` | Appends `<meta name="..." content="...">` (both escaped). |
 | `addHead(raw_head)` | `!void` | Appends trusted raw `<head>` HTML such as `<link rel="stylesheet" href="/app.css">`. |
-| `redirect(url, code)` | `void` | Records `redirect_url` and `redirect_status` (defaults `0` to `302`). |
+| `redirect(url, code)` | `void` | Records `redirect_url` and `redirect_status` (defaults `0` to `302`). When you turn it into a response, `Response.redirect` accepts only local paths (`/login`); use `Response.redirectExternal` for a deliberate off-site target. |
 | `markNotFound()` | `void` | Sets `not_found = true` and `status = 404`. |
 | `addIslandScript(js)` | `!void` | Sets `has_islands = true` and queues an inline island registration script. |
 | `useHelper(name)` | `!void` | Marks a `__pe.zig.*` helper for tree-shaken inline bundling. |

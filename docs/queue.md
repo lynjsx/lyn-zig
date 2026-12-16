@@ -17,6 +17,7 @@ Lyn-Zig's built-in **Durable Job Queue (`src/queue/queue.zig`)** moves slow task
 - **Worker Lease (`reserved_until_sec = now + 300`)**: When a worker starts processing a job, it claims a 5-minute lease. If the worker crashes or loses power halfway through, another worker sees the expired lease after 5 minutes and safely picks the job up again.
 - **Exponential Backoff**: If a third-party email API is temporarily down, retrying 10 times in 1 millisecond just hammers a broken server. Instead, `Queue` waits `2^1 = 2s`, `2^2 = 4s`, `2^3 = 8s`, ... (capped at `2^10 = 1024s`) between attempts.
 - **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`.
+- **Jobs Wait for `COMMIT`**: If you `dispatch` while a database transaction is open on the attached connection (`conn.begin(...)` or a raw `BEGIN`), the job row is written in that transaction and the job is **held**: no worker runs it until the transaction commits, and it disappears if the transaction rolls back. So a "send receipt" job never runs for an order that was never saved.
 
 ---
 
@@ -153,10 +154,10 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 | `Queue.attachDb(conn)` | `!void` | Creates `"_lyn_jobs"` table in SQLite and persists dispatched jobs. |
 | `Queue.register(name, fn_ptr, ctx)` | `!void` | Maps a job name to a `JobHandlerFn`. |
 | `Queue.setProgressListener(fn_ptr, ctx)` | `void` | Registers a callback fired on every `reportProgress` / `jctx.progress` update. |
-| `Queue.dispatch(name, payload_json, opts, now_sec)` | `!u64` | Enqueues (or deduplicates) a job and returns its `job_id`. |
+| `Queue.dispatch(name, payload_json, opts, now_sec)` | `!u64` | Enqueues (or deduplicates) a job and returns its `job_id`. Writes the `_lyn_jobs` row first; inside an open transaction the job is held until `COMMIT` and dropped on `ROLLBACK`. |
 | `Queue.workNext(queue_name, now_sec)` | `!bool` | Claims highest-priority ready or lease-expired job, executes it, handles backoff/dead-letter, returns `true` if a job ran. |
 | `Queue.reportProgress(job_id, pct, msg, status, result_json)` | `!void` | Updates clamped `0..100` progress entry and invokes progress listener. |
-| `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). |
+| `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: read it on the worker's thread, or copy it right away. |
 | `Queue.retryFailed(job_id: ?u64, now_sec)` | `usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. |
 | `Queue.stats(now_sec)` | `QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed`. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |
@@ -187,7 +188,11 @@ The string passed to `q.dispatch("send_mail", ...)` must exactly match `q.regist
 
 Always pass a deterministic `.unique_key` (for example `"export:user:42"`) in `DispatchOptions` so duplicate clicks reuse the active job ID cleanly.
 
-### 3. Passing `pct > 100` to `jctx.progress`
+### 3. A job dispatched in a transaction never runs
+
+The transaction was rolled back (or is still open). Held jobs only become runnable after the outermost `commit()`. This is on purpose; see "Jobs Wait for `COMMIT`" above.
+
+### 4. Passing `pct > 100` to `jctx.progress`
 
 `reportProgress` clamps values with `@min(pct, 100)`, and `workNext` automatically marks `100%` (`"Completed"`) when your handler returns without error.
 

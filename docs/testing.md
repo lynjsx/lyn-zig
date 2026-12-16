@@ -105,11 +105,9 @@ test "board SSR permissions, SQLite RPC, LiveHub auto-watch, and validation erro
     try hub.watch("tasks");
     hub.bindDb(&conn);
 
-    // 4. App + Middleware + Routes + RPC + Live
+    // 4. App + Routes + RPC + Live (default security headers are already on: app.security_headers)
     var app = lyn.App.init(allocator);
     defer app.deinit();
-    var sec: lyn.middleware.SecurityHeaders = .{};
-    try app.use("SecurityHeaders", lyn.middleware.SecurityHeaders.handle, &sec);
     try app.routes.addPage("/", "Board", boardPage, &perms);
     try app.rpc.register(.{ .name = "createTask", .handler = createTaskRpc, .ctx = &conn });
     app.mountLive(lyn.live.LiveHub.handleHttp, &hub);
@@ -248,7 +246,32 @@ _ = try resp.assertSee("Welcome");
 
 ### 3. Testing `/_lyn/admin/api/*` without `X-Lyn-Admin: 1`
 
-When calling Admin API routes via `t.request(...)`, pass `.{ .name = "X-Lyn-Admin", .value = "1" }` (just as the embedded Admin UI does) or the CSRF guard will return HTTP `403`.
+When calling Admin API routes via `t.request(...)`, pass `.{ .name = "X-Lyn-Admin", .value = "1" }` (just as the embedded Admin UI does) or the CSRF guard will return HTTP `403`. For login tests, also set `adm.io = std.testing.io;` (logins fail with `error.AdminPanelIoRequired` without it) and `adm.now_sec_override = 1000;` if you want to control the session clock.
+
+### 4. Tests that need secrets fail with `error.WeakSecret`
+
+Keys for `AuthManager`, `Mesh`, `ServiceAuth` and `LocalDisk` must be at least 32 bytes, in tests too. Use a long literal or a random one:
+
+```zig
+const key = try lyn.auth.randomSecretHex(std.testing.io); // [64]u8
+var mgr = try lyn.auth.AuthManager.init(allocator, &key);
+defer mgr.deinit();
+```
+
+### 5. A protected RPC returns `403` in tests
+
+`//lyn:auth <ability>` and `//lyn:permission` need a guard (`app.rpc.setGuard(...)`); without one they are always denied, even for `t.actingAs(...)`. Register the same guard your app uses.
+
+### 6. Tests that need SQLite when building with `-Dsqlite=false`
+
+Skip them instead of failing:
+
+```zig
+test "needs a database" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
+    // ...
+}
+```
 
 ---
 

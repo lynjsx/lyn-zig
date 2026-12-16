@@ -62,7 +62,12 @@ Before opening a pull request, run every check below from the repository root:
 zig build && zig build test
 
 # 2. Verify freestanding pure-Zig build without SQLite3 C linking
+#    (tests that need SQLite skip themselves, everything else must pass)
 zig build -Dsqlite=false
+zig build test -Dsqlite=false
+
+# 2b. Verify the release build you recommend to users
+zig build -Doptimize=ReleaseSafe
 
 # 3. Verify all 5 example apps pass static checks with 0 diagnostics
 ./bin/lynz check examples/site
@@ -82,12 +87,16 @@ OK: 0 diagnostics found.
 
 ## Step 3: Updating the Embedded Browser Runtime (`runtime/*.js`)
 
-End users of Lyn-Zig never need Node.js. Contributors who specifically modify `runtime/*.js` (such as adding a helper to `runtime/zig.js` or fixing `runtime/hmr.js`) regenerate the minified `runtime/dist/*` files once using Node.js before committing:
+End users of Lyn-Zig never need Node.js. Contributors who specifically modify `runtime/*.js` (such as adding a helper to `runtime/zig.js` or fixing `runtime/hmr.js`) regenerate the minified `runtime/dist/*` files once using Node.js before committing. The minifier (terser) is pinned to an exact version in this repository's own `package.json` and `package-lock.json`, so install it with `npm ci` first:
 
 ```bash
-node runtime/build.mjs
+npm ci                    # installs the pinned terser into ./node_modules
+node runtime/build.mjs    # fails with "run `npm ci`" if terser is missing
+git diff --exit-code runtime/dist   # optional: CI fails if dist doesn't match the sources
 zig build test
 ```
+
+Keep terser pinned to an exact version (no `^` or `~`). A different terser produces different minified output, and CI's `runtime/dist` check would fail. CI also runs `npm audit --audit-level=high`.
 
 `runtime/assets.zig` embeds `runtime/dist/*` via `@embedFile`, so `zig build test` immediately validates the updated embedded scripts and tree-shaking graph (`src/runtime/embed.zig`).
 
@@ -101,7 +110,7 @@ zig build test
    - Use unmanaged containers (`std.ArrayList(T) = .empty`, `std.StringHashMapUnmanaged(T) = .empty`) passing `allocator` explicitly.
    - Always pair heap allocations with `defer` / `errdefer`.
    - Never leave unused variables or parameters — discard explicitly (`_ = param;`) only when needed.
-4. **Fail-closed security defaults**: Any new auth, admin, validation, storage, or channel feature must fail closed on missing credentials, invalid paths, or unknown rules.
+4. **Fail-closed security defaults**: Any new auth, admin, validation, storage, or channel feature must fail closed on missing credentials, invalid paths, or unknown rules. Signing keys go through the 32-byte minimum (`requireSecret` in `src/http/security.zig`), secrets come from `io.randomSecure`, dev-only endpoints use `security.devRequestRefusal`, and every fix gets a regression test. `feedback/hardening-baseline.md` lists the current baseline.
 5. **Documentation parity**:
    - Update the relevant guide in `docs/` and `llms.txt` whenever you add a directive, CLI flag, diagnostic code, or public API.
    - Keep zero emojis across all docs and Admin/Studio UI templates (use SVG icons in UI templates).
@@ -121,20 +130,24 @@ zig build test
 
 ### 3. Editing `runtime/*.js` without regenerating `runtime/dist/*`
 
-Zig embeds `runtime/dist/*` (not the unminified `runtime/*.js` sources). Always run `node runtime/build.mjs && zig build test` after modifying any file in `runtime/`.
+Zig embeds `runtime/dist/*` (not the unminified `runtime/*.js` sources). Always run `npm ci` once, then `node runtime/build.mjs && zig build test` after modifying any file in `runtime/`.
 
 ### 4. Breaking freestanding builds (`-Dsqlite=false`)
 
-Any code touching `sqlite3_*` extern symbols must stay gated behind `if (comptime build_options.enable_sqlite)` (see `src/db/db.zig`). Always verify `zig build -Dsqlite=false` before opening a PR.
+Any code touching `sqlite3_*` extern symbols must stay gated behind `if (comptime build_options.enable_sqlite)` (see `src/db/db.zig`). Tests that need a database start with `if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;`. Always verify `zig build -Dsqlite=false` and `zig build test -Dsqlite=false` before opening a PR.
+
+### 5. Reporting a security problem
+
+Don't open a public issue. Follow `SECURITY.md` (GitHub private vulnerability reporting).
 
 ---
 
 ## Pull Request Checklist
 
 - [ ] `zig build && zig build test` passes with zero warnings, zero errors, and zero memory leaks.
-- [ ] `zig build -Dsqlite=false` compiles cleanly.
+- [ ] `zig build -Dsqlite=false` compiles cleanly and `zig build test -Dsqlite=false` passes.
 - [ ] All 5 example apps pass `./bin/lynz check`.
-- [ ] If `runtime/*.js` changed, `node runtime/build.mjs` was re-run and `runtime/dist/*` updated.
+- [ ] If `runtime/*.js` changed, `npm ci && node runtime/build.mjs` was re-run and `runtime/dist/*` updated.
 - [ ] `docs/` and `llms.txt` match the implementation 100%.
 
 ---

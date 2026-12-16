@@ -82,11 +82,12 @@ Run `lynz list` (or `lynz list --json`) during code reviews and CI:
 
 ### Team Security Review Checklist for Every PR
 
-1. **RPC Authorization**: Does every mutating RPC function carry `//lyn:auth` or `//lyn:permission` (and `rpc.setGuard` wired in bootstrap)?
+1. **RPC Authorization**: Does every mutating RPC function carry `//lyn:auth` or `//lyn:permission` (and `rpc.setGuard` wired in bootstrap)? Without a guard, abilities and permissions are denied for everyone, so a missing guard shows up as `403`s in tests rather than as an open hole.
 2. **Rate Limiting**: Do login, password-reset, export, and billing functions specify `//lyn:ratelimit <max> <decay>`?
 3. **Permission Naming Convention**: Enforce consistent `<domain>.<verb>` keys (such as `billing.refund`, `inventory.adjust`, `users.import`) so `/_lyn/admin#rbac` groups them cleanly by category (`inferCategory` splits on `.` or `:`).
 4. **No Secret Leakage**: Verify `lyn.state()` and `ContextRegistry` `.allow` entries contain zero PII of other users, zero password hashes, and zero API keys (`ContextRegistry.strict_mode = true`).
-5. **Memory Safety**: Every new Zig module exports `test "..."` blocks using `std.testing.allocator` so `zig build test` proves zero memory leaks and zero data races.
+5. **Secrets & Redirects**: New signing keys are at least 32 bytes and come from the environment (never a hard-coded fallback). `Response.redirectExternal` is only used for fixed, trusted destinations, never for a URL taken from the request.
+6. **Memory Safety**: Every new Zig module exports `test "..."` blocks using `std.testing.allocator` so `zig build test` proves zero memory leaks and zero data races.
 
 ---
 

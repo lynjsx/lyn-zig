@@ -249,10 +249,12 @@ pub fn uploadAvatar(
     });
 
     const hash = file.sha256Hex();
-    const key = try std.fmt.allocPrint(req.allocator, "avatars/{s}.{s}", .{ hash[0..16], file.extension() });
+    // Extension from the file's bytes, never from the client's file name
+    const key = try std.fmt.allocPrint(req.allocator, "avatars/{s}.{s}", .{ hash[0..16], file.sniffedExtension() });
     defer req.allocator.free(key);
 
     try disk.put(io, key, file.data);
+    // disk.signing_secret must be at least 32 bytes (error.WeakSecret otherwise)
     const signed_url = try disk.temporaryUrl(req.allocator, key, now_sec + 3600);
     defer req.allocator.free(signed_url);
 
@@ -347,11 +349,13 @@ const std = @import("std");
 const lyn = @import("lyn");
 
 pub fn authDemo(allocator: std.mem.Allocator, io: std.Io, now_sec: i64) !void {
-    const hash = try lyn.auth.hashPassword(allocator, io, "correct-horse-battery", 100_000);
+    const hash = try lyn.auth.hashPasswordDefault(allocator, io, "correct-horse-battery");
     defer allocator.free(hash);
     if (!lyn.auth.verifyPassword("correct-horse-battery", hash)) return error.InvalidCredentials;
 
-    var mgr = try lyn.auth.AuthManager.init(allocator, "32-byte-app-secret-from-env");
+    // At least 32 bytes, or error.WeakSecret. In real code: try env.require("APP_SECRET").
+    const secret = try lyn.auth.randomSecretHex(io);
+    var mgr = try lyn.auth.AuthManager.init(allocator, &secret);
     defer mgr.deinit();
 
     const signed_cookie = try mgr.createSession(io, "user-42", 86400, now_sec);
@@ -360,6 +364,8 @@ pub fn authDemo(allocator: std.mem.Allocator, io: std.Io, now_sec: i64) !void {
     const gh = lyn.auth.OAuthProvider.github("client-id", "client-secret", "http://127.0.0.1:8080/auth/github/callback");
     const auth_url = try gh.authorizationUrl(allocator, "csrf-state-123", "pkce-random-verifier-string-at-least-43-chars");
     defer allocator.free(auth_url);
+    // Send the browser there with lyn.Response.redirectExternal(...):
+    // Response.redirect only accepts local paths and returns error.UnsafeRedirect for other sites.
 }
 ```
 
@@ -405,6 +411,10 @@ try perms.define("invoices.refund", "Issue Refunds", "Billing", "Allows refundin
 try perms.createRole("finance", "Finance Lead", "Billing operations");
 try perms.setRolePermissions("finance", &.{"invoices.*"});
 try perms.assignRoleToUser("user-7", "finance");
+
+// Required: without a guard, //lyn:permission routes and RPCs are always denied (fail closed).
+// rbacGuard is the guard function from the Auth & Middleware guide (Step 5).
+app.rpc.setGuard(rbacGuard, &auth_mgr);
 ```
 
 ---
@@ -463,6 +473,8 @@ const tooltip_z = lyn.ZIndex.value(.tooltip, 0); // 800
 ## Common Mistakes & Troubleshooting
 
 - **Memory leaks in tests (`error: memory leak detected`)**: Every `init(...)` struct (`Page`, `QueryBuilder`, `QueryResult`, `ValidationOutcome`, `MultipartData`, `Mailer`, `Queue`, `Permissions`, `AdminPanel`) owns heap memory. Always pair creation with `defer x.deinit();` and allocated strings with `defer allocator.free(s);`.
+- **Every `//lyn:permission` call returns `403`**: you haven't registered a guard. Call `app.rpc.setGuard(...)` in bootstrap (Recipe 10).
+- **`error.WeakSecret`**: `AuthManager`, `Mesh`, `ServiceAuth` and `LocalDisk` signed URLs need a secret of at least 32 bytes. Generate one with `openssl rand -hex 32`.
 - **Forgetting `errdefer` on transactions**: Always put `errdefer conn.rollback() catch {};` immediately after `try conn.begin(true);` so an early error does not leave a SQLite transaction open.
 - **Combining `html={...}` with child nodes (`LYNZ002`)**: Write `<div html={trusted}></div>`, never `<div html={trusted}><p>child</p></div>`.
 

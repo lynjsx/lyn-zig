@@ -10,12 +10,12 @@ In this guide you will learn:
 2. How `LiveHub` enforces **deny-by-default channel authorization** (`channel(pattern, guard, ctx)`).
 3. How `LiveHub.watch(table)` + `LiveHub.bindDb(&conn)` automatically notify browsers whenever SQLite rows change — at both table (`orders`) and row (`orders:42`) granularity.
 4. How `GET /_lyn/live` saves bandwidth with deterministic **ETag `304 Not Modified`** and supports native **Server-Sent Events (`&stream=1`)**.
-5. How to decouple backend logic with `EventBus` and push custom SSE event streams via `BroadcastHub` (`/_lyn/events`).
+5. How to decouple backend logic with `EventBus` and push custom SSE event streams via `BroadcastHub` (`/_lyn/events`), which is also **deny-by-default**.
 
 ### Plain-English Mental Model: Versioned Channels + ETag 304 + SSE
 
 - Every live channel (like `"orders"`, `"tasks"`, or `"job:17"`) has a single monotonically increasing integer version number (`global_seq`) inside `LiveHub`.
-- When SQLite inserts, updates, or deletes a row in a watched table, the DB write hook bumps the version of `"orders"` and `"orders:<row_id>"`.
+- When SQLite inserts, updates, or deletes a row in a watched table, the DB write hook bumps the version of `"orders"` and `"orders:<row_id>"`. Inside a transaction, the bump waits until `COMMIT`; if the transaction rolls back, browsers are never told about it.
 - Browsers check `GET /_lyn/live?channels=orders,tasks` (multiplexing multiple channels into one request):
   - If nothing changed, the `If-None-Match` ETag matches and the server replies with an instant empty **HTTP `304 Not Modified`**.
   - If a version changed (or when connected over SSE `GET /_lyn/live?channels=orders&stream=1`), the client sees the bumped version and refreshes only the subscribed component!
@@ -118,7 +118,9 @@ Set `hub.transport` to document and select the backing sync transport for multi-
 
 ## Step 3: Domain `EventBus` & SSE `BroadcastHub` (`src/events/events.zig`)
 
-Use `EventBus` to decouple backend side effects (for example: when an order is created, send an email and notify analytics without tangling them inside the HTTP handler), and `BroadcastHub` to stream named SSE events over `GET /_lyn/events?channel=<name>`:
+Use `EventBus` to decouple backend side effects (for example: when an order is created, send an email and notify analytics without tangling them inside the HTTP handler), and `BroadcastHub` to stream named SSE events over `GET /_lyn/events?channel=<name>`.
+
+Like `LiveHub`, **`BroadcastHub` is deny-by-default**: register every channel with `bc.channel(pattern, guard, ctx)`. A request for an unregistered channel gets `403 {"error":"Forbidden broadcast channel"}`, and a request without `?channel=` gets `400`.
 
 ```zig
 const std = @import("std");
@@ -128,7 +130,8 @@ fn logOrderEvent(_: ?*anyopaque, event_name: []const u8, payload_json: []const u
     std.log.info("Domain event {s}: {s}", .{ event_name, payload_json });
 }
 
-pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
+// `bc` lives in main next to `app` (app keeps a pointer to it), created with lyn.events.BroadcastHub.init(allocator)
+pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App, bc: *lyn.events.BroadcastHub) !void {
     // 1. In-process EventBus (supports exact event names or "*" wildcard listeners)
     var bus = lyn.events.EventBus.init(allocator);
     defer bus.deinit();
@@ -140,11 +143,13 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
     // In unit tests, call `bus.fake();` to record events in `bus.recorded` without running side-effect listeners!
 
     // 2. BroadcastHub for custom Server-Sent Events at /_lyn/events
-    var bc = lyn.events.BroadcastHub.init(allocator);
-    defer bc.deinit();
+    try bc.channel("chat", null, null);                     // public channel
+    try bc.channel("user:*", guardOwnUserChannel, null);    // same guard type as LiveHub
 
+    // Event names can't contain newlines (error.InvalidEventName);
+    // multi-line data is sent as several `data:` lines, so it can't fake extra events
     try bc.publish("chat", "message", "{\"author\":\"Ada\",\"text\":\"Hello!\"}");
-    app.mountBroadcast(lyn.events.BroadcastHub.handleSse, &bc);
+    app.mountBroadcast(lyn.events.BroadcastHub.handleSse, bc);
 }
 ```
 
@@ -172,8 +177,10 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
 | `EventBus.listen(event_name, cb, ctx)` | Subscribes a callback to a specific event name or `"*"`. |
 | `EventBus.dispatch(event_name, payload_json)` | Records event and invokes matching listeners (unless `faked == true`). |
 | `EventBus.fake()` / `assertDispatched(name)` | Test helper to assert events fired without invoking side effects. |
-| `BroadcastHub.publish(channel, event, data_json)` | Appends SSE frame to a 512-message ring buffer. |
-| `BroadcastHub.handleSse(ctx, req)` | Streams matching channel events over `GET /_lyn/events?channel=...`. |
+| `BroadcastHub.channel(pattern, guard, ctx)` | Allows an exact channel name or trailing wildcard (`"room:*"`); with a guard, the guard decides per request. Nothing is allowed until you call it. |
+| `BroadcastHub.authorize(req, ch_name)` | Evaluates the deny-by-default channel rules and guard callbacks. |
+| `BroadcastHub.publish(channel, event, data_json)` | Appends SSE frame to a 512-message ring buffer. Returns `error.InvalidEventName` if the event or channel name contains CR, LF or NUL. |
+| `BroadcastHub.handleSse(ctx, req)` | Streams matching channel events over `GET /_lyn/events?channel=...` (`400` without `channel`, `403` for a channel you didn't register). |
 
 ---
 
@@ -187,7 +194,7 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
 ### What Reaches the Browser (Security)
 
 - `LiveHub` **never** broadcasts raw SQL rows over `/_lyn/live` — it only sends channel version numbers (`{"versions":{"orders":3}}`), and the browser re-fetches authorized data via your protected Server RPC.
-- Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names.
+- Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names. The same goes for `BroadcastHub`, whose messages carry real data. (The `lynz serve` demo runtime registers `"*"` on its `LiveHub` for convenience; your own app should not.)
 
 ---
 
@@ -199,9 +206,14 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
 
 ### 2. Database writes are not bumping `hub.versionOf("orders")`
 
-Check two things:
+Check three things:
 1. You called **both** `try hub.watch("orders");` **and** `hub.bindDb(&conn);`.
 2. You wrote through `conn.table("orders")` (`insertGetId`, `update`, `delete`, `upsert`). Raw `conn.exec(...)` SQL strings bypass `QueryBuilder` write hooks — call `try hub.notify("orders", "{}");` manually after raw SQL writes.
+3. You are not still inside a transaction. Writes made after `conn.begin(...)` (or a raw `BEGIN`) are reported when the outermost `commit()` (or raw `COMMIT`) runs, and dropped on `rollback()`. This is on purpose: browsers never refresh for data that was never saved.
+
+### 2b. `GET /_lyn/events` returns `403` or `400`
+
+`BroadcastHub` is deny-by-default too. Register the channel with `try bc.channel("chat", null, null);`, and always pass `?channel=<name>`.
 
 ### 3. Nesting `lyn.live(...)` inside an `if` block (`LYNZ003`)
 

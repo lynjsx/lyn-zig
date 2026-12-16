@@ -9,7 +9,7 @@ When you are building a full-stack app, bugs usually hide in the seams between l
 In this guide you will learn:
 
 1. How to open and navigate every tab in Lyn Studio (`Overview`, `Routes & RPC`, `Services`, `Middlewares`, `Impersonation`, `Database & SQL`, `Migrations`, `Queue`, `Live`, `Profiler`, `UI Kit`, `Diagnostics`).
-2. How Studio protects secrets with automatic `.env` redaction and **strict loopback-only + `X-Lyn-Studio: 1` guards**.
+2. How Studio protects secrets with automatic `.env` redaction and **strict local-only + `X-Lyn-Studio: 1` guards** (and why it is switched off in production mode).
 3. How to mount `Studio`, `Profiler`, and `renderDevErrorPage` inside your own custom Zig app.
 4. When to use **Lyn Studio** vs. **Lyn Admin (`/_lyn/admin`)**.
 
@@ -73,7 +73,7 @@ pub fn attachDevTools(
     profiler: *lyn.studio.Profiler,
     is_dev: bool,
 ) !?lyn.studio.Studio {
-    if (!is_dev) return null;
+    if (!is_dev) return null; // and in production set app.production = true: Studio then never answers
 
     app.debug = true;
     app.on_request = lyn.studio.Profiler.recordHook;
@@ -94,7 +94,7 @@ Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable ad
 
 ### `.lynz`-Mapped Dev Error Page
 
-For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number:
+For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup):
 
 ```zig
 const err_html = try lyn.studio.renderDevErrorPage(
@@ -118,11 +118,18 @@ return lyn.Response.htmlOwned(req.allocator, 500, err_html);
 
 ### What Reaches the Browser (Security)
 
-- **Strict Loopback Enforcement**: `Studio.handleHttp` checks `self.enabled and req.isLoopback()` on every single request. Any remote IP (such as `203.0.113.5`) immediately receives HTTP `403 {"error":"Lyn Studio is restricted to localhost in development mode"}`.
+- **Strict Local-Only Enforcement**: On every single request, `Studio.handleHttp` checks that Studio is enabled, that `app.production` is off, and that the request really comes from your own machine:
+  1. the socket peer is a loopback address (`127.x.x.x`, `::1`);
+  2. there are no proxy headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Host`), because a local reverse proxy would make every visitor look like `127.0.0.1`;
+  3. the `Host` header is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]` (any port). This blocks **DNS rebinding**, where an evil web page makes its own domain point at `127.0.0.1` so your browser talks to Studio on its behalf;
+  4. the browser does not report the request as cross-site (`Sec-Fetch-Site: cross-site`, or a foreign or `null` `Origin`).
+
+  Anything else (such as a remote IP like `203.0.113.5`) immediately receives HTTP `403 {"error":"Lyn Studio is restricted to localhost in development mode"}`. In production mode (`LYN_ENV=production` / `app.production = true`) the App does not route to Studio at all, even if it is mounted.
 - **CSRF Header on Mutations**: Every non-`GET`/`HEAD`/`OPTIONS` call under `/_lyn/studio/api/*` requires header `X-Lyn-Studio: 1` and passes `middleware.verifySameOrigin`.
 - **Automatic `.env` Redaction**: Any env key containing `SECRET`, `PASSWORD`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `DSN`, or `AUTH` displays as `••••••••` in `api/overview`.
 - **Hardened Headers**: Studio sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed.
+- **Bounded Paging**: `?page=` values are capped at 1,000,000, so a huge page number can't overflow and crash the server.
 
 ---
 
@@ -130,7 +137,7 @@ return lyn.Response.htmlOwned(req.allocator, 500, err_html);
 
 ### 1. Getting `403` when accessing Studio from another machine or Docker container bridge IP
 
-Studio intentionally refuses non-loopback IPs (`req.isLoopback()` checks `127.0.0.1`, `127.*`, `::1`, `localhost`). In Docker dev containers, use port forwarding (`-p 127.0.0.1:8080:8080`) or SSH tunneling so traffic arrives locally, and **never** expose Studio publicly.
+Studio intentionally refuses requests that don't come from your own machine (see the four checks above). In Docker dev containers, use port forwarding (`-p 127.0.0.1:8080:8080`) or SSH tunneling (`ssh -L 8080:127.0.0.1:8080 devbox`) so traffic arrives locally, and open it as `http://localhost:8080` or `http://127.0.0.1:8080`. A LAN IP (`http://192.168.1.20:8080`), a custom hostname, a public tunnel (ngrok, Cloudflare Tunnel) or a local reverse proxy will always get `403`. **Never** expose Studio publicly.
 
 ### 2. Profiler shows `0` requests in a custom Zig binary
 

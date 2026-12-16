@@ -48,7 +48,7 @@ Install the unified **Lyn (Multi-Language JSX)** VS Code extension (`phpeir/edit
 1. Build the `lynz` binary once so the extension can find it:
 
 ```bash
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 ```
 
 2. If `lynz` is not on your global `PATH` and not in the current workspace's `./zig-out/bin/lynz`, open VS Code **Settings** (`Cmd+,` or `Ctrl+,`), search for `lyn.zig.binPath`, and point it to the absolute path of your compiled binary:

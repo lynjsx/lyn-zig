@@ -14,7 +14,7 @@ In this guide you will learn:
 
 ### Plain-English Mental Model
 
-1. **Never trust the filename or `Content-Type` header.** Anyone can rename `evil.html` to `photo.png` and claim `Content-Type: image/png`. Setting `.require_image = true` inspects the actual first bytes of the file (magic bytes) to verify it is a genuine PNG, JPEG, GIF, or WEBP image.
+1. **Never trust the filename or `Content-Type` header.** Anyone can rename `evil.html` to `photo.png` and claim `Content-Type: image/png`. Lyn looks at the actual first bytes of the file (magic bytes) instead: `allowed_mimes` is checked against that **sniffed** type, `.require_image = true` verifies a genuine PNG, JPEG, GIF, or WEBP image, and `sniffedExtension()` gives you a safe extension for the stored file.
 2. **Never join raw user input onto a directory path.** `validateStorageKey` rejects `..`, `.`, leading `/` or `\`, backslashes, `?`, `#`, and control characters before any disk operation occurs.
 3. **Never give browsers your AWS `secret_key`.** Your Zig server uses `S3Disk` to compute a short-lived SigV4 presigned URL and hands only that expiring URL to the browser.
 
@@ -61,9 +61,10 @@ pub fn handleAvatarUpload(
         return lyn.Response.jsonRaw(req.allocator, 422, msg);
     };
 
-    // Content-addressed key using SHA-256 prevents filename collisions and traversal
+    // Content-addressed key using SHA-256 prevents filename collisions and traversal.
+    // The extension comes from the file's bytes, never from the client's file name.
     const digest = file.sha256Hex();
-    const ext = file.extension();
+    const ext = file.sniffedExtension(); // "png", "jpg", "gif", "webp", ...
     const key = try std.fmt.allocPrint(req.allocator, "avatars/{s}.{s}", .{ digest[0..24], ext });
     defer req.allocator.free(key);
 
@@ -84,27 +85,38 @@ pub fn handleAvatarUpload(
 }
 ```
 
-### Magic Bytes Checked by `UploadedFile.looksLikeImage()`
+### Magic Bytes Checked by `looksLikeImage()` and `sniffedMime()`
 
-| Format | Leading Magic Bytes Verified |
-| --- | --- |
-| PNG | `\x89PNG\r\n\x1a\n` (8 bytes) |
-| JPEG | `0xFF 0xD8 0xFF` (3 bytes) |
-| GIF | `GIF87a` or `GIF89a` (6 bytes) |
-| WEBP | `RIFF....WEBP` (12 bytes) |
+| Format | Leading Magic Bytes Verified | `sniffedMime()` / `sniffedExtension()` |
+| --- | --- | --- |
+| PNG | `\x89PNG\r\n\x1a\n` (8 bytes) | `image/png` / `png` |
+| JPEG | `0xFF 0xD8 0xFF` (3 bytes) | `image/jpeg` / `jpg` |
+| GIF | `GIF87a` or `GIF89a` (6 bytes) | `image/gif` / `gif` |
+| WEBP | `RIFF....WEBP` (12 bytes) | `image/webp` / `webp` |
+| PDF | `%PDF-` | `application/pdf` / `pdf` |
+| ZIP (also `.docx`, `.xlsx`) | `PK\x03\x04` | `application/zip` / `zip` |
+| Valid UTF-8 text with no NUL bytes | – | `text/plain` / `txt` |
+| Anything else | – | `application/octet-stream` / `bin` |
+
+Because `allowed_mimes` is checked against the sniffed type, a CSV upload sniffs as `text/plain`: allow `"text/plain"` (not `"text/csv"`) for text files.
 
 ---
 
 ## Step 2: Path-Hardened `LocalDisk` & Signed Temporary URLs
 
-`LocalDisk` stores files under `root_dir`, automatically creates parent directories, enforces `validateStorageKey`, and can sign and verify time-limited download links using domain-separated HMAC-SHA256 (`"lyn.storage.tmp.v1"`):
+`LocalDisk` stores files under `root_dir`, automatically creates parent directories, enforces `validateStorageKey`, and can sign and verify time-limited download links using domain-separated HMAC-SHA256 (`"lyn.storage.tmp.v1"`).
+
+Files are written with mode `0600` (only your server's user can read them) and new directories with `0700`. If any part of the path under `root_dir` is a symlink, `LocalDisk` refuses it (`error.InvalidPath`), so a planted link can't redirect a write or read outside the storage folder.
+
+`signing_secret` is **required** and must be at least 32 bytes. There is no built-in default: `temporaryUrl` returns `error.WeakSecret` and `verifyTemporaryUrl` returns `false` for a short or empty secret. Use `env.require`, never a fallback string:
 
 ```zig
 const disk = lyn.storage.LocalDisk{
     .allocator = allocator,
     .root_dir = "storage/uploads",
     .base_url = "/storage",
-    .signing_secret = env.getOr("APP_SECRET", "change-me-in-production"),
+    // At least 32 bytes (`openssl rand -hex 32`); missing -> error.MissingRequiredEnvVar
+    .signing_secret = try env.require("APP_SECRET"),
 };
 
 try disk.put(io, "reports/q4.pdf", pdf_bytes);
@@ -211,20 +223,23 @@ pub fn UploadPage() lyn.Node {
 | --- | --- | --- |
 | `field_name`, `filename`, `content_type`, `data` | `[]const u8` | Parsed multipart part metadata and raw payload bytes. |
 | `size()` | `usize` | Byte length of `data`. |
-| `extension()` | `[]const u8` | Text after the final `.` in `filename` (or `""`). |
+| `extension()` | `[]const u8` | Text after the final `.` in the **client's** `filename` (or `""`). Don't use it to name stored files. |
+| `sniffedMime()` / `sniffedExtension()` | `[]const u8` | Type and extension detected from the file's bytes (see the table above). |
+| `safeStoredName(allocator, io)` | `![]u8` | Random 32-hex-character name plus the sniffed extension, e.g. `9f2c…e1.png`. |
+| `safeFilename(allocator)` | `![]u8` | The client's file name cleaned for display or `Content-Disposition`: directories, control characters, quotes and `:` removed (falls back to `"file"`). |
 | `sha256Hex()` | `[64]u8` | Lowercase hex SHA-256 digest of `data`. |
 | `looksLikeImage()` | `bool` | Checks PNG, JPEG, GIF, and WEBP magic bytes. |
-| `validate(rules: UploadRules)` | `UploadValidationError!void` | Validates non-empty, `max_bytes` (default 10 MiB), `allowed_mimes` (supports `image/*`), `allowed_extensions`, and `require_image`. |
-| `saveTo(io, dest_path)` | `!void` | Creates parent folders and writes `data` directly to `dest_path`. |
+| `validate(rules: UploadRules)` | `UploadValidationError!void` | Validates non-empty, `max_bytes` (default 10 MiB), `allowed_mimes` (checked against the **sniffed** type; supports `image/*`), `allowed_extensions` (the client's name), and `require_image`. |
+| `saveTo(io, dest_path)` | `!void` | Creates parent folders and writes `data` to `dest_path` with mode `0600`. Refuses `..` segments and control characters (`error.InvalidPath`). Pass a path you built (e.g. with `safeStoredName`), never `file.filename`. |
 
 ### `lyn.storage` (`src/storage/storage.zig`)
 
 | Symbol | Purpose |
 | --- | --- |
 | `validateStorageKey(key)` | Rejects empty keys, leading `/` or `\`, `.`, `..`, `\`, `?`, `#`, and ASCII control bytes with `error.InvalidPath`. |
-| `LocalDisk` (`put`, `get`, `exists`, `delete`, `temporaryUrl`, `verifyTemporaryUrl`) | Local filesystem disk with HMAC temporary URLs and 64 MiB read cap. |
+| `LocalDisk` (`put`, `get`, `exists`, `delete`, `temporaryUrl`, `verifyTemporaryUrl`) | Local filesystem disk with HMAC temporary URLs (required 32+ byte `signing_secret`), `0600` files, symlink refusal, and a 64 MiB read cap (`lyn.storage.max_read_bytes`). |
 | `MemoryDisk` (`init`, `deinit`, `put`, `get`) | In-memory map enforcing `validateStorageKey` for tests. |
-| `S3Disk` (`signRequest`, `presignedUrl`) | Pure-Zig AWS SigV4 request signing and presigned URLs for S3, R2, and MinIO. |
+| `S3Disk` (`signRequest`, `presignedUrl`) | Pure-Zig AWS SigV4 request signing and presigned URLs for S3, R2, and MinIO. Bucket and key are URI-encoded, and presigned URLs last at most 7 days (604,800 s). |
 
 ---
 
@@ -233,13 +248,13 @@ pub fn UploadPage() lyn.Node {
 | Operation | Runs On | Purpose |
 | --- | --- | --- |
 | `lyn.call("/api/upload", ...)` | Browser JS (`call.js`) | Sends multipart upload and updates progress state (`0`–`100%`). |
-| `req.parseMultipart` + `file.validate` | Native Zig Server | Enforces `app.max_upload_bytes` (32 MiB), MIME/extension rules, and magic bytes. |
+| `req.parseMultipart` + `file.validate` | Native Zig Server | Enforces `app.max_upload_bytes` (10 MiB), at most 100 files and 1000 fields per body, MIME/extension rules, and magic bytes. |
 | `LocalDisk` / `S3Disk` | Native Zig Server | Persists bytes and signs temporary/presigned URLs using server secrets. |
 
 ### What Reaches the Browser (Security)
 
 - Store uploaded files **outside** `public/` (for example in `storage/uploads/`) and serve downloads through a route that verifies `disk.verifyTemporaryUrl(...)` or checks permissions. Never allow arbitrary user uploads into a folder served with raw HTML execution.
-- Keep `LocalDisk.signing_secret` and `S3Disk.secret_key` in `.env` (never in `.lynz` state or public files).
+- Keep `LocalDisk.signing_secret` and `S3Disk.secret_key` in `.env` (never in `.lynz` state or public files). `.env` is in the `.gitignore` that `lynz new` writes.
 
 ---
 
@@ -249,15 +264,21 @@ pub fn UploadPage() lyn.Node {
 
 Users can send filenames containing `../` or query characters (`?`, `#`).
 
-**Fix:** Always generate your own storage key (such as `avatars/<sha256>.<ext>`) instead of passing `file.filename` straight to `disk.put`.
+**Fix:** Always generate your own storage key (such as `avatars/<sha256>.<sniffed ext>`, or `try file.safeStoredName(allocator, io)`) instead of passing `file.filename` straight to `disk.put`.
 
 ### 2. Forgetting `defer signed.deinit(allocator);` on `S3Disk.signRequest`
 
 `SignedHeaders` allocates `authorization` and `url`. Always call `defer signed.deinit(allocator);`.
 
-### 3. Passing an upload larger than 32 MiB
+### 3. Passing an upload larger than 10 MiB
 
-`lyn.App.max_upload_bytes` and `HttpServer.ListenOptions.max_body_bytes` default to `32 * 1024 * 1024` (32 MiB), returning HTTP `413 Payload Too Large` when exceeded. Increase both fields explicitly if your app accepts larger media uploads.
+`lyn.App.max_upload_bytes` defaults to `10 * 1024 * 1024` (10 MiB), and `HttpServer.ListenOptions.max_body_bytes` is a hard cap of 32 MiB on top of it. A bigger body gets HTTP `413 Payload Too Large` and the connection is closed. The server answers from the `Content-Length` header **before** reading the body, so a huge upload never fills your RAM. Raise `app.max_upload_bytes` (and `max_body_bytes`, if you go past 32 MiB) if your app accepts larger media uploads.
+
+A multipart body with more than 100 files or 1000 fields makes `req.parseMultipart` return `error.TooManyParts`.
+
+### 3b. `error.WeakSecret` from `disk.temporaryUrl`
+
+`LocalDisk.signing_secret` is missing, empty or shorter than 32 bytes. Set it from `APP_SECRET` (`try env.require("APP_SECRET")`), which must hold at least 32 random bytes.
 
 ### 4. Nesting `lyn.call(...)` inside an `if` block (`LYNZ003`)
 
@@ -270,6 +291,7 @@ Like `lyn.state()`, `lyn.call()` must be declared at the top level of the compon
 1. Write a Zig test that creates a fake `lyn.UploadedFile` with `filename = "fake.png"`, `content_type = "image/png"`, and `data = "<script>alert(1)</script>"`.
 2. Call `file.validate(.{ .require_image = true })` and verify with `std.testing.expectError(error.NotAnImage, ...)` that the fake image is rejected.
 3. Pass `"../secret.txt"` to `lyn.storage.validateStorageKey` and verify it returns `error.InvalidPath`.
+4. Check that the same fake file has `file.sniffedMime()` equal to `"text/plain"` even though its `content_type` says `image/png`, and that `file.validate(.{ .allowed_mimes = &.{"image/*"} })` returns `error.DisallowedMimeType`.
 
 ## Next Steps
 

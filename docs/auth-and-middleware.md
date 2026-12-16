@@ -8,13 +8,13 @@ Security is not an afterthought you bolt on the night before launch. Lyn-Zig pro
 2. **Fail-Closed `Validator` (`src/validation/validator.zig`)** — 19+ declarative rules returning structured HTTP `422` JSON and stripping unvalidated keys.
 3. **Authentication (`src/auth/auth.zig`)** — PBKDF2-HMAC-SHA256 password hashing, HMAC-signed cookie sessions + impersonation, revocable Bearer API tokens, and authorization gates delegating to Granular RBAC.
 4. **OAuth 2.0 with PKCE S256 (`OAuthProvider`)** — built-in GitHub, Google, Discord, and Microsoft providers following RFC 7636.
-5. **HTTP Middleware & Directives (`src/http/middleware.zig`)** — `Pipeline`, `SecurityHeaders`, `Cors`, `verifySameOrigin` CSRF defense, and thread-safe `RateLimiter`.
+5. **HTTP Middleware & Directives (`src/http/middleware.zig`)** — `Pipeline`, default `SecurityHeaders`, `Cors`, `verifySameOrigin` CSRF defense, thread-safe `RateLimiter`, and fail-closed `//lyn:auth` / `//lyn:permission` guards.
 
 ### Plain-English Mental Model: Defense in Depth
 
 Think of your server as a building with several locked doors:
 
-1. **Middleware Pipeline** adds security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, HSTS) and CORS rules to every response.
+1. **Default security headers** go on every response (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, and HSTS if you turn it on), and the **Middleware Pipeline** adds CORS rules.
 2. **CSRF / Same-Origin Guard** blocks malicious cross-site forms from invoking your RPCs or `POST` endpoints.
 3. **Rate Limiter** stops brute-force login bots with HTTP `429 Too Many Requests` + `Retry-After`.
 4. **Auth & Gates** verify *who* the caller is (via signed session cookie or Bearer token) and *what* they are allowed to do (via `AuthManager.can` + `Permissions`).
@@ -29,12 +29,13 @@ Create a `.env` file at your project root (and add `.env` to `.gitignore` so sec
 ```bash
 # .env
 export APP_NAME="SprintFlow"
-APP_ENV=development
+APP_ENV=development # "production" turns on production mode (see standalone.md)
 APP_PORT=8080 # inline comments supported when unquoted
 APP_DEBUG=true
 APP_URL="http://127.0.0.1:${APP_PORT:-3000}"
 DB_PATH=app.db
-APP_SECRET="generate-a-long-random-secret-here"
+# At least 32 random bytes: `openssl rand -hex 32` (`lynz new` writes one for you)
+APP_SECRET=b163ec3148d6f8b9847fb5d5b7138d6eb6f3a4ec7d2d0c6569a6081398d839c8
 DB_PASSWORD="super-secret-password"
 ```
 
@@ -108,7 +109,7 @@ if (!outcome.ok()) {
 | `nullable` | Allows missing/empty values and skips remaining rules when empty. |
 | `string` | Validates string field presence. |
 | `int` / `integer` | Parses as base-10 `i64`; switches `min`/`max`/`between` to numeric comparison. |
-| `numeric` | Parses as `f64`; switches `min`/`max`/`between` to numeric comparison. |
+| `numeric` | Plain finite decimal (`-12`, `3.5`, `1e3`); `nan`, `inf`, hex and `_` are refused. Switches `min`/`max`/`between` to numeric comparison. |
 | `bool` / `boolean` | Accepts `true`, `false`, `1`, `0` (case-insensitive). |
 | `email` | Validates local-part, single `@`, and domain with dot. |
 | `url` | Requires `http://` or `https://` prefix. |
@@ -126,7 +127,7 @@ if (!outcome.ok()) {
 
 ## Step 3: Password Hashing, Signed Sessions, Bearer Tokens & Gates (`lyn.auth`)
 
-Never store plaintext passwords or use fast hashes like MD5/SHA-256 directly. Lyn-Zig uses **PBKDF2-HMAC-SHA256** with a random 16-byte salt and constant-time comparison (`std.crypto.timing_safe.eql`):
+Never store plaintext passwords or use fast hashes like MD5/SHA-256 directly. Lyn-Zig uses **PBKDF2-HMAC-SHA256** with a random 16-byte salt and constant-time comparison (`std.crypto.timing_safe.eql`). `hashPasswordDefault` uses 600,000 rounds (`lyn.auth.default_password_rounds`); a stored hash with fewer than 1,000 or more than 10,000,000 rounds never verifies, so a tampered hash can't make a login run for minutes.
 
 ```zig
 const std = @import("std");
@@ -143,11 +144,19 @@ pub fn authWalkthrough(
     now_sec: i64,
 ) !void {
     // 1. Hash & verify passwords (format: pbkdf2_sha256$<rounds>$<salt_hex>$<dk_hex>)
-    const hash = try lyn.auth.hashPassword(allocator, io, "s3cure-student-pass!", 100_000);
+    const hash = try lyn.auth.hashPasswordDefault(allocator, io, "s3cure-student-pass!");
     defer allocator.free(hash);
     if (!lyn.auth.verifyPassword("s3cure-student-pass!", hash)) return error.BadPassword;
+    // After a successful login: if the hash used other settings, store a fresh hashPasswordDefault(...)
+    if (lyn.auth.needsRehash(hash)) {
+        // save a new hash for this user here
+    }
+    // Login for an email that doesn't exist? Still spend the same time, so attackers
+    // can't find out which emails have accounts by timing the response:
+    //   lyn.auth.verifyDummy(password); return error.BadPassword;
 
-    // 2. Initialize AuthManager and connect Granular RBAC Permissions
+    // 2. Initialize AuthManager and connect Granular RBAC Permissions.
+    //    The secret must be at least 32 bytes (error.WeakSecret otherwise): use APP_SECRET.
     var mgr = try lyn.auth.AuthManager.init(allocator, "app-secret-at-least-32-bytes-long");
     defer mgr.deinit();
     mgr.attachPermissions(perms);
@@ -168,6 +177,12 @@ pub fn authWalkthrough(
         std.debug.assert(std.mem.eql(u8, sess.effectiveUserId().?, "user-99"));
         mgr.stopImpersonation(sess);
     }
+
+    // On login or any privilege change, rotate the session id: the old cookie stops working
+    const rotated_cookie = try mgr.regenerateSession(io, signed_cookie, "user-42", 86400, now_sec);
+    defer allocator.free(rotated_cookie);
+    // On logout, end the session on the server (not only by clearing the browser cookie)
+    _ = mgr.destroySession(rotated_cookie);
     _ = mgr.pruneExpired(now_sec + 90000);
 
     // 5. Stateless HMAC-SHA256 Bearer API tokens with instant revocation
@@ -201,28 +216,45 @@ const gh = lyn.auth.OAuthProvider.github(
 // lyn.auth.OAuthProvider.microsoft(id, secret, redirect_uri)
 
 // Generate PKCE S256 challenge = BASE64URL(SHA256(verifier)) and redirect URL
+// (every query value is percent-encoded, so a strange state can't add parameters)
 const url = try gh.authorizationUrl(allocator, state_csrf_token, code_verifier);
 defer allocator.free(url);
-return lyn.Response.redirect(req.allocator, url, 302);
+// The provider lives on another site, so use redirectExternal:
+// Response.redirect only accepts local paths like "/dashboard" and returns error.UnsafeRedirect otherwise
+return lyn.Response.redirectExternal(req.allocator, url, 302);
 ```
 
 Store `state_csrf_token` and `code_verifier` in the user's `HttpOnly` session before redirecting, and verify `state` on callback before exchanging the code.
 
+If the login opens in a **popup** that talks back through `window.opener`, relax the default `Cross-Origin-Opener-Policy` header (see Step 5): `app.security_headers.?.cross_origin_opener_policy = "same-origin-allow-popups";`.
+
 ---
 
-## Step 5: Middleware Pipeline, SecurityHeaders, CORS & Rate Limiting
+## Step 5: Security Headers, Middleware Pipeline, CORS & Rate Limiting
 
-Attach global middleware to `lyn.App` using `app.use(...)`:
+`lyn.App` sends four security headers on **every** response without any setup (`app.security_headers`, on by default):
+
+| Header | Default | Why |
+| --- | --- | --- |
+| `X-Content-Type-Options` | `nosniff` | The browser must trust your `Content-Type` instead of guessing. |
+| `X-Frame-Options` | `SAMEORIGIN` | Other sites can't put your pages in an `<iframe>` (clickjacking). |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | Full URLs (with tokens in them) don't leak to other sites. |
+| `Cross-Origin-Opener-Policy` | `same-origin` | A page you open in a popup can't script your window. |
+
+If your handler already set one of these headers, Lyn keeps yours. Content-Security-Policy and HSTS are opt-in:
 
 ```zig
-var sec = lyn.middleware.SecurityHeaders{
-    .frame_options = "SAMEORIGIN",
-    .referrer_policy = "strict-origin-when-cross-origin",
+app.security_headers = .{
     .content_security_policy = "default-src 'self'",
-    .hsts_max_age = 31536000, // Enable only behind HTTPS in production
+    .hsts_max_age = 31536000, // only sent on HTTPS requests (see app.trusted_proxies in standalone.md)
 };
-try app.use("SecurityHeaders", lyn.middleware.SecurityHeaders.handle, &sec);
+// Drop a single header by setting its field to null, or turn all of them off:
+// app.security_headers = null;
+```
 
+Attach other global middleware to `lyn.App` using `app.use(...)`:
+
+```zig
 var cors = lyn.middleware.Cors{
     .allowed_origins = &.{"https://app.example.com"},
     .allow_credentials = true,
@@ -230,6 +262,10 @@ var cors = lyn.middleware.Cors{
 };
 try app.use("Cors", lyn.middleware.Cors.handle, &cors);
 ```
+
+With `.allow_credentials = true`, a `"*"` entry in `allowed_origins` never matches: list your real origins. (Otherwise every website could make logged-in requests and read the answers.)
+
+`RateLimiter` keeps its memory bounded: expired buckets are swept every 1,024 hits and at most 100,000 buckets are kept (the oldest are dropped first).
 
 Note that `lyn.App.handle` runs **Admin Console (`/_lyn/admin`)** and **Lyn Studio (`/_lyn/studio`)** outside global CORS middleware so Admin can enforce its own stricter `X-Frame-Options: DENY` and zero-CORS rules.
 
@@ -239,10 +275,40 @@ Attach any combination of security directives directly above a `pub fn` (both `/
 
 | Directive | Example | Effect |
 | --- | --- | --- |
-| `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. |
+| `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. `redirect=` must be a local path such as `/login`. |
 | `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | Declares and enforces a Granular RBAC Permission Object. |
 | `//lyn:ratelimit` | `//lyn:ratelimit 10 60 key=login` | Limits calls to `max` requests per `decay` seconds per IP, returning HTTP `429` + `Retry-After`. |
 | `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Attaches named custom middlewares to a route or function. |
+
+### Guards Fail Closed: Register One with `app.rpc.setGuard`
+
+Lyn can check "is someone signed in?" by itself. But to check an **ability** (`//lyn:auth admin`) or a **permission** (`//lyn:permission tasks.delete`) it needs your code: a guard. If a route or RPC asks for an ability or permission and **no guard is registered**, Lyn denies the call (`401` without a user, `403` with one) and logs `needs an ability/permission but no guard is registered`. It never quietly lets the call through.
+
+One guard covers both RPCs and routes. It is called for every RPC, so return `true` when nothing is required:
+
+```zig
+fn rbacGuard(
+    ctx: ?*anyopaque,
+    req: *const lyn.Request,
+    _: []const u8, // function or route name
+    auth_required: bool,
+    ability: ?[]const u8,
+    permission: ?[]const u8,
+) bool {
+    const mgr: *const lyn.auth.AuthManager = @ptrCast(@alignCast(ctx.?));
+    const uid = req.user_id orelse return !auth_required and ability == null and permission == null;
+    if (ability) |a| if (!mgr.can(uid, a)) return false;
+    if (permission) |p| if (!mgr.can(uid, p)) return false;
+    return true;
+}
+
+// In main, after AuthManager and Permissions are ready:
+app.rpc.setGuard(rbacGuard, &auth_mgr);
+```
+
+### CSRF: Only a Real Bearer Token Skips the Check
+
+Browser RPCs send `X-Lyn-Rpc: 1` and pass the same-origin check. A non-browser client (a mobile app, a script) may skip both by sending `Authorization: Bearer <token>`, where the token is at least 16 characters. Any other `Authorization` value (`Basic …`, a bare token, `x`) no longer skips anything, because browsers can attach Basic credentials to cross-site requests on their own.
 
 ---
 
@@ -255,7 +321,8 @@ Attach any combination of security directives directly above a `pub fn` (both `/
 
 ### What Reaches the Browser (Security)
 
-- Cookies issued by `Response.setCookie` default to `HttpOnly` and `SameSite=Lax` (and Admin cookies set `SameSite=Strict`). Set `.secure = true` whenever serving behind HTTPS.
+- Cookies issued by `Response.setCookie` default to `HttpOnly` and `SameSite=Lax` (and Admin cookies set `SameSite=Strict`, plus `Secure` in production or over HTTPS). Set `.secure = true` on your own cookies whenever serving behind HTTPS.
+- `setHeader`, `addHeader` and `setCookie` refuse values containing CR, LF or NUL and names that aren't plain tokens (`error.InvalidHeaderValue` / `error.InvalidHeaderName`), so user input can't split a response into two.
 - `verifyHmac` and `verifyPassword` both use constant-time `std.crypto.timing_safe.eql` to resist timing side-channel attacks.
 - Never disable same-origin checks (`verifySameOrigin`) for cookie-authenticated endpoints.
 
@@ -269,13 +336,21 @@ Always keep `.env` in `.gitignore` and commit a `.env.example` with placeholder 
 
 ### 2. Using a weak or hardcoded `APP_SECRET` in production
 
-Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET` so session cookies and API tokens cannot be forged.
+Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET` so session cookies and API tokens cannot be forged. Shorter secrets are refused: `AuthManager.init` returns `error.WeakSecret`, and `lynz serve` in production mode will not start. In tests, use `lyn.auth.randomSecretHex(io)`.
 
-### 3. Passing stack-local `SecurityHeaders` or `Cors` that go out of scope
+### 3. Passing stack-local `Cors` (or other middleware config) that goes out of scope
 
-`app.use("SecurityHeaders", SecurityHeaders.handle, &sec)` stores a pointer to `sec`. Declare `sec` and `cors` in the same scope as `app` (e.g. inside `main`), never inside a helper function that returns before `srv.listenAndServe()`.
+`app.use("Cors", Cors.handle, &cors)` stores a pointer to `cors`. Declare `cors` in the same scope as `app` (e.g. inside `main`), never inside a helper function that returns before `srv.listenAndServe()`.
 
-### 4. Mistyping a validation rule name
+### 4. Every protected RPC returns `403` (log: `no guard is registered`)
+
+You used `//lyn:auth <ability>` or `//lyn:permission` but never called `app.rpc.setGuard(...)`. Register the guard shown in Step 5.
+
+### 5. `error.UnsafeRedirect` from `Response.redirect`
+
+`Response.redirect` only accepts paths on your own site (`/dashboard`). For a deliberate jump to another site (an OAuth provider, a payment page) use `Response.redirectExternal`. Never pass a `?next=` value from the URL to `redirectExternal`.
+
+### 6. Mistyping a validation rule name
 
 `"required|emial"` returns `error.UnknownValidationRule` instead of silently ignoring `"emial"`. That fail-closed behavior catches typos immediately in `zig build test`.
 

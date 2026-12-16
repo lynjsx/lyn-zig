@@ -50,8 +50,8 @@ Here is the layout created by `lynz new my-app` and used across all 4 showcase a
 ```text
 my-app/
 ├── lyn.json                   # Project map (sources, cache, pages, public, navigation)
-├── .env                       # Local secrets & settings (NEVER commit to Git!)
-├── .gitignore                 # Ignore .env, .lyn-cache/, zig-out/, .zig-cache/, *.db*
+├── .env                       # Local secrets & settings, incl. a random APP_SECRET (NEVER commit to Git!)
+├── .gitignore                 # Written by lynz new: .env, .env.*, .lyn-cache/, *.db, *.sqlite*, storage/
 ├── migrations/                # Numbered .sql files tracked in SQLite _lyn_migrations
 │   └── 001_create_items.sql
 ├── public/                    # Public static assets (path-traversal hardened)
@@ -128,7 +128,8 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/gen/
 
 ### What Reaches the Browser (Security)
 
-- `lyn.App.tryServeStatic` only serves files under `public/` on `GET` and `HEAD`, rejecting `..`, `.`, `\`, null bytes, and control characters before opening any file (16 MiB read limit).
+- `lyn.App.tryServeStatic` only serves files under `public/` on `GET` and `HEAD`, rejecting `..`, `.`, empty segments, `\`, null bytes, and control characters before opening any file (16 MiB read limit).
+- Dotfiles and dot-folders (`/.env`, `/.git/config`) are never served; only `/.well-known/` is allowed. A symlink inside `public/` that points outside it is not followed.
 - Never store `.env`, `.db` files, private uploads, or `.lyn-cache/` inside `public/`.
 
 ---
@@ -137,7 +138,7 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/gen/
 
 ### 1. Committing `.lyn-cache/` or `.lyn-demo.db` to version control
 
-Add `.lyn-cache/`, `.zig-cache/`, `zig-out/`, `.env`, and `*.db*` to `.gitignore` on Day 1.
+Add `.lyn-cache/`, `.zig-cache/`, `zig-out/`, `.env`, and `*.db*` to `.gitignore` on Day 1. New projects from `lynz new` already get a `.gitignore` covering `.env`, `.env.*` (except `.env.example`), `.lyn-cache/`, `.lyn-demo.db*`, `*.db`, `*.sqlite*` and `storage/`; add `.zig-cache/` and `zig-out/` if you build a binary inside the project.
 
 ### 2. Custom stylesheet not auto-linked by `lynz serve`
 
@@ -158,5 +159,5 @@ If `ui/pages/about.lynz` has `pub fn About() lyn.Node` (auto-mapped to `GET /abo
 ## Next Steps
 
 - [CLI & Scaffolding (`lynz`)](cli.md) — every `lynz` subcommand.
-- [Standalone Native Zig Binaries](standalone.md) — compile your app into a single `ReleaseFast` binary.
+- [Standalone Native Zig Binaries](standalone.md) — compile your app into a single `ReleaseSafe` binary.
 - [Lyn-Zig for Large Teams](teams.md) — structure multi-team repositories cleanly.

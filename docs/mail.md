@@ -9,13 +9,14 @@ In this guide you will learn:
 1. How to build MIME emails (plain text, HTML, multipart mixed, and base64 attachments) with `lyn.mail.Message`.
 2. How to render `.lynz` `lyn.Node` trees straight into HTML emails using `mailer.sendNode(...)`.
 3. How Lyn-Zig blocks **CRLF Email Header Injection** automatically (`validateHeaders`).
-4. How to switch between all 6 `TransportKind` drivers (`array`, `log`, `smtp`, `resend`, `postmark`, `mailgun`).
+4. What each of the 6 `TransportKind` values (`array`, `log`, `smtp`, `resend`, `postmark`, `mailgun`) really does today, and what does not work yet (TLS, timeouts, HTTP APIs).
 5. How to test email delivery cleanly using `Mailer.fake(allocator)` and `mailer.assertSent(...)`, and how to dispatch mail asynchronously via `lyn.queue.Queue`.
 
 ### Plain-English Mental Model: Why Header Validation & MIME Matter
 
 - **MIME (Multipurpose Internet Mail Extensions)**: Email protocols are older than HTML. When you send an email with both plain text and HTML — or with a PDF/CSV attachment — `Message.buildMime` wraps each part inside a `multipart/mixed` boundary and base64-encodes binary attachments so every mail client (Gmail, Apple Mail, Thunderbird) displays them cleanly.
-- **Header Injection**: If an attacker passes `"victim@example.com\r\nBcc: attacker@evil.com"` as a recipient or subject, a naive mailer would inject an extra `Bcc:` header. `Message.validateHeaders()` scans `from`, `to`, `subject`, and `reply_to` for any `\r` or `\n` byte and fails immediately with `error.HeaderInjectionDetected`.
+- **Header Injection**: If an attacker passes `"victim@example.com\r\nBcc: attacker@evil.com"` as a recipient or subject, a naive mailer would inject an extra `Bcc:` header. `Message.validateHeaders()` scans `from`, `to`, `subject`, and `reply_to` for any `\r`, `\n` or NUL byte and fails immediately with `error.HeaderInjectionDetected`.
+- **SMTP smuggling**: In SMTP, a line holding only `.` means "end of message". If a body line is just `.`, a naive mailer ends the message early and the rest of the body is read as new SMTP commands. `sendSmtp` "dot-stuffs" the body (a line starting with `.` gets one more `.`), so the message always ends where Lyn says it does.
 
 ---
 
@@ -53,7 +54,9 @@ Notice that `lyn.node.render` automatically HTML-escapes `user_name` and runs `s
 
 ## Step 2: Sending MIME Emails with Attachments & Live TCP SMTP
 
-For invoices or reports, attach files with `lyn.mail.Attachment` and deliver via `sendSmtp` (pure-Zig TCP SMTP over `std.Io.net`, great with local Mailpit/MailHog on `127.0.0.1:1025` or an SMTP relay):
+For invoices or reports, attach files with `lyn.mail.Attachment` and deliver via `sendSmtp` (pure-Zig TCP SMTP over `std.Io.net`, great with local Mailpit/MailHog on `127.0.0.1:1025` or a relay running on the same machine).
+
+**Know the limits before you deploy.** `sendSmtp` speaks plain SMTP only: there is no TLS or STARTTLS yet, and no network timeouts (an SMTP server that stops answering can hang the call). Because a password sent without TLS could be read on the network, `sendSmtp` **refuses to log in (AUTH) to any server that is not on loopback** (`127.x.x.x` or `::1`) and returns `error.SmtpAuthRequiresTls`. For a real mail provider, run a local relay (Postfix, or a TLS tunnel such as `stunnel`) on `127.0.0.1` and point `mailer.smtp` at it. `smtp.host` must be an IP address, not a hostname.
 
 ```zig
 const std = @import("std");
@@ -63,7 +66,7 @@ pub fn sendInvoice(allocator: std.mem.Allocator, io: std.Io, csv_bytes: []const 
     var mailer = lyn.mail.Mailer.init(allocator, .smtp);
     defer mailer.deinit();
     mailer.smtp = .{
-        .host = "127.0.0.1",
+        .host = "127.0.0.1", // an IP address; AUTH (username/password) only works on loopback
         .port = 1025,
     };
 
@@ -83,14 +86,18 @@ pub fn sendInvoice(allocator: std.mem.Allocator, io: std.Io, csv_bytes: []const 
         },
     };
 
-    // Pure-Zig TCP SMTP (EHLO -> MAIL FROM -> RCPT TO -> DATA -> QUIT)
+    // Pure-Zig TCP SMTP (EHLO -> MAIL FROM -> RCPT TO -> DATA -> QUIT).
+    // Every server reply is checked: a rejected recipient returns error.SmtpRejected.
+    // Note: mailer.send(msg) with .smtp returns error.UseSendSmtp: always call sendSmtp(io, msg).
     try mailer.sendSmtp(io, msg);
 }
 ```
 
+Addresses may use the `Name <user@example.com>` form. The address part must not contain spaces, `<`, `>`, `,`, `;`, quotes or backslashes (`error.InvalidAddress`), so it can't add extra SMTP parameters. Attachment file names can't contain quotes, slashes or control characters, and `content_type` must look like `type/subtype` (`error.InvalidAttachment`).
+
 ### Building JSON Payloads for HTTP Email APIs (Resend / Postmark / Mailgun)
 
-Many modern deployments prefer sending email over HTTPS APIs instead of raw port 25/587 SMTP. `Mailer.buildApiPayload` validates headers and outputs a clean JSON body ready for Resend, Postmark, or Mailgun:
+Many modern deployments prefer sending email over HTTPS APIs instead of raw port 25/587 SMTP. Lyn-Zig does **not** send to these APIs yet: `mailer.send(msg)` with `.resend`, `.postmark` or `.mailgun` returns `error.TransportNotImplemented` (older versions pretended to succeed without sending anything). What you do get is `Mailer.buildApiPayload`, which validates headers and outputs a clean JSON body you can POST yourself with your own HTTPS client:
 
 ```zig
 const json_body = try lyn.mail.Mailer.buildApiPayload(allocator, msg);
@@ -143,22 +150,23 @@ Sending SMTP or HTTP API emails synchronously inside a `POST /register` request 
 | --- | --- |
 | `.array` | Stores every `SentRecord` in `mailer.sent` in memory (used by `Mailer.fake`). |
 | `.log` | Writes `[Lyn Mail] To=... Subject=...` via `std.log.info` (great for local development). |
-| `.smtp` | Pure-Zig TCP SMTP delivery via `mailer.sendSmtp(io, msg)` (configure `mailer.smtp`). |
-| `.resend` | HTTP API driver using `Mailer.buildApiPayload` and `mailer.api_key`. |
-| `.postmark` | HTTP API driver using `Mailer.buildApiPayload` and `mailer.api_key`. |
-| `.mailgun` | HTTP API driver using `Mailer.buildApiPayload` and `mailer.api_key`. |
+| `.smtp` | Pure-Zig TCP SMTP delivery via `mailer.sendSmtp(io, msg)` (configure `mailer.smtp`). `mailer.send(msg)` returns `error.UseSendSmtp`. |
+| `.resend` | Not implemented yet: `send` returns `error.TransportNotImplemented`. Use `Mailer.buildApiPayload` with your own HTTPS client. |
+| `.postmark` | Not implemented yet: `send` returns `error.TransportNotImplemented`. |
+| `.mailgun` | Not implemented yet: `send` returns `error.TransportNotImplemented`. |
 
 ### `Message` & `Mailer` Methods
 
 | Method | Signature | Purpose |
 | --- | --- | --- |
-| `Message.validateHeaders()` | `!void` | Rejects empty `from`/`to` (`error.MissingAddress`) and `\r`/`\n` (`error.HeaderInjectionDetected`). |
-| `Message.buildMime(allocator)` | `![]u8` | Builds RFC-compliant plain, HTML, or `multipart/mixed` MIME message with base64 attachments. |
+| `Message.validateHeaders()` | `!void` | Rejects empty `from`/`to` (`error.MissingAddress`), `\r`/`\n`/NUL (`error.HeaderInjectionDetected`), bad envelope addresses (`error.InvalidAddress`) and bad attachment names/types (`error.InvalidAttachment`). |
+| `Message.buildMime(allocator)` | `![]u8` | Builds RFC-compliant plain, HTML, or `multipart/mixed` MIME message with base64 attachments (CRLF line endings, 76-character base64 lines, a boundary derived from the content). |
 | `Mailer.init(allocator, transport)` | `Mailer` | Creates a mailer instance; always pair with `defer mailer.deinit();`. |
 | `Mailer.fake(allocator)` | `Mailer` | Shorthand for `Mailer.init(allocator, .array)`. |
 | `Mailer.sendNode(to, subject, view)` | `!void` | Renders a `lyn.Node` into escaped HTML and sends it using `default_from`. |
-| `Mailer.send(msg)` | `!void` | Validates headers and dispatches according to `self.transport`. |
-| `Mailer.sendSmtp(io, msg)` | `!void` | Connects over TCP (`smtp.host`:`smtp.port`) and transmits raw MIME via SMTP. |
+| `Mailer.send(msg)` | `!void` | Validates headers and dispatches for `.array` and `.log`. Returns `error.UseSendSmtp` for `.smtp` and `error.TransportNotImplemented` for the HTTP API drivers. |
+| `Mailer.sendSmtp(io, msg)` | `!void` | Connects over TCP (`smtp.host`:`smtp.port`), checks every reply, dot-stuffs the body, and sends AUTH PLAIN only to a loopback server (`error.SmtpAuthRequiresTls` otherwise). No TLS, no timeouts. |
+| `lyn.mail.envelopeAddress(addr)` | `![]const u8` | Returns the bare `user@host` part of `Name <user@host>`, or `error.InvalidAddress`. |
 | `Mailer.buildApiPayload(allocator, msg)` | `![]u8` | Serializes `from`, `to`, `subject`, `html`, and `text` as JSON. |
 | `Mailer.assertSent(to, subject_substr)` | `bool` | Case-insensitive `to` check plus `subject` substring check for tests. |
 
@@ -188,7 +196,15 @@ Trim `\r` and `\n` from user-provided strings before interpolating them into `ms
 
 Both `msg.from` and `msg.to` must be non-empty. When using `mailer.sendNode(...)`, `from` automatically uses `mailer.default_from` (which defaults to `"noreply@lynjsx.com"` — override it to your domain).
 
-### 3. Forgetting `defer mailer.deinit();`
+### 3. `error.UseSendSmtp` or `error.TransportNotImplemented` from `mailer.send`
+
+`send` only delivers for `.array` (tests) and `.log` (development). For SMTP call `mailer.sendSmtp(io, msg)`. For Resend, Postmark or Mailgun, build the body with `Mailer.buildApiPayload` and POST it with your own HTTPS client: there is no built-in HTTP mail driver yet.
+
+### 4. `error.SmtpAuthRequiresTls`
+
+You set `smtp.username` and the server is not on `127.x.x.x` / `::1`. Lyn has no TLS for SMTP yet, so it will not send your password over the network in clear text. Run a local relay that handles TLS to your provider and connect to it on loopback.
+
+### 5. Forgetting `defer mailer.deinit();`
 
 `Mailer` duplicates and stores sent records in `self.sent`. Always add `defer mailer.deinit();` so `zig build test` passes with zero leaks.
 

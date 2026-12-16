@@ -168,6 +168,7 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 
 - Never cache user-specific private data under a shared global key like `"dashboard:data"`. Always namespace private cache keys with the user or tenant ID, such as `"dashboard:user:42"`, so User B can never receive User A's cached HTML or JSON.
 - Protect Redis ports (`6379`) on a private VPC or loopback interface (`127.0.0.1`), never exposed directly to the public internet.
+- `RedisResp2` speaks plain TCP: there is no TLS and no connect or read timeout yet, so a Redis server that stops answering can hang the calling thread. Keep Redis on the same machine or a trusted private network, and use a local TLS tunnel (such as `stunnel`) for a managed Redis that requires TLS.
 
 ---
 
