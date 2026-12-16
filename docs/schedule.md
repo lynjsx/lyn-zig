@@ -1,46 +1,191 @@
-# Scheduled Tasks & Cron (`src/schedule/schedule.zig`)
+# Scheduled Tasks & Cron
 
-Lyn-Zig ships a zero-dependency 5-field cron expression evaluator (`minute hour day month weekday`) and `Scheduler` with overlap prevention.
+## What You'll Learn
 
-## Defining Scheduled Tasks
+Every production web app needs recurring maintenance: pruning expired sessions every hour, sending weekday morning digests, syncing external inventory every 5 minutes, or archiving old records at midnight.
+
+Instead of scattering fragile system `crontab` entries across servers, Lyn-Zig ships a zero-dependency **5-field Cron Evaluator & Scheduler (`src/schedule/schedule.zig`)** right inside your Zig binary. In this guide you will learn:
+
+1. How to read and write standard 5-field cron expressions (`minute hour day month weekday`).
+2. How `CronExpression.isDue` and `CronExpression.fromEpochSec` evaluate schedules in UTC.
+3. How to register tasks on `Scheduler` using fluent helpers (`everyMinute`, `everyFiveMinutes`, `hourly`, `daily`, `weekdays`).
+4. How `noOverlap()` prevents a slow task from colliding with itself on the next minute tick.
+5. How to run and inspect schedules from the CLI (`schedule:list`, `schedule:run`, `schedule:work`).
+
+### Plain-English Mental Model: Reading a 5-Field Cron Expression
+
+A cron expression has **five space-separated fields**:
+
+```text
+┌───────────── minute (0–59)
+│ ┌─────────── hour (0–23)
+│ │ ┌───────── day of month (1–31)
+│ │ │ ┌─────── month (1–12)
+│ │ │ │ ┌───── day of week (0 = Sunday .. 6 = Saturday)
+│ │ │ │ │
+* * * * *
+```
+
+Supported field syntax in `src/schedule/schedule.zig`:
+
+| Syntax | Example | Meaning |
+| --- | --- | --- |
+| `*` | `* * * * *` | Matches every valid value in that field (every minute). |
+| Exact number | `30 8 * * *` | Runs at 08:30 every day. |
+| Step `*/N` | `*/15 * * * *` | Runs every 15 minutes (`0, 15, 30, 45`). |
+| Range `A-B` | `0 9 * * 1-5` | Runs at 09:00 Monday through Friday. |
+| Stepped range `A-B/N` | `0 8-18/2 * * 1-5` | Runs at 08:00, 10:00, 12:00, 14:00, 16:00, 18:00 on weekdays. |
+| Comma list `A,B,C` | `0,30 * * * *` | Runs at `:00` and `:30` of every hour. |
+
+---
+
+## Step 1: Registering Scheduled Tasks in Zig
+
+Pair `Scheduler` with `lyn.auth.AuthManager` (session pruning) or `lyn.queue.Queue` (dispatching heavy work so each cron tick finishes in milliseconds):
 
 ```zig
-fn sendDailyDigest(_: ?*anyopaque) !void {
-    // dispatch mail or cleanup job
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn pruneSessionsTask(raw_ctx: ?*anyopaque) anyerror!void {
+    const auth_mgr: *lyn.auth.AuthManager = @ptrCast(@alignCast(raw_ctx.?));
+    // Prune expired sessions using current epoch seconds
+    _ = auth_mgr.pruneExpired(1700000000);
 }
 
-var sched = lyn.schedule.Scheduler.init(allocator);
-defer sched.deinit();
+fn dispatchDigestTask(raw_ctx: ?*anyopaque) anyerror!void {
+    const q: *lyn.queue.Queue = @ptrCast(@alignCast(raw_ctx.?));
+    _ = try q.dispatch("weekday_digest", "{}", .{
+        .queue = "mail",
+        .unique_key = "weekday-digest",
+    }, 1700000000);
+}
 
-const task = try sched.call("daily_digest", "0 9 * * 1-5", sendDailyDigest, null);
-_ = task.noOverlap(); // skips overlapping ticks while running
+pub fn runSchedulerTick(
+    allocator: std.mem.Allocator,
+    auth_mgr: *lyn.auth.AuthManager,
+    q: *lyn.queue.Queue,
+    now_epoch_sec: i64,
+) !usize {
+    var sched = lyn.schedule.Scheduler.init(allocator);
+    defer sched.deinit();
 
-// Fluent presets:
-_ = task.everyMinute();
-_ = task.everyFiveMinutes();
-_ = task.hourly();
-_ = task.daily();
-_ = task.weekdays();
+    // 1. Fluent helper + overlap lock
+    const prune = try sched.call("prune_sessions", "* * * * *", pruneSessionsTask, auth_mgr);
+    _ = prune.hourly().noOverlap();
+
+    // 2. Explicit 5-field cron expression
+    const digest = try sched.call("weekday_digest", "0 9 * * 1-5", dispatchDigestTask, q);
+    _ = digest.noOverlap();
+
+    // Convert Unix epoch seconds to UTC DateTimeParts and run every due task
+    const now_dt = lyn.schedule.CronExpression.fromEpochSec(now_epoch_sec);
+    return sched.runDue(now_dt);
+}
 ```
 
-## Cron Syntax Supported
+### How `noOverlap()` Works
 
-- Wildcards: `*`
-- Steps: `*/5`, `*/15`, `0-30/10`
-- Ranges: `1-5` (Mon–Fri)
-- Lists: `0,15,30,45`
+When `.noOverlap()` sets `without_overlapping = true`, `Scheduler.runDue` checks `t.running` before executing the callback. While the task is running (`t.running = true; defer t.running = false;`), any overlapping tick skips that task cleanly instead of stacking up duplicate database or report jobs.
 
-## Evaluating & Running
+---
 
-```zig
-const dt = lyn.schedule.CronExpression.fromEpochSec(now_sec);
-const executed = try sched.runDue(dt);
-```
-
-CLI commands:
+## Step 2: Running Schedules from the CLI
 
 ```bash
+# List registered scheduled tasks
 ./bin/lynz schedule:list
+
+# Evaluate and run all due tasks once (suitable for a 1-minute OS cron or Kubernetes CronJob)
 ./bin/lynz schedule:run
+
+# Run the built-in 60-second scheduler daemon
 ./bin/lynz schedule:work
 ```
+
+For production Linux servers using a single system `crontab` line, trigger your binary once per minute:
+
+```cron
+* * * * * /usr/local/bin/lynz schedule:run /srv/my-app >> /var/log/lynz-schedule.log 2>&1
+```
+
+---
+
+## Complete API Reference (`src/schedule/schedule.zig`)
+
+### `DateTimeParts` & `CronExpression`
+
+| Symbol | Signature / Fields | Purpose |
+| --- | --- | --- |
+| `DateTimeParts` | `{ minute: u8, hour: u8, day: u8, month: u8, weekday: u8 }` | Breakdown of a UTC timestamp (`weekday`: `0` = Sun .. `6` = Sat). |
+| `CronExpression.isDue(dt)` | `bool` | Evaluates a 5-field cron string against `DateTimeParts`. Returns `false` on malformed expressions (more/fewer than 5 fields, step `0`, or invalid ranges). |
+| `CronExpression.fromEpochSec(epoch_sec)` | `DateTimeParts` | Converts Unix epoch seconds (`i64`) into UTC `DateTimeParts`. |
+
+### `ScheduledTask` Fluent Helpers
+
+| Method | Cron Expression Set | Meaning |
+| --- | --- | --- |
+| `everyMinute()` | `"* * * * *"` | Every minute |
+| `everyFiveMinutes()` | `"*/5 * * * *"` | Minutes `0, 5, 10, ..., 55` |
+| `hourly()` | `"0 * * * *"` | Top of every hour (`:00`) |
+| `daily()` | `"0 0 * * *"` | Daily at `00:00` UTC |
+| `weekdays()` | `"0 9 * * 1-5"` | Monday–Friday at `09:00` UTC |
+| `noOverlap()` | sets `without_overlapping = true` | Skips re-entry while a previous invocation is still active |
+
+### `Scheduler` Methods
+
+| Method | Signature | Purpose |
+| --- | --- | --- |
+| `Scheduler.init(allocator)` / `deinit()` | constructor / cleanup | Initializes and frees the task list. |
+| `Scheduler.call(name, cron_expr, cb, ctx)` | `!*ScheduledTask` | Registers a `TaskFn` and returns a pointer for fluent chaining. |
+| `Scheduler.runDue(dt)` | `!usize` | Runs every due (and non-overlapping) task, incrementing `t.runs`, and returns how many executed. |
+
+---
+
+## Where Does Each Line Run?
+
+| Feature | Runs On | Notes |
+| --- | --- | --- |
+| `CronExpression`, `Scheduler`, `runDue` | Native Zig Server / Background Daemon | Strictly server-side; never compiled to browser JS. |
+
+### What Reaches the Browser (Security)
+
+- Scheduled tasks never expose HTTP endpoints by themselves. If you want an operator to trigger a maintenance task manually from the browser, wrap it behind an authenticated `//lyn:admin type=action` panel protected by `//lyn:auth admin`.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Using a 6-field cron expression (with seconds)
+
+`CronExpression.isDue` strictly parses **5 fields** (`minute hour day month weekday`) and returns `false` if a 6th token is present.
+
+```zig
+// WRONG: 6 fields -> always returns false
+const bad = lyn.schedule.CronExpression{ .expr = "0 */5 * * * *" };
+
+// CORRECT: 5 fields -> every 5 minutes
+const good = lyn.schedule.CronExpression{ .expr = "*/5 * * * *" };
+```
+
+### 2. Confusing UTC with local timezone
+
+`CronExpression.fromEpochSec` computes UTC (`0 9 * * 1-5` runs at 09:00 UTC). Convert local business hours to UTC before writing your cron expression.
+
+### 3. Holding a pointer returned by `sched.call(...)` across subsequent `sched.call(...)` calls
+
+`Scheduler.tasks` is an `std.ArrayList(ScheduledTask)`. Appending more tasks may reallocate the backing array and invalidate earlier `*ScheduledTask` pointers. Chain `.hourly().noOverlap()` immediately after each `sched.call(...)` before adding the next task.
+
+---
+
+## Try It Yourself
+
+1. Write a Zig `test "..."` that tests `CronExpression{ .expr = "0,30 9-17 * * 1-5" }` against three `DateTimeParts` structs: Monday 09:30 (`true`), Monday 09:15 (`false`), and Sunday 09:30 (`false`).
+2. Register a task with `.noOverlap()`, set `sched.tasks.items[0].running = true`, call `runDue`, and confirm `0` tasks execute.
+3. Run `zig build test`.
+
+## Next Steps
+
+- [Durable Job Queue & Live Progress](queue.md) — dispatch heavy scheduled work into durable background workers.
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — expose manual operational triggers with danger confirmation prompts.
+- [Microservices & `--split` Mode](microservices.md) — run dedicated workers alongside your web gateway.

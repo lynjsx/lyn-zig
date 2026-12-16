@@ -1,9 +1,120 @@
 # Known Limits & Roadmap
 
-Read these boundaries before planning a large production rollout:
+## What You'll Learn
 
-1. **Zig Compiler Version**: Built and verified against **Zig 0.17.1** (`std.Io`, unmanaged `std.ArrayList`, `std.process.Init`). Earlier Zig releases (0.13–0.15) have incompatible `std.Io` APIs.
-2. **Database Drivers**: Native **SQLite3** works out-of-the-box via C ABI (`-Dsqlite=true`, default). Multi-dialect SQL generation covers PostgreSQL, MySQL, and SQL Server (`sqlsrv`), while direct wire-protocol TCP drivers for Postgres/MySQL are planned as optional modules.
-3. **JSON-Serializable Island State**: Values stored in `lyn.state()`, `lyn.context()`, or passed across `POST /_lyn/rpc` must be JSON-serializable scalars, arrays, or structs (no file handles, allocators, or function pointers).
-4. **Browser Expressions**: Reactive JSX expressions and handlers lower Zig syntax and the 60+ `__pe.zig.*` helpers in `runtime/zig.js`; complex comptime metaprogramming or arbitrary C interop belongs in server functions invoked via RPC.
-5. **TLS Termination**: In production, terminate HTTPS in front of `lyn.HttpServer` using Caddy, Nginx, or Cloudflare Tunnel (and set `SecurityHeaders.hsts_max_age`).
+Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the five current architectural limits of Lyn-Zig `v0.1.0`, why each exists, and the cleanest workaround today.
+
+---
+
+## 1. Zig Compiler Version (`0.17.1+`)
+
+- **Current Limit**: Lyn-Zig is built and verified specifically against **Zig 0.17.1+** (`std.Io`, `std.process.Init`, `std.Io.net`, unmanaged `std.ArrayList(.empty)`, and `std.Io.Writer.Allocating`). Earlier Zig versions (`0.13`, `0.14`, `0.15`) have incompatible standard library I/O APIs and will not compile.
+- **Why**: Zig 0.17 introduced first-class explicit `std.Io` interfaces that allow Lyn-Zig's HTTP server, file watcher, storage, and SMTP/Redis TCP clients to remain 100% zero-dependency without external event-loop libraries.
+- **Workaround**: Install Zig `0.17.1+` via your package manager or official Zig tarballs and confirm with `zig version`.
+
+---
+
+## 2. Database Drivers (SQLite3 Native Now; Postgres/MySQL Wire Drivers Planned)
+
+- **Current Limit**:
+  - **SQLite3** runs natively out of the box via direct C ABI declarations (`src/db/db.zig`, linked via `-Dsqlite=true` default).
+  - **PostgreSQL, MySQL, and SQL Server (`sqlsrv`)** are supported in the **SQL Dialect & QueryBuilder layer** (correct identifier quoting `"col"` / `` `col` `` / `[col]`, parameter placeholders `$1` / `?` / `@p1`, and `FOR UPDATE`), while direct pure-Zig TCP wire-protocol drivers for Postgres and MySQL are planned as optional future modules.
+- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. When scaling horizontally across multiple nodes, pair SQLite read-local services or `--split` workers with `RedisResp2` caching and `S3Disk` object storage — or wrap your preferred Postgres client inside a Zig server function.
+
+---
+
+## 3. JSON-Serializable Island State & RPC Arguments
+
+- **Current Limit**: Values stored in `lyn.state()`, shared via `lyn.context()`, or passed across `POST /_lyn/rpc` must be **JSON-serializable** (strings, numbers, booleans, `null`, arrays, and plain structs/objects). You cannot store a `*lyn.db.Connection`, an `std.mem.Allocator`, a file descriptor, or a Zig function pointer inside `lyn.state()`.
+- **Why**: Island state is serialized into `<script type="application/json" data-pe-state="...">` on SSR so the browser runtime can hydrate it cleanly, and RPC payloads travel as JSON over HTTP.
+- **Workaround**: Keep handles (`Connection`, `AuthManager`, `Queue`, `LiveHub`, `LocalDisk`) in server-side Zig structs (`ctx`), and pass only lightweight IDs and display data (e.g., `task_id: i64`, `title: []const u8`) across the browser boundary.
+
+---
+
+## 4. Browser Expressions vs. Full Zig Language Features
+
+- **Current Limit**: Code inside `.lynz` browser event handlers (`onClick`, `onInput`, etc.) and reactive JSX expressions is lowered to JavaScript (`lowerZigExprToJs` + the 60+ tree-shaken helpers in `runtime/zig.js`). You cannot run arbitrary Zig `comptime` metaprogramming, pointer arithmetic, `@ptrCast`, `std.fs`, or C interop inside a browser event handler.
+- **Why**: Browsers execute JavaScript, not native x86_64/ARM64 machine code — and shipping a multi-megabyte WebAssembly runtime would defeat Lyn-Zig's zero-JS static page and tiny-island philosophy.
+- **Workaround**: Put any systems-level Zig code (crypto, SIMD, SQLite, file I/O, C interop, heavy computation) in a top-level `pub fn` server function and call it directly from `onClick`. Lyn-Zig turns it into a typed `POST /_lyn/rpc` call automatically.
+
+---
+
+## 5. Production TLS Termination & Multi-Node LiveHub
+
+- **Current Limit**:
+  - `lyn.HttpServer` speaks native HTTP/1.1 over TCP; it does not terminate TLS/HTTPS directly.
+  - `LiveHub`'s default `.memory` transport broadcasts version increments within a single process.
+- **Workaround**:
+  - Place **Caddy**, **Nginx**, or **Cloudflare Tunnel** in front of `lyn.HttpServer` for automatic TLS 1.3 + HTTP/2 + HTTP/3, and set `SecurityHeaders.hsts_max_age = 31536000`.
+  - For multi-replica real-time fan-out, use `RedisResp2` / Mercure transport hooks alongside `--split` microservices.
+
+---
+
+## Summary Comparison Table
+
+| Area | Available Today (`v0.1.0`) | Planned Roadmap |
+| --- | --- | --- |
+| Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | Expanded Zig expression lowering |
+| SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |
+| Auth, PBKDF2, Sessions, OAuth PKCE, RBAC | Complete (7 `lyn_*` SQL tables) | WebAuthn / Passkey helpers |
+| Admin Console (`/_lyn/admin`) & Studio | Complete (9 renderers, CSV, RBAC) | Custom chart themes & audit export |
+| Microservices (`--split`), Queue, Cron, S3 SigV4 | Complete, zero-dependency | Built-in HTTP/2 client pool for mesh forwarding |
+| LSP 3.17 (`lynz lsp`) & VS Code Extension | Diagnostics, hover, completion, symbols | Cross-file go-to-definition & rename |
+
+---
+
+## Where Each Boundary Applies
+
+| Boundary | Applies During SSR (Zig Server)? | Applies in Browser JS? | Recommended Pattern |
+| --- | --- | --- | --- |
+| Zig `0.17.1+` `std.Io` | Yes | No | Pin Zig `0.17.1+` locally and in CI (`mlugg/setup-zig@v2`). |
+| Native SQLite3 vs. Postgres/MySQL wire drivers | Yes | No | Use WAL SQLite3 natively; scale out with `--split` + `RedisResp2` + `S3Disk`. |
+| JSON-serializable state (`lyn.state` / `lyn.context`) | Initial serialization | Hydration & updates | Keep handles in server `ctx`; pass scalar IDs and display structs across JSON. |
+| Browser expression lowering (`__pe.zig.*`) | No (full Zig works in SSR & RPCs) | Yes | Keep UI formatting in handlers; call a top-level `pub fn` RPC for systems Zig. |
+| HTTPS / TLS termination | Yes (`lyn.HttpServer` is HTTP/1.1) | Browser sees HTTPS | Put Caddy, Nginx, or Cloudflare Tunnel in front and enable HSTS. |
+
+### What Reaches the Browser (Security)
+
+Understanding these limits protects your app as well as your schedule: because full Zig `std.fs`, SQLite handles, and server structs cannot cross the JSON boundary, server internals are structurally isolated from the browser by design.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Trying to build Lyn-Zig with Zig `0.14` or `0.15`
+
+Compile errors mentioning missing `std.Io` or `std.process.Init` mean your installed `zig` binary predates `0.17.1`. Upgrade Zig and verify with `zig version`.
+
+### 2. Attempting to store a `lyn.db.Connection` or `std.mem.Allocator` in `lyn.state()`
+
+`lyn.state()` values must serialize cleanly to JSON for browser hydration. Store handles on your server context struct and keep only IDs, strings, numbers, booleans, arrays, and plain structs in reactive state.
+
+### 3. Writing `std.fs` or C interop inside `onClick={() => ...}`
+
+Event handlers compile to JavaScript and cannot access the server filesystem or C libraries directly. Move that code into a top-level `pub fn` server function in your `.lynz` file and call it from `onClick` — Lyn-Zig turns it into a CSRF-protected `POST /_lyn/rpc` call automatically.
+
+### 4. Expecting `lyn.HttpServer` to load `.pem` TLS certificates directly
+
+Lyn-Zig intentionally leaves TLS termination to battle-tested reverse proxies (Caddy, Nginx, Cloudflare Tunnel) so certificate rotation, ALPN, and HTTP/2/3 stay zero-maintenance.
+
+---
+
+## Try It Yourself
+
+1. Check your toolchain and freestanding build compatibility right now:
+
+```bash
+zig version
+zig build -Dsqlite=false
+zig build && zig build test
+```
+
+2. Inspect `examples/taskboard/ui/pages/index.lynz` to see how a real app splits browser-friendly state (`draft`, `priority`, `filterPrio`) from server-side SQLite RPCs (`createTask`, `moveTask`, `deleteTask`) and a splittable service (`//lyn:service analytics`).
+
+---
+
+## Next Steps
+
+- [Getting Started](getting-started.md) — try Lyn-Zig hands-on in 15 minutes.
+- [Standalone Native Zig Binaries](standalone.md) — see the recommended Caddy/Nginx TLS deployment setup.
+- [Contributing](contributing.md) — help build roadmap items!

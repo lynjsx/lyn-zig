@@ -1,29 +1,147 @@
 # Hot Reloading (`/_lyn/hmr`)
 
-Lyn-Zig ships full native Hot Module Reloading (`src/dev/hmr.zig` + embedded `runtime/hmr.js`) directly inside `lynz serve` — matching `phpeir`'s push SSE + polling protocol with **no separate watcher binary** needed.
+## What You'll Learn
 
-## How It Works
+Nothing slows down learning web development like editing a CSS rule or component label, restarting your server, refreshing the browser, and re-typing your form inputs 50 times an hour.
 
-1. When `lynz serve` runs in development mode, every rendered HTML page includes:
-   - `<meta name="lyn-hmr" content="/_lyn/hmr">`
-   - `<script src="/_lyn/lyn.js">` -> `<script src="/_lyn/nav.js">` -> `<script src="/_lyn/hmr.js">`
-2. A background native Zig watcher thread scans your `sources` (`.lynz`, `.zig`) and `public` (`.css`) directories with content-hashed SHA-256 fingerprints (`code` and `css` computed independently, skipping `node_modules`, `.git`, `.lyn-cache`, `.zig-cache`, `zig-out`, `storage`).
-3. **Push SSE Mode (default)**: `runtime/hmr.js` opens `new EventSource('/_lyn/hmr')` (`Accept: text/event-stream`). The server holds an open SSE stream (`retry: 1000`, `: ping` heartbeats every 15 s) and pushes `data: {"code":"...","css":"...","changed":[...],"timing":{"lag":...,"scan":...,"settle":...}}\n\n` the millisecond a file is saved.
-4. **Polling Fallback (`--poll`)**: Non-EventSource clients or `lynz serve --poll` receive JSON `{"code":"...","css":"..."}` on `GET /_lyn/hmr`, which `runtime/hmr.js` automatically falls back to polling every 500 ms.
-5. **State-Preserving Swap & CSS Hot Reload**:
-   - **CSS-only edits** (`css` changed, `code` unchanged): `hmr.js` reloads only `<link rel="stylesheet">` tags with a `?lyn-hmr=<ts>` cache buster — 100% of DOM, scroll position, and island state remain untouched.
-   - **`.lynz` / `.zig` edits** (`code` changed): the watcher automatically recompiles `.lynz` files into `.lyn-cache/gen/`; `hmr.js` fetches the updated page and swaps it in place while preserving island state, shared context values, and scroll position.
-   - **Live Compile Error Overlay**: if a saved `.lynz` file has a syntax or reactivity error, the page returns HTTP 500 with `<title>Lyn error</title><pre>...</pre>`, which `hmr.js` displays in a dismiss-on-save red overlay and clears automatically once fixed.
+Lyn-Zig ships a native, zero-dependency **Hot Module Reloading (HMR)** engine (`src/dev/hmr.zig`) paired with the embedded `runtime/hmr.js` client — directly inside `lynz serve`, with **no external file-watcher binary** and **no Node.js** required.
 
-## CLI Options
+In this guide you will learn:
+
+1. How `HmrHub` computes independent SHA-256 content fingerprints for **code** (`.lynz`, `.zig`) and **CSS** (`.css`).
+2. Why **CSS-only edits** hot-swap stylesheets without resetting scroll position or form state, while **`.lynz` edits** recompile and swap DOM in place while preserving island state.
+3. How push **Server-Sent Events (SSE)** works by default and when to use the `--poll` fallback or `--no-hot`.
+4. How the live **compile error overlay** reports `LYNZ001`–`LYNZ010` errors in the browser and clears automatically the moment you save a fix.
+
+### Plain-English Mental Model: Two Separate Fingerprints (`code` vs. `css`)
+
+Most simple live-reload tools do a blunt `window.location.reload()` on every file save, wiping out your form state and counter values.
+
+Lyn-Zig's `HmrHub` tracks two independent 16-hex-character SHA-256 hashes:
+
+- **`css` fingerprint**: Hashes every `.css` file inside `public/`.
+- **`code` fingerprint**: Hashes every `.lynz` and `.zig` file inside `sources` (`ui/`).
+
+When you save `public/app.css`, **only** `css` changes — `hmr.js` updates `<link rel="stylesheet">` with a `?lyn-hmr=<timestamp>` cache buster and never touches the DOM or your `lyn.state()` variables. When you save `ui/pages/index.lynz`, `code` changes — `HmrHub` recompiles `.lynz` into `.lyn-cache/gen/` and pushes the event so `hmr.js` fetches the updated HTML and swaps the page in place while preserving island state, shared context, and scroll position!
+
+---
+
+## Step 1: Running `lynz serve` in Each HMR Mode
 
 ```bash
-# Default: live push SSE HMR + auto-recompile
+# 1. Default: Live push SSE HMR + background watcher + auto-recompile
 ./bin/lynz serve --port 8080
 
-# Force JSON fingerprint polling mode
+# 2. Force JSON fingerprint polling fallback (useful behind proxies that buffer SSE)
 ./bin/lynz serve --poll --port 8080
 
-# Disable HMR completely
+# 3. Disable HMR completely (0 HMR scripts injected)
 ./bin/lynz serve --no-hot --port 8080
 ```
+
+Expected startup output in default SSE mode:
+
+```text
+Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr))
+  App:    http://127.0.0.1:8080/
+  Studio: http://127.0.0.1:8080/_lyn/studio
+  Admin:  http://127.0.0.1:8080/_lyn/admin
+```
+
+---
+
+## Step 2: How the HMR Protocol Works End-to-End
+
+1. **HTML Injection (`src/core/page.zig`)**: When `pg.hot = true`, every rendered page includes:
+   - `<meta name="lyn-hmr" content="/_lyn/hmr">`
+   - `<script src="/_lyn/lyn.js" data-lyn-runtime></script>`
+   - `<script src="/_lyn/nav.js" data-lyn-runtime></script>` (`hmr.js` depends on `nav.js` for state-preserving DOM swaps)
+   - `<script src="/_lyn/hmr.js" data-lyn-runtime></script>`
+2. **Background Watcher Thread (`src/dev/hmr.zig`)**:
+   - Scans `code_dirs` (`.lynz`, `.zig`) and `css_dirs` (`.css`) every **`80 ms`** (`scan_interval_ms`), capping at `MAX_FILES = 5000` and skipping `node_modules`, `vendor`, `.git`, `storage`, `.lyn-cache`, `.zig-cache`, and `zig-out`.
+   - Uses a **`25 ms` settle window** (`settle_ms`) so editors that perform atomic write-and-rename saves trigger a single clean push instead of two.
+   - Re-hashes files modified within the last `3 seconds` (`RECENT_NS`) so rapid back-to-back saves within the same filesystem timestamp tick are never missed.
+3. **Push SSE Stream (`GET /_lyn/hmr` with `Accept: text/event-stream`)**:
+   - `HttpServer` hands SSE connections directly to `HmrHub.streamSse`, sending headers `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-store`, and `X-Accel-Buffering: no`.
+   - Emits `retry: 1000` plus the initial fingerprint immediately, sends `: ping` keep-alive heartbeats every **`15 s`** (`heartbeat_ms`), and pushes:
+
+```text
+data: {"code":"9f4c1a0b2e3d4f5a","css":"7b8e2c1a9d0f3e4b","changed":["ui/pages/index.lynz"],"timing":{"lag":12.4,"scan":0.8,"settle":25}}
+```
+
+4. **Polling Fallback (`GET /_lyn/hmr` without `text/event-stream` or `--poll`)**:
+   - Returns JSON `{"code":"...","css":"..."}` with `Cache-Control: no-store`. `runtime/hmr.js` automatically falls back to polling every `500 ms`.
+5. **Live Compile Error Overlay**:
+   - If you save a `.lynz` file with a compile error (e.g. `LYNZ002` or `LYNZ003`), `HmrHub.recompileProject` records the formatted diagnostics in `hub.last_error`.
+   - The page returns HTTP `500` with `<title>Lyn error</title><pre>...</pre>`, which `hmr.js` displays in a clear error overlay.
+   - The moment you fix the error and save again, `hub.clearError()` runs, the new `code` fingerprint pushes, and the overlay vanishes automatically!
+
+---
+
+## Step 3: Embedding `HmrHub` in a Custom Zig Dev Server
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn streamHmr(raw_ctx: ?*anyopaque, io: std.Io, http_req: *std.http.Server.Request) anyerror!void {
+    const hub: *lyn.hmr.HmrHub = @ptrCast(@alignCast(raw_ctx.?));
+    return hub.streamSse(io, http_req);
+}
+
+pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.hmr.HmrHub {
+    var hub = lyn.hmr.HmrHub.init(allocator, io);
+    errdefer hub.deinit();
+
+    try hub.watchProject(io, ".", "ui", "public");
+    app.hot = true;
+    app.mountHmr(lyn.hmr.HmrHub.handleHttp, &hub);
+    app.mountHmrStream(streamHmr, &hub);
+    try hub.startWatcher();
+    return hub;
+}
+```
+
+---
+
+## Where Does Each Line Run?
+
+| Component | Runs On | Notes |
+| --- | --- | --- |
+| `Watcher`, `HmrHub`, `recompileProject`, `streamSse` | Native Zig Dev Server ONLY | Stopped cleanly by `defer hub.deinit();`. |
+| `runtime/hmr.js` | Browser (dev mode only) | Never loaded when `pg.hot = false` (production). |
+
+### What Reaches the Browser (Security)
+
+- Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production).
+- In production, `/_lyn/*.js` assets are served with `Cache-Control: public, max-age=31536000, immutable` instead of `no-store`.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Editing a CSS file outside `public/`
+
+`HmrHub.watchProject` watches `public/` (or the `public` path configured in `lyn.json`) for `.css` files and `ui/` (`sources`) for `.lynz` / `.zig` files. Place stylesheets inside `public/` so CSS hot swap detects them.
+
+### 2. Adding a brand-new page file (`ui/pages/new_page.lynz`)
+
+Editing existing `.lynz` and `.css` files hot-reloads immediately. When you create a brand-new route file under `ui/pages/` or `ui/api/`, stop (`Ctrl+C`) and restart `lynz serve` so `RouteTable` registers the new URL pattern.
+
+### 3. Reverse proxy buffering SSE events
+
+If you run `lynz serve` behind Nginx locally and SSE feels delayed, check that proxy buffering respects `X-Accel-Buffering: no`, or start the server with `./bin/lynz serve --poll`.
+
+---
+
+## Try It Yourself
+
+1. Start `./bin/lynz serve examples/site --port 8080` and open `http://127.0.0.1:8080/`.
+2. Increment the quantity to `5` on the home page, then change a color in `examples/site/public/site.css` and save — watch the styling update instantly while quantity stays at `5`!
+3. Temporarily introduce a `LYNZ002` error (`<div html={x}><span>oops</span></div>`) in `index.lynz`, save to see the live red error overlay, then undo and save to watch it disappear automatically.
+
+## Next Steps
+
+- [Lyn Studio & Dev Error Page](studio.md) — inspect requests, routes, and diagnostics alongside HMR.
+- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ010` diagnostics right inside your editor before you even hit Save.
+- [CLI & Scaffolding (`lynz`)](cli.md) — review all `lynz serve` flags.

@@ -1,12 +1,52 @@
 # Getting Started with Lyn-Zig
 
+## What You'll Learn
+
+By the end of this 15-minute walkthrough, you will:
+
+1. Verify your **Zig 0.17.1+** toolchain and build the native `lynz` CLI binary.
+2. Scaffold a full-stack Lyn-Zig project and understand every generated folder and file.
+3. Write a **static page** that ships **0 bytes of JavaScript**.
+4. Upgrade it into an **interactive island** using `lyn.state()` and a typed **Server Function (RPC)** — with no `fetch()`, no `async`/`await`, and no Node.js.
+5. Explore **Lyn Studio (`/_lyn/studio`)**, **Lyn Admin (`/_lyn/admin`)**, and all 4 full-stack showcase apps.
+
+### Mental Model: Why Zig + JSX?
+
+In traditional web stacks, you maintain two separate worlds: a backend language (Python, PHP, Go, Ruby) and a JavaScript frontend framework with a bundler (`vite`, `webpack`, `node_modules`).
+
+Lyn-Zig unifies both worlds inside `.lynz` files:
+
+- **Server-Side Rendering (SSR)** runs as compiled native Zig returning a `lyn.Node` tree. Every visitor receives finished HTML on the very first HTTP response.
+- **Selective Hydration (Islands)** means static markup stays pure HTML with **0 bytes of JavaScript**. Only components that hold reactive state (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`) or attach event handlers (`onClick`, `onInput`) emit minimal browser JavaScript.
+- **Single-Binary Runtime** means the tiny minified browser runtime (`runtime/dist/*.js`) is compiled straight into your Zig executable via `@embedFile`. You never need Node.js installed on your server.
+
+---
+
 ## Requirements
 
-- **Zig 0.17.1+** (`zig version`)
-- System `sqlite3` library (preinstalled on macOS and standard Linux; pass `-Dsqlite=false` for pure-Zig freestanding builds)
-- **No Node.js required** at runtime — the minified browser runtime is compiled directly into your Zig binary via `@embedFile`.
+| Requirement | Version / Notes |
+| --- | --- |
+| Zig Compiler | **Zig 0.17.1+** (uses Zig 0.17 `std.Io`, unmanaged `std.ArrayList`, and `std.process.Init`). Check with `zig version`. |
+| System SQLite3 | `libsqlite3` (preinstalled on macOS and standard Linux). Pass `-Dsqlite=false` for pure-Zig freestanding builds without C linking. |
+| Node.js / npm | **Not required** to build, test, develop, or deploy Lyn-Zig apps. |
 
-## 1. Build the CLI & Verify Tests
+Check your Zig version before starting:
+
+```bash
+zig version
+```
+
+Expected output:
+
+```text
+0.17.1
+```
+
+---
+
+## Step 1: Clone, Build `lynz`, and Run the Test Suite
+
+Clone the repository and compile the `lynz` CLI binary along with all unit and end-to-end tests:
 
 ```bash
 git clone https://github.com/lynjsx/lyn-zig.git
@@ -15,51 +55,66 @@ zig build && zig build test
 ./bin/lynz version
 ```
 
-## 2. Scaffold a New Project
+Expected output:
 
-Pick one of the four presets:
+```text
+lynz v0.1.0 (Zig 0.17.1)
+```
+
+What just happened?
+
+- `zig build` compiled `src/main.zig` and the `lyn` module (`src/root.zig`), embedded `runtime/dist/*` via `@embedFile`, linked system `sqlite3`, and placed the executable at `zig-out/bin/lynz`.
+- `zig build test` ran every unit test in `src/` and every integration test in `tests/e2e_test.zig` under `std.testing.allocator`, verifying **zero memory leaks** across the compiler, HTTP server, SQLite engine, RBAC, Admin Console, Studio, and HMR watcher.
+- `./bin/lynz` is a small wrapper script that builds `zig-out/bin/lynz` if missing and forwards all arguments to it.
+
+---
+
+## Step 2: Scaffold Your First Project
+
+`lynz new` supports four project presets:
 
 ```bash
-# Full-stack default (pages, API, Admin, Studio, SQLite)
+# Default full-stack starter (pages, API, Admin, Studio, SQLite)
 ./bin/lynz new my-app
 
-# Minimal static/interactive site
-./bin/lynz new my-site --minimal
-
-# REST / JSON API starter
-./bin/lynz new my-api --api
-
-# Multi-page SaaS starter
-./bin/lynz new my-saas --saas
+# Other presets:
+# ./bin/lynz new my-site --minimal
+# ./bin/lynz new my-api --api
+# ./bin/lynz new my-saas --saas
 ```
 
-## 3. Write Your First `.lynz` Page
+Expected terminal output:
 
-Open `my-app/ui/pages/index.lynz`:
-
-```zig
-const lyn = @import("lyn");
-
-pub fn saveNote(text: []const u8) ![]const u8 {
-    return text;
-}
-
-//lyn:route GET /
-pub fn Index() lyn.Node {
-    var draft = lyn.state("");
-    var saved = lyn.state("");
-    return (
-        <main>
-            <h1>Quick Notes</h1>
-            <input value={draft} onInput={(e) => draft = e.target.value} placeholder="Write a note..." />
-            <button onClick={() => saved = saveNote(draft)}>Save</button>
-            <p>Last saved: {saved}</p>
-        </main>
-    );
-}
+```text
+Scaffolded Lyn-Zig (fullstack) project in ./my-app
+Run:
+  cd my-app
+  lynz check
+  lynz serve
 ```
 
-## 4. Check, Inspect & Run
+Inspect the generated directory tree:
+
+```text
+my-app/
+├── lyn.json                  # Project config: sources, pages, public, cache, navigation mode
+├── .env                      # Local environment variables (APP_NAME, APP_PORT, DB_PATH, APP_SECRET)
+├── migrations/               # Numbered SQL migration files (tracked in _lyn_migrations)
+├── public/
+│   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)
+└── ui/
+    ├── api/
+    │   └── health.lynz       # GET /api/health endpoint + //lyn:admin stats panel
+    ├── components/           # Reusable .lynz components and UI Kit components
+    └── pages/
+        └── index.lynz        # Home page mapped to GET /
+```
+
+---
+
+## Step 3: Start the Live Development Server
+
+Move into `my-app`, run the static checker, list discovered routes, and start the dev server:
 
 ```bash
 cd my-app
@@ -68,25 +123,225 @@ cd my-app
 ../bin/lynz serve --port 8080
 ```
 
-Open:
-- **App**: `http://127.0.0.1:8080/`
-- **Lyn Studio**: `http://127.0.0.1:8080/_lyn/studio`
-- **Lyn Admin**: `http://127.0.0.1:8080/_lyn/admin`
+Expected output from `lynz check`:
 
-## 5. Try the 4 Standard Showcase Apps
+```text
+OK: 0 diagnostics found.
+```
 
-All 4 standard Lyn showcase apps ship ready to run with live SQLite3 persistence, SPA `<lyn-slot>` layouts, 0-JS static pages, push SSE HMR, Lyn Studio, and Admin Console RBAC:
+Expected output from `lynz list`:
+
+```text
+Lyn-Zig Project (.): 2 .lynz file(s)
+
+Routes:
+  GET    /                            [page] Index (./ui/pages/index.lynz)
+  GET    /api/health                  [endpoint] healthStats (./ui/api/health.lynz)
+
+Server RPCs & Permissions:
+  RPC        greetServer (./ui/pages/index.lynz)
+```
+
+Expected output from `lynz serve --port 8080`:
+
+```text
+Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr))
+  App:    http://127.0.0.1:8080/
+  Studio: http://127.0.0.1:8080/_lyn/studio
+  Admin:  http://127.0.0.1:8080/_lyn/admin
+```
+
+Open those three URLs in your browser:
+
+- **Your App (`http://127.0.0.1:8080/`)**: Click **Increment** (runs instantly in the browser) and **Ping Server RPC** (calls `greetServer` on the Zig server over `POST /_lyn/rpc`).
+- **Lyn Studio (`http://127.0.0.1:8080/_lyn/studio`)**: Developer dashboard showing masked `.env` variables, discovered routes, RPCs, SQLite tables, live channels, and every profiled HTTP request.
+- **Lyn Admin (`http://127.0.0.1:8080/_lyn/admin`)**: Application Admin Console displaying the `Service Health` KPI card discovered from `//lyn:admin` in `ui/api/health.lynz`.
+
+Keep the server running — Hot Module Reloading (HMR) over SSE watches your files and updates the browser automatically whenever you save.
+
+---
+
+## Step 4: Build a Static Page (0 Bytes of JavaScript)
+
+Create a new file `my-app/ui/pages/about.lynz`:
+
+```zig
+const lyn = @import("lyn");
+
+//lyn:route GET /about
+pub fn About() lyn.Node {
+    return (
+        <main class="card">
+            <h1>About My Lyn-Zig App</h1>
+            <p>This page uses no reactive state and no event handlers.</p>
+            <p>The compiler emits finished HTML and zero bytes of component JavaScript.</p>
+            <p><a href="/">Back to Home</a></p>
+        </main>
+    );
+}
+```
+
+Restart `../bin/lynz serve --port 8080` so the new route is registered (editing existing files hot-reloads without restarting), then open `http://127.0.0.1:8080/about`.
+
+### Gentle Zig Breakdown
+
+- `const lyn = @import("lyn");` imports the Lyn-Zig framework module.
+- `pub fn About() lyn.Node` declares a public function that returns a `lyn.Node` tree. Returning `lyn.Node` tells the `.lynz` compiler that `About` is a **Component**.
+- `//lyn:route GET /about` is a doc-comment directive binding this component to `GET /about`. (Files inside `ui/pages/` also get automatic file-based routes even without `//lyn:route` — see [Pages, Layouts & SPA Navigation](pages.md).)
+- Because `About` has no `lyn.state()` and no `onClick`/`onInput` handlers, the compiler generates **0 bytes** of island JavaScript.
+
+---
+
+## Step 5: Build an Interactive Page with State & Server RPC
+
+Now replace `my-app/ui/pages/index.lynz` with a complete Quick Notes page that combines local browser reactivity with a typed Zig server function:
+
+```zig
+const lyn = @import("lyn");
+
+// Plain server Zig function (does NOT return lyn.Node).
+// Calling it from an event handler automatically exposes it over POST /_lyn/rpc.
+pub fn saveNote(note: []const u8) ![]const u8 {
+    return note;
+}
+
+//lyn:route GET /
+pub fn Index() lyn.Node {
+    var draft = lyn.state("");
+    var saved = lyn.state("Nothing saved yet");
+    var saveCount = lyn.state(0);
+
+    return (
+        <main class="card">
+            <h1>Quick Notes</h1>
+            <p>Draft preview: <strong>{draft}</strong></p>
+            <input
+                value={draft}
+                onInput={(e) => draft = e.target.value}
+                placeholder="Type a note..."
+            />
+            <div style="margin-top:12px">
+                <button onClick={() => { saved = saveNote(draft); saveCount += 1; draft = ""; }}>
+                    Save to Server
+                </button>
+            </div>
+            <p>Last saved: {saved}</p>
+            <p>Total saves: {saveCount}</p>
+            <p><a href="/about">Read the 0-JS About Page</a></p>
+        </main>
+    );
+}
+```
+
+Save the file. Because HMR is active, your open browser tab updates automatically!
+
+Let's unpack the Zig types in `saveNote`:
+
+- `note: []const u8` — a Zig read-only byte slice (a string). Unlike C's `char*`, a Zig slice carries its own length (`note.len`), preventing buffer overruns.
+- `![]const u8` — a Zig **error union**. The `!` means "this function returns a `[]const u8` on success, or an error if something goes wrong."
+
+---
+
+## Where Does Each Line Run?
+
+Understanding execution boundaries is the single most important skill in Lyn-Zig. Here is where each part of `index.lynz` executes:
+
+| Code in `index.lynz` | Where It Runs | Why |
+| --- | --- | --- |
+| `pub fn saveNote(note: []const u8) ![]const u8` | **Native Zig Server (RPC)** | Non-component `pub fn` called from an event handler; runs only on the server via `POST /_lyn/rpc`. |
+| `var draft = lyn.state("");` | **SSR initial value, then Browser JS** | Initialized on the server for first paint, serialized into `data-pe-state`, then mutated live in the browser. |
+| `onInput={(e) => draft = e.target.value}` | **Compiled Browser JS** | Runs locally in the browser on every keystroke with zero network latency. |
+| `saved = saveNote(draft);` inside `onClick` | **Browser JS calls Typed Server RPC** | Compiler lowers `saveNote(draft)` to `(await __lyn.rpc("saveNote", [draft]))` automatically. |
+| `<h1>Quick Notes</h1>` | **Native Zig SSR** | Rendered directly to HTML on the server and sent in the initial HTTP response. |
+
+### What Reaches the Browser (Security)
+
+- The body of `saveNote` **never** leaves the server. Database queries, API keys, file paths, and business logic stay inside your compiled Zig binary.
+- Only the **function name** (`"saveNote"`), the **event handler expressions**, and the **initial JSON values** of your `lyn.state()` variables are sent to the browser.
+- All `{expr}` text interpolations are automatically HTML-escaped (`&`, `<`, `>`, `"`, `'`), blocking Cross-Site Scripting (XSS).
+- `POST /_lyn/rpc` enforces `X-Lyn-Rpc: 1` and same-origin verification so third-party websites cannot trigger your server functions via CSRF.
+
+---
+
+## Step 6: Explore the 4 Standard Showcase Apps
+
+From the `lyn-zig` repository root, you can run any of the four complete showcase applications immediately. Each includes real SQLite3 persistence, SPA `<lyn-slot>` layouts, a 0-JS static page, push SSE HMR, Lyn Studio, and an Admin Console with RBAC:
 
 ```bash
-# 1. Kumo Tea & Craft (storefront, catalog, 0-JS About, SQLite cart RPC, Admin Catalog)
+# 1. Kumo Tea & Craft — editorial storefront, catalog, 0-JS About, SQLite cart RPC, Admin Catalog
 ./bin/lynz serve examples/site --port 8080
 
-# 2. Zig TaskBoard (HTML5 DnD, SQLite CRUD RPCs, //lyn:service analytics, CSV Import Admin)
+# 2. Zig TaskBoard — HTML5 Drag-and-Drop Kanban, SQLite CRUD RPCs, //lyn:service, CSV Import Admin
 ./bin/lynz serve examples/taskboard --port 8080
 
-# 3. ShiftGrid Hospital Roster (shift claiming, swap approvals, 0-JS Staff Directory, forecast API)
+# 3. ShiftGrid Hospital Roster — shift claiming, swap approvals, 0-JS Staff Directory, forecast API
 ./bin/lynz serve examples/roster --port 8080
 
-# 4. BayaniCoop Member Portal (persona switching, savings/CBU, loan calculator, Credit Committee approvals)
+# 4. BayaniCoop Member Portal — persona switcher, savings/CBU, loans, Credit Committee approvals
 ./bin/lynz serve examples/coop --port 8080
 ```
+
+Read their `.lynz` files under `examples/*/ui/` to see realistic patterns in action.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Wrong Zig version (`error: root struct of file 'std' has no member named 'Io'`)
+
+Lyn-Zig targets **Zig 0.17.1+**, which introduced the new `std.Io` and `std.process.Init` APIs. Older versions like Zig 0.13, 0.14, or 0.15 will fail to compile.
+
+**Fix:** Check `zig version` and install Zig 0.17.1 or newer.
+
+### 2. Missing `libsqlite3` on minimal Linux containers
+
+If `zig build` complains that `-lsqlite3` cannot be found, install your distro's SQLite development package (`libsqlite3-dev` on Debian/Ubuntu, `sqlite-devel` on Fedora) or build freestanding without SQLite:
+
+```bash
+zig build -Dsqlite=false
+```
+
+### 3. Nesting `lyn.state()` inside `if` or `for` (`LYNZ003`)
+
+```zig
+// WRONG: triggers compile error LYNZ003
+pub fn Broken(show: bool) lyn.Node {
+    if (show) {
+        var count = lyn.state(0);
+    }
+    return (<p>Hi</p>);
+}
+```
+
+**Fix:** Always declare `lyn.state()`, `lyn.context()`, `lyn.live()`, and `lyn.call()` at the top level of the component function body.
+
+### 4. Unused function parameter compiler error in Zig
+
+Zig treats unused function parameters as compile errors (not warnings). If a server function ignores a parameter temporarily, discard it explicitly:
+
+```zig
+pub fn addToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
+```
+
+### 5. Duplicate routes across files (`LYNZ010`)
+
+If two `.lynz` files declare `//lyn:route GET /about`, `lynz check` reports diagnostic `LYNZ010: Duplicate route definition detected`. Run `./bin/lynz list` to see every registered route and which file defined it.
+
+---
+
+## Try It Yourself
+
+1. Add a **Clear** button to `my-app/ui/pages/index.lynz` that resets `draft = ""` and `saveCount = 0`.
+2. Add a second server function `pub fn noteLength(note: []const u8) !usize { return note.len; }` and wire a button that calls it.
+3. Run `../bin/lynz check` and `../bin/lynz list` to confirm `noteLength` appears under `Server RPCs`.
+4. Open `http://127.0.0.1:8080/_lyn/studio`, click **Routes & RPC**, and watch your requests appear in the **Profiler** tab.
+
+## Next Steps
+
+- [Common Snippets & Cookbook](snippets.md) — ready-to-paste recipes for everyday tasks.
+- [Components, State & Server Functions](components.md) — deep dive into `.lynz` syntax, reactivity, and `LYNZ001`–`LYNZ010`.
+- [Pages, Layouts & SPA Navigation](pages.md) — nested layouts, dynamic `[slug].lynz` URLs, and `lyn.Page`.
+- [CLI & Scaffolding (`lynz`)](cli.md) — learn every `lynz` command and CI flag.

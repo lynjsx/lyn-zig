@@ -1,62 +1,278 @@
-# Multipart File Uploads & Local / S3 Storage
+# File Uploads & Local / S3 Storage
 
-## Multipart `UploadedFile` Validation (`src/http/request.zig`)
+## What You'll Learn
 
-Parse `multipart/form-data` bodies and enforce size, MIME, extension, and magic-byte image checks:
+Handling user file uploads safely is a classic source of web security bugs (path traversal `../../etc/passwd`, fake `.png` extensions hiding executable scripts, oversized payloads exhausting RAM, and leaked cloud storage keys). Lyn-Zig builds all of these defenses directly into `lyn.UploadedFile` (`src/http/request.zig`) and `lyn.storage` (`src/storage/storage.zig`) with zero external dependencies.
+
+In this guide you will learn:
+
+1. How to parse `multipart/form-data` uploads with `req.parseMultipart` and validate files with `UploadedFile.validate` (including **magic-byte image sniffing** and **SHA-256 hashing**).
+2. How to store files safely on disk with `LocalDisk` (path-hardened via `validateStorageKey`) and generate **HMAC-signed temporary download URLs**.
+3. How to use `MemoryDisk` in unit tests so tests never touch the filesystem.
+4. How to sign requests and generate presigned URLs for **Amazon S3, Cloudflare R2, and MinIO** using pure-Zig **AWS Signature Version 4 (SigV4)** (`S3Disk`).
+5. How to wire reactive `0`–`100%` upload progress in `.lynz` using `lyn.call()`.
+
+### Plain-English Mental Model
+
+1. **Never trust the filename or `Content-Type` header.** Anyone can rename `evil.html` to `photo.png` and claim `Content-Type: image/png`. Setting `.require_image = true` inspects the actual first bytes of the file (magic bytes) to verify it is a genuine PNG, JPEG, GIF, or WEBP image.
+2. **Never join raw user input onto a directory path.** `validateStorageKey` rejects `..`, `.`, leading `/` or `\`, backslashes, `?`, `#`, and control characters before any disk operation occurs.
+3. **Never give browsers your AWS `secret_key`.** Your Zig server uses `S3Disk` to compute a short-lived SigV4 presigned URL and hands only that expiring URL to the browser.
+
+---
+
+## Step 1: Parsing & Validating Uploads (`lyn.UploadedFile`)
+
+Here is a complete multipart upload endpoint:
 
 ```zig
-var mp = try req.parseMultipart(req.allocator);
-defer mp.deinit();
+const std = @import("std");
+const lyn = @import("lyn");
 
-const file = mp.file("avatar") orelse return error.MissingFile;
-try file.validate(.{
-    .max_bytes = 5 * 1024 * 1024,
-    .allowed_mimes = &.{"image/*"},
-    .allowed_extensions = &.{ "png", "jpg", "webp" },
-    .require_image = true, // verifies PNG/JPEG/GIF/WebP magic bytes
-});
+pub fn handleAvatarUpload(
+    req: *lyn.Request,
+    disk: lyn.storage.LocalDisk,
+    io: std.Io,
+    now_sec: i64,
+) !lyn.Response {
+    var mp = try req.parseMultipart(req.allocator);
+    defer mp.deinit();
 
-const digest = file.sha256Hex();
-try file.saveTo(io, "storage/avatars/pic.png");
+    // Optional companion form fields
+    const caption = mp.fields.get("caption") orelse "";
+
+    const file = mp.file("avatar") orelse {
+        return lyn.Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing 'avatar' file field\"}");
+    };
+
+    // Enforce size, MIME, extension, AND real image magic bytes
+    file.validate(.{
+        .max_bytes = 5 * 1024 * 1024, // 5 MiB
+        .allowed_mimes = &.{"image/*"},
+        .allowed_extensions = &.{ "png", "jpg", "jpeg", "webp" },
+        .require_image = true,
+    }) catch |err| {
+        const msg = switch (err) {
+            error.EmptyFile => "{\"error\":\"Uploaded file is empty\"}",
+            error.FileTooLarge => "{\"error\":\"File exceeds 5 MiB limit\"}",
+            error.DisallowedMimeType => "{\"error\":\"Unsupported MIME type\"}",
+            error.DisallowedExtension => "{\"error\":\"Unsupported file extension\"}",
+            error.NotAnImage => "{\"error\":\"File bytes are not a valid PNG/JPEG/GIF/WEBP image\"}",
+        };
+        return lyn.Response.jsonRaw(req.allocator, 422, msg);
+    };
+
+    // Content-addressed key using SHA-256 prevents filename collisions and traversal
+    const digest = file.sha256Hex();
+    const ext = file.extension();
+    const key = try std.fmt.allocPrint(req.allocator, "avatars/{s}.{s}", .{ digest[0..24], ext });
+    defer req.allocator.free(key);
+
+    try disk.put(io, key, file.data);
+
+    // Issue a temporary HMAC-signed URL valid for 15 minutes
+    const tmp_url = try disk.temporaryUrl(req.allocator, key, now_sec + 900);
+    defer req.allocator.free(tmp_url);
+
+    return lyn.Response.jsonValue(req.allocator, 201, .{
+        .ok = true,
+        .key = key,
+        .size = file.size(),
+        .sha256 = &digest,
+        .caption = caption,
+        .url = tmp_url,
+    });
+}
 ```
 
-## Reactive Upload Progress in `.lynz`
+### Magic Bytes Checked by `UploadedFile.looksLikeImage()`
 
-Use `lyn.call("/api/upload", .{ .method = "POST", .lazy = true })` in `.lynz` components — the embedded `call.js` runtime automatically uses `XMLHttpRequest` to stream `0`–`100%` upload `$progress` and aborts cleanly if the island unmounts.
+| Format | Leading Magic Bytes Verified |
+| --- | --- |
+| PNG | `\x89PNG\r\n\x1a\n` (8 bytes) |
+| JPEG | `0xFF 0xD8 0xFF` (3 bytes) |
+| GIF | `GIF87a` or `GIF89a` (6 bytes) |
+| WEBP | `RIFF....WEBP` (12 bytes) |
 
-## Path-Hardened `LocalDisk` & HMAC Signed Temporary URLs (`src/storage/storage.zig`)
+---
 
-Every key passes `validateStorageKey()` (rejecting `..`, `.`, leading `/`, `\`, `?`, `#`, and control bytes with `error.InvalidPath`):
+## Step 2: Path-Hardened `LocalDisk` & Signed Temporary URLs
+
+`LocalDisk` stores files under `root_dir`, automatically creates parent directories, enforces `validateStorageKey`, and can sign and verify time-limited download links using domain-separated HMAC-SHA256 (`"lyn.storage.tmp.v1"`):
 
 ```zig
 const disk = lyn.storage.LocalDisk{
     .allocator = allocator,
-    .root_dir = "storage/app",
-    .base_url = "/files",
-    .signing_secret = env.getOr("APP_SECRET", "dev-secret"),
+    .root_dir = "storage/uploads",
+    .base_url = "/storage",
+    .signing_secret = env.getOr("APP_SECRET", "change-me-in-production"),
 };
 
-try disk.put(io, "invoices/2026-01.pdf", pdf_bytes);
-const temp_url = try disk.temporaryUrl(allocator, "invoices/2026-01.pdf", now_sec + 300);
-defer allocator.free(temp_url);
+try disk.put(io, "reports/q4.pdf", pdf_bytes);
+
+if (disk.exists(io, "reports/q4.pdf")) {
+    const bytes = try disk.get(io, allocator, "reports/q4.pdf"); // 64 MiB safety cap
+    defer allocator.free(bytes);
+}
+
+// Generate expiring URL: /storage/reports/q4.pdf?expires=1700000900&sig=<64-hex>
+const url = try disk.temporaryUrl(allocator, "reports/q4.pdf", now_sec + 900);
+defer allocator.free(url);
+
+// Verify inside your download route handler
+const valid = disk.verifyTemporaryUrl(allocator, key, expires_at, sig_hex, now_sec);
+if (!valid) return lyn.Response.text(req.allocator, 403, "Link expired or invalid");
 ```
 
-## Pure-Zig AWS SigV4 `S3Disk` (Amazon S3, Cloudflare R2, MinIO)
-
-Computes canonical requests, SHA-256 payload hashes, `AWS4-HMAC-SHA256` signing keys, Authorization headers, and presigned `GET`/`PUT` URLs with zero external SDKs:
+### `MemoryDisk` for Fast Unit Tests
 
 ```zig
-const s3 = lyn.storage.S3Disk{
-    .endpoint = "https://s3.us-east-1.amazonaws.com",
-    .region = "us-east-1",
-    .bucket = "my-bucket",
-    .access_key = env.get("AWS_ACCESS_KEY_ID").?,
-    .secret_key = env.get("AWS_SECRET_ACCESS_KEY").?,
-};
+var mem_disk = lyn.storage.MemoryDisk.init(allocator);
+defer mem_disk.deinit();
 
-var signed = try s3.signRequest(allocator, "PUT", "uploads/hello.txt", "hello", "20261216T093000Z".*);
-defer signed.deinit(allocator);
-
-const presigned = try s3.presignedUrl(allocator, "GET", "uploads/hello.txt", 900, "20261216T093000Z".*);
-defer allocator.free(presigned);
+try mem_disk.put("avatars/u1.png", "\x89PNG\r\n\x1a\n...");
+const stored = mem_disk.get("avatars/u1.png").?;
 ```
+
+---
+
+## Step 3: Pure-Zig AWS SigV4 Cloud Storage (`S3Disk`)
+
+`S3Disk` implements the full **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** signing algorithm in pure Zig (`std.crypto.hash.sha2.Sha256` + `HmacSha256`) — zero AWS SDKs, zero C libraries, and compatible with **Amazon S3**, **Cloudflare R2**, and **MinIO**:
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub fn s3Example(allocator: std.mem.Allocator) !void {
+    const s3 = lyn.storage.S3Disk{
+        .endpoint = "https://s3.us-east-1.amazonaws.com",
+        // For Cloudflare R2: "https://<account_id>.r2.cloudflarestorage.com" (region = "auto")
+        // For local MinIO:   "http://127.0.0.1:9000" (region = "us-east-1")
+        .region = "us-east-1",
+        .bucket = "lyn-uploads",
+        .access_key = "AKIAEXAMPLE",
+        .secret_key = "SECRETKEYEXAMPLE",
+    };
+
+    // 1. Sign a server-to-S3 PUT request
+    var signed = try s3.signRequest(
+        allocator,
+        "PUT",
+        "avatars/user-1.png",
+        "png-bytes-here",
+        "20261216T093000Z".*,
+    );
+    defer signed.deinit(allocator);
+    // Attach signed.authorization, signed.amz_date, and signed.payload_sha256 to signed.url
+
+    // 2. Generate a 5-minute presigned GET (or PUT) URL for direct browser download/upload
+    const presigned = try s3.presignedUrl(
+        allocator,
+        "GET",
+        "avatars/user-1.png",
+        300,
+        "20261216T093000Z".*,
+    );
+    defer allocator.free(presigned);
+}
+```
+
+---
+
+## Step 4: Reactive File Upload with Live `0`–`100%` `$progress` in `.lynz`
+
+In a `.lynz` component, declare `lyn.call(...)` at the top level to wrap `POST /api/upload` with automatic `$progress`, race protection, and abort-on-unmount (`runtime/dist/call.js`):
+
+```zig
+// ui/pages/upload.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /upload
+pub fn UploadPage() lyn.Node {
+    var upload = lyn.call("/api/upload", .{ .method = "POST", .lazy = true });
+
+    return (
+        <main class="card">
+            <h1>Upload Attachment</h1>
+            <input type="file" onChange={(e) => upload.run(e.target.files[0])} />
+            <p>Upload status: {upload}</p>
+        </main>
+    );
+}
+```
+
+---
+
+## Complete API Reference
+
+### `lyn.UploadedFile` (`src/http/request.zig`)
+
+| Method / Field | Signature / Default | Purpose |
+| --- | --- | --- |
+| `field_name`, `filename`, `content_type`, `data` | `[]const u8` | Parsed multipart part metadata and raw payload bytes. |
+| `size()` | `usize` | Byte length of `data`. |
+| `extension()` | `[]const u8` | Text after the final `.` in `filename` (or `""`). |
+| `sha256Hex()` | `[64]u8` | Lowercase hex SHA-256 digest of `data`. |
+| `looksLikeImage()` | `bool` | Checks PNG, JPEG, GIF, and WEBP magic bytes. |
+| `validate(rules: UploadRules)` | `UploadValidationError!void` | Validates non-empty, `max_bytes` (default 10 MiB), `allowed_mimes` (supports `image/*`), `allowed_extensions`, and `require_image`. |
+| `saveTo(io, dest_path)` | `!void` | Creates parent folders and writes `data` directly to `dest_path`. |
+
+### `lyn.storage` (`src/storage/storage.zig`)
+
+| Symbol | Purpose |
+| --- | --- |
+| `validateStorageKey(key)` | Rejects empty keys, leading `/` or `\`, `.`, `..`, `\`, `?`, `#`, and ASCII control bytes with `error.InvalidPath`. |
+| `LocalDisk` (`put`, `get`, `exists`, `delete`, `temporaryUrl`, `verifyTemporaryUrl`) | Local filesystem disk with HMAC temporary URLs and 64 MiB read cap. |
+| `MemoryDisk` (`init`, `deinit`, `put`, `get`) | In-memory map enforcing `validateStorageKey` for tests. |
+| `S3Disk` (`signRequest`, `presignedUrl`) | Pure-Zig AWS SigV4 request signing and presigned URLs for S3, R2, and MinIO. |
+
+---
+
+## Where Does Each Line Run?
+
+| Operation | Runs On | Purpose |
+| --- | --- | --- |
+| `lyn.call("/api/upload", ...)` | Browser JS (`call.js`) | Sends multipart upload and updates progress state (`0`–`100%`). |
+| `req.parseMultipart` + `file.validate` | Native Zig Server | Enforces `app.max_upload_bytes` (32 MiB), MIME/extension rules, and magic bytes. |
+| `LocalDisk` / `S3Disk` | Native Zig Server | Persists bytes and signs temporary/presigned URLs using server secrets. |
+
+### What Reaches the Browser (Security)
+
+- Store uploaded files **outside** `public/` (for example in `storage/uploads/`) and serve downloads through a route that verifies `disk.verifyTemporaryUrl(...)` or checks permissions. Never allow arbitrary user uploads into a folder served with raw HTML execution.
+- Keep `LocalDisk.signing_secret` and `S3Disk.secret_key` in `.env` (never in `.lynz` state or public files).
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. `error.InvalidPath` when storing a file using the user's raw filename
+
+Users can send filenames containing `../` or query characters (`?`, `#`).
+
+**Fix:** Always generate your own storage key (such as `avatars/<sha256>.<ext>`) instead of passing `file.filename` straight to `disk.put`.
+
+### 2. Forgetting `defer signed.deinit(allocator);` on `S3Disk.signRequest`
+
+`SignedHeaders` allocates `authorization` and `url`. Always call `defer signed.deinit(allocator);`.
+
+### 3. Passing an upload larger than 32 MiB
+
+`lyn.App.max_upload_bytes` and `HttpServer.ListenOptions.max_body_bytes` default to `32 * 1024 * 1024` (32 MiB), returning HTTP `413 Payload Too Large` when exceeded. Increase both fields explicitly if your app accepts larger media uploads.
+
+### 4. Nesting `lyn.call(...)` inside an `if` block (`LYNZ003`)
+
+Like `lyn.state()`, `lyn.call()` must be declared at the top level of the component function.
+
+---
+
+## Try It Yourself
+
+1. Write a Zig test that creates a fake `lyn.UploadedFile` with `filename = "fake.png"`, `content_type = "image/png"`, and `data = "<script>alert(1)</script>"`.
+2. Call `file.validate(.{ .require_image = true })` and verify with `std.testing.expectError(error.NotAnImage, ...)` that the fake image is rejected.
+3. Pass `"../secret.txt"` to `lyn.storage.validateStorageKey` and verify it returns `error.InvalidPath`.
+
+## Next Steps
+
+- [JSON & Multipart Endpoints](endpoints.md) — learn how `App` handles `POST` multipart requests and CSRF checks.
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — accept CSV file uploads directly inside `/_lyn/admin` with `type=import`.
+- [Durable Job Queue & Live Progress](queue.md) — process uploaded images or CSVs asynchronously in the background.

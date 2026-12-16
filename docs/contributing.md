@@ -1,30 +1,146 @@
 # Contributing to Lyn-Zig
 
-## Development Workflow
+## What You'll Learn
+
+Whether you are a student submitting your first open-source documentation fix or a systems engineer optimizing the `.lynz` compiler, welcome! Lyn-Zig is intentionally small, readable, and zero-dependency so you can understand the whole framework in an afternoon.
+
+In this guide you will learn:
+
+1. How the `lyn-zig` repository is organized (`src/`, `runtime/`, `examples/`, `tests/`, `docs/`).
+2. How to run the full leak-checked test suite, freestanding build check, and example app checks.
+3. How to edit and rebuild the embedded browser runtime (`runtime/*.js` -> `runtime/dist/*`).
+4. Our coding conventions (Zig 0.17 idioms, zero external Zig deps, leak checking, and docs standards).
+
+---
+
+## Step 1: Repository Map
+
+```text
+lyn-zig/
+├── build.zig               # Build & test graph (lyn module, lynz CLI, e2e_test, -Dsqlite option)
+├── bin/lynz                # Wrapper script building/invoking zig-out/bin/lynz
+├── src/
+│   ├── root.zig            # Public module exports & test refAllDecls
+│   ├── main.zig            # CLI entrypoint (std.process.Init)
+│   ├── core/               # node.zig, page.zig, context.zig, sync.zig
+│   ├── compiler/           # jsx_parser.zig, directives.zig, compiler.zig, project.zig
+│   ├── http/               # request.zig, response.zig, router.zig, middleware.zig, rpc.zig, app.zig, server.zig
+│   ├── db/                 # Native SQLite3 C-ABI, QueryBuilder, Migrator, ModelRepo
+│   ├── auth/               # auth.zig (PBKDF2/Sessions/Tokens/OAuth PKCE), permissions.zig (RBAC)
+│   ├── cache/              # MemoryCache, DatabaseCache, RedisResp2
+│   ├── storage/            # LocalDisk, MemoryDisk, S3Disk (AWS SigV4)
+│   ├── mail/               # Mailer, Message MIME, SMTP, API payloads
+│   ├── queue/              # Durable Queue, backoff, leases, progress
+│   ├── schedule/           # 5-field CronExpression & Scheduler
+│   ├── live/               # LiveHub (ETag 304, SSE, DB auto-watch)
+│   ├── events/             # EventBus & BroadcastHub
+│   ├── service/            # Microservices Mesh & ServiceAuth
+│   ├── admin/              # AdminPanel + embedded admin.html & login.html
+│   ├── dev/                # HmrHub + Lyn Studio + embedded studio.html
+│   ├── lsp/                # Built-in LSP 3.17 stdio server
+│   ├── ui/                 # uikit.zig & zindex.zig
+│   ├── testing/            # AppTester, TestResponse, BrowserSession CDP
+│   ├── config/             # env.zig (.env parser + secret redaction)
+│   ├── validation/         # validator.zig (fail-closed rules)
+│   ├── demo/               # Live SQLite demo runtime for showcase apps
+│   └── cli/                # cli.zig (all lynz subcommands)
+├── runtime/                # Browser runtime JS sources & build.mjs -> runtime/dist/* (@embedFile)
+├── examples/               # 4 standard showcase apps (site, taskboard, roster, coop) + kanban
+├── tests/e2e_test.zig      # Full-stack integration & multi-threaded tests
+├── docs/                   # All 29 documentation guides
+└── llms.txt                # Compact LLM-friendly framework reference
+```
+
+---
+
+## Step 2: Development & Verification Workflow
+
+Before opening a pull request, run every check below from the repository root:
 
 ```bash
-# 1. Run all Zig library & CLI unit/integration tests (with leak checking!)
-zig build test
+# 1. Build the CLI and run ALL unit + E2E tests (with Zig leak checking!)
+zig build && zig build test
 
 # 2. Verify freestanding pure-Zig build without SQLite3 C linking
 zig build -Dsqlite=false
 
-# 3. Verify example apps pass static checks
+# 3. Verify all 5 example apps pass static checks with 0 diagnostics
 ./bin/lynz check examples/site
+./bin/lynz check examples/taskboard
+./bin/lynz check examples/roster
+./bin/lynz check examples/coop
 ./bin/lynz check examples/kanban
 ```
 
-## Updating the Embedded Browser Runtime
+Expected output for every `lynz check` command:
 
-If you edit files under `runtime/*.js`, regenerate `runtime/dist/*` before committing:
+```text
+OK: 0 diagnostics found.
+```
+
+---
+
+## Step 3: Updating the Embedded Browser Runtime (`runtime/*.js`)
+
+End users of Lyn-Zig never need Node.js. Contributors who specifically modify `runtime/*.js` (such as adding a helper to `runtime/zig.js` or fixing `runtime/hmr.js`) regenerate the minified `runtime/dist/*` files once using Node.js before committing:
 
 ```bash
 node runtime/build.mjs
 zig build test
 ```
 
+`runtime/assets.zig` embeds `runtime/dist/*` via `@embedFile`, so `zig build test` immediately validates the updated embedded scripts and tree-shaking graph (`src/runtime/embed.zig`).
+
+---
+
+## Step 4: Coding & Documentation Conventions
+
+1. **Zero external Zig package dependencies**: Use Zig 0.17 `std` only (and direct C ABI declarations for optional `libsqlite3`).
+2. **Zero memory leaks**: Every new module under `src/` must include `test "..."` blocks using `std.testing.allocator` and be exported from `src/root.zig` so `std.testing.refAllDecls(@This())` executes them automatically.
+3. **Zig 0.17 idioms**:
+   - Use unmanaged containers (`std.ArrayList(T) = .empty`, `std.StringHashMapUnmanaged(T) = .empty`) passing `allocator` explicitly.
+   - Always pair heap allocations with `defer` / `errdefer`.
+   - Never leave unused variables or parameters — discard explicitly (`_ = param;`) only when needed.
+4. **Fail-closed security defaults**: Any new auth, admin, validation, storage, or channel feature must fail closed on missing credentials, invalid paths, or unknown rules.
+5. **Documentation parity**:
+   - Update the relevant guide in `docs/` and `llms.txt` whenever you add a directive, CLI flag, diagnostic code, or public API.
+   - Keep zero emojis across all docs and Admin/Studio UI templates (use SVG icons in UI templates).
+   - Ensure every Markdown table avoids raw unescaped pipes inside cells and every relative link resolves cleanly.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Memory leak failures under `zig build test`
+
+`std.testing.allocator` fails any test that leaks heap memory. Always pair `init()` with `defer x.deinit();`, pair `allocPrint` / `dupe` / `toOwnedSlice` with `defer allocator.free(s);`, and use `errdefer` on partially constructed structs before returning.
+
+### 2. New test block never runs during `zig build test`
+
+`src/root.zig` uses `std.testing.refAllDecls(@This())` to discover tests across every exported module. If you add a new file under `src/`, make sure `src/root.zig` exports it with `pub const my_mod = @import("...");` so `zig build test` executes its tests.
+
+### 3. Editing `runtime/*.js` without regenerating `runtime/dist/*`
+
+Zig embeds `runtime/dist/*` (not the unminified `runtime/*.js` sources). Always run `node runtime/build.mjs && zig build test` after modifying any file in `runtime/`.
+
+### 4. Breaking freestanding builds (`-Dsqlite=false`)
+
+Any code touching `sqlite3_*` extern symbols must stay gated behind `if (comptime build_options.enable_sqlite)` (see `src/db/db.zig`). Always verify `zig build -Dsqlite=false` before opening a PR.
+
+---
+
 ## Pull Request Checklist
 
-- Every new module exports `test "..."` blocks using `std.testing.allocator` (zero memory leaks!).
-- Update `docs/` and `llms.txt` whenever adding directives, CLI flags, or public APIs.
-- Run `zig build && zig build test` and ensure zero compiler warnings or errors.
+- [ ] `zig build && zig build test` passes with zero warnings, zero errors, and zero memory leaks.
+- [ ] `zig build -Dsqlite=false` compiles cleanly.
+- [ ] All 5 example apps pass `./bin/lynz check`.
+- [ ] If `runtime/*.js` changed, `node runtime/build.mjs` was re-run and `runtime/dist/*` updated.
+- [ ] `docs/` and `llms.txt` match the implementation 100%.
+
+---
+
+## Next Steps
+
+- [Getting Started](getting-started.md) — set up your local Zig 0.17.1+ environment.
+- [Testing & Headless Browser E2E](testing.md) — learn how `AppTester` and `e2e_test.zig` work.
+- [Known Limits & Roadmap](limits.md) — pick an open roadmap item to contribute!

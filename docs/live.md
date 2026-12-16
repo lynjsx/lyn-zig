@@ -1,48 +1,222 @@
 # Realtime `live()` Subscriptions, Broadcast & Events
 
-## Realtime `LiveHub` (`src/live/live.zig`)
+## What You'll Learn
 
-Subscribe component state directly to live server data with `lyn.live(listOrders())` or explicit `lyn.liveChannel("job:42", init)`:
+Building live dashboards, collaborative Kanban boards, and real-time order feeds usually requires configuring WebSocket brokers, serialization layers, and manual client reconciliation. Lyn-Zig makes live UI updates declarative and secure by default (`src/live/live.zig` and `src/events/events.zig`).
 
-```zig
-var hub = lyn.live.LiveHub.init(allocator);
-defer hub.deinit();
+In this guide you will learn:
 
-// Deny-by-default: only explicitly authorized patterns are readable by clients
-try hub.channel("orders", null, null);
-try hub.channel("job:*", authJobGuard, &auth_mgr);
+1. How `lyn.live(listOrders())` and `lyn.liveChannel("job:42", init)` subscribe components to live updates in `.lynz`.
+2. How `LiveHub` enforces **deny-by-default channel authorization** (`channel(pattern, guard, ctx)`).
+3. How `LiveHub.watch(table)` + `LiveHub.bindDb(&conn)` automatically notify browsers whenever SQLite rows change — at both table (`orders`) and row (`orders:42`) granularity.
+4. How `GET /_lyn/live` saves bandwidth with deterministic **ETag `304 Not Modified`** and supports native **Server-Sent Events (`&stream=1`)**.
+5. How to decouple backend logic with `EventBus` and push custom SSE event streams via `BroadcastHub` (`/_lyn/events`).
 
-// Auto-bump versions whenever SQLite writes to the `orders` table
-try hub.watch("orders");
-hub.bindDb(&conn);
+### Plain-English Mental Model: Versioned Channels + ETag 304 + SSE
 
-app.mountLive(lyn.live.LiveHub.handleHttp, &hub);
-```
+- Every live channel (like `"orders"`, `"tasks"`, or `"job:17"`) has a single monotonically increasing integer version number (`global_seq`) inside `LiveHub`.
+- When SQLite inserts, updates, or deletes a row in a watched table, the DB write hook bumps the version of `"orders"` and `"orders:<row_id>"`.
+- Browsers check `GET /_lyn/live?channels=orders,tasks` (multiplexing multiple channels into one request):
+  - If nothing changed, the `If-None-Match` ETag matches and the server replies with an instant empty **HTTP `304 Not Modified`**.
+  - If a version changed (or when connected over SSE `GET /_lyn/live?channels=orders&stream=1`), the client sees the bumped version and refreshes only the subscribed component!
 
-### Protocol Modes
+---
 
-- **Multiplexed Polling + ETag `304`**: `GET /_lyn/live?channels=orders,job:1` returns JSON channel versions and an `ETag`. Unchanged polls short-circuit with HTTP `304 Not Modified` (zero body).
-- **Native SSE Push**: `GET /_lyn/live?channels=orders&stream=1` responds with `text/event-stream`.
-- **Scale-Out Transports**: Configure `hub.transport` for `.memory`, `.database`, `.redis` (via `lyn.cache.RedisResp2`), or `.mercure`.
+## Step 1: Writing Live Components in `.lynz`
 
-## Domain Event Bus (`src/events/events.zig`)
-
-```zig
-var bus = lyn.events.EventBus.init(allocator);
-defer bus.deinit();
-try bus.listen("order.created", onOrderCreated, &ctx);
-try bus.dispatch("order.created", "{\"id\":99}");
-
-// Testing:
-bus.fake();
-try std.testing.expect(bus.assertDispatched("order.created"));
-```
-
-## Real-Time `BroadcastHub` (`/_lyn/events`)
+Declare `lyn.live(...)` or `lyn.liveChannel(...)` at the top level of a component:
 
 ```zig
-var bc = lyn.events.BroadcastHub.init(allocator);
-defer bc.deinit();
-try bc.publish("room:general", "chat.message", "{\"text\":\"Hello Zig!\"}");
-app.mountBroadcast(lyn.events.BroadcastHub.handleSse, &bc);
+// ui/pages/orders.lynz
+const lyn = @import("lyn");
+
+pub fn listOrders() ![]const u8 {
+    return "[]";
+}
+
+//lyn:route GET /orders
+pub fn OrderMonitor() lyn.Node {
+    // 1. Auto-refreshes whenever watched DB tables used by listOrders() mutate
+    var orders = lyn.live(listOrders());
+
+    // 2. Subscribes directly to an explicit channel (e.g., background job progress)
+    var exportStatus = lyn.liveChannel("job:daily-export", "Idle");
+
+    return (
+        <main class="card">
+            <h1>Live Order Queue</h1>
+            <p>Export job status: <strong>{exportStatus}</strong></p>
+            <pre>{orders}</pre>
+        </main>
+    );
+}
 ```
+
+When the compiler sees `lyn.live(...)` or `lyn.liveChannel(...)`, it automatically enables both `features.live = true` (`runtime/dist/live.js`) and `features.server = true` (`runtime/dist/server.js`).
+
+---
+
+## Step 2: Mounting `LiveHub` with Deny-by-Default Authorization & DB Auto-Watch
+
+**Crucial security rule:** `LiveHub` is **deny-by-default**. Any browser requesting a channel not matched by `hub.channel(...)` receives HTTP `403 {"error":"Forbidden live channel"}`.
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+// Guard callback: users may only subscribe to their own private channel `user:<their_id>`
+fn guardOwnUserChannel(_: ?*anyopaque, req: *const lyn.Request, ch_name: []const u8) bool {
+    const uid = req.user_id orelse return false;
+    if (!std.mem.startsWith(u8, ch_name, "user:")) return false;
+    return std.mem.eql(u8, ch_name[5..], uid);
+}
+
+pub fn wireLiveHub(
+    allocator: std.mem.Allocator,
+    app: *lyn.App,
+    conn: *lyn.db.Connection,
+) !lyn.live.LiveHub {
+    var hub = lyn.live.LiveHub.init(allocator);
+    errdefer hub.deinit();
+
+    // 1. Authorize public and guarded channels (supports exact match or trailing `*`)
+    try hub.channel("orders", null, null);                 // public channel
+    try hub.channel("orders:*", null, null);               // row-scoped channels like orders:42
+    try hub.channel("job:*", null, null);                  // job progress channels
+    try hub.channel("user:*", guardOwnUserChannel, null);  // private per-user guard
+
+    // 2. Watch SQLite tables so QueryBuilder writes bump versions automatically
+    try hub.watch("orders");
+    hub.bindDb(conn);
+
+    // 3. Mount at GET /_lyn/live
+    app.mountLive(lyn.live.LiveHub.handleHttp, &hub);
+    return hub;
+}
+```
+
+### Triggering Notifications Manually
+
+When something changes outside a `QueryBuilder` call (like a background job updating progress or an external webhook arriving), call `hub.notify`:
+
+```zig
+try hub.notify("job:daily-export", "{\"percent\":75,\"message\":\"Writing CSV\"}");
+```
+
+### Scale-Out Transport Kinds (`lyn.live.TransportKind`)
+
+Set `hub.transport` to document and select the backing sync transport for multi-node deployments:
+
+| `TransportKind` | Best For |
+| --- | --- |
+| `.memory` (default) | Single-binary deployments (sub-microsecond in-process mutex map). |
+| `.database` | Shared SQLite/SQL backing store across local processes. |
+| `.redis` | Horizontal scale-out paired with `lyn.cache.RedisResp2`. |
+| `.mercure` | Edge SSE fan-out behind a Mercure hub. |
+
+---
+
+## Step 3: Domain `EventBus` & SSE `BroadcastHub` (`src/events/events.zig`)
+
+Use `EventBus` to decouple backend side effects (for example: when an order is created, send an email and notify analytics without tangling them inside the HTTP handler), and `BroadcastHub` to stream named SSE events over `GET /_lyn/events?channel=<name>`:
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn logOrderEvent(_: ?*anyopaque, event_name: []const u8, payload_json: []const u8) void {
+    std.log.info("Domain event {s}: {s}", .{ event_name, payload_json });
+}
+
+pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App) !void {
+    // 1. In-process EventBus (supports exact event names or "*" wildcard listeners)
+    var bus = lyn.events.EventBus.init(allocator);
+    defer bus.deinit();
+
+    try bus.listen("order.created", logOrderEvent, null);
+    try bus.dispatch("order.created", "{\"id\":101,\"total\":2900}");
+    std.debug.assert(bus.assertDispatched("order.created"));
+
+    // In unit tests, call `bus.fake();` to record events in `bus.recorded` without running side-effect listeners!
+
+    // 2. BroadcastHub for custom Server-Sent Events at /_lyn/events
+    var bc = lyn.events.BroadcastHub.init(allocator);
+    defer bc.deinit();
+
+    try bc.publish("chat", "message", "{\"author\":\"Ada\",\"text\":\"Hello!\"}");
+    app.mountBroadcast(lyn.events.BroadcastHub.handleSse, &bc);
+}
+```
+
+---
+
+## Complete API Reference
+
+### `LiveHub` (`src/live/live.zig`)
+
+| Method | Signature | Purpose |
+| --- | --- | --- |
+| `init(allocator)` / `deinit()` | constructor / cleanup | Creates and frees rules, watched tables, versions, and payload cache. |
+| `channel(pattern, guard, ctx)` | `!void` | Authorizes an exact channel name or trailing wildcard (`"job:*"`, `"*"`). |
+| `watch(table_name)` | `!void` | Adds a SQL table name to the DB auto-notification set. |
+| `bindDb(conn)` | `void` | Installs `conn.setWriteHook` so `QueryBuilder` writes auto-bump `table` and `table:<row_id>`. |
+| `notify(ch_name, payload_json)` | `!void` | Thread-safe version increment (`global_seq += 1`) and latest payload update. |
+| `versionOf(ch_name)` | `u64` | Returns current version number (`0` if never updated). |
+| `authorize(req, ch_name)` | `bool` | Evaluates deny-by-default channel rules and guard callbacks. |
+| `handleHttp(ctx, req)` | `!Response` | Serves `GET /_lyn/live?channels=a,b` (with ETag `304`) and `&stream=1` (`text/event-stream`). |
+
+### `EventBus` & `BroadcastHub` (`src/events/events.zig`)
+
+| Method | Purpose |
+| --- | --- |
+| `EventBus.listen(event_name, cb, ctx)` | Subscribes a callback to a specific event name or `"*"`. |
+| `EventBus.dispatch(event_name, payload_json)` | Records event and invokes matching listeners (unless `faked == true`). |
+| `EventBus.fake()` / `assertDispatched(name)` | Test helper to assert events fired without invoking side effects. |
+| `BroadcastHub.publish(channel, event, data_json)` | Appends SSE frame to a 512-message ring buffer. |
+| `BroadcastHub.handleSse(ctx, req)` | Streams matching channel events over `GET /_lyn/events?channel=...`. |
+
+---
+
+## Where Does Each Line Run?
+
+| Piece | Runs On | Purpose |
+| --- | --- | --- |
+| `LiveHub`, `EventBus`, `BroadcastHub` | Native Zig Server | Holds channel versions, guards, and DB write hooks in RAM. |
+| `lyn.live(...)` / `lyn.liveChannel(...)` | SSR + Browser (`live.js`) | Renders initial data via SSR, then connects to `/_lyn/live` to refresh on change. |
+
+### What Reaches the Browser (Security)
+
+- `LiveHub` **never** broadcasts raw SQL rows over `/_lyn/live` — it only sends channel version numbers (`{"versions":{"orders":3}}`), and the browser re-fetches authorized data via your protected Server RPC.
+- Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Getting HTTP `403 {"error":"Forbidden live channel"}`
+
+`LiveHub` denies every channel by default. Make sure you registered `try hub.channel("orders", null, null);` (or a wildcard pattern) during startup.
+
+### 2. Database writes are not bumping `hub.versionOf("orders")`
+
+Check two things:
+1. You called **both** `try hub.watch("orders");` **and** `hub.bindDb(&conn);`.
+2. You wrote through `conn.table("orders")` (`insertGetId`, `update`, `delete`, `upsert`). Raw `conn.exec(...)` SQL strings bypass `QueryBuilder` write hooks — call `try hub.notify("orders", "{}");` manually after raw SQL writes.
+
+### 3. Nesting `lyn.live(...)` inside an `if` block (`LYNZ003`)
+
+Move `var orders = lyn.live(listOrders());` to the top level of the component function.
+
+---
+
+## Try It Yourself
+
+1. Follow `tests/e2e_test.zig` to open a `:memory:` SQLite DB, attach `LiveHub` watching `"tasks"`, and mount it on `lyn.App`.
+2. Send a `GET /_lyn/live?channels=tasks` request via `AppTester`, read the `ETag` response header, send a second request with `If-None-Match: <etag>`, and verify HTTP `304`.
+3. Insert a row into `tasks` via `conn.table("tasks")`, repeat the request with the old ETag, and verify it now returns HTTP `200` with the bumped version.
+
+## Next Steps
+
+- [Durable Job Queue & Live Progress](queue.md) — wire `Queue.setProgressListener` to `LiveHub.notify` for real-time progress bars.
+- [Database, Migrations & ORM](database.md) — learn how `QueryBuilder` emits read/write events.
+- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — see how Lyn-Zig also uses native SSE for instant dev reloads.

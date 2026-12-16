@@ -1,40 +1,114 @@
 # Lyn-Zig Documentation
 
-Complete guide to building zero-dependency, full-stack reactive web applications in **Zig 0.17+** with `.lynz` templates.
+Welcome to the official documentation for **Lyn-Zig (`.lynz`)** — a zero-dependency, full-stack reactive web framework built for **Zig 0.17.1+**.
 
-## Start Here
+If you are a computer science student learning systems programming, a junior developer exploring full-stack web apps, or a Zig developer who wants to ship interactive HTML without adopting Node.js, npm, or a JavaScript bundler, these guides are written for you. Every guide starts from first principles, explains both the Zig concepts (slices, error unions, allocators, `defer`) and the web concepts (SSR, hydration, RPC, CSRF, SQLite WAL, RBAC), and gives you complete, runnable examples.
 
-- [Getting Started](getting-started.md) — Install Zig 0.17+, scaffold your first project, and run the showcase apps.
-- [Common Snippets & Cookbook](snippets.md) — Copy-paste recipes for state, forms, validation, DB transactions, `live()`, queues, `--split`, RBAC, and Admin Console.
-- [Components, State & Server Functions](components.md) — Writing `.lynz` components, reactivity rules, zero-`async`/`await` RPCs, `lyn.call()`, and HTML5 Drag-and-Drop.
-- [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — The 60+ tree-shaken Zig stdlib helpers compiled to JavaScript and runtime bundle architecture.
+## How Lyn-Zig Works in 30 Seconds
 
-## Building Apps
+You write typed Zig functions with inline JSX markup inside `.lynz` files:
 
-- [Pages, Layouts & SPA Navigation](pages.md) — File-based URLs (`ui/pages/`), `[param].lynz`, `//lyn:route`, `<lyn-slot>`, reactive `Page`, and shallow History API updates.
-- [Shared Context & Access Policies](context.md) — Request-wide values and cross-island shared state with `server_only`, `allow`, `guard`, and `strict` policies.
-- [UI Components & Z-Index](ui-components.md) — Built-in `DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`, `.lyn-ui.json` bundles, and semantic `ZIndex` layers.
-- [JSON & Multipart Endpoints](endpoints.md) — `//lyn:route` endpoints, `Request`, `Response`, `UploadedFile`, validation, and CSRF protection.
-- [Database, Migrations & ORM](database.md) — Native SQLite3 C-ABI driver (WAL), multi-dialect SQL (`sqlite`/`postgres`/`mysql`/`sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` & nested `SAVEPOINT`s, `TableBuilder`, `Migrator`, and `ModelRepo`.
-- [Cache & Redis RESP2](cache.md) — `MemoryCache` (TTL + tags), `DatabaseCache`, and pure-Zig TCP RESP2 `RedisResp2`.
-- [File Uploads & Local / S3 Storage](uploads-and-storage.md) — Multipart `UploadedFile`, `LocalDisk` signed URLs, `MemoryDisk`, and pure-Zig AWS SigV4 `S3Disk` (S3, R2, MinIO).
-- [Mail & Component HTML Emails](mail.md) — `Mailer`, `.lynz` Node HTML emails, MIME attachments, `ArrayTransport`, `SmtpTransport`, Resend/Postmark/Mailgun.
-- [Durable Job Queue & Live Progress](queue.md) — Priority queues, delays, `unique_key` dedup, worker leases, exponential backoff, dead-letter recovery, and live UI progress.
-- [Scheduled Tasks & Cron](schedule.md) — 5-field `CronExpression`, fluent `Scheduler`, `noOverlap()` atomic locks, and CLI runners.
-- [Realtime `live()` Subscriptions, Broadcast & Events](live.md) — `LiveHub`, deny-by-default `channel()`, DB `watch()`, ETag `304`, native SSE, `BroadcastHub`, `EventBus`, Redis/Mercure.
-- [Microservices & `--split` Mode](microservices.md) — `//lyn:service`, `ServiceAuth` HMAC tokens, `X-Lyn-Hops` (508), round-robin `Mesh`, and `lynz split:plan`.
-- [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — `.env`, `validate()`, PBKDF2-HMAC-SHA256, signed sessions, Bearer tokens, OAuth 2.0 PKCE S256, `Pipeline`, `SecurityHeaders`, `Cors`, `RateLimiter`.
-- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — 9 typed renderers, RFC-4180 CSV Import/Export, fail-closed production security, Login + Localhost Quick Sign-In, Permission Objects, Roles & User Groups.
-- [Lyn Studio & Dev Error Page](studio.md) — `/_lyn/studio` dev dashboard (`.env` redaction, Routes/RPC, Middlewares, DB SQL runner, Queue/Live monitors, Profiler) and `.lynz`-mapped error pages.
+```zig
+const lyn = @import("lyn");
 
-## Tooling, Deployment & Reference
+pub fn addToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
 
-- [CLI & Scaffolding (`lynz`)](cli.md) — Every `lynz` subcommand, preset, generator, and CI flag.
-- [Testing & Headless Browser E2E](testing.md) — `AppTester`, fluent `TestResponse` assertions, and `BrowserSession` CDP.
-- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — Zero-dep stdio Language Server setup for VS Code, Neovim, Zed, and Helix.
-- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — `HmrHub` SSE live reload and CSS hot swap.
-- [Projects & `lyn.json`](projects.md) — Project configuration, cross-file checks, and `.lyn-cache/gen/`.
-- [Lyn-Zig for Large Teams](teams.md) — Folder ownership, RPC surface reviews, RBAC governance, and CI gates.
-- [Standalone Native Zig Binaries](standalone.md) — Embedding `lyn.App` and `lyn.HttpServer` into a single `ReleaseFast` executable.
-- [Known Limits & Roadmap](limits.md) — Current boundaries and planned additions.
-- [Contributing](contributing.md) — Building runtime assets, running tests, and submitting PRs.
+//lyn:route GET /
+pub fn Index() lyn.Node {
+    var qty = lyn.state(1);
+    var inCart = lyn.state(0);
+
+    return (
+        <main class="card">
+            <h1>Ceremonial Uji Matcha</h1>
+            <p>Quantity: {qty}</p>
+            <button onClick={() => qty = @max(1, qty - 1)}>-</button>
+            <button onClick={() => qty += 1}>+</button>
+            <button onClick={() => inCart = addToCart("uji-matcha", qty)}>Add to cart</button>
+            <p>{inCart} item(s) in your cart</p>
+        </main>
+    );
+}
+```
+
+1. **First paint is compiled native Zig HTML.** There is no template interpreter and no client-side blank-screen loading spinner.
+2. **Static components ship 0 bytes of JavaScript.** Only interactive islands that use `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.call()`, or event handlers send small browser scripts.
+3. **Server calls look like normal function calls.** Calling `addToCart(...)` inside `onClick` automatically compiles to a CSRF-protected `POST /_lyn/rpc` call — no `fetch()`, no `async`/`await`, and no hand-written API glue.
+4. **One self-contained binary.** The minified browser runtime lives inside your executable via `@embedFile`, so production deployments need zero Node.js and zero external Zig packages.
+
+## Suggested Learning Path
+
+If you are brand new to Lyn-Zig, read the guides in this order:
+
+1. [Getting Started](getting-started.md) — install Zig 0.17.1+, scaffold your first app, run the 4 showcase apps.
+2. [Components, State & Server Functions](components.md) — learn `.lynz` syntax, islands, RPCs, and compiler diagnostics (`LYNZ001`–`LYNZ010`).
+3. [Pages, Layouts & SPA Navigation](pages.md) — add multi-page routing, shared layouts, and instant navigation.
+4. [Database, Migrations & ORM](database.md) — persist data in native SQLite3 with migrations and transactions.
+5. [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — secure logins, sessions, validation, and rate limits.
+6. [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — build operator dashboards and role-based permissions.
+7. [Standalone Native Zig Binaries](standalone.md) — compile your app into a single `ReleaseFast` executable.
+
+---
+
+## Getting Started
+
+- [Getting Started](getting-started.md) — Install Zig 0.17.1+, build `lynz`, scaffold a project, write your first interactive page, and run all 4 showcase apps.
+- [Common Snippets & Cookbook](snippets.md) — Copy-paste recipes for reactive forms, HTTP 422 validation, SQLite transactions, `lyn.live()`, uploads, S3 SigV4, queues, mail, RBAC, Admin panels, and `--split` services.
+- [CLI & Scaffolding (`lynz`)](cli.md) — Complete walkthrough of every `lynz` subcommand, preset, generator, migration runner, and CI output format.
+
+## Frontend & UI
+
+- [Components, State & Server Functions](components.md) — Writing `.lynz` components, zero-JS static rendering, reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`), zero-`async`/`await` RPCs, drag-and-drop, XSS escaping, and `LYNZ001`–`LYNZ010`.
+- [Pages, Layouts & SPA Navigation](pages.md) — File-based routing (`ui/pages/`), `[slug].lynz`, `//lyn:route`, nested `Layout` + `<lyn-slot>`, reactive `lyn.Page`, and shallow History API navigation.
+- [Shared Context & Access Policies](context.md) — Sharing reactive state across islands with `lyn.context()` and protecting server-only secrets via `server_only`, `allow`, `guard`, and `strict` policies.
+- [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — How Zig expressions compile to JavaScript, `@embedFile` runtime assets, per-page tree-shaking, and all 60+ browser stdlib helpers.
+- [UI Components & Z-Index](ui-components.md) — Built-in UI Kit (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`), `.lyn-ui.json` bundles, and the semantic `ZIndex` layer manager.
+
+## Backend & Data
+
+- [JSON & Multipart Endpoints](endpoints.md) — Building REST APIs with `//lyn:route`, `lyn.Request`, `lyn.Response`, `UploadedFile`, HTTP 422 validation, and same-origin CSRF defenses.
+- [Database, Migrations & ORM](database.md) — Native SQLite3 C-ABI (WAL mode), multi-dialect SQL (`sqlite`, `postgres`, `mysql`, `sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT`s, `TableBuilder`, `Migrator`, and `ModelRepo`.
+- [Cache & Redis RESP2](cache.md) — `MemoryCache` (TTL and tags), `DatabaseCache` (`_lyn_cache`), and pure-Zig TCP RESP2 `RedisResp2`.
+- [File Uploads & Local / S3 Storage](uploads-and-storage.md) — `UploadedFile` validation and magic-byte image sniffing, path-hardened `LocalDisk` signed URLs, `MemoryDisk`, and pure-Zig AWS SigV4 `S3Disk` (S3, R2, MinIO).
+- [Mail & Component HTML Emails](mail.md) — `Mailer`, `.lynz` `lyn.Node` HTML emails, MIME attachments, CRLF header-injection guards, `ArrayTransport`, pure-Zig TCP `SmtpTransport`, and Resend/Postmark/Mailgun payloads.
+- [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — `.env` secret masking, fail-closed `validate()`, PBKDF2-HMAC-SHA256, signed cookie sessions, Bearer tokens, OAuth 2.0 PKCE S256, `Pipeline`, `SecurityHeaders`, `Cors`, and `RateLimiter`.
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — Production-ready `/_lyn/admin` console, 9 typed renderers, RFC-4180 CSV Import & Export, fail-closed security, Permission Objects (`permission="..."`, `//lyn:permission`, `isAllowed` / `is_allowed`), Roles, and User Groups.
+
+## Realtime & Scale
+
+- [Realtime `live()` Subscriptions, Broadcast & Events](live.md) — `LiveHub` deny-by-default channels, automatic SQLite table/row `watch()`, ETag `304`, native SSE (`?stream=1`), `EventBus`, and `BroadcastHub` (`/_lyn/events`).
+- [Durable Job Queue & Live Progress](queue.md) — Priority queues, delayed jobs, `unique_key` deduplication, 5-minute leases, exponential backoff retries, dead-letter recovery, and live `job_ctx.progress()` updates.
+- [Scheduled Tasks & Cron](schedule.md) — 5-field `CronExpression`, fluent `Scheduler` helpers, `noOverlap()` locks, and `lynz schedule:*` commands.
+- [Microservices & `--split` Mode](microservices.md) — Splitting heavy functions with `//lyn:service`, `lynz split:plan`, HMAC-SHA256 `ServiceAuth`, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin `Mesh`.
+
+## Developer Experience
+
+- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — Built-in SHA-256 watcher, push SSE + `--poll` fallback, CSS-only hot reload, state-preserving `.lynz` swaps, and live compile error overlays.
+- [Lyn Studio & Dev Error Page](studio.md) — Development-only `/_lyn/studio` dashboard (masked `.env`, Routes & RPC explorer, Middlewares, DB SQL runner, Queue/Live monitors, Request Profiler, and `.lynz`-mapped error pages).
+- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — Unified VS Code / Cursor / Antigravity extension plus zero-dependency stdio LSP 3.17 setup for Neovim, Helix, and Zed.
+- [Testing & Headless Browser E2E](testing.md) — Leak-checked `zig build test`, fluent `AppTester` and `TestResponse` assertions, test fakes, and `BrowserSession` headless Chrome CDP helpers.
+
+## Reference
+
+- [Projects & `lyn.json`](projects.md) — Project configuration, standard folder layout, `.lyn-cache/gen/`, and cross-file validation.
+- [Standalone Native Zig Binaries](standalone.md) — Embedding `lyn.App`, `lyn.HttpServer`, and `@embedFile` assets into a single `ReleaseFast` executable.
+- [Known Limits & Roadmap](limits.md) — Current architectural boundaries, Zig 0.17.1+ requirements, and planned features.
+- [Lyn-Zig for Large Teams](teams.md) — Domain folder ownership, RPC surface audits, RBAC governance, and GitHub Actions CI gates.
+- [Contributing](contributing.md) — Repository layout, running the leak-checked test suite, rebuilding embedded runtime scripts, and PR guidelines.
+
+## Quick Zig Cheat Sheet for Web Developers
+
+If you are coming from JavaScript, Python, PHP, or Ruby, these five Zig patterns appear throughout the docs:
+
+| Zig Syntax | Plain-English Meaning |
+| --- | --- |
+| `[]const u8` | A read-only string slice (a pointer plus a length — no null terminator needed). |
+| `![]const u8` | An error union: the function either returns a string slice or an error (like `error.OutOfMemory`). |
+| `try expr` | Unwrap an error union and return early if it failed (similar to letting an exception bubble up). |
+| `allocator` | Explicit memory manager passed to functions that allocate on the heap (no hidden garbage collector). |
+| `defer x.deinit();` | Schedule cleanup to run automatically when the current scope exits, preventing memory leaks. |
+
+Ready to build? Start with [Getting Started](getting-started.md).

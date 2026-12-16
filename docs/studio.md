@@ -1,23 +1,155 @@
-# Lyn Studio (`/_lyn/studio`) & Dev Error Page (`src/dev/studio.zig`)
+# Lyn Studio (`/_lyn/studio`) & Dev Error Page
 
-**Lyn Studio** is a built-in, zero-dependency developer dashboard served at `/_lyn/studio` during development (`lynz serve`).
+## What You'll Learn
 
-## Capabilities
+When you are building a full-stack app, bugs usually hide in the seams between layers: *Did my route actually register? What SQL rows are in SQLite right now? How many milliseconds did that RPC take? Why did `.env` load the wrong port?*
 
-- **Overview & `.env` Inspector** (`/_lyn/studio/api/overview`): framework version, route/RPC totals, and masked `.env` entries (`PASSWORD`, `SECRET`, `TOKEN`, `KEY`, `DSN` automatically redacted).
-- **Routes & RPC Explorer** (`/_lyn/studio/api/routes`): lists every page, JSON endpoint, and registered server RPC function.
-- **Middleware Matrix** (`/_lyn/studio/api/middlewares`): audits active global middleware pipeline.
-- **Database Browser & SQL Runner** (`/_lyn/studio/api/db/tables`, `POST /_lyn/studio/api/db/query`): browse SQLite tables and run ad-hoc SQL queries locally.
-- **Queue & Live Hub Monitors** (`/_lyn/studio/api/queue`, `/_lyn/studio/api/live`): inspect pending/running/failed job counts and live channel versions.
-- **Request Profiler** (`/_lyn/studio/api/profiler`): records HTTP method, path, status, latency, and kind (`page`, `rpc`, `endpoint`, `static`, `live`).
-- **Topbar `Admin ↗` link**: jumps straight to `/_lyn/admin`.
+**Lyn Studio (`src/dev/studio.zig`)** is a zero-dependency, embedded (`@embedFile("studio.html")`) developer dashboard served automatically at `/_lyn/studio` whenever `lynz serve` runs.
 
-## Security
+In this guide you will learn:
 
-- Strictly development-only (`studio.enabled = false` disables all endpoints with HTTP 403).
-- Loopback-only (`127.0.0.1` / `::1`) — non-loopback requests receive HTTP `403`.
-- Mutating Studio API calls require `X-Lyn-Studio: 1` and same-origin headers.
+1. How to open and navigate every tab in Lyn Studio (`Overview`, `Routes & RPC`, `Services`, `Middlewares`, `Impersonation`, `Database & SQL`, `Migrations`, `Queue`, `Live`, `Profiler`, `UI Kit`, `Diagnostics`).
+2. How Studio protects secrets with automatic `.env` redaction and **strict loopback-only + `X-Lyn-Studio: 1` guards**.
+3. How to mount `Studio`, `Profiler`, and `renderDevErrorPage` inside your own custom Zig app.
+4. When to use **Lyn Studio** vs. **Lyn Admin (`/_lyn/admin`)**.
 
-## Dev Error Page
+### Plain-English Mental Model
 
-In development mode (`app.debug = true`), `lyn.studio.renderDevErrorPage(allocator, err_name, file, line, message)` renders a dark-themed error screen pointing straight to the `.lynz` file and line number. In production (`debug = false`), clients receive a clean generic `500 Internal Server Error`.
+Think of **Lyn Studio** as your flight-deck instrument panel during local development:
+
+- Every HTTP request that passes through `lyn.App` is recorded in a thread-safe 200-entry ring buffer inside `lyn.studio.Profiler`.
+- Every discovered route, server RPC, microservice group, middleware, SQLite table, queue stat, and live channel is inspectable in one browser tab — plus there is a built-in **Admin** link to jump straight to `/_lyn/admin`.
+- Because Studio can inspect database tables and run SQL queries, it is **strictly development-only** and refuses every non-localhost request with HTTP `403`.
+
+---
+
+## Step 1: Opening Lyn Studio
+
+Start any project or showcase app:
+
+```bash
+./bin/lynz serve examples/taskboard --port 8080
+```
+
+Open `http://127.0.0.1:8080/_lyn/studio` in your browser.
+
+---
+
+## Step 2: Every Lyn Studio Feature & API Endpoint
+
+| Studio Tab / Feature | Backing API Endpoint | What It Shows & Does |
+| --- | --- | --- |
+| **Overview & Masked `.env`** | `GET /_lyn/studio/api/overview` | Framework/Zig version, navigation mode (`spa`/`mpa`), file/component/island counts, route/RPC counts, DB connection & table count, recent requests/errors, and every `.env` variable with secrets masked as `••••••••`. |
+| **Routes & RPC Explorer** | `GET /_lyn/studio/api/routes` | Separate lists of Pages (with layout & directives), Endpoints (method, pattern, directives), and Server Functions (RPCs with `//lyn:auth` & `//lyn:service`). |
+| **Microservices** | `GET /_lyn/studio/api/services` | Lists every discovered `//lyn:service` group and its `lynz split:plan` status. |
+| **Middleware Matrix** | `GET /_lyn/studio/api/middlewares` | Shows global `Pipeline` entries, built-in security directives, and per-route protection status. |
+| **Dev Impersonation** | `GET /_lyn/studio/api/impersonation`, `POST .../start`, `POST .../stop` | Switch active test personas in development to verify RBAC views without logging out. |
+| **SQLite Browser & SQL Runner** | `GET .../db/tables`, `GET .../db/rows`, `POST .../db/query` | Lists tables with row counts and column schemas (`PRAGMA table_info`), browses paginated rows, and runs `SELECT`/`PRAGMA`/`EXPLAIN` queries (`INSERT`/`UPDATE`/`DELETE` blocked unless `allowWrite: true` is explicitly toggled). |
+| **Migrations** | `GET .../migrations`, `POST .../run`, `POST .../rollback` | Inspects `migrations/` status for your local SQLite database. |
+| **Queue Monitor** | `GET /_lyn/studio/api/queue` | Displays `pending`, `delayed`, `reserved`, and `failed` job counters. |
+| **Live Hub Inspector** | `GET /_lyn/studio/api/live` | Lists active channel keys tracked in `LiveHub`. |
+| **Request Profiler** | `GET /_lyn/studio/api/profiler`, `POST .../clear` | Newest-first timeline of the last 200 requests showing method, path, HTTP status, duration in milliseconds, and route kind (`page`, `endpoint`, `rpc`, `runtime`, `static`, `admin`). |
+| **UI Component Catalog** | `GET /_lyn/studio/api/ui/catalog`, `POST /_lyn/studio/api/ui/add` | Browse the 5 built-in UI Kit components and install them into `ui/components/` with one click. |
+| **Compiler Diagnostics** | `GET /_lyn/studio/api/diagnostics` | Live scan of all `.lynz` files showing any `LYNZ001`–`LYNZ010` problems with file, line, and column. |
+
+---
+
+## Step 3: Mounting Studio, Profiler & Dev Error Page in Custom Zig Apps
+
+If you embed `lyn.App` in your own `src/main.zig`, mount Studio **only** when `is_dev` is `true`:
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub fn attachDevTools(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    app: *lyn.App,
+    env: *const lyn.env.Env,
+    conn: *lyn.db.Connection,
+    hub: *lyn.live.LiveHub,
+    q: *lyn.queue.Queue,
+    profiler: *lyn.studio.Profiler,
+    is_dev: bool,
+) !?lyn.studio.Studio {
+    if (!is_dev) return null;
+
+    app.debug = true;
+    app.on_request = lyn.studio.Profiler.recordHook;
+    app.on_request_ctx = profiler;
+
+    var stu = lyn.studio.Studio.init(allocator, app, profiler);
+    stu.io = io;
+    stu.project_dir = ".";
+    stu.env = env;
+    stu.db = conn;
+    stu.live = hub;
+    stu.queue = q;
+    return stu;
+}
+```
+
+Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable address (for example a local variable in `main` with `defer stu.deinit();`).
+
+### `.lynz`-Mapped Dev Error Page
+
+For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number:
+
+```zig
+const err_html = try lyn.studio.renderDevErrorPage(
+    req.allocator,
+    "SqlStepFailed",
+    "ui/pages/tasks.lynz",
+    42,
+    "UNIQUE constraint failed: tasks.slug",
+);
+return lyn.Response.htmlOwned(req.allocator, 500, err_html);
+```
+
+---
+
+## Where Does Each Line Run?
+
+| Feature | Runs On | Notes |
+| --- | --- | --- |
+| `Profiler.recordHook` & `Studio.handleHttp` | Native Zig Dev Server | Thread-safe (`lyn.sync.Mutex`) recording across concurrent worker threads. |
+| `studio.html` UI | Browser (localhost only) | Embedded in binary via `@embedFile("studio.html")`; zero external CDN dependencies. |
+
+### What Reaches the Browser (Security)
+
+- **Strict Loopback Enforcement**: `Studio.handleHttp` checks `self.enabled and req.isLoopback()` on every single request. Any remote IP (such as `203.0.113.5`) immediately receives HTTP `403 {"error":"Lyn Studio is restricted to localhost in development mode"}`.
+- **CSRF Header on Mutations**: Every non-`GET`/`HEAD`/`OPTIONS` call under `/_lyn/studio/api/*` requires header `X-Lyn-Studio: 1` and passes `middleware.verifySameOrigin`.
+- **Automatic `.env` Redaction**: Any env key containing `SECRET`, `PASSWORD`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `DSN`, or `AUTH` displays as `••••••••` in `api/overview`.
+- **Hardened Headers**: Studio sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
+- **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Getting `403` when accessing Studio from another machine or Docker container bridge IP
+
+Studio intentionally refuses non-loopback IPs (`req.isLoopback()` checks `127.0.0.1`, `127.*`, `::1`, `localhost`). In Docker dev containers, use port forwarding (`-p 127.0.0.1:8080:8080`) or SSH tunneling so traffic arrives locally, and **never** expose Studio publicly.
+
+### 2. Profiler shows `0` requests in a custom Zig binary
+
+Make sure you hooked up both `app.on_request = lyn.studio.Profiler.recordHook;` **and** `app.on_request_ctx = &profiler;`.
+
+### 3. Confusing Studio with Admin Console for production operators
+
+Never ship Studio to production. For production dashboards, KPIs, CSV imports, and user role management, use **Lyn Admin (`/_lyn/admin`)** — see [Admin Console & Granular RBAC](admin.md).
+
+---
+
+## Try It Yourself
+
+1. Run `./bin/lynz serve examples/coop --port 8080`.
+2. Click around the BayaniCoop app (`/savings`, `/loans`, `/approvals`), then open `http://127.0.0.1:8080/_lyn/studio`.
+3. Open **Database**, inspect the SQLite tables, run `SELECT * FROM coop_loans LIMIT 10;`, and check the **Profiler** tab to see the microsecond timings of every request.
+
+## Next Steps
+
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — build production-safe dashboards for non-developer operators.
+- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — understand the live dev server loop.
+- [Testing & Headless Browser E2E](testing.md) — test Studio and Profiler programmatically in `zig build test`.

@@ -1,41 +1,277 @@
 # JSON & Multipart Endpoints
 
-Attach `//lyn:route <METHOD> <PATH>` to any non-component `pub fn` to expose a JSON or `multipart/form-data` HTTP endpoint.
+## What You'll Learn
+
+While `.lynz` components handle HTML pages and interactive browser RPCs (`POST /_lyn/rpc`), real applications also need traditional HTTP APIs for mobile clients, webhooks, curl scripts, third-party partners, and multipart file uploads.
+
+In this guide you will learn:
+
+1. How to declare HTTP endpoints in `.lynz` files with `//lyn:route` (and `/// @route`) or register them directly on `app.routes`.
+2. How to read path parameters, query parameters, headers, cookies, JSON bodies, and multipart files from `lyn.Request`.
+3. How to construct HTML, JSON, plain-text, redirect, `204`, `304`, cookie, and SSE responses with `lyn.Response`.
+4. How `lyn.validator.validate` protects endpoints against invalid data and mass-assignment attacks (HTTP `422`).
+5. How Lyn-Zig's built-in same-origin CSRF defense and upload size limits protect unsafe endpoints (`POST`, `PUT`, `PATCH`, `DELETE`).
+
+### Plain-English Mental Model: Pages vs. RPC vs. Endpoints
+
+| Mechanism | URL | Best For |
+| --- | --- | --- |
+| **Page** (`pub fn Index() lyn.Node`) | File-based or `//lyn:route GET /...` | Browser HTML views with optional interactive islands. |
+| **Server Function (RPC)** | `POST /_lyn/rpc` | Private UI actions triggered directly by a `.lynz` button or form handler. |
+| **HTTP Endpoint** (`//lyn:route METHOD /api/...`) | Explicit REST URL (`/api/v1/tasks/{id}`) | Mobile apps, external webhooks, file uploads, curl/API integrations, and `//lyn:admin` panels. |
+
+---
+
+## Step 1: Declaring Endpoints in `.lynz` Files
+
+Place API files under `ui/api/` and attach `//lyn:route` (or `/// @route`) above any non-component `pub fn`:
 
 ```zig
-//lyn:route POST /api/tasks
-//lyn:auth member
-//lyn:ratelimit 30 60
+// ui/api/tasks.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /api/v1/health
+pub fn health() ![]const u8 {
+    return "{\"ok\":true,\"engine\":\"lyn-zig\"}";
+}
+
+//lyn:route POST /api/v1/tasks
+//lyn:auth
 //lyn:permission tasks.create label="Create Tasks" group="Tasks"
-pub fn createTaskEndpoint(req: *lyn.Request) !lyn.Response {
-    var parsed = try req.parseJsonBody(req.allocator);
-    defer parsed.deinit();
-    const title = parsed.value.object.get("title").?.string;
-    return lyn.Response.jsonValue(req.allocator, 201, .{ .ok = true, .title = title });
+//lyn:ratelimit 30 60
+pub fn createTaskEndpoint() ![]const u8 {
+    return "{\"created\":true}";
+}
+
+//lyn:route POST /api/v1/attachments
+//lyn:auth
+pub fn uploadAttachment(file: lyn.UploadedFile) ![]const u8 {
+    _ = file;
+    return "{\"uploaded\":true}";
 }
 ```
 
-## Request Helpers (`src/http/request.zig`)
+Verify your routes from the terminal:
 
-- `req.param("id")` — Dynamic URL path parameters (`{id}` or `[id]`)
-- `req.query("q")`, `req.queryInt("page", 1)`, `req.queryBool("dry")` — Decoded query string params
-- `req.header("authorization")` — Case-insensitive HTTP header lookup
-- `req.cookie("lyn_session")` — Parsed cookie value
-- `req.parseJsonBody(allocator)` — RFC 8259 JSON body parser
-- `req.parseMultipart(allocator)` — `multipart/form-data` fields and `UploadedFile` entries
+```bash
+./bin/lynz check
+./bin/lynz list
+```
 
-## Response Helpers (`src/http/response.zig`)
+Expected output:
 
-- `Response.jsonValue(allocator, 200, struct_or_slice)` — Serializes any Zig value to JSON
-- `Response.jsonRaw(allocator, 200, "{\"ok\":true}")` — Pre-formatted JSON response
-- `Response.html(allocator, 200, "<h1>Hi</h1>")` / `Response.text(...)`
-- `Response.redirect(allocator, "/login", 302)`
-- `Response.noContent(allocator)` (204) / `Response.notModified(allocator, etag)` (304)
-- `Response.sse(allocator, payload)` (`text/event-stream`)
-- `res.setCookie(name, value, .{ .http_only = true, .same_site = "Strict", .max_age = 3600 })`
+```text
+Routes:
+  GET    /api/v1/health               [endpoint] health (ui/api/tasks.lynz)
+  POST   /api/v1/tasks                [endpoint] createTaskEndpoint (ui/api/tasks.lynz)
+  POST   /api/v1/attachments          [endpoint] uploadAttachment (ui/api/tasks.lynz)
+```
 
-## Built-In Endpoint Security Defaults
+---
 
-- Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`) enforce same-origin checks (`Origin` vs `Host` and `Sec-Fetch-Site != cross-site`) unless carrying an `Authorization` header or matching `app.trusted_origins` (403 on failure).
-- Bodies exceeding `app.max_upload_bytes` (default 32 MiB) return HTTP `413 Payload Too Large`.
-- Route-level `//lyn:ratelimit` returns HTTP `429 Too Many Requests` with `Retry-After`.
+## Step 2: Building a Full JSON Endpoint Handler in Zig
+
+When writing standalone Zig binaries or registering typed HTTP handlers on `lyn.App`, every endpoint follows the `lyn.router.HandlerFn` signature:
+
+```zig
+*const fn (ctx: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response
+```
+
+Here is a complete, runnable example that reads a path parameter, parses JSON, validates every field (returning HTTP `422` on failure), writes to SQLite, and returns HTTP `201 Created`:
+
+```zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn createOrderEndpoint(raw_ctx: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response {
+    const conn: *lyn.db.Connection = @ptrCast(@alignCast(raw_ctx.?));
+
+    // 1. Read route parameter /api/v1/stores/{store_id}/orders and query ?dry=true
+    const store_id = req.param("store_id") orelse {
+        return lyn.Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing store_id\"}");
+    };
+    const dry_run = req.queryBool("dry");
+
+    // 2. Parse JSON request body safely
+    var parsed = req.parseJsonBody(req.allocator) catch {
+        return lyn.Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON body\"}");
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) {
+        return lyn.Response.jsonRaw(req.allocator, 400, "{\"error\":\"Expected JSON object\"}");
+    }
+    const obj = parsed.value.object;
+    const sku_val = if (obj.get("sku")) |v| (if (v == .string) v.string else null) else null;
+    const qty_val = if (obj.get("qty")) |v| (if (v == .string) v.string else null) else null;
+
+    // 3. Validate input (fail-closed + mass-assignment safe)
+    var outcome = try lyn.validator.validate(req.allocator, &.{
+        .{ .name = "sku", .value = sku_val },
+        .{ .name = "qty", .value = qty_val },
+    }, &.{
+        .{ .field = "sku", .rules = "required|string|min:2|max:40" },
+        .{ .field = "qty", .rules = "required|int|min:1|max:99" },
+    });
+    defer outcome.deinit();
+
+    if (!outcome.ok()) {
+        const err_json = try outcome.toErrorJson(req.allocator);
+        defer req.allocator.free(err_json);
+        return lyn.Response.jsonRaw(req.allocator, 422, err_json);
+    }
+
+    const sku = outcome.validated.get("sku").?;
+    const qty = try std.fmt.parseInt(i64, outcome.validated.get("qty").?, 10);
+
+    if (dry_run) {
+        return lyn.Response.jsonValue(req.allocator, 200, .{
+            .dryRun = true,
+            .store = store_id,
+            .sku = sku,
+            .qty = qty,
+        });
+    }
+
+    var qb = conn.table("orders");
+    defer qb.deinit();
+    const order_id = try qb.insertGetId(
+        &.{ "store_id", "sku", "qty" },
+        &.{ .{ .text = store_id }, .{ .text = sku }, .{ .int = qty } },
+    );
+
+    return lyn.Response.jsonValue(req.allocator, 201, .{
+        .ok = true,
+        .id = order_id,
+        .store = store_id,
+        .sku = sku,
+        .qty = qty,
+    });
+}
+```
+
+Register the endpoint on `lyn.App`:
+
+```zig
+try app.routes.add(.{
+    .method = "POST",
+    .pattern = "/api/v1/stores/{store_id}/orders",
+    .kind = .endpoint,
+    .name = "createOrderEndpoint",
+    .handler = createOrderEndpoint,
+    .ctx = &conn,
+    .auth_required = true,
+    .rate_limit_max = 60,
+    .rate_limit_decay = 60,
+});
+```
+
+---
+
+## Complete `lyn.Request` & `lyn.Response` Reference
+
+### `lyn.Request` (`src/http/request.zig`)
+
+| Method / Field | Return Type | Purpose |
+| --- | --- | --- |
+| `req.method`, `req.path`, `req.target`, `req.body`, `req.remote_ip` | `[]const u8` | Core HTTP request metadata and body bytes. |
+| `req.user_id`, `req.user_email`, `req.user_role`, `req.session_id`, `req.impersonated_by` | `?[]const u8` | Populated by authentication middleware / `AppTester.actingAs`. |
+| `req.param("id")` | `?[]const u8` | Matched URL path segment from `/api/tasks/{id}`. |
+| `req.query("q")` | `?[]const u8` | URL-decoded query string parameter (`+` and `%XX` decoded). |
+| `req.queryInt("page", 1)` | `i64` | Parsed integer query parameter with safe fallback default. |
+| `req.queryBool("dry")` | `bool` | Returns `true` for `"1"`, `"true"`, or `"yes"` (case-insensitive). |
+| `req.header("Authorization")` | `?[]const u8` | Case-insensitive HTTP header lookup. |
+| `req.cookie("lyn_session")` | `?[]const u8` | Parsed value from the `Cookie` header. |
+| `req.host()` / `req.contentType()` | `[]const u8` | Convenience getters with safe defaults. |
+| `req.isJsonRequest()` | `bool` | Checks `Content-Type` or `Accept` for `application/json`. |
+| `req.isSafeMethod()` | `bool` | `true` for `GET`, `HEAD`, `OPTIONS`. |
+| `req.isLoopback()` | `bool` | `true` for `127.0.0.1`, `127.*`, `::1`, `localhost`. |
+| `req.parseJsonBody(allocator)` | `!std.json.Parsed(std.json.Value)` | Parses `req.body` as JSON (empty body becomes `{}`). Always `defer parsed.deinit();`. |
+| `req.parseMultipart(allocator)` | `!MultipartData` | Parses `multipart/form-data` text fields and `UploadedFile` entries. Always `defer mp.deinit();`. |
+
+### `lyn.Response` (`src/http/response.zig`)
+
+| Constructor / Method | Status / Content-Type | Notes |
+| --- | --- | --- |
+| `Response.html(allocator, status, slice)` | `text/html; charset=utf-8` | Copies `slice` onto the heap. |
+| `Response.htmlOwned(allocator, status, owned)` | `text/html; charset=utf-8` | Takes ownership of `owned` without copying. |
+| `Response.text(allocator, status, slice)` | `text/plain; charset=utf-8` | Copies plain text body. |
+| `Response.jsonRaw(allocator, status, raw_json)` | `application/json; charset=utf-8` | Sends a pre-formatted JSON string. |
+| `Response.jsonValue(allocator, status, value)` | `application/json; charset=utf-8` | Serializes any Zig struct, tuple, slice, or primitive using `std.json.Stringify`. |
+| `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects browser or client. |
+| `Response.noContent(allocator)` | `204 No Content` | Empty body response (great for `DELETE` or `OPTIONS`). |
+| `Response.notModified(allocator, etag)` | `304 Not Modified` | Sets `ETag` header with empty body. |
+| `Response.sse(allocator, payload)` | `text/event-stream; charset=utf-8` | Sets `Cache-Control: no-cache` and `Connection: keep-alive`. |
+| `res.setHeader(name, val)` / `addHeader` / `removeHeader` | updates response headers | Case-insensitive header management. |
+| `res.setCookie(name, val, opts)` | appends `Set-Cookie` | Defaults: `path = "/"`, `http_only = true`, `secure = false`, `same_site = "Lax"`. |
+
+---
+
+## Built-In Security on Unsafe Endpoints (`src/http/app.zig`)
+
+Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), `lyn.App` automatically enforces four protections **before** your handler runs:
+
+1. **Payload Size Cap**: Bodies larger than `app.max_upload_bytes` (default **32 MiB**) return HTTP `413 Payload Too Large`.
+2. **Same-Origin / CSRF Protection**: Unless the request carries an `Authorization` header (e.g., mobile app Bearer token) or matches `app.trusted_origins`, cross-site requests (`Sec-Fetch-Site: cross-site` or mismatched `Origin` vs `Host`) are rejected with HTTP `403`.
+3. **Route-Level Rate Limiting**: When `//lyn:ratelimit <max> <decay>` (or `route.rate_limit_max > 0`) is set, excess requests return HTTP `429 Too Many Requests` with a `Retry-After` header.
+4. **Auth & Permission Guards**: When `//lyn:auth` or `//lyn:permission` is set, unauthenticated calls get HTTP `401 Unauthorized` JSON and unauthorized calls get HTTP `403 Forbidden` JSON.
+
+---
+
+## Where Does Each Line Run?
+
+| Layer | Runs On | Purpose |
+| --- | --- | --- |
+| `//lyn:route` + `RouteTable.match` | Native Zig Server | Matches method + static-first path + `{param}` segments. |
+| `App.dispatchCore` CSRF / Size / RateLimit / Auth | Native Zig Server | Protects every endpoint before your handler executes. |
+| `req.parseJsonBody` / `req.parseMultipart` / `validator.validate` | Native Zig Server | Parses and validates untrusted client input. |
+| Calling endpoints from browser UI | Browser (`lyn.call` or `fetch`) | External or upload endpoints called from the client (see [File Uploads](uploads-and-storage.md)). |
+
+### What Reaches the Browser (Security)
+
+- Only the `lyn.Response` status, headers, and body you return leave the server.
+- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production builds (`app.debug = false`, `app.hot = false`) return a generic `"Internal Server Error"` text body instead of leaking internal Zig error names.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Cross-site `POST` rejected with `403 {"error":"Cross-site request blocked"}`
+
+If a separate frontend domain (for example `https://partner.example.com`) posts to your API without an `Authorization: Bearer ...` header, `verifySameOrigin` blocks it by default.
+
+**Fix:** Either send an `Authorization` Bearer token (recommended for APIs) or explicitly allow that origin via `app.trusted_origins = &.{"https://partner.example.com"};` and configure `lyn.middleware.Cors`.
+
+### 2. Memory leak from `parseJsonBody` or `parseMultipart`
+
+```zig
+// WRONG: leaks JSON parse tree on every request in unit tests
+const parsed = try req.parseJsonBody(req.allocator);
+
+// CORRECT: always defer deinit()
+var parsed = try req.parseJsonBody(req.allocator);
+defer parsed.deinit();
+```
+
+### 3. Returning `404` HTML instead of JSON for unknown API routes
+
+`App` checks `req.isJsonRequest()` when formatting a `404`. Send `Accept: application/json` (or `Content-Type: application/json`) from API clients so `404` responses return `{"error":"Not Found"}`.
+
+### 4. Unknown validation rule causes a `500` error (`error.UnknownValidationRule`)
+
+`lyn.validator.validate` **fails closed** on typos like `"requried"` instead of silently skipping validation. Check your rule string spelling against the full list in [Auth & Middleware](auth-and-middleware.md).
+
+---
+
+## Try It Yourself
+
+1. Register a `POST /api/v1/echo/{room}` endpoint in a Zig test using `lyn.App` and `lyn.testing.AppTester`.
+2. Send a valid JSON payload and assert HTTP `201` with `assertStatus(201)` and `assertSee(...)`.
+3. Send an invalid email field and assert HTTP `422` with `assertSee("\"errors\":")`.
+4. Send a cross-site request with header `Origin: https://evil.example` and assert HTTP `403`.
+
+## Next Steps
+
+- [Database, Migrations & ORM](database.md) — persist endpoint data in native SQLite3.
+- [File Uploads & Local / S3 Storage](uploads-and-storage.md) — handle `multipart/form-data` uploads safely.
+- [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — protect endpoints with Bearer tokens, OAuth, CORS, and rate limiting.

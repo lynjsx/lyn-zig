@@ -1,65 +1,294 @@
 # Config, Validation, Auth, OAuth 2.0 & Middleware
 
-## `.env` & Configuration (`src/config/env.zig`)
+## What You'll Learn
 
-```zig
-var env = lyn.env.Env.init(allocator);
-defer env.deinit();
-try env.loadFile(io, ".env");
+Security is not an afterthought you bolt on the night before launch. Lyn-Zig provides five integrated, zero-dependency security modules out of the box:
 
-const port = env.getInt("APP_PORT", 8080);
-const debug = env.getBool("APP_DEBUG", false);
-const secret = try env.require("APP_SECRET");
+1. **`.env` & Hierarchical `Config` (`src/config/env.zig`)** — variable interpolation (`${VAR:-default}`), typed getters, and automatic secret redaction in Lyn Studio.
+2. **Fail-Closed `Validator` (`src/validation/validator.zig`)** — 19+ declarative rules returning structured HTTP `422` JSON and stripping unvalidated keys.
+3. **Authentication (`src/auth/auth.zig`)** — PBKDF2-HMAC-SHA256 password hashing, HMAC-signed cookie sessions + impersonation, revocable Bearer API tokens, and authorization gates delegating to Granular RBAC.
+4. **OAuth 2.0 with PKCE S256 (`OAuthProvider`)** — built-in GitHub, Google, Discord, and Microsoft providers following RFC 7636.
+5. **HTTP Middleware & Directives (`src/http/middleware.zig`)** — `Pipeline`, `SecurityHeaders`, `Cors`, `verifySameOrigin` CSRF defense, and thread-safe `RateLimiter`.
+
+### Plain-English Mental Model: Defense in Depth
+
+Think of your server as a building with several locked doors:
+
+1. **Middleware Pipeline** adds security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, HSTS) and CORS rules to every response.
+2. **CSRF / Same-Origin Guard** blocks malicious cross-site forms from invoking your RPCs or `POST` endpoints.
+3. **Rate Limiter** stops brute-force login bots with HTTP `429 Too Many Requests` + `Retry-After`.
+4. **Auth & Gates** verify *who* the caller is (via signed session cookie or Bearer token) and *what* they are allowed to do (via `AuthManager.can` + `Permissions`).
+5. **Validator** verifies every incoming field before it ever reaches SQLite.
+
+---
+
+## Step 1: `.env` Loader & Automatic Secret Masking (`lyn.env`)
+
+Create a `.env` file at your project root (and add `.env` to `.gitignore` so secrets never enter Git!):
+
+```bash
+# .env
+export APP_NAME="SprintFlow"
+APP_ENV=development
+APP_PORT=8080 # inline comments supported when unquoted
+APP_DEBUG=true
+APP_URL="http://127.0.0.1:${APP_PORT:-3000}"
+DB_PATH=app.db
+APP_SECRET="generate-a-long-random-secret-here"
+DB_PASSWORD="super-secret-password"
 ```
 
-Supports `export KEY=val`, single/double quotes, inline comments, `${VAR:-default}` expansion, and automatic secret masking (`Env.maskedValue`) for `SECRET`, `PASSWORD`, `TOKEN`, `KEY`, `PRIVATE`, `DSN`.
-
-## Declarative Validation (`src/validation/validator.zig`)
-
-Fail-closed validator returning only validated keys or structured HTTP 422 JSON errors:
-
-Supported rules: `required`, `nullable`, `string`, `int`/`integer`, `numeric`, `bool`/`boolean`, `email`, `url`, `alpha`, `alpha_num`, `uuid`, `date`, `min:N`, `max:N`, `between:A,B`, `in:a,b,c`, `not_in:a,b`, `confirmed`, `starts_with:...`, `ends_with:...`. Any unknown rule returns `error.UnknownValidationRule` (fail-closed).
-
-## Auth, PBKDF2, Signed Sessions, Impersonation & API Tokens (`src/auth/auth.zig`)
+Load and read typed values in Zig (`src/config/env.zig`):
 
 ```zig
-// Password hashing (PBKDF2-HMAC-SHA256 + constant-time verify)
-const hash = try lyn.auth.hashPassword(allocator, io, "s3cret!", 100_000);
-defer allocator.free(hash);
-const ok = lyn.auth.verifyPassword("s3cret!", hash);
+const std = @import("std");
+const lyn = @import("lyn");
 
-// Signed HttpOnly cookie sessions + impersonation + revocable Bearer tokens
-var mgr = try lyn.auth.AuthManager.init(allocator, secret);
-defer mgr.deinit();
-mgr.attachPermissions(&perms);
+pub fn loadSettings(allocator: std.mem.Allocator, io: std.Io) !void {
+    var env = lyn.env.Env.init(allocator);
+    defer env.deinit();
+    try env.loadFile(io, ".env");
 
-const cookie = try mgr.createSession(io, "user-1", 86400, now_sec);
-const token = try mgr.issueToken("user-1", 3600, now_sec);
-try mgr.revokeUserTokens("user-1", now_sec);
+    const app_name = env.getOr("APP_NAME", "Lyn-Zig App");
+    const port = env.getInt("APP_PORT", 8080);
+    const debug = env.getBool("APP_DEBUG", false);
+    const secret = try env.require("APP_SECRET"); // returns error.MissingRequiredEnvVar if unset/empty
+
+    // Secret redaction: keys containing SECRET, PASSWORD, PASS, TOKEN, KEY, PRIVATE, CREDENTIAL, DSN, or AUTH
+    // automatically mask to "••••••••" in Lyn Studio!
+    const safe_display = lyn.env.Env.maskedValue("DB_PASSWORD", env.getOr("DB_PASSWORD", ""));
+    _ = .{ app_name, port, debug, secret, safe_display };
+
+    // Optional dot-notation hierarchical Config store
+    var cfg = lyn.env.Config.init(allocator);
+    defer cfg.deinit();
+    try cfg.set("app.name", app_name);
+    const name_from_cfg = cfg.getOr("app.name", "Default");
+    _ = name_from_cfg;
+}
 ```
 
-## OAuth 2.0 + PKCE S256
+---
 
-Zero-dependency providers for **GitHub**, **Google**, **Discord**, **Microsoft**, and custom OIDC with RFC 7636 S256 PKCE challenges:
+## Step 2: Fail-Closed Request Validation (`lyn.validator`)
+
+Every rule string is pipe-delimited (for example `"required|int|min:18|max:120"`). `validate()` returns a `ValidationOutcome` containing:
+
+- `outcome.ok()` — `true` if `outcome.errors.items.len == 0`.
+- `outcome.validated` — map containing **only** fields listed in `rules` that passed (blocking mass-assignment!).
+- `outcome.toErrorJson(allocator)` — produces `{"error":"Validation failed","errors":{"email":"email must be a valid email address"}}` for HTTP `422`.
 
 ```zig
-const gh = lyn.auth.OAuthProvider.github(client_id, client_secret, "http://127.0.0.1:8080/auth/github/callback");
-const redirect_url = try gh.authorizationUrl(allocator, csrf_state, pkce_verifier);
-defer allocator.free(redirect_url);
+var outcome = try lyn.validator.validate(allocator, &.{
+    .{ .name = "email", .value = email },
+    .{ .name = "password", .value = password },
+    .{ .name = "password_confirmation", .value = password_confirm },
+    .{ .name = "age", .value = age_str },
+    .{ .name = "role", .value = role },
+}, &.{
+    .{ .field = "email", .rules = "required|email" },
+    .{ .field = "password", .rules = "required|string|min:10|confirmed" },
+    .{ .field = "age", .rules = "required|int|between:13,120" },
+    .{ .field = "role", .rules = "required|in:member,lead,admin" },
+});
+defer outcome.deinit();
+
+if (!outcome.ok()) {
+    const json = try outcome.toErrorJson(allocator);
+    defer allocator.free(json);
+    return lyn.Response.jsonRaw(allocator, 422, json);
+}
 ```
 
-## Middleware Pipeline (`src/http/middleware.zig`)
+### All Supported Validation Rules (`src/validation/validator.zig`)
+
+| Rule | Behavior |
+| --- | --- |
+| `required` | Rejects `null`, empty, or whitespace-only values. |
+| `nullable` | Allows missing/empty values and skips remaining rules when empty. |
+| `string` | Validates string field presence. |
+| `int` / `integer` | Parses as base-10 `i64`; switches `min`/`max`/`between` to numeric comparison. |
+| `numeric` | Parses as `f64`; switches `min`/`max`/`between` to numeric comparison. |
+| `bool` / `boolean` | Accepts `true`, `false`, `1`, `0` (case-insensitive). |
+| `email` | Validates local-part, single `@`, and domain with dot. |
+| `url` | Requires `http://` or `https://` prefix. |
+| `alpha` / `alpha_num` | ASCII letters only, or ASCII letters and digits only. |
+| `uuid` | Validates 36-character canonical hex UUID (`8-4-4-4-12`). |
+| `date` | Validates ISO `YYYY-MM-DD` format (`year >= 1900`, month `1..12`, day `1..31`). |
+| `min:N` / `max:N` | Minimum or maximum numeric value (for `int`/`numeric`) or character length (for strings). |
+| `between:lo,hi` | Numeric value or string length must lie within `[lo, hi]`. |
+| `in:a,b,c` / `not_in:a,b` | Whitelist or blacklist of exact comma-separated values. |
+| `confirmed` | Must match companion field `<field>_confirmation`. |
+| `starts_with:p` / `ends_with:s` | Required prefix or suffix match. |
+| Any unknown rule | **Fails closed** by returning `error.UnknownValidationRule` (never silently passes!). |
+
+---
+
+## Step 3: Password Hashing, Signed Sessions, Bearer Tokens & Gates (`lyn.auth`)
+
+Never store plaintext passwords or use fast hashes like MD5/SHA-256 directly. Lyn-Zig uses **PBKDF2-HMAC-SHA256** with a random 16-byte salt and constant-time comparison (`std.crypto.timing_safe.eql`):
 
 ```zig
-var sec: lyn.middleware.SecurityHeaders = .{ .frame_options = "DENY" };
-var cors: lyn.middleware.Cors = .{ .allowed_origins = &.{"https://app.example.com"} };
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn isOwnerGate(_: ?*anyopaque, user_id: []const u8, _: []const u8) bool {
+    return std.mem.eql(u8, user_id, "founder-1");
+}
+
+pub fn authWalkthrough(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    perms: *lyn.permissions.Permissions,
+    now_sec: i64,
+) !void {
+    // 1. Hash & verify passwords (format: pbkdf2_sha256$<rounds>$<salt_hex>$<dk_hex>)
+    const hash = try lyn.auth.hashPassword(allocator, io, "s3cure-student-pass!", 100_000);
+    defer allocator.free(hash);
+    if (!lyn.auth.verifyPassword("s3cure-student-pass!", hash)) return error.BadPassword;
+
+    // 2. Initialize AuthManager and connect Granular RBAC Permissions
+    var mgr = try lyn.auth.AuthManager.init(allocator, "app-secret-at-least-32-bytes-long");
+    defer mgr.deinit();
+    mgr.attachPermissions(perms);
+
+    // 3. Register a custom Gate (checked first; falls back to Permissions.allowed)
+    try mgr.defineGate("billing.close_account", isOwnerGate, null);
+    const allowed_close = mgr.can("founder-1", "billing.close_account"); // true
+    const allowed_task = mgr.can("user-42", "tasks.view");               // delegates to RBAC
+    _ = .{ allowed_close, allowed_task };
+
+    // 4. Signed cookie sessions + dev/support impersonation
+    const signed_cookie = try mgr.createSession(io, "user-42", 86400, now_sec);
+    defer allocator.free(signed_cookie);
+
+    if (mgr.lookupSession(signed_cookie, now_sec + 60)) |sess| {
+        // effectiveUserId() returns impersonating_user_id orelse user_id
+        try mgr.startImpersonation(sess, "user-99");
+        std.debug.assert(std.mem.eql(u8, sess.effectiveUserId().?, "user-99"));
+        mgr.stopImpersonation(sess);
+    }
+    _ = mgr.pruneExpired(now_sec + 90000);
+
+    // 5. Stateless HMAC-SHA256 Bearer API tokens with instant revocation
+    const api_token = try mgr.issueToken("user-42", 3600, now_sec);
+    defer allocator.free(api_token);
+
+    const uid = mgr.verifyToken(api_token, now_sec + 100); // ?"user-42"
+    _ = uid;
+
+    // Revoke a single token or every token issued for a user before now_sec
+    try mgr.revokeToken(api_token);
+    try mgr.revokeUserTokens("user-42", now_sec + 200);
+}
+```
+
+---
+
+## Step 4: OAuth 2.0 with PKCE S256 (`OAuthProvider`)
+
+PKCE (Proof Key for Code Exchange, RFC 7636) prevents authorization-code interception attacks even on public or mobile clients. Lyn-Zig includes built-in constructors for **GitHub**, **Google**, **Discord**, and **Microsoft** (and you can instantiate `OAuthProvider` directly for any custom OIDC provider):
+
+```zig
+const gh = lyn.auth.OAuthProvider.github(
+    env.getOr("GITHUB_CLIENT_ID", ""),
+    env.getOr("GITHUB_CLIENT_SECRET", ""),
+    "https://myapp.example/auth/github/callback",
+);
+// Also available:
+// lyn.auth.OAuthProvider.google(id, secret, redirect_uri)
+// lyn.auth.OAuthProvider.discord(id, secret, redirect_uri)
+// lyn.auth.OAuthProvider.microsoft(id, secret, redirect_uri)
+
+// Generate PKCE S256 challenge = BASE64URL(SHA256(verifier)) and redirect URL
+const url = try gh.authorizationUrl(allocator, state_csrf_token, code_verifier);
+defer allocator.free(url);
+return lyn.Response.redirect(req.allocator, url, 302);
+```
+
+Store `state_csrf_token` and `code_verifier` in the user's `HttpOnly` session before redirecting, and verify `state` on callback before exchanging the code.
+
+---
+
+## Step 5: Middleware Pipeline, SecurityHeaders, CORS & Rate Limiting
+
+Attach global middleware to `lyn.App` using `app.use(...)`:
+
+```zig
+var sec = lyn.middleware.SecurityHeaders{
+    .frame_options = "SAMEORIGIN",
+    .referrer_policy = "strict-origin-when-cross-origin",
+    .content_security_policy = "default-src 'self'",
+    .hsts_max_age = 31536000, // Enable only behind HTTPS in production
+};
 try app.use("SecurityHeaders", lyn.middleware.SecurityHeaders.handle, &sec);
+
+var cors = lyn.middleware.Cors{
+    .allowed_origins = &.{"https://app.example.com"},
+    .allow_credentials = true,
+    .max_age = 86400,
+};
 try app.use("Cors", lyn.middleware.Cors.handle, &cors);
 ```
 
-## Directives
+Note that `lyn.App.handle` runs **Admin Console (`/_lyn/admin`)** and **Lyn Studio (`/_lyn/studio`)** outside global CORS middleware so Admin can enforce its own stricter `X-Frame-Options: DENY` and zero-CORS rules.
 
-- `//lyn:auth [ability] [redirect=/login]`
-- `//lyn:permission <key> [label="..."] [group="..."]`
-- `//lyn:ratelimit <max> <decaySeconds>`
-- `//lyn:middleware Name1,Name2`
+### Route & RPC Directives in `.lynz` (`src/compiler/directives.zig`)
+
+Attach any combination of security directives directly above a `pub fn` (both `//lyn:...` and `/// @...` syntax work):
+
+| Directive | Example | Effect |
+| --- | --- | --- |
+| `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. |
+| `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | Declares and enforces a Granular RBAC Permission Object. |
+| `//lyn:ratelimit` | `//lyn:ratelimit 10 60 key=login` | Limits calls to `max` requests per `decay` seconds per IP, returning HTTP `429` + `Retry-After`. |
+| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Attaches named custom middlewares to a route or function. |
+
+---
+
+## Where Does Each Line Run?
+
+| Security Layer | Runs On | Notes |
+| --- | --- | --- |
+| `Env`, `Validator`, `AuthManager`, `OAuthProvider`, `Pipeline`, `RateLimiter` | Native Zig Server ONLY | All secrets, hashes, HMAC signing keys, and rate buckets live strictly in server RAM. |
+| `isAllowed("perm")` / `permission="..."` | Both SSR and Browser | Browser receives only the user's granted permission names (`<meta name="lyn-permissions">`) for UI visibility; server enforces authorization independently on every RPC and endpoint. |
+
+### What Reaches the Browser (Security)
+
+- Cookies issued by `Response.setCookie` default to `HttpOnly` and `SameSite=Lax` (and Admin cookies set `SameSite=Strict`). Set `.secure = true` whenever serving behind HTTPS.
+- `verifyHmac` and `verifyPassword` both use constant-time `std.crypto.timing_safe.eql` to resist timing side-channel attacks.
+- Never disable same-origin checks (`verifySameOrigin`) for cookie-authenticated endpoints.
+
+---
+
+## Common Mistakes & Troubleshooting
+
+### 1. Committing `.env` to Git
+
+Always keep `.env` in `.gitignore` and commit a `.env.example` with placeholder values instead.
+
+### 2. Using a weak or hardcoded `APP_SECRET` in production
+
+Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET` so session cookies and API tokens cannot be forged.
+
+### 3. Passing stack-local `SecurityHeaders` or `Cors` that go out of scope
+
+`app.use("SecurityHeaders", SecurityHeaders.handle, &sec)` stores a pointer to `sec`. Declare `sec` and `cors` in the same scope as `app` (e.g. inside `main`), never inside a helper function that returns before `srv.listenAndServe()`.
+
+### 4. Mistyping a validation rule name
+
+`"required|emial"` returns `error.UnknownValidationRule` instead of silently ignoring `"emial"`. That fail-closed behavior catches typos immediately in `zig build test`.
+
+---
+
+## Try It Yourself
+
+1. Write a `test "..."` block that hashes a password with `hashPassword`, verifies both a right and wrong guess, creates a session, impersonates a second user, and stops impersonation.
+2. Add a `RateLimiter` test allowing `3` hits per `60` seconds and verify the 4th hit returns `allowed == false` with `retry_after_sec > 0`.
+3. Run `zig build test` to confirm zero memory leaks.
+
+## Next Steps
+
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — manage Permission Objects, Roles, and User Groups visually.
+- [Endpoints](endpoints.md) — pair validation and auth with JSON/multipart APIs.
+- [Standalone Native Zig Binaries](standalone.md) — deploy behind HTTPS with HSTS enabled.
