@@ -108,16 +108,26 @@ When scanning `.lynz` expressions (`scanExprForHelpersAndRpcs` in `src/compiler/
 
 ## Complete Browser Helper Reference (`runtime/zig.js`)
 
-Every helper below is implemented in `runtime/zig.js` and exposed via `__pe.zig.*` (extended onto the core runtime):
+Every helper below is implemented in `runtime/zig.js` and exposed via `__pe.zig.*`. A page adds the ones it uses with `__pe.zig.extend(...)`. `__pe.zig` is its own object, built on the core runtime's `__pe.php`: a helper named like a core one (`keys`, `values`, `entries`, `append`, `bool`) is the Zig helper on `__pe.zig`, and the core runtime keeps its own.
+
+### Same Data, Same Result as the Server
+
+The helpers do what the server's Zig does with the same data. `tests/parity_test.zig` checks this on every `zig build test`: it sends Zig-built JSON to the runtime in Node, runs the helpers, and compares each value's type and each map's key order with the server's result.
+
+- **Maps keep the server's order.** A JSON object from the server (island state, an RPC result, a live event, `jsonParse`) keeps its keys in the order the server wrote them. That includes integer-like keys such as `"10"` and `"2"`, which a plain JS object would move to the front. `std.json.ObjectMap` and `std.json.ArrayHashMap` write keys in insertion order, and a struct writes its fields in declaration order (`@"10"` fields included). Iterating, `keys`/`values`/`entries`, `lyn.map` lists, `jsonStringify`, and what the browser sends back (RPC bodies, state) all keep that order. Through `lyn.state()`, a new key goes last, a key set again keeps its place, and a deleted key that is added again goes last, as with `put` and `orderedRemove` (not `swapRemove`, which moves the last key into the gap).
+- **Map keys are strings**, as in Zig: `keys` of `{"b": 1, "10": 2}` gives `["b", "10"]`, never the number `10`.
+- **Strings are UTF-8 bytes**, as `[]const u8` is: `len`, `indexOf`, `slice`, `substr`, padding, and `fmt` widths count bytes. A slice that cuts a multi-byte character reads as U+FFFD in the browser, where Zig keeps the raw bytes.
+- **ASCII, as `std.ascii`**: `toLower`/`toUpper`/`capitalize` change only `A`-`Z`/`a`-`z`. `trim` with no characters strips `std.ascii.whitespace` (not U+00A0 or U+3000).
+- **Numbers print and round as `std.fmt` and `@round` do** (see `fmt` and `round` below). Known differences are listed in [Known Limits](limits.md#7-numbers-and-maps-crossing-into-the-browser).
 
 ### Core, Slice & Collection Helpers
 
 | Helper | Signature | Behavior |
 | --- | --- | --- |
-| `len` | `len(v)` | UTF-8 character length of a string, array length, or object key count (`0` for `null`/`undefined`). |
-| `eql` | `eql(a, b)` | Deep equality for strings, arrays, primitives, and plain objects. |
+| `len` | `len(v)` | Byte length of a string (UTF-8, as `s.len`), array length, or map key count (`0` for `null`/`undefined`). |
+| `eql` | `eql(a, b)` | Deep equality for strings, arrays, and scalars. Two maps are equal when they have the same keys with equal values, in any order. `1` and `"1"` are not equal. |
 | `append` | `append(slice, ...items)` | Returns a new copied array with `items` appended (non-mutating). |
-| `slice` | `slice(v, start, end)` | Slices strings or arrays cleanly. |
+| `slice` | `slice(v, start, end)` | Slices arrays, or strings by byte offsets (`s[start..end]`). |
 | `concat` | `concat(a, b)` | Concatenates arrays or strings. |
 | `filter` | `filter(arr, fn)` | Filters values matching predicate `fn(item, idx)`. |
 | `map` | `map(arr, fn)` | Transforms every element via `fn(item, idx)`. |
@@ -125,38 +135,38 @@ Every helper below is implemented in `runtime/zig.js` and exposed via `__pe.zig.
 | `any` / `all` | `any(arr, fn)` / `all(arr, fn)` | Checks if any or every element satisfies `fn`. |
 | `count` | `count(arr, fn)` | Counts all elements, or elements matching optional predicate `fn`. |
 | `sum` / `sumBy` | `sum(arr)` / `sumBy(arr, fnOrKey)` | Sums numbers or sums a property/callback across objects. |
-| `sort` / `reverse` | `sort(arr, fn)` / `reverse(arr)` | Non-mutating numeric/locale sort or reverse copy. |
-| `unique` | `unique(arr)` | Deduplicates primitives and JSON-serialized objects. |
+| `sort` / `reverse` | `sort(arr, fn)` / `reverse(arr)` | Non-mutating sort (numbers numerically, strings in byte order as `std.mem.order`) or reverse copy. |
+| `unique` | `unique(arr)` | Deduplicates scalars (`1` and `"1"` stay two) and maps or arrays that are `eql`. |
 | `range` | `range(start, end, step)` | Generates integer sequence from `start` toward `end` (default `step = 1`). |
-| `keys` / `values` / `entries` | `keys(obj)` / `values(obj)` / `entries(obj)` | Extracts keys, values, or `[k, v]` pairs. |
+| `keys` / `values` / `entries` | `keys(obj)` / `values(obj)` / `entries(obj)` | A map's keys (strings), values, or `[key, value]` pairs, in the map's order; an array's indexes, items, or `[index, item]` pairs. |
 | `removeAt` | `removeAt(arr, idx)` | Returns a copied array with element at `idx` removed. |
 
 ### String Helpers
 
 | Helper | Signature | Behavior |
 | --- | --- | --- |
-| `trim` / `trimLeft` / `trimRight` | `trim(s, chars)` | Trims whitespace or custom character set from both sides, start, or end. |
-| `toLower` / `toUpper` / `capitalize` | `toLower(s)` / `toUpper(s)` / `capitalize(s)` | Case transformations. |
+| `trim` / `trimLeft` / `trimRight` | `trim(s, chars)` | Trims `chars`, or ASCII whitespace (`std.ascii.whitespace`), from both sides, the start, or the end. |
+| `toLower` / `toUpper` / `capitalize` | `toLower(s)` / `toUpper(s)` / `capitalize(s)` | ASCII case changes, as `std.ascii.lowerString`/`upperString` (`É` and `ß` stay as they are). |
 | `startsWith` / `endsWith` / `contains` | `startsWith(h, n)` / `endsWith(h, n)` / `contains(h, n)` | Substring or array membership checks. |
-| `indexOf` | `indexOf(h, n)` | Index in string or array, returning `null` if not found. |
+| `indexOf` | `indexOf(h, n)` | Byte index in a string (as `std.mem.indexOf`) or index in an array, `null` if not found. |
 | `split` / `join` / `replace` / `repeat` | `split(s, d)` / `join(a, sep)` / `replace(s, n, r)` / `repeat(s, n)` | Standard string transforms. |
-| `substr` / `padLeft` / `padRight` / `slugify` | `substr(s, start, len)` / `padLeft(s, w, ch)` / `slugify(s)` | Substring extraction, padding, and lowercase URL slug generation. |
+| `substr` / `padLeft` / `padRight` / `slugify` | `substr(s, start, len)` / `padLeft(s, w, ch)` / `slugify(s)` | Substring by byte offset and length, padding to a width in bytes, and lowercase URL slug generation. |
 
 ### Formatting, Parsing & Math Helpers
 
 | Helper | Signature | Behavior |
 | --- | --- | --- |
-| `fmt` | `fmt(template, ...args)` | Supports Zig-style format specifiers `{s}`, `{d}`, `{x}`, `{X}`, `{.2}`, `{d:.2}`, `{any}`. |
+| `fmt` | `fmt(template, ...args)` | As `std.fmt`: `{s}`, `{d}`, `{x}`, `{X}`, `{b}`, `{o}`, `{any}`, then `:[fill][<^>][width][.precision]` (`{d:.2}`, `{d:0>4}`, `{s:<10}`), and `{{`/`}}` for braces. `{d}` writes floats in full decimal (`0.0000001`, not `1e-7`; `2.5`, not `2`). `{d:.N}` rounds the shortest digits half away from zero (`2.675` gives `2.68`), `{x}` of `-255` is `-ff`, and widths count bytes. One difference: Zig writes a `+` before a signed integer given a width (`{d:4}` of an `i64` 42 is `" +42"`), but the browser can't tell signed from unsigned and writes `"  42"`. |
 | `formatNumber` | `formatNumber(val, decimals)` | Formats numbers with thousands commas and fixed decimal places (e.g. `12,345.67`). |
-| `parseInt` / `parseFloat` | `parseInt(s, radix)` / `parseFloat(s)` | Safe numeric parsing (returns `0` instead of `NaN`). |
-| `str` / `int` / `float` / `bool` | type casts | Explicit scalar conversions. |
-| `min` / `max` / `abs` / `floor` / `ceil` / `round` / `sqrt` / `pow` / `clamp` | math ops | Numeric math helpers mirroring `std.math` and `@min`/`@max`. |
+| `parseInt` / `parseFloat` | `parseInt(s, radix)` / `parseFloat(s)` | `std.fmt.parseInt(i64, s, radix) catch 0` and `std.fmt.parseFloat(f64, s) catch 0` on the trimmed string: the whole string must be a number (`"12abc"` gives `0`). `_` between digits is accepted, and an `i64` overflow gives `0`. |
+| `str` / `int` / `float` / `bool` | type casts | Explicit scalar conversions (`str` writes numbers as `{d}`, `bool` is JavaScript truthiness). |
+| `min` / `max` / `abs` / `floor` / `ceil` / `round` / `sqrt` / `pow` / `clamp` | math ops | Numeric math helpers mirroring `std.math` and `@min`/`@max`. `round` is `@round`: halves round away from zero (`-2.5` gives `-3`). |
 
 ### JSON, URL, Semantic Z-Index & RBAC Helpers
 
 | Helper | Signature | Behavior |
 | --- | --- | --- |
-| `jsonStringify` / `jsonParse` | `jsonStringify(v)` / `jsonParse(s)` | Safe JSON serialization and parsing (`null` on invalid JSON). |
+| `jsonStringify` / `jsonParse` | `jsonStringify(v)` / `jsonParse(s)` | JSON writing and reading (`null` on invalid JSON). Maps keep their key order both ways, as `std.json` does. |
 | `urlEncode` / `urlDecode` | `urlEncode(s)` / `urlDecode(s)` | Percent-encoding and `+`-aware decoding. |
 | `zIndex` / `zIndexNext` / `zIndexCurrent` / `zIndexRelease` | `zIndex(layer, offset)` | Matches `src/ui/zindex.zig` (`base: 0` through `tooltip: 800`). |
 | `isAllowed` / `is_allowed` | `isAllowed("tasks.edit")` | Checks `<meta name="lyn-permissions">` supporting `*`, `prefix.*`, `prefix:*`, and OR lists (`a` or `b`). |
