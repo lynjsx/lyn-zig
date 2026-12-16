@@ -281,7 +281,8 @@ pub const AdminPanel = struct {
     }
 
     fn handleLogin(self: *AdminPanel, req: *Request) !Response {
-        const rl_key = try std.fmt.allocPrint(req.allocator, "admin-login:{s}", .{req.remote_ip});
+        const client_ip = req.header("x-forwarded-for") orelse req.remote_ip;
+        const rl_key = try std.fmt.allocPrint(req.allocator, "admin-login:{s}", .{client_ip});
         defer req.allocator.free(rl_key);
         // Real clock, so a locked-out client is let in again after the window (H-14)
         const chk = try self.login_limiter.hit(rl_key, 10, 60, self.nowSec());

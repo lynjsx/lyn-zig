@@ -1085,11 +1085,14 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     }
     try demo_mod.seedDemoRbac(&perms, target);
 
+    const has_admin_pw = (mode.admin_password != null and mode.admin_password.?.len > 0) or
+        (mode.admin_password_hash != null and mode.admin_password_hash.?.len > 0);
     var adm = admin_mod.AdminPanel.init(allocator, .{
         .title = "Lyn-Zig Admin",
         .production = production,
-        .admin_password = if (production) mode.admin_password else null,
-        .admin_password_hash = if (production) mode.admin_password_hash else null,
+        .allow_loopback_dev = !production and !has_admin_pw,
+        .admin_password = mode.admin_password,
+        .admin_password_hash = mode.admin_password_hash,
         .studio_url = if (production) null else "/_lyn/studio",
     });
     defer adm.deinit();
