@@ -5,5 +5,23 @@ node_modules/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
 .DS_Store
+
+# Secrets: keep .env.example, never commit real environment files or keys
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local app data and coverage output
+/storage/
+examples/*/storage/
+coverage/
+kcov-out/
