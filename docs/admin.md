@@ -16,7 +16,7 @@ In this guide you will learn:
 
 | Console | URL | Who Uses It | Environments |
 | --- | --- | --- | --- |
-| **Lyn Studio** | `/_lyn/studio` | Developers debugging SQL, profiler traces, routes, and `.env` | **Development localhost ONLY** (403 on non-loopback) |
+| **Lyn Studio** | `/_lyn/studio` | Developers debugging SQL, profiler traces, routes, and `.env` | **Development localhost ONLY** (403 for non-local requests; off in production mode) |
 | **Lyn Admin** | `/_lyn/admin` | Operations, support staff, finance, and team admins | **Development AND Production** (fail-closed in production without auth) |
 
 ---
@@ -110,42 +110,47 @@ const lyn = @import("lyn");
 
 pub fn mountAdminConsole(
     allocator: std.mem.Allocator,
+    io: std.Io,
+    adm: *lyn.admin.AdminPanel, // lives in main, next to `app`, so the pointer stays valid
     app: *lyn.App,
     env: *const lyn.env.Env,
     auth_mgr: *lyn.auth.AuthManager,
     perms: *lyn.permissions.Permissions,
     is_prod: bool,
-) !lyn.admin.AdminPanel {
-    var adm = lyn.admin.AdminPanel.init(allocator, .{
+) void {
+    adm.* = lyn.admin.AdminPanel.init(allocator, .{
         .title = "SprintFlow Admin",
         .prefix = "/_lyn/admin",
         .production = is_prod,
-        .admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH"),
+        .admin_password_hash = env.get("ADMIN_PASSWORD_HASH"),
         .ability = "admin.access",
         .allowed_hosts = if (is_prod) &.{"admin.example.com"} else &.{},
         .studio_url = if (is_prod) null else "/_lyn/studio",
     });
-    errdefer adm.deinit();
+    adm.io = io; // required: logins fail with error.AdminPanelIoRequired without it
 
     adm.attachAuth(auth_mgr, perms);
-    app.mountAdmin("/_lyn/admin", lyn.admin.AdminPanel.handleHttp, &adm);
-    return adm;
+    app.mountAdmin("/_lyn/admin", lyn.admin.AdminPanel.handleHttp, adm);
 }
 ```
+
+Call it from `main` with `var adm: lyn.admin.AdminPanel = undefined;`, then `mountAdminConsole(gpa, io, &adm, &app, &env, &auth_mgr, &perms, is_prod);` and `defer adm.deinit();`. `lynz serve` does all of this for you: it reads `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH` from the environment (or `.env`) in production mode and sets `adm.io`.
 
 ### Non-Negotiable Security Guarantees (`src/admin/admin.zig`)
 
 1. **Fail-Closed in Production**: When `production = true`, `AdminPanel.dispatch` checks `isConfiguredForProduction()`. If none of `guard`, `ability`, `admin_password`, or `admin_password_hash` are configured, every request to `/_lyn/admin` returns HTTP `403`.
-2. **Loopback Dev Protection**: In development without explicit auth credentials, access is restricted to loopback (`127.0.0.1`, `::1`, `localhost`). `POST /_lyn/admin/api/dev-login` is hard-blocked whenever `production = true` or the client is non-loopback.
-3. **Rate-Limited Login & Strict Cookies**: `POST /_lyn/admin/login` (and `/api/login`) enforces **10 attempts per 60 seconds per IP** (`429 Too Many Requests`), verifies PBKDF2 hashes with `lyn.auth.verifyPassword`, and sets an `HttpOnly; SameSite=Strict` `_lyn_admin` cookie (`Max-Age=28800`).
-4. **Hardened Response Headers on Every Response**: `AdminPanel.handleHttp` strips `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` and enforces:
+2. **Local-Only Dev Mode**: In development without explicit auth credentials, Admin only answers requests that really come from your own machine: the socket peer is loopback (`127.0.0.1`, `::1`), the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (this blocks DNS-rebinding tricks), there are no proxy headers (`X-Forwarded-For`, `Forwarded`, …), and the request is not cross-site. `POST /_lyn/admin/api/dev-login` is hard-blocked whenever `production = true` or any of these checks fail.
+3. **Rate-Limited Login & Strict Cookies**: `POST /_lyn/admin/login` (and `/api/login`) enforces **10 attempts per 60 seconds per IP** (`429 Too Many Requests`, lifted again once the minute is over), verifies PBKDF2 hashes with `lyn.auth.verifyPassword` (a plain `admin_password` is compared in constant time), and sets an `HttpOnly; SameSite=Strict` `_lyn_admin` cookie (`Max-Age=28800`, plus `Secure` in production or over HTTPS).
+4. **Real Server-Side Sessions**: The cookie holds a random 256-bit token (needs `adm.io`). The session lives on the server for **8 hours** (`lyn.admin.admin_session_ttl_sec`), expired sessions are pruned at each new login, and `POST /_lyn/admin/api/logout` (same-origin only) deletes the session on the server, so a copied cookie stops working too.
+5. **Item Abilities Fail Closed**: A panel with `ability=...` is denied (`403`) unless an `AuthManager` is attached (`adm.attachAuth`) and says yes.
+6. **Hardened Response Headers on Every Response**: `AdminPanel.handleHttp` strips `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` and enforces:
    - `X-Content-Type-Options: nosniff`
    - `X-Frame-Options: DENY`
    - `Content-Security-Policy: frame-ancestors 'none'`
    - `Referrer-Policy: no-referrer`
    - `Cache-Control: no-store`
-5. **CSRF & Origin Protection**: Every `/_lyn/admin/api/*` endpoint requires header `X-Lyn-Admin: 1` and passes `middleware.verifySameOrigin`.
-6. **Built-In Documentation Dock**: The embedded `/_lyn/admin` UI includes Dark/Light theme switching, contextual Tab Docs, and a fixed 9-guide Documentation dock for operators.
+7. **CSRF & Origin Protection**: Every `/_lyn/admin/api/*` endpoint requires header `X-Lyn-Admin: 1` and passes `middleware.verifySameOrigin`.
+8. **Built-In Documentation Dock**: The embedded `/_lyn/admin` UI includes Dark/Light theme switching, contextual Tab Docs, and a fixed 9-guide Documentation dock for operators.
 
 ---
 
@@ -251,19 +256,27 @@ pub fn setupRbac(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !lyn.pe
 
 You set `.production = true` without configuring at least one of `.guard`, `.ability`, `.admin_password`, or `.admin_password_hash`.
 
-**Fix:** Hash an admin password using `lyn.auth.hashPassword`, store it in `LYN_ADMIN_PASSWORD_HASH`, and pass `.admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH")`.
+**Fix:** Hash an admin password using `lyn.auth.hashPasswordDefault`, store it in `ADMIN_PASSWORD_HASH`, and pass `.admin_password_hash = env.get("ADMIN_PASSWORD_HASH")`. With `lynz serve`, just set `ADMIN_PASSWORD_HASH` (or `ADMIN_PASSWORD`) in the environment.
 
 ### 2. Getting `403 {"error":"Missing X-Lyn-Admin header"}` in custom API tests
 
 All `/_lyn/admin/api/*` requests require the `X-Lyn-Admin: 1` header as a CSRF defense. Pass `.{ .name = "X-Lyn-Admin", .value = "1" }` in `AppTester.request`.
 
-### 3. Empty `permission=""` attribute (`LYNZ004`)
+### 3. Login fails with `error.AdminPanelIoRequired`
+
+You built your own `AdminPanel` and forgot `adm.io = io;`. Admin needs `std.Io` to create random session tokens and read the clock.
+
+### 4. Admin says `403` in development when opened from another device or a tunnel
+
+Dev mode only trusts requests from your own machine. Open `http://127.0.0.1:8080/_lyn/admin` or `http://localhost:8080/_lyn/admin` locally, or configure a password (`admin_password_hash`) to use Admin from elsewhere.
+
+### 5. Empty `permission=""` attribute (`LYNZ004`)
 
 Writing `<button permission="">Delete</button>` triggers compile error `LYNZ004: permission attribute cannot be empty`.
 
-### 4. Forgetting `adm.attachAuth(&auth_mgr, &perms)`
+### 6. Forgetting `adm.attachAuth(&auth_mgr, &perms)`
 
-If `adm.permissions` is `null`, the `/_lyn/admin#rbac` tab shows empty lists and mutations return `400 {"error":"Permissions engine not attached"}`. Always call `adm.attachAuth(&auth_mgr, &perms)` (or set `adm.permissions = &perms;`) before serving.
+If `adm.permissions` is `null`, the `/_lyn/admin#rbac` tab shows empty lists and mutations return `400 {"error":"Permissions engine not attached"}`. Panels with `ability=...` are also denied, because nothing can check the ability. Always call `adm.attachAuth(&auth_mgr, &perms)` before serving.
 
 ---
 

@@ -8,10 +8,12 @@ Because Lyn-Zig embeds every minified browser script (`runtime/dist/*`), Studio,
 
 In this guide you will learn:
 
-1. How to wire `lyn.App`, `lyn.HttpServer`, SQLite WAL, `SecurityHeaders`, `Permissions`, `LiveHub`, and `AdminPanel` in a production `src/main.zig`.
+1. How to wire `lyn.App`, `lyn.HttpServer`, SQLite WAL, security headers, `Permissions`, `LiveHub`, and `AdminPanel` in a production `src/main.zig`.
 2. How Zig's optimization modes (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`) and `-Dsqlite=false` affect your binary.
-3. How to terminate HTTPS/TLS cleanly in front of `lyn.HttpServer` using Caddy or Nginx.
-4. A complete pre-deployment production security checklist.
+3. How to turn on **production mode** (`LYN_ENV=production`) for `lynz serve` and for your own binary.
+4. How to terminate HTTPS/TLS cleanly in front of `lyn.HttpServer` using Caddy or Nginx (and tell Lyn to trust the proxy).
+5. A complete pre-deployment production security checklist.
+6. What to change when you **upgrade an existing app** to the security-hardened release.
 
 ### Plain-English Mental Model: Inside Your Compiled Binary
 
@@ -60,10 +62,8 @@ fn homePage(ctx: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response {
 }
 
 fn healthEndpoint(_: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response {
-    return lyn.Response.jsonValue(req.allocator, 200, .{
-        .ok = true,
-        .version = lyn.version,
-    });
+    // Say "I'm up" and nothing more: a public health check should not tell attackers your framework version
+    return lyn.Response.jsonValue(req.allocator, 200, .{ .ok = true });
 }
 
 fn kpiPanel(ctx: ?*anyopaque, allocator: std.mem.Allocator, _: *lyn.Request, _: std.json.Value) anyerror![]u8 {
@@ -85,7 +85,15 @@ pub fn main(init: std.process.Init) !void {
     defer env.deinit();
     try env.loadFile(io, ".env");
 
-    const is_prod = std.ascii.eqlIgnoreCase(env.getOr("APP_ENV", "production"), "production");
+    // Production is explicit: LYN_ENV or APP_ENV set to "production" (or "prod"), read from the
+    // process environment first, then from .env. Anything else (or nothing) means development.
+    const mode = lyn.cli.ServeMode.resolve(init.environ_map, &env);
+    // In production, refuse to start without an APP_SECRET of at least 32 bytes
+    mode.check() catch {
+        std.log.err("APP_SECRET must be at least 32 random bytes (try `openssl rand -hex 32`)", .{});
+        std.process.exit(1);
+    };
+    const is_prod = mode.production;
     const host = env.getOr("APP_HOST", "0.0.0.0");
     const port: u16 = @intCast(env.getInt("APP_PORT", 8080));
     const db_path = env.getOr("DB_PATH", "app.db");
@@ -100,23 +108,25 @@ pub fn main(init: std.process.Init) !void {
     defer perms.deinit();
     try perms.attachDb(&conn);
 
+    // Returns error.WeakSecret if APP_SECRET is shorter than 32 bytes
     var auth_mgr = try lyn.auth.AuthManager.init(gpa, app_secret);
     defer auth_mgr.deinit();
     auth_mgr.attachPermissions(&perms);
 
-    // 4. Configure App + SecurityHeaders
+    // 4. Configure App + security headers
     var app = lyn.App.init(gpa);
     defer app.deinit();
     app.io = io;
+    app.production = is_prod; // no Studio, no HMR, no error names in 500 responses
     app.hot = !is_prod;
     app.debug = !is_prod;
 
-    var sec = lyn.middleware.SecurityHeaders{
-        .frame_options = "SAMEORIGIN",
-        .referrer_policy = "strict-origin-when-cross-origin",
-        .hsts_max_age = if (is_prod) 31536000 else null,
-    };
-    try app.use("SecurityHeaders", lyn.middleware.SecurityHeaders.handle, &sec);
+    // Caddy/Nginx runs on this machine: believe its X-Forwarded-For and X-Forwarded-Proto
+    app.trusted_proxies = &.{"127.0.0.1"};
+
+    // nosniff, X-Frame-Options, Referrer-Policy and Cross-Origin-Opener-Policy are on by default.
+    // HSTS is opt-in, and Lyn only sends it on requests that arrived over HTTPS.
+    app.security_headers = .{ .hsts_max_age = if (is_prod) 31536000 else null };
 
     try app.routes.addPage("/", "Home", homePage, &perms);
     try app.routes.addEndpoint("GET", "/api/health", "healthEndpoint", healthEndpoint, null);
@@ -125,10 +135,11 @@ pub fn main(init: std.process.Init) !void {
     var adm = lyn.admin.AdminPanel.init(gpa, .{
         .title = env.getOr("APP_NAME", "Lyn-Zig Admin"),
         .production = is_prod,
-        .admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH"),
+        .admin_password_hash = env.get("ADMIN_PASSWORD_HASH"),
         .studio_url = null, // Never link Studio in production
     });
     defer adm.deinit();
+    adm.io = io; // required for logins (random session tokens and the 8-hour session clock)
     adm.attachAuth(&auth_mgr, &perms);
     try adm.register(.{
         .id = "kpis",
@@ -142,20 +153,27 @@ pub fn main(init: std.process.Init) !void {
 
     // 6. Start native multi-threaded HTTP/1.1 server
     std.log.info("Listening on http://{s}:{d} (production={})", .{ host, port, is_prod });
-    var srv = lyn.HttpServer.init(gpa, io, &app, .{ .host = host, .port = port });
+    // At most 512 connections at once (one thread each); extra ones get 503 Service Unavailable
+    var srv = lyn.HttpServer.init(gpa, io, &app, .{ .host = host, .port = port, .max_connections = 512 });
     try srv.listenAndServe();
 }
 ```
 
+What the server already does for you, before your handlers run:
+
+- A body bigger than the limit gets **`413 Payload Too Large`** and the connection is closed. The limit is `app.max_upload_bytes` (default **10 MiB**) for endpoints and uploads, and `app.rpc.max_body_bytes` (**1 MiB**) for `POST /_lyn/rpc`. `ListenOptions.max_body_bytes` (32 MiB) is a hard cap on top of both.
+- Multipart bodies are capped at **100 files and 1000 fields**.
+- When a handler returns an error, the error name is written to the server log. The browser only sees `Internal Server Error` unless you are in development (`app.debug` or `app.hot`, and not `app.production`).
+
 ---
 
-## Step 2: Building for Production (`ReleaseFast` vs. `ReleaseSafe`)
+## Step 2: Building for Production (`ReleaseSafe` First)
 
 | Build Command | Safety Checks | Binary Size & Speed | Recommended For |
 | --- | --- | --- | --- |
 | `zig build` (`Debug`) | Full runtime safety + stack traces | Largest, slower | Local development & `zig build test` |
-| `zig build -Doptimize=ReleaseSafe` | Keeps bounds/overflow safety checks | Very fast, safe | **Recommended first production deploy** (catches UB cleanly) |
-| `zig build -Doptimize=ReleaseFast` | Maximum optimization | Fastest throughput | High-load production servers after thorough testing |
+| `zig build -Doptimize=ReleaseSafe` | Keeps bounds/overflow safety checks | Very fast, safe | **Recommended for production.** A bug crashes cleanly instead of corrupting memory. |
+| `zig build -Doptimize=ReleaseFast` | Safety checks removed | Fastest throughput | Only when you have measured that you need the extra speed. A bug that `ReleaseSafe` would stop becomes undefined behaviour. |
 | `zig build -Doptimize=ReleaseSmall` | Optimizes for minimal size | Smallest footprint | Constrained edge containers & embedded targets |
 | `zig build -Dsqlite=false` | Pure Zig (zero C linking) | No `libsqlite3` dependency | Static/freestanding API gateways without local SQLite |
 
@@ -182,16 +200,110 @@ myapp.example.com {
 
 Or behind Nginx, make sure SSE streaming endpoints (`/_lyn/live?stream=1`, `/_lyn/events`) keep `proxy_buffering off;`.
 
+### Tell Lyn to trust the proxy (`app.trusted_proxies`)
+
+Behind a proxy, every request reaches your binary from the proxy's address (here `127.0.0.1`). The real client address is in the `X-Forwarded-For` header, and `X-Forwarded-Proto: https` says the browser used HTTPS. Anyone can send those headers, so Lyn ignores them unless the request comes from a proxy you listed:
+
+```zig
+app.trusted_proxies = &.{"127.0.0.1"};  // exact addresses...
+// app.trusted_proxies = &.{ "10.0.", "fd00:" }; // ...or prefixes ending in "." or ":"
+```
+
+With that set:
+
+- `req.remote_ip` is the real client (Lyn reads `X-Forwarded-For` from right to left and stops at the first address that is not a trusted proxy). `req.peer_ip` still holds the socket peer.
+- `req.is_https` is `true` when the proxy says `X-Forwarded-Proto: https`, so HSTS is sent and the admin cookie gets `Secure`.
+- Rate limits (`//lyn:ratelimit`, the admin login limit) count per real client instead of putting every visitor in one bucket.
+
+Studio, `/_lyn/hmr` and the admin dev login refuse any request that carries proxy headers, so they never work through Caddy or Nginx. That is on purpose: they are local development tools.
+
+---
+
+## Step 4: Production Mode for `lynz serve` (`LYN_ENV=production`)
+
+`lynz serve` runs in **development mode** unless you say otherwise. To switch it to **production mode**, set `LYN_ENV` (or `APP_ENV`) to `production` (or `prod`), either in the process environment or in the project's `.env` file. A value in the process environment wins over `.env`.
+
+```bash
+export LYN_ENV=production
+export APP_SECRET="$(openssl rand -hex 32)"          # in real deployments: from your secret manager
+export ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" below
+./zig-out/bin/lynz serve examples/site --port 8080
+```
+
+Expected output:
+
+```text
+Lyn-Zig server listening on http://127.0.0.1:8080 (production: Studio and HMR off)
+  App:    http://127.0.0.1:8080/
+  Admin:  http://127.0.0.1:8080/_lyn/admin
+```
+
+What changes in production mode:
+
+| | Development (default) | Production (`LYN_ENV=production`) |
+| --- | --- | --- |
+| `APP_SECRET` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_SECRET must be set to at least 32 random bytes in production` and exits with status `1`. |
+| Lyn Studio (`/_lyn/studio`) | On (local requests only) | Off, even if mounted |
+| HMR (`/_lyn/hmr`) | On (local requests only) | Off |
+| `500` responses | Include the Zig error name | Plain `Internal Server Error` (the error name goes to the log) |
+| Lyn Admin (`/_lyn/admin`) | Dev quick-login for local requests | `403` until `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` is set; cookie gets `Secure` |
+
+**Admin password.** Prefer `ADMIN_PASSWORD_HASH` over a plain `ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
+
+```zig
+test "print an admin password hash" {
+    const hash = try lyn.auth.hashPasswordDefault(std.testing.allocator, std.testing.io, "my long admin passphrase");
+    defer std.testing.allocator.free(hash);
+    std.debug.print("{s}\n", .{hash});
+}
+```
+
+**Scaffolded projects.** `lynz new` writes a fresh random 64-hex-character `APP_SECRET` into `.env` and adds a `.gitignore` that keeps `.env` out of Git. An older project whose `.env` still says `APP_SECRET=change-me-in-production` refuses to start in production, as intended: replace it with `openssl rand -hex 32`.
+
+**Binding to other machines.** If you run the dev server with `--host 0.0.0.0`, it prints a warning: Studio, HMR and the admin dev login still only answer requests from the machine itself.
+
 ---
 
 ## Production Security Checklist
 
-1. `app.debug = false` and `app.hot = false` (do not mount `Studio` or `HmrHub`).
-2. `APP_SECRET` is at least 32 random bytes stored outside Git.
-3. `AdminPanel` runs with `.production = true`, a PBKDF2 `LYN_ADMIN_PASSWORD_HASH` (or `guard`/`ability`), and `.allowed_hosts` configured.
-4. `SecurityHeaders.hsts_max_age = 31536000` is enabled behind HTTPS, and cookies use `.secure = true`.
-5. `ContextRegistry.strict_mode = true` if you export shared context values.
-6. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing).
+1. `LYN_ENV=production` (or `app.production = true` in your own binary), so Studio, HMR and error details are off.
+2. `APP_SECRET` is at least 32 random bytes (`openssl rand -hex 32`) stored outside Git. Every other signing key (`INTERNAL_SERVICE_KEY`, `LocalDisk.signing_secret`) is also at least 32 bytes.
+3. `AdminPanel` runs with `.production = true`, `adm.io` set, a PBKDF2 `ADMIN_PASSWORD_HASH` (or `guard`/`ability`), and `.allowed_hosts` configured.
+4. `app.trusted_proxies` lists your reverse proxy, and `app.security_headers = .{ .hsts_max_age = 31536000 }` is set behind HTTPS. Cookies you set yourself use `.secure = true`.
+5. Every `//lyn:auth <ability>` and `//lyn:permission` has a guard registered with `app.rpc.setGuard(...)`, or those routes and RPCs are denied (see [Auth & Middleware](auth-and-middleware.md)).
+6. `ContextRegistry.strict_mode = true` if you export shared context values.
+7. Built with `-Doptimize=ReleaseSafe`.
+8. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing).
+9. Read the repository's `SECURITY.md` to learn how to report a vulnerability privately.
+
+---
+
+## Upgrading an Existing App (Security Hardening)
+
+The security-hardening release tightened many defaults. Most apps only need the first four items; the rest apply if you use that feature. Each item links to the guide that explains it.
+
+| What changed | What you do |
+| --- | --- |
+| **Secrets must be at least 32 bytes.** `AuthManager.init`, `Mesh.init`, `ServiceAuth.issue`/`verify`, and `LocalDisk.temporaryUrl`/`verifyTemporaryUrl` return `error.WeakSecret` for shorter keys. `LocalDisk.signing_secret` has no default any more. | Generate keys with `openssl rand -hex 32` (in tests: `lyn.auth.randomSecretHex(io)`). Pass `.signing_secret` to every `LocalDisk`. ([Uploads & Storage](uploads-and-storage.md)) |
+| **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_SECRET`, or `lynz serve` exits with status `1`. Set `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
+| **Dev tools only answer local, unproxied requests.** Studio, `/_lyn/hmr` and the admin dev login check the socket peer, the `Host` header, proxy headers and `Origin`/`Sec-Fetch-Site`. | Open them as `localhost`, `127.0.0.1` or `[::1]`, not through a LAN IP, a tunnel or a custom hostname. ([Studio](studio.md)) |
+| **Guards fail closed.** An RPC, route or admin item with `//lyn:auth <ability>` or `//lyn:permission` and no guard is denied (`401` without a user, `403` otherwise). | Register a guard with `app.rpc.setGuard(...)`; for admin items, `adm.attachAuth(...)`. ([Auth & Middleware](auth-and-middleware.md)) |
+| **`AdminPanel.io` must be set** for logins, or login fails with `error.AdminPanelIoRequired`. Admin sessions expire after 8 hours and logout ends them on the server. | `adm.io = io;` (`lynz serve` does this). ([Admin](admin.md)) |
+| **CSRF skip needs a real Bearer token.** Only `Authorization: Bearer <token of 16+ characters>` skips the `X-Lyn-Rpc` / same-origin check. | Clients that sent `Basic …` or a bare token must send `X-Lyn-Rpc: 1` or a Bearer token. ([Endpoints](endpoints.md)) |
+| **`Response.redirect` is local-only** and returns `error.UnsafeRedirect` for `https://…`, `//host` or `/\host`. `setHeader`/`addHeader`/`setCookie` return an error for CR, LF, NUL or a bad name. | Use `Response.redirectExternal` for a deliberate off-site redirect (OAuth, payment pages). `//lyn:auth redirect=` must be a local path. ([Endpoints](endpoints.md)) |
+| **Default security headers** on every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`. | Nothing, usually. Change one with `app.security_headers.?.cross_origin_opener_policy = "same-origin-allow-popups";` (needed for OAuth or payment popups that use `window.opener`), or turn them all off with `app.security_headers = null`. ([Auth & Middleware](auth-and-middleware.md)) |
+| **Behind a proxy**, `X-Forwarded-*` headers are ignored unless the peer is trusted. IPv6 clients now each get their own address (and rate-limit bucket). | Set `app.trusted_proxies`. (Step 3 above) |
+| **Body limits.** Over-limit bodies get `413` instead of an empty body. `max_upload_bytes` is now 10 MiB (was 32 MiB). Multipart: 100 files, 1000 fields. At most 512 connections. | Raise `app.max_upload_bytes` if you accept larger uploads. ([Uploads & Storage](uploads-and-storage.md)) |
+| **RPC arguments are checked.** `args` must be a JSON array (`400` otherwise). A float like `1e300` no longer crashes an integer parameter. | Hand-written RPC handlers can use `lyn.rpc.decodeArgs(T, args)` and answer `422` on `error.InvalidArguments`. ([Components](components.md)) |
+| **`ServiceAuth` API changed** (tokens are bound to method, path and body, live at most 300 s, and can be single-use). Old tokens no longer verify. | Update `issue`/`verify` calls and redeploy all services together. ([Microservices](microservices.md)) |
+| **`BroadcastHub` is deny by default.** `/_lyn/events` without `?channel=` is `400`; an unregistered channel is `403`. | `try hub.channel("public", null, null);` or register a guard. ([Live](live.md)) |
+| **SQL.** `whereOp`/`orWhere` accept only `= != <> < <= > >= LIKE NOT LIKE` (`error.InvalidOperator`). `quoteIdent` refuses empty names and NUL (`error.InvalidIdentifier`). Bound text with NUL gets `error.InvalidText`. | Use the allowed operators; use `selectColumns` for column names that come from a request. ([Database](database.md)) |
+| **Write hooks and queued jobs wait for COMMIT.** Live notifications and in-memory jobs from inside a transaction arrive after COMMIT, never after ROLLBACK. A nested `rollback()` also releases its savepoint. | Nothing, unless a test expected a notification in the middle of a transaction. ([Database](database.md), [Queue](queue.md)) |
+| **Mail.** `Mailer.send` with `.smtp` returns `error.UseSendSmtp`. `.resend`, `.postmark` and `.mailgun` return `error.TransportNotImplemented` (they never sent anything). `sendSmtp` refuses AUTH to a non-loopback server (no TLS yet). | Call `mailer.sendSmtp(io, msg)` and send through a local relay. ([Mail](mail.md)) |
+| **Passwords.** New hashes should use 600,000 rounds. Stored hashes below 1,000 or above 10,000,000 rounds no longer verify. | Use `hashPasswordDefault`, check `needsRehash` after a successful login, and call `verifyDummy` for unknown users. ([Auth & Middleware](auth-and-middleware.md)) |
+| **Validation.** `numeric`, `min`, `max` and `between` accept plain decimals only (no `nan`, `inf`, hex or `_`). | Nothing, unless you relied on those forms. ([Auth & Middleware](auth-and-middleware.md)) |
+| **SSR.** `on*` attributes, `srcdoc` and odd attribute names are never rendered from data. `data:` URLs are kept only on `src`, `poster` and `srcset`. | Use `lyn.node.safeUrlFor(allocator, url, attr)` for your own attribute-aware URL checks. ([Components](components.md)) |
+| **Runtime build.** `node runtime/build.mjs` needs `npm ci` first (terser is pinned in `package-lock.json`). | Only for contributors. ([Contributing](contributing.md)) |
 
 ---
 
@@ -201,20 +313,29 @@ Or behind Nginx, make sure SSE streaming endpoints (`/_lyn/live?stream=1`, `/_ly
 
 Inside Docker or cloud VMs, binding to `127.0.0.1` only accepts traffic from inside the container. Set `APP_HOST=0.0.0.0` (when exposing a container port) or keep `127.0.0.1` when Caddy/Nginx runs on the same host.
 
-### 2. Shipping `AdminPanel` in production without `LYN_ADMIN_PASSWORD_HASH`
+### 2. Shipping `AdminPanel` in production without `ADMIN_PASSWORD_HASH`
 
-`AdminPanel` intentionally fails closed with HTTP `403`. Generate a PBKDF2 hash via `lyn.auth.hashPassword` and inject it via environment variable.
+`AdminPanel` intentionally fails closed with HTTP `403`. Generate a PBKDF2 hash with `lyn.auth.hashPasswordDefault` (see Step 4) and inject it via environment variable.
 
-### 3. Copying `zig-out/bin/my-app` without `public/`
+### 3. The server exits at startup with `APP_SECRET must be set to at least 32 random bytes`
 
-`runtime/dist/*.js` and Admin HTML are embedded inside the binary via `@embedFile`, while your project's `public/` directory (CSS, images, logos) is read from disk at `app.base_dir/public/`. Deploy `public/` alongside your binary (and set `app.base_dir` if running from a different working directory).
+You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_SECRET` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
+
+### 4. Studio or `/_lyn/hmr` answers `403` on a remote dev box
+
+Dev tools only answer requests from the same machine, with a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`) and no proxy headers. Use an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 devbox`) and open `http://localhost:8080`, instead of the LAN IP or a public tunnel URL.
+
+### 5. Copying `zig-out/bin/my-app` without `public/`
+
+`runtime/dist/*.js` and Admin HTML are embedded inside the binary via `@embedFile`, while your project's `public/` directory (CSS, images, logos) is read from disk at `app.base_dir/public/`. Deploy `public/` alongside your binary (and set `app.base_dir` if running from a different working directory). Lyn never serves dotfiles from `public/` (only `/.well-known/` is allowed) and never follows a symlink that points outside `public/`.
 
 ---
 
 ## Try It Yourself
 
 1. Build both `zig build -Doptimize=ReleaseSafe` and `zig build -Doptimize=ReleaseSmall -Dsqlite=false` and compare the binary sizes with `ls -lh zig-out/bin/lynz`.
-2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and verify `curl -I http://127.0.0.1:8080/_lyn/lyn.js` returns `Cache-Control: public, max-age=31536000, immutable`.
+2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and verify `curl -I http://127.0.0.1:8080/_lyn/lyn.js` returns `Cache-Control: public, max-age=31536000, immutable` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
+3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_SECRET` and watch it refuse to start. Then add `APP_SECRET="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
 
 ## Next Steps
 

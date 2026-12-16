@@ -83,17 +83,17 @@ Or run any of the 4 standard full-stack showcase apps immediately (all backed by
 - **Hot Reloading & Built-in LSP 3.17 (`lynz lsp`)**: SSE hot reloading (`/_lyn/hmr`) plus zero-dep stdio LSP 3.17 (diagnostics, hover, completions, document symbols) for VS Code, Neovim, Zed, and Helix.
 
 ### Realtime, Queues, Scheduler & Microservices
-- **Scale-Out Realtime `lyn.live()` Subscriptions**: `LiveHub` with deny-by-default `channel(pattern, guard)`, automatic SQLite write hooks (`watch(table)`), multiplexed ETag `304`, native SSE (`/_lyn/live?stream=1`), `BroadcastHub` (`/_lyn/events`), `EventBus`, and Redis RESP2 / Mercure transports.
+- **Scale-Out Realtime `lyn.live()` Subscriptions**: `LiveHub` with deny-by-default `channel(pattern, guard)`, automatic SQLite write hooks (`watch(table)`), multiplexed ETag `304`, native SSE (`/_lyn/live?stream=1`), deny-by-default `BroadcastHub` (`/_lyn/events`), `EventBus`, and Redis RESP2 / Mercure transports.
 - **Durable Job Queue & Live UI Progress**: `Queue` (SQLite `_lyn_jobs` + Memory) with priority queues, delayed jobs, `unique_key` deduplication, crash-safe leases, exponential backoff retries, dead-letter recovery, live `job_ctx.progress()` -> `jobProgress()`, and `lynz queue:work|status|failed|retry`.
 - **Scheduled Cron Runner**: 5-field `CronExpression` evaluator, fluent `Scheduler` (`everyMinute`, `hourly`, `daily`, `weekdays`), `noOverlap()` locks, and `lynz schedule:list|run|work`.
-- **Microservices `--split` Mode**: annotate functions with `//lyn:service billing`, run `lynz split:plan --replicas=2 --port=8080`, HMAC-SHA256 `ServiceAuth`, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin load balancing.
+- **Microservices `--split` Mode**: annotate functions with `//lyn:service billing`, run `lynz split:plan --replicas=2 --port=8080`, HMAC-SHA256 `ServiceAuth` tokens bound to method/path/body with a replay cache, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin load balancing.
 
 ### Full-Stack Backend, Admin Console & Testing (Zero Dependencies)
 - **Database, Migrations & ORM**: native SQLite3 C-ABI driver (WAL mode, prepared statements, busy timeout), multi-dialect SQL (`sqlite`, `postgres`, `mysql`, `sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT` transactions, `lockForUpdate()`, `upsert()`, `Schema` & `TableBuilder`, `Migrator`, `ModelRepo` (`fillable`, `hidden`, `soft_deletes`, batched eager loaders), and SQL query profiler.
 - **Cache**: `MemoryCache` (TTL + tags `putTagged`/`flushTag`), `DatabaseCache`, and pure-Zig TCP RESP2 `RedisResp2`.
-- **Multipart Uploads & Storage**: `UploadedFile` (`validate()`, `sha256Hex()`, magic-byte image sniffing, `saveTo()`), path-hardened `LocalDisk` (HMAC temporary URLs), `MemoryDisk`, and pure-Zig **AWS SigV4 `S3Disk`** (Amazon S3, Cloudflare R2, MinIO + presigned URLs).
-- **Mail & Notifications**: `Mailer` + `Message` (CRLF header-injection guard, MIME/attachments), `.lynz` Node HTML emails (`sendNode`), `ArrayTransport` (`assertSent`), `LogTransport`, pure-Zig TCP `SmtpTransport`, and Resend/Postmark/Mailgun JSON payloads.
-- **Auth, OAuth 2.0 PKCE, Granular RBAC, Validation & Middleware**: `.env` loader with secret masking, fail-closed `validate()` (HTTP 422), `PBKDF2-HMAC-SHA256`, HMAC-signed `HttpOnly` sessions + CSRF + impersonation, revocable Bearer tokens, OAuth 2.0 **PKCE S256** (GitHub, Google, Discord, Microsoft, OIDC), `Pipeline`, `SecurityHeaders`, `Cors`, `RateLimiter`, plus **Granular RBAC Permission Objects** (`<div permission="key">`, `//lyn:permission`, `isAllowed`, 7 `lyn_*` SQL tables + in-memory fallback).
+- **Multipart Uploads & Storage**: `UploadedFile` (`validate()`, `sha256Hex()`, magic-byte MIME sniffing, `safeStoredName()`, `saveTo()`), path- and symlink-hardened `LocalDisk` (HMAC temporary URLs, required 32+ byte key), `MemoryDisk`, and pure-Zig **AWS SigV4 `S3Disk`** (Amazon S3, Cloudflare R2, MinIO + presigned URLs).
+- **Mail & Notifications**: `Mailer` + `Message` (CRLF header-injection guard, MIME/attachments), `.lynz` Node HTML emails (`sendNode`), `ArrayTransport` (`assertSent`), `LogTransport`, pure-Zig TCP `SmtpTransport` (`sendSmtp`; plaintext, so AUTH only to a loopback relay), and Resend/Postmark/Mailgun JSON payloads (`buildApiPayload`; the HTTP drivers themselves are not implemented yet).
+- **Auth, OAuth 2.0 PKCE, Granular RBAC, Validation & Middleware**: `.env` loader with secret masking, fail-closed `validate()` (HTTP 422), `PBKDF2-HMAC-SHA256`, HMAC-signed `HttpOnly` sessions + CSRF + impersonation, revocable Bearer tokens, OAuth 2.0 **PKCE S256** (GitHub, Google, Discord, Microsoft, OIDC), `Pipeline`, default security headers, `Cors`, bounded `RateLimiter`, fail-closed `//lyn:auth`/`//lyn:permission` guards, plus **Granular RBAC Permission Objects** (`<div permission="key">`, `//lyn:permission`, `isAllowed`, 7 `lyn_*` SQL tables + in-memory fallback).
 - **Application Admin Console (`/_lyn/admin`)**: works in both dev and production (fail-closed in production without guard/ability/credentials), **9 typed renderers** (`stats`, `table`, `chart`, `log`, `detail`, `form`, `import` CSV, `action`, `custom`), RFC-4180 CSV Import/Export, rate-limited Login + Localhost Dev Quick Picker, SVG-only icons, fixed 9-guide Documentation dock, and live Access Control (`#rbac`) tab.
 - **Lyn Studio (`/_lyn/studio`)**: dev-only dashboard with masked `.env`, Routes & RPC explorer, Middlewares, DB browser & SQL runner, Queue & Live Hub monitors, Request Profiler, and `Admin ↗` link.
 - **Testing**: fluent `AppTester` & `TestResponse` (`actingAs`, `rpc`, `live`, `postJson`, assertions) plus `BrowserSession` headless Chrome CDP helpers.
@@ -108,6 +108,16 @@ All 4 standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `l
 - **`examples/taskboard` (Zig TaskBoard)**: Full-stack sprint Kanban with HTML5 Drag-and-Drop, live priority filtering, SQLite task CRUD RPCs, `//lyn:service analytics` velocity calculation, RFC-4180 CSV Import Admin panel, `/api/health`, `/api/upload`, and 0-JS `/about` (plus compact `examples/kanban` board).
 - **`examples/roster` (ShiftGrid Hospital Roster)**: Healthcare shift scheduler with ER/ICU/PEDS/SURG unit filters, open-shift claiming, shift publishing, swap/PTO approvals (`/requests`), 0-JS clinical staff directory (`/staff`), coverage forecast endpoint (`/api/roster/forecast`), and Admin Shifts panel.
 - **`examples/coop` (BayaniCoop Member Portal)**: Credit & savings cooperative portal with persona switching, Share Capital (CBU) & liquid savings deposit/withdraw RPCs (`/savings`), loan calculator & applications (`/loans`), Credit Committee approvals (`/approvals`), sign-in (`/login`), `/api/v1/summary`, `/api/v1/members`, and Admin Loans panel.
+
+---
+
+## Security & Production Mode
+
+- `lynz serve` is a development server by default. Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_SECRET` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode: Studio, HMR and debug output are off, and Admin needs `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
+- `lynz new` writes a random `APP_SECRET` and a `.gitignore` that keeps `.env` out of Git.
+- Studio, HMR and the admin dev login only answer local, unproxied requests; guards, broadcast channels and admin abilities fail closed; bodies over the limit get `413`.
+- Upgrading an existing app? Read [Upgrading an Existing App (Security Hardening)](docs/standalone.md#upgrading-an-existing-app-security-hardening).
+- Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
 
 ---
 

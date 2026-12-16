@@ -49,7 +49,9 @@ If you are brand new to Lyn-Zig, read the guides in this order:
 4. [Database, Migrations & ORM](database.md) — persist data in native SQLite3 with migrations and transactions.
 5. [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — secure logins, sessions, validation, and rate limits.
 6. [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — build operator dashboards and role-based permissions.
-7. [Standalone Native Zig Binaries](standalone.md) — compile your app into a single `ReleaseFast` executable.
+7. [Standalone Native Zig Binaries](standalone.md) — compile your app into a single `ReleaseSafe` executable and run it in production mode.
+
+Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App (Security Hardening)](standalone.md#upgrading-an-existing-app-security-hardening) first: secrets must be 32+ bytes, production mode is explicit, and several checks now fail closed.
 
 ---
 
@@ -94,7 +96,7 @@ If you are brand new to Lyn-Zig, read the guides in this order:
 ## Reference
 
 - [Projects & `lyn.json`](projects.md) — Project configuration, standard folder layout, `.lyn-cache/gen/`, and cross-file validation.
-- [Standalone Native Zig Binaries](standalone.md) — Embedding `lyn.App`, `lyn.HttpServer`, and `@embedFile` assets into a single `ReleaseFast` executable.
+- [Standalone Native Zig Binaries](standalone.md) — Embedding `lyn.App`, `lyn.HttpServer`, and `@embedFile` assets into a single `ReleaseSafe` executable, production mode (`LYN_ENV=production`), trusted proxies, the production security checklist, and the security upgrade notes.
 - [Known Limits & Roadmap](limits.md) — Current architectural boundaries, Zig 0.17.1+ requirements, and planned features.
 - [Lyn-Zig for Large Teams](teams.md) — Domain folder ownership, RPC surface audits, RBAC governance, and GitHub Actions CI gates.
 - [Contributing](contributing.md) — Repository layout, running the leak-checked test suite, rebuilding embedded runtime scripts, and PR guidelines.

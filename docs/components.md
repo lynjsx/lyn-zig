@@ -105,7 +105,7 @@ When you call that function inside a browser event handler (`onClick`, `onSubmit
 2. It registers the function name as a **Server RPC** (`result.server_rpcs`).
 3. It rewrites the browser handler expression into `(await __lyn.rpc("fnName", [...]))` (and in dev mode `await __lyn.callServer("fnName", [...])`).
 4. On click, the browser sends `POST /_lyn/rpc` with header `X-Lyn-Rpc: 1` and JSON body `{"fn":"fnName","args":[...]}`.
-5. The server verifies CSRF/same-origin, checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, executes the Zig function, and returns `{"ok":true,"result":...}`.
+5. The server verifies CSRF/same-origin, checks that `args` is a JSON array (`400` otherwise), checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, executes the Zig function, and returns `{"ok":true,"result":...}`. An ability or permission check needs a guard registered with `app.rpc.setGuard(...)`; without one the call is denied (see [Auth & Middleware](auth-and-middleware.md)).
 
 ```zig
 // ui/pages/tasks.lynz
@@ -167,6 +167,26 @@ return .{
 
 ---
 
+### Checking Arguments in Hand-Written RPC Handlers (`lyn.rpc.decodeArgs`)
+
+When you register an RPC handler yourself in a standalone Zig binary, the arguments arrive as untrusted JSON. Don't convert them by hand (`@intFromFloat` on `1e300` crashes the server). Describe the parameters as a struct and let `lyn.rpc.decodeArgs` check them:
+
+```zig
+fn addToCartRpc(_: ?*anyopaque, allocator: std.mem.Allocator, _: *lyn.Request, args: std.json.Value) anyerror!lyn.rpc.RpcResult {
+    // args[0] -> sku, args[1] -> qty (optional fields may be missing or null)
+    const Args = struct { sku: []const u8, qty: ?u32 };
+    const a = lyn.rpc.decodeArgs(Args, args) catch |err| switch (err) {
+        error.InvalidArguments => return .{ .err = .{ .status = 422, .message = "Invalid arguments" } },
+        else => return err,
+    };
+    return .{ .ok_json = try std.fmt.allocPrint(allocator, "{d}", .{a.qty orelse 1}) };
+}
+```
+
+`decodeArgs` returns `error.InvalidArguments` for a wrong type, a missing required argument, too many arguments, an integer out of range, or a float with a fraction (`1.5`) for an integer field. It never truncates and never panics. Strings point into the parsed request body.
+
+---
+
 ## Step 4: All Five Reactive Primitives
 
 Every reactive primitive must be declared at the **top level** of a component function (brace nesting depth `1`):
@@ -185,7 +205,7 @@ Every reactive primitive must be declared at the **top level** of a component fu
 
 Any attribute starting with `on` followed by an uppercase letter (`onClick`, `onInput`, `onChange`, `onSubmit`, `onKeyDown`, `onScroll`, `onDragStart`, `onDragOver`, `onDrop`, `onMount`) is recognized by `JsxAttr.isEventHandler()`.
 
-- During SSR (`src/core/node.zig`), event attributes are automatically stripped so no inline `onclick="..."` leaks into HTML.
+- During SSR (`src/core/node.zig`), event attributes are automatically stripped so no inline `onclick="..."` leaks into HTML. More generally, SSR never renders any attribute whose name starts with `on` (in any case), `srcdoc`, or a name with characters outside `A-Z a-z 0-9 _ : . -`, even if the attribute comes from data. The browser runtime (`runtime/lyn.js`) applies the same rule.
 - During browser hydration, the compiled handler attaches cleanly to the element.
 
 Here is an HTML5 Drag-and-Drop example modeled directly on `examples/taskboard/ui/pages/index.lynz`:
@@ -226,7 +246,7 @@ pub fn Board() lyn.Node {
 Security is built into `src/core/node.zig` and `runtime/lyn.js` identically:
 
 1. **Text Escaping**: `{expr}` escapes `&`, `<`, `>`, `"`, and `'`. User-submitted strings like `<script>alert(1)</script>` render safely as visible text.
-2. **URL Sanitization (`safeUrl`)**: Attributes `href`, `xlink:href`, `src`, `action`, `formaction`, `poster`, and `cite` only allow relative paths, `http:`, `https:`, `mailto:`, `tel:`, `sms:`, `blob:`, and `data:image/*`. Dangerous schemes like `javascript:alert(1)`, `vbscript:`, and `data:text/html` are rewritten to `about:blank` on both server and client.
+2. **URL Sanitization (`safeUrlFor`)**: Attributes `href`, `xlink:href`, `src`, `action`, `formaction`, `poster`, `cite`, and `srcset` only allow relative paths, `http:`, `https:`, `mailto:`, `tel:`, `sms:`, and `blob:`. `data:image/*` is allowed **only** on image attributes (`src`, `poster`, `srcset`): an `href="data:image/svg+xml,..."` link could run script, so it is refused. In `srcset`, every candidate URL is checked, and one bad candidate blanks the whole list. Dangerous schemes like `javascript:alert(1)`, `vbscript:`, and `data:text/html` are rewritten to `about:blank` on both server and client. In your own Zig code, call `lyn.node.safeUrlFor(allocator, url, "href")` (the older `lyn.node.safeUrl` behaves like an image `src`).
 3. **Trusted Raw HTML (`html={...}`)**: When rendering pre-sanitized HTML (such as compiled Markdown), pass it via `html={trustedHtml}` on an **empty** element:
 
 ```zig
@@ -252,13 +272,13 @@ The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `
 | `pub fn bar(...) !T` (never called from events) | Native Zig Server only | Private helper; not exposed over HTTP. |
 | `pub fn bar(...) !T` (called from `onClick`, etc.) | Native Zig Server via `POST /_lyn/rpc` | Automatically CSRF-guarded (`X-Lyn-Rpc: 1` + same-origin). |
 | `onClick={() => ...}` / `onInput={(e) => ...}` | Compiled Browser JS | Lowered by `lowerZigExprToJs`; `@min`/`@max`/`isAllowed` map to `__pe.zig.*`. |
-| `lyn.node.safeUrl` & `escapeHtml` | Both Native Zig SSR and Browser JS | Identical escaping and URL filtering rules on both sides. |
+| `lyn.node.safeUrlFor` & `escapeHtml` | Both Native Zig SSR and Browser JS | Identical escaping, attribute and URL filtering rules on both sides. |
 
 ### What Reaches the Browser (Security)
 
 - Server function implementations never leave your Zig binary.
 - `permission="..."` attributes are stripped during SSR and never appear in the rendered DOM.
-- `lyn.rpc.ServerRegistry` enforces a 1 MiB body cap (`max_body_bytes`), rejects non-POST methods (`405`), requires `X-Lyn-Rpc: 1` or `Authorization` (`403`), verifies same-origin (`403`), and hides `admin_only` RPCs as `404`.
+- `lyn.rpc.ServerRegistry` enforces a 1 MiB body cap (`max_body_bytes`; the HTTP server answers `413` before reading a bigger body), rejects non-POST methods (`405`), requires `X-Lyn-Rpc: 1` or `Authorization: Bearer <token of 16+ characters>` (`403`), verifies same-origin unless a Bearer token is present (`403`), requires `args` to be an array (`400`), and hides `admin_only` RPCs as `404`.
 - Store only JSON-serializable, user-safe data in `lyn.state()`. Never initialize `lyn.state()` with database passwords, secret tokens, or private fields of other users.
 
 ---

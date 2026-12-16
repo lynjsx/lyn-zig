@@ -98,7 +98,8 @@ Inspect the generated directory tree:
 ```text
 my-app/
 ├── lyn.json                  # Project config: sources, pages, public, cache, navigation mode
-├── .env                      # Local environment variables (APP_NAME, APP_PORT, DB_PATH, APP_SECRET)
+├── .env                      # Local environment variables (APP_NAME, APP_ENV, APP_PORT, DB_PATH, and a random APP_SECRET)
+├── .gitignore                # Keeps .env, databases, storage/ and .lyn-cache/ out of Git
 ├── migrations/               # Numbered SQL migration files (tracked in _lyn_migrations)
 ├── public/
 │   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)
@@ -158,6 +159,10 @@ Open those three URLs in your browser:
 - **Lyn Admin (`http://127.0.0.1:8080/_lyn/admin`)**: Application Admin Console displaying the `Service Health` KPI card discovered from `//lyn:admin` in `ui/api/health.lynz`.
 
 Keep the server running — Hot Module Reloading (HMR) over SSE watches your files and updates the browser automatically whenever you save.
+
+Studio, HMR and the Admin quick-login are development tools, so they only answer requests from your own computer. Open them as `http://127.0.0.1:8080` or `http://localhost:8080`. From your phone, through your LAN IP, or through a tunnel they answer `403`: that is a safety feature, not a bug.
+
+`lynz new` also put a random `APP_SECRET` in `.env`. Treat it like a password: never commit `.env` (the generated `.gitignore` already excludes it) and never share it.
 
 ---
 
@@ -260,6 +265,7 @@ Understanding execution boundaries is the single most important skill in Lyn-Zig
 - Only the **function name** (`"saveNote"`), the **event handler expressions**, and the **initial JSON values** of your `lyn.state()` variables are sent to the browser.
 - All `{expr}` text interpolations are automatically HTML-escaped (`&`, `<`, `>`, `"`, `'`), blocking Cross-Site Scripting (XSS).
 - `POST /_lyn/rpc` enforces `X-Lyn-Rpc: 1` and same-origin verification so third-party websites cannot trigger your server functions via CSRF.
+- The RPC body is checked before any function runs: `args` must be a JSON array (otherwise `400`), and a number that doesn't fit an integer (such as `1e300`) can no longer crash the server. In hand-written Zig RPC handlers, `lyn.rpc.decodeArgs` does this checking for you (see [Components](components.md)).
 
 ---
 

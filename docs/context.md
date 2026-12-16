@@ -180,7 +180,8 @@ window.__lyn_context={"theme":"dark","cart":[{"sku":"uji-matcha","qty":2}]};
 ### What Reaches the Browser (Security)
 
 - Set `ctx.strict_mode = true` in production apps so that an accidental `ctx.set("temp_secret", ...)` without a `define()` call can **never** leak into `window.__lyn_context`.
-- Values passed to `ctx.set(name, value_json)` are embedded directly as JSON values inside `window.__lyn_context = {...};`. Always pass properly serialized JSON strings (using `std.json.Stringify` for user-provided strings) rather than concatenating raw untrusted text.
+- Values passed to `ctx.set(name, value_json)` are embedded as JSON values inside `window.__lyn_context = {...};`. Always pass properly serialized JSON strings (using `std.json.Stringify` for user-provided strings) rather than concatenating raw untrusted text.
+- As a safety net, `exportClientJson` JSON-escapes every context name and exports a value that isn't valid JSON as `null`; `lyn.Page` replaces a whole context blob that isn't valid JSON with `{}`, and escapes `<`, `>`, `&` (and U+2028/U+2029) inside the `<script>`, so a value like `"</script><script>alert(1)"` can't end the script tag.
 
 ---
 
@@ -189,7 +190,7 @@ window.__lyn_context={"theme":"dark","cart":[{"sku":"uji-matcha","qty":2}]};
 ### 1. Passing a raw string instead of a JSON-quoted string to `ctx.set`
 
 ```zig
-// WRONG: produces invalid JSON {"theme":dark}
+// WRONG: not valid JSON, so it is exported as {"theme":null}
 try ctx.set("theme", "dark");
 
 // CORRECT: valid JSON string literal

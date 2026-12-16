@@ -113,7 +113,9 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 
 ### What Reaches the Browser (Security)
 
-- Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production).
+- Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production). With `app.production = true` (what `LYN_ENV=production` does for `lynz serve`) the App never routes to `/_lyn/hmr`, even if a hub is mounted.
+- `/_lyn/hmr` and its SSE stream only answer local requests: a loopback peer, a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), no proxy headers, and not cross-site. Anything else gets `403 {"error":"Lyn HMR is restricted to localhost in development mode"}`.
+- The compile-error overlay HTML-escapes the error text, so a source snippet in it can't inject markup.
 - In production, `/_lyn/*.js` assets are served with `Cache-Control: public, max-age=31536000, immutable` instead of `no-store`.
 
 ---
@@ -128,9 +130,9 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 
 Editing existing `.lynz` and `.css` files hot-reloads immediately. When you create a brand-new route file under `ui/pages/` or `ui/api/`, stop (`Ctrl+C`) and restart `lynz serve` so `RouteTable` registers the new URL pattern.
 
-### 3. Reverse proxy buffering SSE events
+### 3. HMR does not connect through a reverse proxy, tunnel or LAN IP
 
-If you run `lynz serve` behind Nginx locally and SSE feels delayed, check that proxy buffering respects `X-Accel-Buffering: no`, or start the server with `./bin/lynz serve --poll`.
+HMR refuses any request that carries proxy headers (`X-Forwarded-For`, `Forwarded`, …) or whose `Host` is not a loopback name, so it does not work behind Nginx, through a public tunnel, or from another device on your network. Open the dev server directly as `http://localhost:8080` or `http://127.0.0.1:8080` (use `ssh -L 8080:127.0.0.1:8080 devbox` for a remote machine). If SSE still feels delayed, start the server with `./bin/lynz serve --poll`.
 
 ---
 
