@@ -415,6 +415,7 @@ fn containsStr(slice: []const []u8, needle: []const u8) bool {
 }
 
 test "granular RBAC roles, user groups, wildcards, OR expressions, and 7 SQL tables" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
     const allocator = std.testing.allocator;
     var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();

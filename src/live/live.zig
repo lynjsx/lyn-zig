@@ -60,6 +60,8 @@ pub const LiveHub = struct {
     }
 
     pub fn watch(self: *LiveHub, table_name: []const u8) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.watched_tables.contains(table_name)) return;
         const k = try self.allocator.dupe(u8, table_name);
         try self.watched_tables.put(self.allocator, k, {});
@@ -72,7 +74,12 @@ pub const LiveHub = struct {
 
     fn onDbWrite(raw_ctx: ?*anyopaque, ev: db_mod.WriteEvent) void {
         const self: *LiveHub = @ptrCast(@alignCast(raw_ctx.?));
-        if (!self.watched_tables.contains(ev.table)) return;
+        const watched = blk: {
+            self.mu.lock();
+            defer self.mu.unlock();
+            break :blk self.watched_tables.contains(ev.table);
+        };
+        if (!watched) return;
         self.notify(ev.table, "{}") catch {};
         if (ev.row_id) |rid| {
             var buf: [96]u8 = undefined;
@@ -188,7 +195,7 @@ pub const LiveHub = struct {
     }
 };
 
-fn patternMatches(pattern: []const u8, channel: []const u8) bool {
+pub fn patternMatches(pattern: []const u8, channel: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, channel)) return true;
     if (std.mem.endsWith(u8, pattern, "*")) {
         return std.mem.startsWith(u8, channel, pattern[0 .. pattern.len - 1]);
@@ -197,6 +204,7 @@ fn patternMatches(pattern: []const u8, channel: []const u8) bool {
 }
 
 test "LiveHub deny-by-default auth, DB auto-watch, ETag 304, and SSE push" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
     const allocator = std.testing.allocator;
     var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();

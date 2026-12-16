@@ -2,6 +2,11 @@
 const std = @import("std");
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
+const sync_mod = @import("../core/sync.zig");
+const live_mod = @import("../live/live.zig");
+
+pub const ChannelRule = live_mod.ChannelRule;
+pub const ChannelGuardFn = live_mod.ChannelGuardFn;
 
 pub const EventListenerFn = *const fn (ctx: ?*anyopaque, event_name: []const u8, payload_json: []const u8) void;
 
@@ -78,9 +83,13 @@ pub const BroadcastMessage = struct {
     }
 };
 
+/// Channels are deny-by-default like `LiveHub` (H-19): register `channel(pattern, guard, ctx)` rules; a request
+/// for a channel no rule matches gets 403. Thread-safe.
 pub const BroadcastHub = struct {
     allocator: std.mem.Allocator,
+    mu: sync_mod.Mutex = .{},
     messages: std.ArrayList(BroadcastMessage) = .empty,
+    rules: std.ArrayList(ChannelRule) = .empty,
     allowed_origins: []const []const u8 = &.{},
 
     pub fn init(allocator: std.mem.Allocator) BroadcastHub {
@@ -90,15 +99,44 @@ pub const BroadcastHub = struct {
     pub fn deinit(self: *BroadcastHub) void {
         for (self.messages.items) |*m| m.deinit(self.allocator);
         self.messages.deinit(self.allocator);
+        self.rules.deinit(self.allocator);
     }
 
-    pub fn publish(self: *BroadcastHub, channel: []const u8, event: []const u8, data_json: []const u8) !void {
+    /// Allows subscribing to channels matching `pattern` (`"chat"`, `"room:*"`), optionally behind a guard.
+    pub fn channel(self: *BroadcastHub, pattern: []const u8, guard: ?ChannelGuardFn, ctx: ?*anyopaque) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        try self.rules.append(self.allocator, .{ .pattern = pattern, .guard = guard, .ctx = ctx });
+    }
+
+    pub fn authorize(self: *BroadcastHub, req: *const Request, ch_name: []const u8) bool {
+        self.mu.lock();
+        const rules = self.rules.items;
+        var matched: ?ChannelRule = null;
+        for (rules) |rule| {
+            if (live_mod.patternMatches(rule.pattern, ch_name)) {
+                matched = rule;
+                break;
+            }
+        }
+        self.mu.unlock();
+        const rule = matched orelse return false;
+        if (rule.guard) |g| return g(rule.ctx, req, ch_name);
+        return true;
+    }
+
+    /// Event names can't hold CR/LF (they would forge SSE fields); data with newlines is sent as several
+    /// `data:` lines, which SSE joins back.
+    pub fn publish(self: *BroadcastHub, channel_name: []const u8, event: []const u8, data_json: []const u8) !void {
+        if (std.mem.indexOfAny(u8, event, "\r\n\x00") != null or std.mem.indexOfAny(u8, channel_name, "\r\n\x00") != null) return error.InvalidEventName;
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.messages.items.len >= 512) {
             var old = self.messages.orderedRemove(0);
             old.deinit(self.allocator);
         }
         try self.messages.append(self.allocator, .{
-            .channel = try self.allocator.dupe(u8, channel),
+            .channel = try self.allocator.dupe(u8, channel_name),
             .event = try self.allocator.dupe(u8, event),
             .data = try self.allocator.dupe(u8, data_json),
         });
@@ -106,16 +144,25 @@ pub const BroadcastHub = struct {
 
     pub fn handleSse(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *BroadcastHub = @ptrCast(@alignCast(raw_ctx.?));
-        const ch = req.query("channel") orelse "public";
+        const ch = req.query("channel") orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing channel query param\"}");
+        if (ch.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing channel query param\"}");
+        if (!self.authorize(req, ch)) return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Forbidden broadcast channel\"}");
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(req.allocator);
+        self.mu.lock();
+        defer self.mu.unlock();
         for (self.messages.items) |m| {
             if (std.mem.eql(u8, m.channel, ch)) {
                 try out.appendSlice(req.allocator, "event: ");
                 try out.appendSlice(req.allocator, m.event);
-                try out.appendSlice(req.allocator, "\ndata: ");
-                try out.appendSlice(req.allocator, m.data);
-                try out.appendSlice(req.allocator, "\n\n");
+                try out.append(req.allocator, '\n');
+                var lines = std.mem.splitAny(u8, m.data, "\r\n");
+                while (lines.next()) |line| {
+                    try out.appendSlice(req.allocator, "data: ");
+                    try out.appendSlice(req.allocator, line);
+                    try out.append(req.allocator, '\n');
+                }
+                try out.append(req.allocator, '\n');
             }
         }
         return Response.sse(req.allocator, out.items);
@@ -139,10 +186,41 @@ test "EventBus dispatch/fake and BroadcastHub SSE stream" {
 
     var hub = BroadcastHub.init(allocator);
     defer hub.deinit();
+    try hub.channel("chat", null, null);
     try hub.publish("chat", "msg", "{\"text\":\"hi\"}");
     var req = try Request.init(allocator, "GET", "/_lyn/events?channel=chat");
     defer req.deinit();
     var res = try BroadcastHub.handleSse(&hub, &req);
     defer res.deinit();
     try std.testing.expect(std.mem.indexOf(u8, res.body, "event: msg") != null);
+}
+
+fn denyAll(_: ?*anyopaque, _: *const Request, _: []const u8) bool {
+    return false;
+}
+
+test "BroadcastHub channels are deny-by-default and SSE frames can't be forged (H-19)" {
+    const allocator = std.testing.allocator;
+    var hub = BroadcastHub.init(allocator);
+    defer hub.deinit();
+    try hub.publish("private:42", "secret", "{\"x\":1}");
+    try hub.channel("public", null, null);
+    try hub.channel("room:*", denyAll, null);
+
+    inline for (.{ "/_lyn/events?channel=private:42", "/_lyn/events?channel=room:1", "/_lyn/events" }, .{ 403, 403, 400 }) |url, want| {
+        var req = try Request.init(allocator, "GET", url);
+        defer req.deinit();
+        var res = try BroadcastHub.handleSse(&hub, &req);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(u16, want), res.status);
+    }
+
+    try std.testing.expectError(error.InvalidEventName, hub.publish("public", "msg\ndata: forged", "{}"));
+    try hub.publish("public", "msg", "line1\n\nevent: forged\ndata: x");
+    var req = try Request.init(allocator, "GET", "/_lyn/events?channel=public");
+    defer req.deinit();
+    var res = try BroadcastHub.handleSse(&hub, &req);
+    defer res.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "\nevent: forged") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "data: event: forged\n") != null);
 }

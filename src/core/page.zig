@@ -3,6 +3,7 @@
 const std = @import("std");
 const node_mod = @import("node.zig");
 const runtime_mod = @import("../runtime/embed.zig");
+const security = @import("../http/security.zig");
 
 pub const MetaTag = struct {
     name: []const u8,
@@ -170,8 +171,14 @@ pub const Page = struct {
                 }
                 try out.appendSlice(allocator, ">\n");
                 if (self.shared_contexts_json) |ctx_json| {
+                    // Only valid JSON, escaped for a <script> element (H-27): a value can't end the script or
+                    // run as code
                     try out.appendSlice(allocator, "window.__lyn_context=");
-                    try out.appendSlice(allocator, ctx_json);
+                    if (try std.json.validate(allocator, ctx_json)) {
+                        try security.appendScriptJson(allocator, &out, ctx_json);
+                    } else {
+                        try out.appendSlice(allocator, "{}");
+                    }
                     try out.appendSlice(allocator, ";\n");
                 }
                 if (ext_js.len > 0) {
@@ -234,4 +241,22 @@ test "static page ships zero javascript, interactive page injects runtime and pe
     try std.testing.expect(std.mem.indexOf(u8, dyn_html, "/_lyn/lyn.js") != null);
     try std.testing.expect(std.mem.indexOf(u8, dyn_html, "lyn-permissions") != null);
     try std.testing.expect(std.mem.indexOf(u8, dyn_html, "__lyn.register('Counter'") != null);
+}
+
+test "shared context JSON can't break out of the inline script (H-27)" {
+    const allocator = std.testing.allocator;
+    var pg = Page.init(allocator);
+    defer pg.deinit();
+    pg.shared_contexts_json = "{\"user\":\"</script><script>alert(1)</script>\"}";
+    const doc = try pg.renderDocument(allocator, "<main></main>");
+    defer allocator.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "alert(1)</script>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "\\u003c/script") != null);
+
+    var pg2 = Page.init(allocator);
+    defer pg2.deinit();
+    pg2.shared_contexts_json = "1;alert(document.cookie)";
+    const doc2 = try pg2.renderDocument(allocator, "<main></main>");
+    defer allocator.free(doc2);
+    try std.testing.expect(std.mem.indexOf(u8, doc2, "alert(document.cookie)") == null);
 }

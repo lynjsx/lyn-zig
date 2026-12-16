@@ -125,29 +125,35 @@ pub const ScheduledTask = struct {
 
 pub const Scheduler = struct {
     allocator: std.mem.Allocator,
-    tasks: std.ArrayList(ScheduledTask) = .empty,
+    /// Each task is its own allocation, so the pointer `call` returns stays valid as more tasks are added
+    /// (it used to point into a growing array and dangle after the next `call`).
+    tasks: std.ArrayList(*ScheduledTask) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Scheduler {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *Scheduler) void {
+        for (self.tasks.items) |t| self.allocator.destroy(t);
         self.tasks.deinit(self.allocator);
     }
 
     pub fn call(self: *Scheduler, name: []const u8, cron_expr: []const u8, cb: TaskFn, ctx: ?*anyopaque) !*ScheduledTask {
-        try self.tasks.append(self.allocator, .{
+        const t = try self.allocator.create(ScheduledTask);
+        errdefer self.allocator.destroy(t);
+        t.* = .{
             .name = name,
             .cron = cron_expr,
             .callback = cb,
             .ctx = ctx,
-        });
-        return &self.tasks.items[self.tasks.items.len - 1];
+        };
+        try self.tasks.append(self.allocator, t);
+        return t;
     }
 
     pub fn runDue(self: *Scheduler, dt: DateTimeParts) !usize {
         var executed: usize = 0;
-        for (self.tasks.items) |*t| {
+        for (self.tasks.items) |t| {
             if (!((CronExpression{ .expr = t.cron }).isDue(dt))) continue;
             if (t.without_overlapping and t.running) continue;
             t.running = true;
@@ -186,4 +192,16 @@ test "5-field cron evaluator and scheduler execution with overlap lock" {
     sched.tasks.items[0].running = true;
     try std.testing.expectEqual(@as(usize, 0), try sched.runDue(dt));
     sched.tasks.items[0].running = false;
+}
+
+test "the task pointer from call() stays valid after more tasks are added" {
+    const allocator = std.testing.allocator;
+    var sched = Scheduler.init(allocator);
+    defer sched.deinit();
+    var runs: usize = 0;
+    const first = try sched.call("first", "0 0 1 1 *", bumpCounter, &runs);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) _ = try sched.call("filler", "0 0 1 1 *", bumpCounter, &runs);
+    _ = first.everyMinute();
+    try std.testing.expectEqualStrings("* * * * *", sched.tasks.items[0].cron);
 }

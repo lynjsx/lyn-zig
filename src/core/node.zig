@@ -146,7 +146,7 @@ pub fn isStringBoolAttr(name: []const u8) bool {
 
 pub fn isUrlAttr(name: []const u8) bool {
     const urls = [_][]const u8{
-        "href", "xlink:href", "src", "action", "formaction", "poster", "cite",
+        "href", "xlink:href", "src", "action", "formaction", "poster", "cite", "srcset",
     };
     for (urls) |u| {
         if (std.ascii.eqlIgnoreCase(name, u)) return true;
@@ -154,9 +154,50 @@ pub fn isUrlAttr(name: []const u8) bool {
     return false;
 }
 
-/// Sanitizes URL attributes identically to `phpeir` Html::safeUrl() and `runtime/lyn.js`.
+/// Attributes that load an image: the only ones where `data:image/...` URLs are kept (H-25).
+pub fn isImageAttr(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "src") or std.ascii.eqlIgnoreCase(name, "poster") or
+        std.ascii.eqlIgnoreCase(name, "srcset");
+}
+
+/// Attribute names rendered from data: plain names only, and never inline handlers (`on*`) or `srcdoc`, which
+/// run script or render markup (H-25). Same rule as `runtime/lyn.js` applyAttr.
+pub fn isRenderableAttrName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ':' or c == '.')) return false;
+    }
+    if (name.len >= 2 and std.ascii.eqlIgnoreCase(name[0..2], "on")) return false;
+    if (std.ascii.eqlIgnoreCase(name, "srcdoc")) return false;
+    return true;
+}
+
+/// `safeUrl` for a given attribute, as `runtime/lyn.js` safeUrl(url, attr): `data:image/` only on image
+/// attributes, and for `srcset` every candidate URL is checked (one unsafe candidate blanks the list).
+pub fn safeUrlFor(allocator: std.mem.Allocator, url: []const u8, attr: []const u8) ![]u8 {
+    if (std.ascii.eqlIgnoreCase(attr, "srcset")) {
+        var it = std.mem.splitScalar(u8, url, ',');
+        while (it.next()) |cand| {
+            const t = std.mem.trim(u8, cand, " \t\n\r\x0c");
+            const end = std.mem.indexOfAny(u8, t, " \t\n\r\x0c") orelse t.len;
+            const u = t[0..end];
+            const checked = try safeUrlImpl(allocator, u, true);
+            defer allocator.free(checked);
+            if (!std.mem.eql(u8, checked, u)) return allocator.dupe(u8, "about:blank");
+        }
+        return allocator.dupe(u8, url);
+    }
+    return safeUrlImpl(allocator, url, isImageAttr(attr));
+}
+
+/// Sanitizes a URL for an image source, identically to `phpeir` Html::safeUrl() and `runtime/lyn.js`.
 /// Blocks `javascript:`, `vbscript:`, and `data:` (except `data:image/*`), returning `"about:blank"`.
+/// For links and forms use `safeUrlFor(url, "href")`, which refuses `data:` entirely.
 pub fn safeUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
+    return safeUrlImpl(allocator, url, true);
+}
+
+fn safeUrlImpl(allocator: std.mem.Allocator, url: []const u8, allow_data_image: bool) ![]u8 {
     // Strip leading control chars / whitespace and embedded tabs/newlines when inspecting scheme
     var cleaned: std.ArrayList(u8) = .empty;
     defer cleaned.deinit(allocator);
@@ -181,7 +222,7 @@ pub fn safeUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
                 for (safe_schemes) |s| {
                     if (std.ascii.eqlIgnoreCase(scheme, s)) return try allocator.dupe(u8, url);
                 }
-                if (std.ascii.eqlIgnoreCase(scheme, "data")) {
+                if (allow_data_image and std.ascii.eqlIgnoreCase(scheme, "data")) {
                     const rest = bare[i + 1 ..];
                     if (rest.len >= 6 and std.ascii.eqlIgnoreCase(rest[0..6], "image/")) {
                         return try allocator.dupe(u8, url);
@@ -299,9 +340,8 @@ fn renderInto(
                 {
                     continue;
                 }
-                if (attr.name.len >= 3 and std.mem.startsWith(u8, attr.name, "on") and std.ascii.isUpper(attr.name[2])) {
-                    continue;
-                }
+                // Event props (onClick) are client listeners; any other on*, srcdoc or odd name is never rendered
+                if (!isRenderableAttrName(attr.name)) continue;
 
                 const html_name = if (std.mem.eql(u8, attr.name, "className"))
                     "class"
@@ -351,7 +391,7 @@ fn renderInto(
                         try out.appendSlice(allocator, html_name);
                         try out.appendSlice(allocator, "=\"");
                         if (isUrlAttr(html_name)) {
-                            const safe = try safeUrl(allocator, s);
+                            const safe = try safeUrlFor(allocator, s, html_name);
                             defer allocator.free(safe);
                             try escapeHtml(allocator, out, safe);
                         } else {
@@ -443,4 +483,25 @@ test "node rendering, escaping, safeUrl, and permission gating" {
     const allowed_html = try renderWithPermissions(allocator, gated_ok, perms);
     defer allocator.free(allowed_html);
     try std.testing.expectEqualStrings("<button>View</button>", allowed_html);
+}
+
+test "SSR: srcset checked, data: only on image attributes, on*/srcdoc and bad names dropped (H-25)" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { tag: []const u8, name: []const u8, value: []const u8, bad: []const u8 }{
+        .{ .tag = "img", .name = "srcset", .value = "/a.png 1x, javascript:alert(1) 2x", .bad = "javascript:" },
+        .{ .tag = "a", .name = "href", .value = "data:image/svg+xml,<svg onload=alert(1)>", .bad = "data:" },
+        .{ .tag = "a", .name = "onclick", .value = "alert(1)", .bad = "onclick" },
+        .{ .tag = "iframe", .name = "srcdoc", .value = "<script>alert(1)</script>", .bad = "srcdoc" },
+        .{ .tag = "div", .name = "x\" onmouseover=\"alert(1)", .value = "1", .bad = "onmouseover" },
+    };
+    for (cases) |c| {
+        const n = el(c.tag, &.{.{ .name = c.name, .value = .{ .string = c.value } }}, &.{});
+        const html = try render(allocator, n);
+        defer allocator.free(html);
+        try std.testing.expect(std.mem.indexOf(u8, html, c.bad) == null);
+    }
+    const ok = el("img", &.{.{ .name = "src", .value = .{ .string = "data:image/png;base64,AAAA" } }}, &.{});
+    const html = try render(allocator, ok);
+    defer allocator.free(html);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data:image/png") != null);
 }

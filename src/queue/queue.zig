@@ -2,6 +2,7 @@
 //! crash-safe worker leases, exponential backoff retries, dead-letter recovery, and live UI progress!
 const std = @import("std");
 const db_mod = @import("../db/db.zig");
+const build_options = @import("lyn_build_options");
 
 pub const JobStatus = enum {
     pending,
@@ -44,6 +45,8 @@ pub const Job = struct {
     reserved_until_sec: i64 = 0,
     status: JobStatus = .pending,
     last_error: ?[]u8 = null,
+    /// Dispatched inside a database transaction that has not committed yet: not run until it does (B1).
+    held: bool = false,
 
     pub fn deinit(self: *Job, allocator: std.mem.Allocator) void {
         allocator.free(self.queue);
@@ -140,20 +143,7 @@ pub const Queue = struct {
         const id = self.next_id;
         self.next_id += 1;
 
-        try self.jobs.append(self.allocator, .{
-            .id = id,
-            .queue = try self.allocator.dupe(u8, opts.queue),
-            .name = try self.allocator.dupe(u8, name),
-            .payload_json = try self.allocator.dupe(u8, payload_json),
-            .unique_key = if (opts.unique_key) |u| try self.allocator.dupe(u8, u) else null,
-            .priority = opts.priority,
-            .max_attempts = opts.max_attempts,
-            .available_at_sec = now_sec + opts.delay_sec,
-            .status = .pending,
-        });
-
-        try self.reportProgress(id, 0, "Queued", .pending, null);
-
+        // Write the durable row first: if it fails there is no in-memory job either
         if (self.db) |conn| {
             _ = try conn.execute(
                 "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -168,7 +158,43 @@ pub const Queue = struct {
                 },
             );
         }
+        const held = if (self.db) |conn| conn.inTransaction() else false;
+
+        try self.jobs.append(self.allocator, .{
+            .id = id,
+            .queue = try self.allocator.dupe(u8, opts.queue),
+            .name = try self.allocator.dupe(u8, name),
+            .payload_json = try self.allocator.dupe(u8, payload_json),
+            .unique_key = if (opts.unique_key) |u| try self.allocator.dupe(u8, u) else null,
+            .priority = opts.priority,
+            .max_attempts = opts.max_attempts,
+            .available_at_sec = now_sec + opts.delay_sec,
+            .status = .pending,
+            .held = held,
+        });
+
+        if (held) {
+            // Release the job when the transaction commits; drop it if it rolls back
+            try self.db.?.afterTransaction(onTransactionEnd, self, id);
+        } else {
+            try self.reportProgress(id, 0, "Queued", .pending, null);
+        }
         return id;
+    }
+
+    fn onTransactionEnd(raw: ?*anyopaque, job_id: u64, committed: bool) void {
+        const self: *Queue = @ptrCast(@alignCast(raw.?));
+        for (self.jobs.items, 0..) |*j, idx| {
+            if (j.id != job_id) continue;
+            if (committed) {
+                j.held = false;
+                self.reportProgress(job_id, 0, "Queued", .pending, null) catch {};
+            } else {
+                var gone = self.jobs.orderedRemove(idx);
+                gone.deinit(self.allocator);
+            }
+            return;
+        }
     }
 
     pub fn reportProgress(
@@ -210,6 +236,7 @@ pub const Queue = struct {
         var best_idx: ?usize = null;
         for (self.jobs.items, 0..) |j, idx| {
             if (!std.mem.eql(u8, j.queue, queue_name)) continue;
+            if (j.held) continue;
             const ready_pending = j.status == .pending and j.available_at_sec <= now_sec;
             const expired_lease = j.status == .running and j.reserved_until_sec > 0 and j.reserved_until_sec <= now_sec;
             if (!ready_pending and !expired_lease) continue;
@@ -277,6 +304,7 @@ pub const Queue = struct {
     pub fn stats(self: *const Queue, now_sec: i64) QueueStats {
         var st = QueueStats{};
         for (self.jobs.items) |j| {
+            if (j.held) continue;
             switch (j.status) {
                 .pending => if (j.available_at_sec > now_sec) { st.delayed += 1; } else { st.pending += 1; },
                 .running => st.running += 1,
@@ -319,4 +347,27 @@ test "queue priority, deduplication, live progress, exponential backoff, and dea
     try std.testing.expectEqual(@as(usize, 1), q.stats(1005).failed);
     try std.testing.expectEqual(@as(usize, 1), q.retryFailed(fid, 1010));
     try std.testing.expectEqual(@as(usize, 1), q.stats(1010).pending);
+}
+
+test "a job dispatched inside a transaction runs only after COMMIT and is dropped on ROLLBACK (B1)" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    var q = Queue.init(allocator);
+    defer q.deinit();
+    try q.attachDb(&conn);
+    try q.register("export_csv", exportCsvJob, null);
+
+    try conn.begin(false);
+    _ = try q.dispatch("export_csv", "{}", .{}, 1000);
+    try std.testing.expect(!try q.workNext("default", 1000)); // held until COMMIT
+    try conn.rollback();
+    try std.testing.expect(!try q.workNext("default", 1000)); // rolled back: gone
+    try std.testing.expectEqual(@as(usize, 0), q.jobs.items.len);
+
+    try conn.begin(false);
+    _ = try q.dispatch("export_csv", "{}", .{}, 1000);
+    try conn.commit();
+    try std.testing.expect(try q.workNext("default", 1000));
 }
