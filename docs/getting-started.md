@@ -365,6 +365,6 @@ If two `.lynz` files declare `//lyn:route GET /about`, `lynz check` reports diag
 ## Next Steps
 
 - [Common Snippets & Cookbook](snippets.md) — ready-to-paste recipes for everyday tasks.
-- [Components, State & Server Functions](components.md) — deep dive into `.lynz` syntax, reactivity, and `LYNZ001`–`LYNZ013`.
+- [Components, State & Server Functions](components.md) — deep dive into `.lynz` syntax, reactivity, and `LYNZ001`–`LYNZ014`.
 - [Pages, Layouts & SPA Navigation](pages.md) — the layout, dynamic `[slug].lynz` URLs and page parameters, and `lyn.Page`.
 - [CLI & Scaffolding (`lynz`)](cli.md) — learn every `lynz` command and CI flag.

@@ -52,7 +52,7 @@ Optional runtime modules are injected inline **only** when a page actually uses 
 
 | `FeatureFlags` Field | Embedded Asset | Enabled Automatically When |
 | --- | --- | --- |
-| `blocks` | `blocks.js` | An island's markup has a `lyn.map(...)` list or an `if (...) <a/> else <b/>` that reads state. |
+| `blocks` | `blocks.js` | An island's markup has a `lyn.map(...)` list, an `if (...) <a/> else <b/>` or a local with markup that depends on state, or its state decides what it returns. |
 | `components` | `components.js` | Hand-written pages only: `.lynz` component tags are rendered by the server. |
 | `context` | `context.js` | Component calls `lyn.context("key", init)`. |
 | `server` | `server.js` | Event handler calls a server function, or the component uses `lyn.live(...)`. |
@@ -96,12 +96,13 @@ Browser code is Zig, translated by `src/compiler/zexpr.zig`:
 | `var n: i64 = 0;` / `const x = ...;` (types are checked by nothing and dropped) | `let` / `const` |
 | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=` | the same |
 | `a, b = .{ b, a };` and `const x, const y = .{ 1, 2 };` | swap and multiple assignment |
-| `if (c) {...} else {...}`, `if (opt) |v| {...}`, `while (c) : (i += 1) {...}`, `for (items) |it| {...}`, `for (items, 0..) |it, i| {...}`, `for (0..n) |i| {...}`, labels, `break`, `continue`, `return` | the same control flow |
+| `if (c) {...} else {...}`, `if (opt) |v| {...}`, `while (c) : (i += 1) {...}`, `for (items) |it| {...}`, `for (items, 0..) |it, i| {...}`, `for (0..n) |i| {...}`, `switch (x) { 1, 2 => ..., 3...9 => ..., else => ... }`, labels, `break`, `continue`, `return` | the same control flow |
 | `and`, `or`, `!`, `==`, `!=`, `<`, `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `|`, `^`, `++` (concatenation), `orelse` | the same (`==` is `===`) |
-| `if (c) x else y` | `c ? x : y` |
+| `if (c) x else y`, `if (opt) |v| x else y`, `switch (x) { .a => 1, else => 2 }` | `c ? x : y` |
+| `blk: { ... break :blk x; }` | a function called on the spot |
 | `f() catch 0`, `f() catch |err| ...`, `try f()` | `try`/`catch` around the call |
 | `x.field`, `x[i]`, `s[a..b]`, `s.len` | field, index, slice (`__pe.zig.slice`), length (`__pe.zig.len`, bytes of a string) |
-| `.{ .id = 1 }`, `.{ a, b }`, `[_]i64{ 1, 2 }`, `Todo{ .id = 1 }`, `.red` (an enum literal, not `Color.red`) | object, array, array, object, the string `"red"` |
+| `.{ .id = 1 }`, `.{ a, b }`, `[_]i64{ 1, 2 }`, `Todo{ .id = 1 }`, `.red`, `Color.red` (of an enum of the file) | object, array, array, object, the string `"red"` |
 | `"text"`, `'c'`, multiline `\\` strings, `null`, `true` | the same values |
 | `@min`, `@max`, `@abs`, `@floor`, `@ceil`, `@trunc`, `@sqrt`, `@round`, `@as`, `@intCast`, `@floatCast`, `@floatFromInt`, `@intFromFloat`, `@truncate`, `@intFromBool`, `@divTrunc`, `@divFloor`, `@divExact`, `@rem`, `@mod`, `@tagName` | the same arithmetic (`@round` halves away from zero) |
 | `(x) => ...` (a lambda, as in `lyn.filter(items, (t) => t.done)`) | an arrow function |
@@ -120,7 +121,7 @@ Calls, from the handler or the markup:
 | `lyn.<helper>(...)` for any helper below (`lyn.len`, `lyn.filter`, `lyn.sum`, `lyn.slugify`, `lyn.parseInt`, `lyn.zIndexNext`, `lyn.isAllowed`, ...) | `__pe.zig.<helper>(...)` |
 | `formatNumber`, `parseInt`, `parseFloat`, `zIndex`, `zIndexNext`, `zIndexCurrent`, `zIndexRelease`, `isAllowed`, `is_allowed` without `lyn.` | the same helpers |
 
-Anything else is a `LYNZ012` error, for example: other `std` functions (`std.fs`, `std.crypto`, ...), a function of the file that isn't a `pub` server function, a type or its declarations used as a value (`Color.red`), labeled block expressions (`blk: { ... break :blk x; }`), `switch`, wrapping or saturating arithmetic (`+%`, `+|`), hexadecimal float literals, or calling a server function in markup or inside a lambda (keep its result in a state and show that). JavaScript's own functions are never called by name: `parseInt(...)` is the Lyn helper, never JavaScript's `parseInt` (which reads `"12abc"` as `12` and `""` as `NaN`).
+Anything else is a `LYNZ012` error, for example: other `std` functions (`std.fs`, `std.crypto`, ...), a function of the file that isn't a `pub` server function, a type used as a value, a `switch` prong with a capture (`.a => |x| ...`), wrapping or saturating arithmetic (`+%`, `+|`), hexadecimal float literals, or calling a server function in markup or inside a lambda (keep its result in a state and show that). In a local or a `return` that depends on state, the same is a `LYNZ014` error (see [Conditions](components.md#conditions-if)). JavaScript's own functions are never called by name: `parseInt(...)` is the Lyn helper, never JavaScript's `parseInt` (which reads `"12abc"` as `12` and `""` as `NaN`).
 
 Names that are JavaScript keywords or names the runtime uses (`default`, `new`, `e`, `s`, ...) get a `$` added in the browser, so a parameter named `e` or a local named `new` works.
 

@@ -9,7 +9,8 @@ This guide explains the heart of Lyn-Zig: writing `.lynz` components. By the end
 3. Components from other files, lists and conditionals in markup, and how values are shown.
 4. The four reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`).
 5. Event handlers, HTML5 drag-and-drop, XSS escaping, URL sanitization (`safeUrl`), trusted `html={...}`, and `permission="..."` gating.
-6. Every compiler diagnostic (`LYNZ001`–`LYNZ004`, `LYNZ010`–`LYNZ013`) and how to fix it.
+6. Conditions: values and returns that depend on state, and what the server keeps to itself.
+7. Every compiler diagnostic (`LYNZ001`–`LYNZ004`, `LYNZ010`–`LYNZ014`) and how to fix it.
 
 ### Plain-English Glossary
 
@@ -108,12 +109,12 @@ Each parameter needs its attribute (an optional `?T` parameter may be left out),
 ```
 
 - `lyn.map(items, (item) => <markup/>)` renders one piece of markup per item; the function may take the index as a second parameter. Its body is one markup expression (no `{ ... }` block).
-- `if (cond) <a/> else <b/>` picks markup; `if (cond) x else y` picks a value.
+- `if (cond) <a/> else <b/>` picks markup; `if (cond) x else y` picks a value. A `switch` does both.
 - When these read state, the browser renders them again when the state changes. In a list that the browser renders, component tags are not allowed (`LYNZ013`): write the markup there.
 - Give list items a `key={...}` (an id) when the list can change order: the browser then moves the existing rows instead of rewriting them, and an `<input>` in a moved row keeps the focus and its caret.
-- Anything else in `{...}` is a Zig expression run by the server, and also by the browser when it reads state.
+- Anything else in `{...}` is a Zig expression run by the server, and also by the browser when it reads state or a local computed from state (see [Conditions](#conditions-if)).
 
-Values are shown the same way on the server and in the browser: integers and floats as Zig's `{d}` writes them (`0.30000000000000004`, `-0`, `1e21` as `1000000000000000000000`), strings as they are, `true`/`false` and `null` as nothing, and a list as its items one after the other. A value that only the server has (a parameter, a constant) is rendered once and never changes in the browser.
+Values are shown the same way on the server and in the browser: integers and floats as Zig's `{d}` writes them (`0.30000000000000004`, `-0`, `1e21` as `1000000000000000000000`), strings as they are, `true`/`false` and `null` as nothing, and a list as its items one after the other. A value that doesn't depend on state (a parameter, a constant) is rendered once and never changes in the browser.
 
 On the first load the browser keeps the text the server wrote for a number it would write another way, until that value changes. An `i64` past 2^53 (`9007199254740993`) is held rounded in the browser (`9007199254740992`), so the page keeps showing the server's digits instead of changing on load. `{n}{n}` with `n = 0` stays `00`.
 
@@ -173,6 +174,76 @@ pub fn Counter() lyn.Node {
 ```
 
 Notice `@max(0, count - step)`: event handlers are Zig, which the compiler translates to JavaScript (`__pe.zig.max(0, (__s.count - __s.step))`). `lyn.parseInt` is the browser helper for `std.fmt.parseInt(i64, s, 10) catch 0`: an empty or partly numeric input (`""`, `"12abc"`) gives `0`, never `NaN`. What browser code can use is listed in [Zig in the Browser](zig-in-the-browser.md); anything else is a `LYNZ012` error at its line, so a page never gets JavaScript that fails.
+
+---
+
+## Conditions: `if`
+
+An `if` that reads state works the way it reads. Locals computed from state are computed again in the browser when the state changes, with the values assigned in its branches, and so is the markup the component returns:
+
+```zig
+pub fn Inbox(messages: []const Message) lyn.Node {
+    var unread = lyn.state(@as(i64, 12));
+    var open = lyn.state(@as(?i64, null));
+
+    var label: []const u8 = "No messages";
+    if (unread > 9) {
+        label = "Lots of messages";
+    } else if (unread > 0) {
+        label = "A few messages";
+    }
+
+    if (open) |id| {
+        return (<article><button onClick={() => open = null}>Back</button><p>Message {id}</p></article>);
+    }
+    return (
+        <section>
+            <h2>{label}</h2>
+            <button onClick={() => unread = 0}>Mark as read</button>
+            <ul>{lyn.map(messages, (m) => <li key={m.id} onClick={() => open = m.id}>{m.subject}</li>)}</ul>
+        </section>
+    );
+}
+```
+
+When `open` changes, the browser renders the markup of the return that now applies, with its handlers, and the same on the way back. What works:
+
+- `if`/`else if`/`else`, with and without braces, nested, and `if (opt) |v|`; `switch` as a statement and as an expression (without a `|capture|`); `orelse`, also `orelse return (...)`.
+- `var label: []const u8 = undefined;` assigned in each branch, labeled blocks (`blk: { ... break :blk v; }`), `+=` and the like, `for` and `while` loops that compute a value, and locals computed from other locals.
+- Markup in a local: `var panel: lyn.Node = <p>...</p>;` and `panel = <div>...</div>;` in a branch.
+- An event handler that reads such a local gets its current value.
+
+The browser runs this code too, so it can only use [what browser code can use](zig-in-the-browser.md#step-3-what-browser-code-can-be). What it can't follow is the error `LYNZ014` at its line, never a value that stays as it was:
+
+| Code that depends on state | Write instead |
+| --- | --- |
+| A local computed by a function of yours (`const rows = search(query);`) | Call it in the event handler (`rows = search(query)`) and keep the result in a state. |
+| A local changed by a call, through a pointer, or one field or item at a time (`list.append(...)`, `fill(&x, n)`, `row.name = ...`) | Give it whole values with `=`. |
+| A `return` in a loop or inside an expression, or `return error.X` | Choose with `if`/`else` or `switch` at the top level of the component, and return markup that says what is wrong. |
+| After a `return` that depends on state: a `lyn.state` declared there, or a local that only the server can compute | Move it before the first such `if`. |
+| A component tag or `{children}` in markup that such a return gives (`LYNZ013`) | Keep it in markup that doesn't change, and put the `if` inside (`{if (open) <p>...</p> else null}`). |
+
+### Branches for Some Visitors Only
+
+The server decides a condition that reads no state. The browser gets the answer, and the page carries nothing that only the other branch reads:
+
+```zig
+pub fn Salaries(is_admin: bool) !lyn.Node {
+    var open = lyn.state(false);
+    if (!is_admin) {
+        return (<p onClick={() => open = !open}>{if (open) "Ask your manager for access." else "Not for you"}</p>);
+    }
+    const rows = try loadSalaries();
+    if (open) {
+        return (<ul>{lyn.map(rows, (r) => <li key={r.name}>{r.name}: {r.salary}</li>)}</ul>);
+    }
+    return (<button onClick={() => open = true}>Show salaries</button>);
+}
+```
+
+A visitor who isn't an admin gets no `rows`, and `loadSalaries` doesn't run. The same goes for values assigned in branches (`if (is_admin) label = secret;`), for the part of a condition that reads no state (`if (open and is_admin)`, in either order), also when a local holds it (`const show = open and is_admin; if (show)`), and for what only markup with a `permission="..."` reads. Such a condition can use any Zig, as it never runs in the browser. Of a struct, only the fields browser code reads are sent; a list is sent whole, with every field of its items.
+
+What stays in the page for everyone is the code itself: the markup's own text and the handlers of every branch are in its JavaScript. So don't write a secret as a literal in a branch, and check permissions again in the server functions that handlers call.
 
 ---
 
@@ -366,19 +437,21 @@ A tag name from data that isn't a plain name renders nothing, and neither does a
 | `pub fn bar(...) !T` (never called from events) | Native Zig Server only | Private helper; not exposed over HTTP. |
 | `pub fn bar(...) !T` (called from `onClick`, etc.) | Native Zig Server via `POST /_lyn/rpc` | Automatically CSRF-guarded (`X-Lyn-Rpc: 1` + same-origin). |
 | `onClick={() => ...}` / `onInput={(e) => ...}` | Compiled Browser JS | Translated from Zig by `src/compiler/zexpr.zig`; `@min`/`@max`/`lyn.*` helpers map to `__pe.zig.*`. |
-| `{expr}` that reads state | Native Zig SSR, then Browser JS | The server renders it; the browser renders it again when the state changes. |
+| `{expr}` that reads state, and the locals and `if`s it depends on | Native Zig SSR, then Browser JS | The server renders it; the browser renders it again when the state changes. |
+| A condition that reads no state (`if (is_admin)`) | Native Zig Server only | The browser gets the answer, and nothing that only the other branch reads. |
 | `lyn.node.safeUrlFor` & `escapeHtml` | Both Native Zig SSR and Browser JS | Identical escaping, attribute and URL filtering rules on both sides. |
 
 ### What Reaches the Browser (Security)
 
 - Server function implementations never leave your Zig binary.
+- An interactive component sends its state, and of the server's values those that its browser code reads, as JSON in the page. Values that only a branch the server ruled out reads are left out (see [Branches for Some Visitors Only](#branches-for-some-visitors-only)).
 - `permission="..."` attributes are stripped during SSR and never appear in the rendered DOM.
 - `lyn.rpc.ServerRegistry` enforces a 1 MiB body cap (`max_body_bytes`; the HTTP server answers `413` before reading a bigger body), rejects non-POST methods (`405`), requires `X-Lyn-Rpc: 1` or `Authorization: Bearer <token of 16+ characters>` (`403`), verifies same-origin unless a Bearer token is present (`403`), requires `args` to be an array (`400`), and hides `admin_only` RPCs as `404`.
 - Store only JSON-serializable, user-safe data in `lyn.state()`. Never initialize `lyn.state()` with database passwords, secret tokens, or private fields of other users.
 
 ---
 
-## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ013`)
+## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ014`)
 
 Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compiler.zig`, `src/compiler/codegen.zig`, and `src/compiler/project.zig`. `lynz check`, `lynz compile` and `lynz serve` all report them as `file:line:col`:
 
@@ -391,7 +464,8 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 | `LYNZ010` | Error | Two routes with the same `METHOD + path` (a `//lyn:route` or a file's route), or a page file with several `pub` components and no `//lyn:route`, so the page isn't clear. | Remove or rename one of the conflicting routes (`lynz list` shows both files); give the page `//lyn:route`, or move the other components to `ui/components/` or make them not `pub`. |
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
 | `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
-| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.call`, `lyn.live` without a channel, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state. | Follow the message: it says what to write instead. |
+| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.call`, `lyn.live` without a channel, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
+| `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
 
 ---
 
@@ -428,7 +502,7 @@ pub fn Profile(logged_in: bool) lyn.Node {
 
 ### 3. Triggering `LYNZ001` with a Zig `<` comparison adjacent to JSX
 
-Outside strings and comments, a `<` that follows `(`, `=`, `?`, `:`, `,`, `[`, `{`, `|`, `>`, `return`, or `else` and is immediately followed by `>` or a letter starts markup. Keep spaces around numeric comparisons (`if (a < b)`) and wrap JSX in parentheses (`return (<p>Hi</p>);`) so the parser is never confused.
+Outside strings and comments, a `<` that follows `(`, `=`, `?`, `:`, `,`, `[`, `{`, `|`, `>`, `return`, `else`, `orelse`, `catch`, or the `)` of an `if (...)` and is immediately followed by `>` or a letter starts markup. Keep spaces around numeric comparisons (`if (a < b)`) and wrap JSX in parentheses (`return (<p>Hi</p>);`) so the parser is never confused.
 
 ### 4. Calling a server function from another file
 

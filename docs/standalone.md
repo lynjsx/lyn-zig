@@ -423,6 +423,15 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **`__pe.h` never makes a `<script>` or `<base>`** (any case, SVG too), nor an element whose tag isn't a tag name. Such an element renders nothing and is reported once. Compiled `.lynz` markup always names its tags, so it isn't affected. The server's `lyn.node` writer already refuses tag names that aren't names. | Nothing. |
 | **`call()` in the shared runtime** exposes `errorData` and the HTTP status `code`. | Nothing: `lynz` doesn't support `lyn.call` (`LYNZ013`), so no Zig page uses it. |
 
+### Conditions and Computed Locals (December 2026)
+
+| What changed | What you do |
+| --- | --- |
+| **Locals computed from state, and returns that depend on it, change in the browser.** Before, both stayed as the server rendered them. | Nothing. ([Components](components.md#conditions-if)) |
+| **New error `LYNZ014`** where the browser can't follow such a local or return, and `LYNZ013` for a component tag or `{children}` in a return that depends on state. The page was wrong after a state change before. | Run `lynz check` and follow the messages. |
+| **The page carries less.** Values that only a branch the server ruled out reads (or markup with a `permission` the visitor doesn't have) aren't sent, and of a struct (not of a list's items) only the fields browser code reads. | Nothing, unless your own JavaScript read the `data-pe-state` JSON. |
+| **A state-dependent component is in a `<div style="display:contents">`** when its state decides what it returns. | Check CSS that selects it as a direct child (`main > article`). |
+
 ---
 
 ## Common Mistakes & Troubleshooting
