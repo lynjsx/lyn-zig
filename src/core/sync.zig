@@ -27,6 +27,18 @@ pub const Mutex = struct {
     }
 };
 
+/// Blocks the calling thread for about `ms` milliseconds.
+pub fn sleepMs(ms: u32) void {
+    if (@import("builtin").os.tag == .windows) {
+        const windows = std.os.windows;
+        const interval: windows.LARGE_INTEGER = -@as(windows.LARGE_INTEGER, ms) * 10_000; // 100 ns units, relative
+        _ = windows.ntdll.NtDelayExecution(.FALSE, &interval);
+        return;
+    }
+    const pause: std.posix.timespec = .{ .sec = ms / 1000, .nsec = @as(i64, ms % 1000) * 1_000_000 };
+    _ = std.posix.system.nanosleep(&pause, null);
+}
+
 test "Mutex protects concurrent ArrayList mutations across 8 threads" {
     const allocator = std.testing.allocator;
     const Shared = struct {

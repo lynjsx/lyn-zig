@@ -354,16 +354,7 @@ pub const HttpServer = struct {
     }
 };
 
-/// Shutting down a socket that the peer already closed is not an error worth reporting (and std treats some of
-/// the errno values it can give as bugs), so the result is ignored.
-fn shutdownSocket(io: std.Io, stream: std.Io.net.Stream, how: std.Io.net.ShutdownHow) void {
-    if (@import("builtin").os.tag == .windows) return stream.shutdown(io, how) catch {};
-    _ = std.posix.system.shutdown(stream.socket.handle, switch (how) {
-        .recv => std.posix.SHUT.RD,
-        .send => std.posix.SHUT.WR,
-        .both => std.posix.SHUT.RDWR,
-    });
-}
+const shutdownSocket = @import("../core/deadline.zig").shutdownSocket;
 
 /// Formats the socket peer address (H-01/H-12). IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is shown as IPv4 so the
 /// loopback check and rate-limit keys see the real client; other IPv6 peers keep their own address.

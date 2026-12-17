@@ -3,6 +3,8 @@
 //! and HTTP API drivers (Resend, Postmark, Mailgun).
 const std = @import("std");
 const node_mod = @import("../core/node.zig");
+const security = @import("../http/security.zig");
+const deadline_mod = @import("../core/deadline.zig");
 
 pub const Attachment = struct {
     filename: []const u8,
@@ -280,6 +282,8 @@ pub const SmtpConfig = struct {
     username: []const u8 = "",
     password: []const u8 = "",
     helo_name: []const u8 = "lyn-zig.local",
+    /// Time for the whole delivery, after which the connection is dropped.
+    timeout_ms: u32 = 30_000,
 };
 
 pub const Mailer = struct {
@@ -328,7 +332,10 @@ pub const Mailer = struct {
                 });
             },
             .log => {
-                std.log.info("[Lyn Mail] To={s} Subject={s}", .{ msg.to, msg.subject });
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer arena.deinit();
+                // A visitor can choose the subject: no line breaks or terminal escapes in the log (H-40)
+                std.log.info("[Lyn Mail] To={s} Subject={s}", .{ security.logSafe(arena.allocator(), msg.to), security.logSafe(arena.allocator(), msg.subject) });
             },
             // These used to record the message and report success without sending it (H-28)
             .smtp => return error.UseSendSmtp,
@@ -345,6 +352,10 @@ pub const Mailer = struct {
         const addr = try std.Io.net.IpAddress.parse(self.smtp.host, self.smtp.port);
         const stream = try addr.connect(io, .{ .mode = .stream });
         defer stream.close(io);
+        // A server that stops answering must not hold the thread (H-36)
+        var deadline: deadline_mod.SocketDeadline = .{ .io = io, .stream = stream, .ms = self.smtp.timeout_ms };
+        try deadline.start();
+        defer _ = deadline.stop();
 
         var rbuf: [4096]u8 = undefined;
         var r = stream.reader(io, &rbuf);
@@ -449,4 +460,18 @@ test "SMTP: dot-stuffing, replies checked, no plaintext AUTH, envelope and attac
     defer m.deinit();
     try std.testing.expectError(error.TransportNotImplemented, m.send(.{ .from = "a@b.c", .to = "c@d.e", .subject = "s" }));
     try std.testing.expectEqual(@as(usize, 0), m.sent.items.len);
+}
+
+test "an SMTP server that stops answering doesn't hold the thread (H-36)" {
+    const io = std.testing.io;
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var silent: deadline_mod.SilentServer = .{ .server = try addr.listen(io, .{}), .io = io, .greeting = "220 mail.example\r\n" };
+    defer silent.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, deadline_mod.SilentServer.run, .{&silent});
+    defer thread.join();
+    var m = Mailer.init(std.testing.allocator, .smtp);
+    defer m.deinit();
+    m.smtp = .{ .host = "127.0.0.1", .port = silent.server.socket.address.getPort(), .timeout_ms = 100 };
+    const msg: Message = .{ .from = "a@example.com", .to = "b@example.com", .subject = "Hi", .html_body = "x", .text_body = "x" };
+    if (m.sendSmtp(io, msg)) |_| return error.TestUnexpectedResult else |_| {}
 }

@@ -26,11 +26,16 @@ pub const DispatchedEvent = struct {
     }
 };
 
+/// Thread-safe. Listeners run on the dispatching thread without the lock held; register them before serving.
 pub const EventBus = struct {
     allocator: std.mem.Allocator,
+    mu: sync_mod.Mutex = .{},
     listeners: std.ArrayList(ListenerEntry) = .empty,
     faked: bool = false,
+    /// For tests: all events after `fake()`, otherwise the last `max_recorded`.
     recorded: std.ArrayList(DispatchedEvent) = .empty,
+
+    pub const max_recorded = 256;
 
     pub fn init(allocator: std.mem.Allocator) EventBus {
         return .{ .allocator = allocator };
@@ -51,10 +56,19 @@ pub const EventBus = struct {
     }
 
     pub fn dispatch(self: *EventBus, event_name: []const u8, payload_json: []const u8) !void {
-        try self.recorded.append(self.allocator, .{
-            .name = try self.allocator.dupe(u8, event_name),
-            .payload = try self.allocator.dupe(u8, payload_json),
-        });
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (!self.faked and self.recorded.items.len >= max_recorded) {
+                var old = self.recorded.orderedRemove(0);
+                old.deinit(self.allocator);
+            }
+            const name = try self.allocator.dupe(u8, event_name);
+            errdefer self.allocator.free(name);
+            const payload = try self.allocator.dupe(u8, payload_json);
+            errdefer self.allocator.free(payload);
+            try self.recorded.append(self.allocator, .{ .name = name, .payload = payload });
+        }
         if (self.faked) return;
         for (self.listeners.items) |l| {
             if (std.mem.eql(u8, l.event_name, "*") or std.mem.eql(u8, l.event_name, event_name)) {
@@ -63,7 +77,9 @@ pub const EventBus = struct {
         }
     }
 
-    pub fn assertDispatched(self: *const EventBus, event_name: []const u8) bool {
+    pub fn assertDispatched(self: *EventBus, event_name: []const u8) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
         for (self.recorded.items) |r| {
             if (std.mem.eql(u8, r.name, event_name)) return true;
         }
@@ -223,4 +239,18 @@ test "BroadcastHub channels are deny-by-default and SSE frames can't be forged (
     defer res.deinit();
     try std.testing.expect(std.mem.indexOf(u8, res.body, "\nevent: forged") == null);
     try std.testing.expect(std.mem.indexOf(u8, res.body, "data: event: forged\n") != null);
+}
+
+test "events are recorded without growing for ever, and from several threads (H-36)" {
+    var bus = EventBus.init(std.heap.smp_allocator);
+    defer bus.deinit();
+    const Worker = struct {
+        fn run(b: *EventBus) void {
+            for (0..1000) |_| b.dispatch("order.created", "{}") catch {};
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{&bus});
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, EventBus.max_recorded), bus.recorded.items.len);
 }

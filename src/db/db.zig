@@ -214,10 +214,10 @@ pub const QueryLogEntry = struct {
     err_msg: ?[]u8 = null,
 };
 
-/// Safe to share between request threads: `mu` is held for each statement. A transaction is not tied to a thread,
-/// though: statements other threads run on the same connection between `begin` and `commit` become part of it, so use a
-/// connection of its own for transactions that run while other requests write. Hooks and transaction callbacks run
-/// without the lock held, and may use the connection.
+/// Safe to share between request threads: `mu` is held for each statement. A transaction belongs to the thread that
+/// began it (H-47): statements of other threads wait until it ends, up to `tx_wait_ms`, and then fail with
+/// `error.DatabaseBusy`. Keep transactions short, always end them, and don't wait for other threads inside one. Hooks
+/// and transaction callbacks run without the lock held, and may use the connection.
 pub const Connection = struct {
     allocator: std.mem.Allocator,
     mu: sync_mod.Mutex = .{},
@@ -226,6 +226,9 @@ pub const Connection = struct {
     dialect: Dialect = .sqlite,
     handle: ?*sqlite3 = null,
     tx_depth: u32 = 0,
+    /// The thread in a transaction, set as it releases `mu`.
+    tx_owner: ?std.Thread.Id = null,
+    tx_wait_ms: u32 = 5000,
     log_bindings: bool = false,
     query_log: std.ArrayList(QueryLogEntry) = .empty,
     read_hook: ?ReadHookFn = null,
@@ -291,11 +294,36 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
         self.allocator.free(self.dsn);
     }
 
-    /// True inside `begin()` or a raw `BEGIN` (SQLite autocommit off).
+    /// Takes `mu` for a statement, once no other thread is in a transaction.
+    fn acquire(self: *Connection) error{DatabaseBusy}!void {
+        const me = std.Thread.getCurrentId();
+        var waited: u32 = 0;
+        while (true) {
+            self.mu.lock();
+            const owner = self.tx_owner orelse return;
+            if (owner == me) return;
+            self.mu.unlock();
+            if (waited >= self.tx_wait_ms) return error.DatabaseBusy;
+            sync_mod.sleepMs(1);
+            waited += 1;
+        }
+    }
+
+    fn release(self: *Connection) void {
+        self.tx_owner = if (self.inTransactionLocked()) std.Thread.getCurrentId() else null;
+        self.mu.unlock();
+    }
+
+    /// True when the calling thread is inside `begin()` or a raw `BEGIN` (SQLite autocommit off).
     pub fn inTransaction(self: *Connection) bool {
         self.mu.lock();
         defer self.mu.unlock();
-        return self.inTransactionLocked();
+        return self.mineLocked();
+    }
+
+    fn mineLocked(self: *const Connection) bool {
+        const owner = self.tx_owner orelse return false;
+        return owner == std.Thread.getCurrentId();
     }
 
     fn inTransactionLocked(self: *const Connection) bool {
@@ -311,7 +339,7 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     pub fn notifyWrite(self: *Connection, ev: WriteEvent) void {
         const hook = self.write_hook orelse return;
         self.mu.lock();
-        if (!self.inTransactionLocked()) {
+        if (!self.mineLocked()) {
             self.mu.unlock();
             hook(self.write_hook_ctx, ev);
             return;
@@ -326,7 +354,7 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     /// Runs `cb(ctx, token, committed)` when the current transaction ends, or right away (committed) outside one.
     pub fn afterTransaction(self: *Connection, cb: TxCallbackFn, ctx: ?*anyopaque, token: u64) !void {
         self.mu.lock();
-        if (!self.inTransactionLocked()) {
+        if (!self.mineLocked()) {
             self.mu.unlock();
             cb(ctx, token, true);
             return;
@@ -396,12 +424,12 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     }
 
     pub fn exec(self: *Connection, sql: []const u8) !void {
-        self.mu.lock();
+        try self.acquire();
         const ended = self.execLocked(sql) catch |err| {
-            self.mu.unlock();
+            self.release();
             return err;
         };
-        self.mu.unlock();
+        self.release();
         self.finishPending(ended.items, ended.committed);
     }
 
@@ -438,12 +466,12 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 
     fn run(self: *Connection, sql: []const u8, args: []const Value) !RunResult {
         var ended: Ended = .{};
-        self.mu.lock();
+        try self.acquire();
         const res = self.runLocked(sql, args, &ended) catch |err| {
-            self.mu.unlock();
+            self.release();
             return err;
         };
-        self.mu.unlock();
+        self.release();
         self.finishPending(ended.items, ended.committed);
         return res;
     }
@@ -480,8 +508,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 
     pub fn query(self: *Connection, allocator: std.mem.Allocator, sql: []const u8, args: []const Value) !QueryResult {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
-        self.mu.lock();
-        defer self.mu.unlock();
+        try self.acquire();
+        defer self.release();
         const db = self.handle orelse return error.NotConnected;
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
@@ -533,8 +561,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     }
 
     pub fn begin(self: *Connection, immediate: bool) !void {
-        self.mu.lock();
-        defer self.mu.unlock();
+        try self.acquire();
+        defer self.release();
         try self.tx_marks.append(self.allocator, self.tx_pending.items.len);
         errdefer _ = self.tx_marks.pop();
         if (self.tx_depth == 0) {
@@ -555,8 +583,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
         var ended: Ended = .{};
         // Runs last, when the lock is released, whether or not COMMIT worked
         defer self.finishPending(ended.items, ended.committed);
-        self.mu.lock();
-        defer self.mu.unlock();
+        try self.acquire();
+        defer self.release();
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
         _ = self.tx_marks.pop();
@@ -572,8 +600,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     pub fn rollback(self: *Connection) !void {
         var ended: Ended = .{};
         defer self.finishPending(ended.items, ended.committed);
-        self.mu.lock();
-        defer self.mu.unlock();
+        try self.acquire();
+        defer self.release();
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
         ended = .{ .items = self.takePendingLocked(self.tx_marks.pop() orelse 0), .committed = false };
@@ -1319,4 +1347,44 @@ test "one connection can be used by many request threads (H-47)" {
     for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, hammerConnection, .{ &conn, &wrong_ids, @as(i64, @intCast(i)) * 1000 });
     for (threads) |t| t.join();
     try std.testing.expectEqual(@as(u32, 0), wrong_ids.load(.monotonic));
+}
+
+fn rollingBack(conn: *Connection, started: *std.atomic.Value(bool), other_done: *std.atomic.Value(bool)) void {
+    conn.begin(false) catch return;
+    _ = conn.execute("INSERT INTO t (n) VALUES (1)", &.{}) catch {};
+    started.store(true, .release);
+    for (0..50) |_| {
+        if (other_done.load(.acquire)) break;
+        sync_mod.sleepMs(1);
+    }
+    conn.rollback() catch {};
+}
+
+test "a write from another thread doesn't join an open transaction (H-47)" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    var conn = try Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (n INTEGER)");
+    var started = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, rollingBack, .{ &conn, &started, &done });
+    while (!started.load(.acquire)) sync_mod.sleepMs(1);
+    try std.testing.expect(!conn.inTransaction());
+    _ = try conn.execute("INSERT INTO t (n) VALUES (2)", &.{});
+    done.store(true, .release);
+    thread.join();
+    var res = try conn.query(std.testing.allocator, "SELECT n FROM t", &.{});
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.rows.items.len);
+    try std.testing.expectEqual(@as(i64, 2), res.rows.items[0].getInt("n").?);
+
+    // A transaction that isn't ended doesn't hold the others for ever
+    conn.tx_wait_ms = 5;
+    const holder = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Connection) void {
+            c.begin(false) catch {};
+        }
+    }.run, .{&conn});
+    holder.join();
+    try std.testing.expectError(error.DatabaseBusy, conn.execute("INSERT INTO t (n) VALUES (3)", &.{}));
 }

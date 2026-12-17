@@ -32,6 +32,9 @@ pub const LiveHub = struct {
     versions: std.StringArrayHashMapUnmanaged(u64) = .empty,
     last_payloads: std.StringHashMapUnmanaged([]u8) = .empty,
     global_seq: u64 = 1,
+    /// Every written row has a channel of its own. Past this many, the half that changed longest ago is forgotten;
+    /// a browser that still follows one of those reloads its data once.
+    max_channels: usize = 10_000,
 
     pub fn init(allocator: std.mem.Allocator) LiveHub {
         return .{ .allocator = allocator };
@@ -95,18 +98,39 @@ pub const LiveHub = struct {
         if (self.versions.getPtr(ch_name)) |v| {
             v.* = self.global_seq;
         } else {
+            if (self.versions.count() >= self.max_channels) self.forgetOldLocked();
             const k = try self.allocator.dupe(u8, ch_name);
+            errdefer self.allocator.free(k);
             try self.versions.put(self.allocator, k, self.global_seq);
         }
 
         if (self.last_payloads.getPtr(ch_name)) |old| {
+            const copy = try self.allocator.dupe(u8, payload_json);
             self.allocator.free(old.*);
-            old.* = try self.allocator.dupe(u8, payload_json);
+            old.* = copy;
         } else {
             const k = try self.allocator.dupe(u8, ch_name);
             errdefer self.allocator.free(k);
             try self.last_payloads.put(self.allocator, k, try self.allocator.dupe(u8, payload_json));
         }
+    }
+
+    fn forgetOldLocked(self: *LiveHub) void {
+        // Each notify takes the next number, so at most half the channels can be newer than this
+        const keep_after = self.global_seq -| self.max_channels / 2;
+        var i = self.versions.count();
+        while (i > 0) {
+            i -= 1;
+            if (self.versions.values()[i] > keep_after) continue;
+            const key = self.versions.keys()[i];
+            if (self.last_payloads.fetchRemove(key)) |kv| {
+                self.allocator.free(kv.key);
+                self.allocator.free(kv.value);
+            }
+            self.versions.swapRemoveAt(i);
+            self.allocator.free(key);
+        }
+        self.last_payloads.rehash(std.hash_map.StringContext{});
     }
 
     pub fn versionOf(self: *LiveHub, ch_name: []const u8) u64 {
@@ -250,4 +274,20 @@ test "LiveHub deny-by-default auth, DB auto-watch, ETag 304, and SSE push" {
     var res_sse = try LiveHub.handleHttp(&hub, &req_sse);
     defer res_sse.deinit();
     try std.testing.expect(std.mem.startsWith(u8, res_sse.getHeader("Content-Type").?, "text/event-stream"));
+}
+
+test "the live hub forgets the channels that changed longest ago (H-36)" {
+    const allocator = std.testing.allocator;
+    var hub = LiveHub.init(allocator);
+    defer hub.deinit();
+    hub.max_channels = 100;
+    var buf: [32]u8 = undefined;
+    for (0..1000) |i| {
+        try hub.notify(try std.fmt.bufPrint(&buf, "orders:{d}", .{i}), "{}");
+        try hub.notify("orders", "{}");
+    }
+    try std.testing.expect(hub.versions.count() <= 100);
+    try std.testing.expectEqual(hub.versions.count(), hub.last_payloads.count());
+    try std.testing.expect(hub.versionOf("orders") > 0);
+    try std.testing.expect(hub.versionOf("orders:999") > 0);
 }
