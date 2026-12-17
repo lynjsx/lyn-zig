@@ -127,6 +127,10 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
     var fn_spans: std.ArrayList(FnSpan) = .empty;
     defer fn_spans.deinit(allocator);
 
+    // Offsets of the comment lines that belong to a function
+    var attached: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer attached.deinit(allocator);
+
     var pos: usize = 0;
     while (pos < source.len) {
         // Collect consecutive comment lines
@@ -190,6 +194,17 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
             }
 
             const directives = try dir.parseCommentBlock(allocator, comment_lines.items);
+            var auths: usize = 0;
+            var limits: usize = 0;
+            for (comment_lines.items) |line| {
+                const off = @intFromPtr(line.ptr) - @intFromPtr(source.ptr);
+                try attached.put(allocator, off, {});
+                const d = dir.looksLikeDirective(line) orelse continue;
+                if (d.exact and std.ascii.eqlIgnoreCase(d.kind, "auth")) auths += 1;
+                if (d.exact and std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) limits += 1;
+                const problem = if (auths > 1 or limits > 1) "only the last of several //lyn:auth or //lyn:ratelimit lines counts: keep one" else dir.directiveProblem(d) orelse continue;
+                try reportDirective(&result, allocator, source, off, path, .err, problem);
+            }
             const returns_node = std.mem.indexOf(u8, ret_type, "Node") != null;
             const is_comp = returns_node or (fn_name.len > 0 and std.ascii.isUpper(fn_name[0]) and ret_type.len == 0);
 
@@ -238,6 +253,9 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
         while (scan < source.len and source[scan] != '\n') scan += 1;
         pos = if (scan < source.len) scan + 1 else source.len;
     }
+
+    var jsx_ranges: std.ArrayList([2]usize) = .empty;
+    defer jsx_ranges.deinit(allocator);
 
     // 2. Transform JSX expressions into Zig SSR builders & extract interactive JS modules
     var zig_out: std.ArrayList(u8) = .empty;
@@ -329,6 +347,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
                 }
             }
 
+            try jsx_ranges.append(allocator, .{ i, elem.end_offset });
             cursor = elem.end_offset;
             i = elem.end_offset;
             continue;
@@ -341,11 +360,37 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
         try zig_out.appendSlice(allocator, source[cursor..]);
     }
 
+    try reportDetached(&result, allocator, source, path, &attached, jsx_ranges.items);
+
     allocator.free(result.zig_code);
     allocator.free(result.js_code);
     result.zig_code = try zig_out.toOwnedSlice(allocator);
     result.js_code = try js_out.toOwnedSlice(allocator);
     return result;
+}
+
+pub const directive_code = "LYNZ011";
+
+fn reportDirective(result: *CompiledFile, allocator: std.mem.Allocator, source: []const u8, off: usize, path: []const u8, severity: jsx.DiagnosticSeverity, message: []const u8) !void {
+    const loc = jsx.JsxParser.locAt(source, off);
+    try result.diagnostics.append(allocator, .{ .file = path, .line = loc.line, .col = loc.col, .severity = severity, .code = directive_code, .message = message });
+}
+
+/// Directives that no function has: after a blank line, above something else, or in a function's body (H-13).
+fn reportDetached(result: *CompiledFile, allocator: std.mem.Allocator, source: []const u8, path: []const u8, attached: *const std.AutoHashMapUnmanaged(usize, void), jsx_ranges: []const [2]usize) !void {
+    var off: usize = 0;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var range: usize = 0;
+    while (lines.next()) |line| : (off += line.len + 1) {
+        const start = off + (line.len - std.mem.trimStart(u8, line, " \t\r").len);
+        // Text inside JSX is content
+        while (range < jsx_ranges.len and jsx_ranges[range][1] <= start) range += 1;
+        if (range < jsx_ranges.len and jsx_ranges[range][0] <= start) continue;
+        if (attached.contains(start)) continue;
+        const d = dir.looksLikeDirective(line) orelse continue;
+        // Without the exact form it may be prose about a directive
+        try reportDirective(result, allocator, source, start, path, if (d.exact) .err else .warning, "this directive has no effect: it must be directly above a function, without a blank line in between");
+    }
 }
 
 fn analyzeFunctionBody(
@@ -929,4 +974,41 @@ test "permission on a component tag is compiled into a check (H-13)" {
     defer c.deinit();
     // It used to be dropped without a word, and the component shown to everyone
     try std.testing.expect(std.mem.indexOf(u8, c.zig_code, "lyn.node.gated(\"billing.view\", Billing(.{.plan = \"pro\"}))") != null);
+}
+
+test "guards that would be ignored are errors (H-13)" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "//lyn:auht admin\npub fn f() void {}\n", // misspelled
+        "//lyn:auth admin\n\npub fn f() void {}\n", // a blank line in between
+        "//lyn:auth admin\nconst x = 1;\npub fn f() void {}\n", // above something else
+        "pub fn f() void {\n    //lyn:auth admin\n}\n", // inside the function
+        "pub fn f() void {}\n//lyn:auth admin\n", // below it
+        "// lyn:auth admin\npub fn f() void {}\n", // a space
+        "//Lyn:auth admin\npub fn f() void {}\n",
+        "//lyn:auth role=admin\npub fn f() void {}\n", // would only ask for a sign-in
+        "//lyn:auth admin editor\npub fn f() void {}\n",
+        "//lyn:auth admin\n//lyn:auth\npub fn f() void {}\n", // would drop the ability
+        "//lyn:permission label=\"Delete\"\npub fn f() void {}\n",
+        "//lyn:ratelimit 5/min\npub fn f() void {}\n", // would be 60 per minute
+        "//lyn:ratelimit 0 60\npub fn f() void {}\n", // would be no limit
+        "/// @auth admin\n\npub fn f() void {}\n",
+        "//lyn:auth admin\nexport fn f() void {}\n", // not a function the compiler reads
+    }) |source| {
+        var c = try compileSource(a, source, "api.lynz");
+        defer c.deinit();
+        errdefer std.debug.print("no error for: {s}\n", .{source});
+        try std.testing.expectEqual(@as(usize, 1), c.diagnostics.items.len);
+        try std.testing.expectEqualStrings(directive_code, c.diagnostics.items[0].code);
+        try std.testing.expectEqual(jsx.DiagnosticSeverity.err, c.diagnostics.items[0].severity);
+    }
+    for ([_][]const u8{
+        "//lyn:route GET /x\n//lyn:auth admin redirect=/login\n//lyn:ratelimit 10 60 key=login\n//lyn:permission a.b label=\"A, b\" group=\"G\"\n/// @param x what\npub fn f() void {}\n",
+        "//lyn:auth\npub fn f() void {}\n",
+        "pub fn P() lyn.Node {\n    return (<pre>\n//lyn:auth admin\n</pre>);\n}\n",
+    }) |source| {
+        var c = try compileSource(a, source, "api.lynz");
+        defer c.deinit();
+        try std.testing.expectEqual(@as(usize, 0), c.diagnostics.items.len);
+    }
 }

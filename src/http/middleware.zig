@@ -52,8 +52,24 @@ pub const Pipeline = struct {
     }
 
     pub fn run(self: *const Pipeline, req: *Request, final_fn: NextFn, final_ctx: ?*anyopaque) anyerror!Response {
+        return runEntries(self.entries.items, req, final_fn, final_ctx);
+    }
+
+    /// Runs the middlewares with these names, in this order. `error.UnknownMiddleware` if one isn't registered.
+    pub fn runNamed(self: *const Pipeline, names: []const []const u8, req: *Request, final_fn: NextFn, final_ctx: ?*anyopaque) anyerror!Response {
+        const list = try req.allocator.alloc(MiddlewareEntry, names.len);
+        defer req.allocator.free(list);
+        for (names, list) |name, *slot| {
+            slot.* = for (self.entries.items) |e| {
+                if (std.mem.eql(u8, e.name, name)) break e;
+            } else return error.UnknownMiddleware;
+        }
+        return runEntries(list, req, final_fn, final_ctx);
+    }
+
+    fn runEntries(entries: []const MiddlewareEntry, req: *Request, final_fn: NextFn, final_ctx: ?*anyopaque) anyerror!Response {
         var root_c: ChainCtx = .{
-            .entries = self.entries.items,
+            .entries = entries,
             .index = 0,
             .final_fn = final_fn,
             .final_ctx = final_ctx,

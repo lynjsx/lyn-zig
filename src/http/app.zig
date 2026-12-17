@@ -60,6 +60,8 @@ pub const App = struct {
     routes: router_mod.RouteTable,
     rpc: rpc_mod.ServerRegistry,
     pipeline: middleware.Pipeline,
+    /// Middlewares for single routes, by the names in `RouteEntry.middlewares`.
+    named: middleware.Pipeline,
     contexts: context_mod.ContextRegistry,
     rate_limiter: middleware.RateLimiter,
 
@@ -81,6 +83,7 @@ pub const App = struct {
             .routes = router_mod.RouteTable.init(allocator),
             .rpc = rpc_mod.ServerRegistry.init(allocator),
             .pipeline = middleware.Pipeline.init(allocator),
+            .named = middleware.Pipeline.init(allocator),
             .contexts = context_mod.ContextRegistry.init(allocator),
             .rate_limiter = middleware.RateLimiter.init(allocator),
         };
@@ -90,12 +93,18 @@ pub const App = struct {
         self.routes.deinit();
         self.rpc.deinit();
         self.pipeline.deinit();
+        self.named.deinit();
         self.contexts.deinit();
         self.rate_limiter.deinit();
     }
 
     pub fn use(self: *App, name: []const u8, func: middleware.MiddlewareFn, ctx: ?*anyopaque) !void {
         try self.pipeline.use(name, func, ctx);
+    }
+
+    /// Registers a middleware for the routes that name it in `RouteEntry.middlewares`.
+    pub fn defineMiddleware(self: *App, name: []const u8, func: middleware.MiddlewareFn, ctx: ?*anyopaque) !void {
+        try self.named.use(name, func, ctx);
     }
 
     pub fn mountStudio(self: *App, handler: router_mod.HandlerFn, ctx: ?*anyopaque) void {
@@ -154,6 +163,9 @@ pub const App = struct {
                 if (req.header("x-forwarded-proto")) |proto| req.is_https = std.ascii.eqlIgnoreCase(std.mem.trim(u8, proto, " "), "https");
             }
         }
+
+        // `/admin/` and `/admin` are the same route, so middlewares see the same path (`target` keeps the original)
+        req.path = router_mod.normalizePath(req.path);
 
         // Component nodes built while handling this request
         var nodes = std.heap.ArenaAllocator.init(req.allocator);
@@ -300,7 +312,8 @@ pub const App = struct {
 
             // Route-level rate limiting
             if (route.rate_limit_max > 0) {
-                const rl_key = try std.fmt.allocPrint(req.allocator, "route:{s}:{s}:{s}", .{ route.method, route.pattern, req.remote_ip });
+                var ip_buf: [security.rate_key_len]u8 = undefined;
+                const rl_key = try std.fmt.allocPrint(req.allocator, "route:{s}:{s}:{s}", .{ route.method, route.pattern, security.rateLimitAddress(&ip_buf, req.remote_ip) });
                 defer req.allocator.free(rl_key);
                 const check = try self.rate_limiter.hit(rl_key, route.rate_limit_max, route.rate_limit_decay, self.currentEpochSec());
                 if (!check.allowed) {
@@ -336,7 +349,12 @@ pub const App = struct {
                 }
             }
 
-            return route.handler(route.ctx, req);
+            if (route.middlewares.len == 0) return route.handler(route.ctx, req);
+            return self.named.runNamed(route.middlewares, req, route.handler, route.ctx) catch |err| {
+                // Fails closed: the missing one may have been what protects the route
+                if (err == error.UnknownMiddleware and !@import("builtin").is_test) std.log.err("route {s} names a middleware that app.defineMiddleware() doesn't know", .{route.pattern});
+                return err;
+            };
         }
 
         // 7. Static files under public/ (GET/HEAD only, path-traversal hardened)
@@ -549,4 +567,42 @@ test "responses for one user are not left to shared caches (H-39)" {
         defer res.deinit();
         if (c[3]) |want| try std.testing.expectEqualStrings(want, res.getHeader("Cache-Control").?) else try std.testing.expect(res.getHeader("Cache-Control") == null);
     }
+}
+
+fn pathGuard(_: ?*anyopaque, req: *Request, next: middleware.NextFn, next_ctx: ?*anyopaque) anyerror!Response {
+    if (std.mem.eql(u8, req.path, "/admin") or std.mem.startsWith(u8, req.path, "/admin/")) return Response.text(req.allocator, 403, "no");
+    return next(next_ctx, req);
+}
+
+fn denyAll(_: ?*anyopaque, req: *Request, _: middleware.NextFn, _: ?*anyopaque) anyerror!Response {
+    return Response.text(req.allocator, 403, "no");
+}
+
+fn plainHandler(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.text(req.allocator, 200, "secret");
+}
+
+test "a path that reaches a route is the one its middleware sees, and named middlewares run (H-13)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.use("guard", pathGuard, null);
+    try app.routes.addEndpoint("GET", "/admin", "admin", plainHandler, null);
+    try app.routes.addEndpoint("GET", "/admin/{id}", "adminItem", plainHandler, null);
+    for ([_][]const u8{ "/admin", "/admin/", "//admin", "/admin//", "///admin/5", "//admin/5", "/admin%20", "/admin%0A", "/%61dmin" }) |path| {
+        var req = try Request.init(allocator, "GET", path);
+        defer req.deinit();
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expect(res.status == 403 or res.status == 404);
+    }
+
+    try app.routes.add(.{ .method = "GET", .pattern = "/reports", .kind = .endpoint, .name = "reports", .handler = plainHandler, .middlewares = &.{"staffOnly"} });
+    var req = try Request.init(allocator, "GET", "/reports");
+    defer req.deinit();
+    try std.testing.expectError(error.UnknownMiddleware, app.handle(&req));
+    try app.defineMiddleware("staffOnly", denyAll, null);
+    var res = try app.handle(&req);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 403), res.status);
 }

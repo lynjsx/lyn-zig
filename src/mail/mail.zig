@@ -132,6 +132,11 @@ pub fn envelopeAddress(addr: []const u8) ![]const u8 {
     var a = std.mem.trim(u8, addr, " \t");
     if (std.mem.lastIndexOfScalar(u8, a, '<')) |lt| {
         if (a.len == 0 or a[a.len - 1] != '>') return error.InvalidAddress;
+        // `a@x, b <c@y>` is two addresses to whoever reads the header or the API payload
+        const name = std.mem.trim(u8, a[0..lt], " \t");
+        const quoted = name.len >= 2 and name[0] == '"' and name[name.len - 1] == '"';
+        const text = if (quoted) name[1 .. name.len - 1] else name;
+        if (std.mem.indexOfAny(u8, text, if (quoted) "\"\\" else "\"\\,;:<>@") != null) return error.InvalidAddress;
         a = a[lt + 1 .. a.len - 1];
     }
     if (a.len == 0 or a.len > 320) return error.InvalidAddress;
@@ -474,4 +479,12 @@ test "an SMTP server that stops answering doesn't hold the thread (H-36)" {
     m.smtp = .{ .host = "127.0.0.1", .port = silent.server.socket.address.getPort(), .timeout_ms = 100 };
     const msg: Message = .{ .from = "a@example.com", .to = "b@example.com", .subject = "Hi", .html_body = "x", .text_body = "x" };
     if (m.sendSmtp(io, msg)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "one recipient field is one recipient (H-38)" {
+    for ([_][]const u8{ "me@example.com, other@example.com", "me@example.com, Other <other@example.com>", "a@example.com;b@example.com", "<a@example.com> <b@example.com>", "\"x\" , b@example.com <c@example.com>" }) |bad| {
+        try std.testing.expectError(error.InvalidAddress, envelopeAddress(bad));
+    }
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"Doe, Jane\" <j@example.com>"));
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("Jane Doe <j@example.com>"));
 }

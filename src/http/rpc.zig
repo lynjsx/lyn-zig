@@ -5,6 +5,7 @@ const std = @import("std");
 const Request = @import("request.zig").Request;
 const Response = @import("response.zig").Response;
 const middleware = @import("middleware.zig");
+const security = @import("security.zig");
 
 pub const RpcErrorPayload = struct {
     status: u16 = 400,
@@ -173,7 +174,8 @@ pub const ServerRegistry = struct {
     ) !Response {
         // Rate limit check
         if (entry.rate_limit_max > 0) {
-            const rl_key = try std.fmt.allocPrint(req.allocator, "rpc:{s}:{s}", .{ entry.name, req.remote_ip });
+            var ip_buf: [security.rate_key_len]u8 = undefined;
+            const rl_key = try std.fmt.allocPrint(req.allocator, "rpc:{s}:{s}", .{ entry.name, security.rateLimitAddress(&ip_buf, req.remote_ip) });
             defer req.allocator.free(rl_key);
             const check = try self.rate_limiter.hit(rl_key, entry.rate_limit_max, entry.rate_limit_decay, now_sec);
             if (!check.allowed) {

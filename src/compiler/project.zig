@@ -128,6 +128,14 @@ pub const ProjectScan = struct {
         return false;
     }
 
+    /// Some `//lyn:` directive would not do what it says.
+    pub fn hasDirectiveErrors(self: *const ProjectScan) bool {
+        for (self.diagnostics.items) |d| {
+            if (d.severity == .err and std.mem.eql(u8, d.code, compiler.directive_code)) return true;
+        }
+        return false;
+    }
+
     pub fn scan(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectScan {
         const cfg = try ProjectConfig.loadOrDefault(allocator, io, project_root);
         var result = ProjectScan{
@@ -213,6 +221,15 @@ pub const ProjectScan = struct {
                         .source_file = try allocator.dupe(u8, full_path),
                         .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
                     });
+                } else if (f.is_component and (f.directives.auth != null or f.directives.rate_limit != null or f.directives.middlewares.items.len > 0)) {
+                    try result.diagnostics.append(allocator, .{
+                        .file = full_path,
+                        .line = f.line,
+                        .col = 1,
+                        .severity = .err,
+                        .code = compiler.directive_code,
+                        .message = "//lyn:auth, //lyn:ratelimit and //lyn:middleware have no effect on a component without a route: put them on the page",
+                    });
                 }
             }
         }
@@ -282,8 +299,12 @@ pub fn formatDiagnostics(
         .github => {
             for (diags) |d| {
                 const sev = if (d.severity == .err) "error" else "warning";
+                const file = try escapeAnnotation(allocator, d.file, true);
+                defer allocator.free(file);
+                const message = try escapeAnnotation(allocator, d.message, false);
+                defer allocator.free(message);
                 const line = try std.fmt.allocPrint(allocator, "::{s} file={s},line={d},col={d}::[{s}] {s}\n", .{
-                    sev, d.file, d.line, d.col, d.code, d.message,
+                    sev, file, d.line, d.col, d.code, message,
                 });
                 defer allocator.free(line);
                 try out.appendSlice(allocator, line);
@@ -318,6 +339,25 @@ pub fn formatDiagnostics(
         },
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// A file name from a pull request must not end the annotation and start another workflow command (H-52).
+fn escapeAnnotation(allocator: std.mem.Allocator, s: []const u8, property: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (s) |c| {
+        if (c == '%' or c == '\r' or c == '\n' or (property and (c == ':' or c == ','))) {
+            try out.print(allocator, "%{X:0>2}", .{c});
+        } else try out.append(allocator, c);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "GitHub annotations can't be forged by a file name (H-52)" {
+    const diags = [_]jsx.Diagnostic{.{ .file = "ui/a\n::add-mask::x,b.lynz", .line = 1, .col = 1, .code = "LYNZ003", .message = "m" }};
+    const gh = try formatDiagnostics(std.testing.allocator, &diags, .github);
+    defer std.testing.allocator.free(gh);
+    try std.testing.expectEqualStrings("::error file=ui/a%0A%3A%3Aadd-mask%3A%3Ax%2Cb.lynz,line=1,col=1::[LYNZ003] m\n", gh);
 }
 
 test "diagnostic formatting in text, github, and json" {

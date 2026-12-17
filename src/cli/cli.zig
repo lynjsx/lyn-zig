@@ -483,6 +483,8 @@ fn applyDirectives(app: *app_mod.App, scan: *const project.ProjectScan, adm: *ad
                 if (!std.mem.eql(u8, r.name, fnm.name) or !std.mem.eql(u8, r.source_file, f.source_path)) continue;
                 applyTo(r, d);
                 if (d.auth) |a| r.auth_redirect = a.redirect;
+                // `lynz serve` has no middlewares of the project: in production such a route is refused
+                if (app.production) r.middlewares = d.middlewares.items;
                 if (r.kind == .page) r.permission_key = null;
             }
             if (!fnm.is_component) if (app.rpc.entries.getPtr(fnm.name)) |e| applyTo(e, d);
@@ -1109,6 +1111,17 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         return 1;
     };
     const production = mode.production;
+    if (scan.hasErrors()) {
+        const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
+        defer allocator.free(report);
+        try out.writeAll(report);
+        // A guard that isn't in force would leave the page or function open
+        if (production and scan.hasDirectiveErrors()) {
+            try out.writeAll("Not starting in production: fix the directives above first.\n");
+            try out.flush();
+            return 1;
+        }
+    }
     const hot = !production and !hasFlag(args, "--no-hot");
     if (!production and !security.isLoopbackHost(host)) {
         try out.print("warning: the dev server is bound to {s}; Studio, HMR and the admin dev login only answer loopback requests\n", .{host});

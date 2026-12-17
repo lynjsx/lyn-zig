@@ -125,6 +125,86 @@ pub fn parseCommentBlock(allocator: std.mem.Allocator, comment_lines: []const []
     return result;
 }
 
+/// A comment line that is, or looks like it was meant to be, a directive.
+pub const LooseDirective = struct { kind: []const u8, args: []const u8, exact: bool };
+
+pub fn looksLikeDirective(raw_line: []const u8) ?LooseDirective {
+    const line = std.mem.trim(u8, raw_line, " \t\r");
+    if (!std.mem.startsWith(u8, line, "//")) return null;
+    if (std.mem.startsWith(u8, line, "//lyn:")) return split(line[6..], true);
+    const inner = std.mem.trim(u8, std.mem.trimStart(u8, line, "/"), " \t");
+    if (std.mem.startsWith(u8, line, "///") and std.mem.startsWith(u8, inner, "@")) {
+        const d = split(inner[1..], true);
+        return if (isKnownKind(d.kind)) d else null; // `/// @param` is documentation
+    }
+    // `// lyn:auth`, `//Lyn:auth`, `/// lyn:auth`: not read as directives
+    if (inner.len > 4 and std.ascii.eqlIgnoreCase(inner[0..4], "lyn:")) {
+        const d = split(inner[4..], false);
+        return if (isKnownKind(d.kind)) d else null;
+    }
+    return null;
+}
+
+fn split(rest_raw: []const u8, exact: bool) LooseDirective {
+    const rest = std.mem.trim(u8, rest_raw, " \t");
+    const sp = std.mem.indexOfAny(u8, rest, " \t(") orelse rest.len;
+    return .{ .kind = rest[0..sp], .args = std.mem.trim(u8, rest[sp..], " \t()"), .exact = exact };
+}
+
+fn isKnownKind(kind: []const u8) bool {
+    for ([_][]const u8{ "route", "auth", "permission", "admin", "ratelimit", "middleware", "service" }) |k| {
+        if (std.ascii.eqlIgnoreCase(k, kind)) return true;
+    }
+    return false;
+}
+
+/// Why a directive would not do what it says (H-13), or null. A guard that is silently weaker than written leaves the
+/// page or function open.
+pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
+    if (!d.exact) return "this is not read as a directive: write it as //lyn:name, without spaces and in lower case";
+    if (!isKnownKind(d.kind)) return "unknown directive (known: route, auth, permission, admin, ratelimit, middleware, service)";
+    if (std.ascii.eqlIgnoreCase(d.kind, "auth")) {
+        var abilities: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (tok.val.len == 0) return "//lyn:auth has an empty value";
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "ability")) {
+                    abilities += 1;
+                } else if (!std.ascii.eqlIgnoreCase(k, "redirect")) return "//lyn:auth takes one ability and redirect=/path, nothing else";
+            } else abilities += 1;
+        }
+        if (abilities > 1) return "//lyn:auth takes one ability; the others would not be checked";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "permission")) {
+        var keys: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            const is_key = if (tok.key) |k| std.ascii.eqlIgnoreCase(k, "key") else true;
+            if (is_key and tok.val.len > 0) keys += 1;
+        }
+        if (keys != 1) return "//lyn:permission takes one permission key";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) {
+        var numbers: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "key")) continue;
+                if (!std.ascii.eqlIgnoreCase(k, "max") and !std.ascii.eqlIgnoreCase(k, "decay") and !std.ascii.eqlIgnoreCase(k, "decaySeconds")) return ratelimit_usage;
+            }
+            if ((std.fmt.parseInt(u32, tok.val, 10) catch 0) == 0) return ratelimit_usage;
+            numbers += 1;
+        }
+        if (numbers > 2) return ratelimit_usage;
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "route")) {
+        if (d.args.len == 0) return "//lyn:route needs a path";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "middleware")) {
+        if (d.args.len == 0) return "//lyn:middleware needs a name";
+    }
+    return null;
+}
+
+const ratelimit_usage = "//lyn:ratelimit is written as: //lyn:ratelimit <max> <seconds>, both at least 1";
+
 fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, rest: []const u8) !void {
     if (rest.len == 0) return;
     const sp = std.mem.indexOfAny(u8, rest, " \t(");
