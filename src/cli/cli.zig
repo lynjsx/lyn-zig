@@ -17,6 +17,7 @@ const rpc_mod = @import("../http/rpc.zig");
 const node_mod = @import("../core/node.zig");
 const page_mod = @import("../core/page.zig");
 const admin_mod = @import("../admin/admin.zig");
+const directives_mod = @import("../compiler/directives.zig");
 const hmr_mod = @import("../dev/hmr.zig");
 const studio_mod = @import("../dev/studio.zig");
 const perms_mod = @import("../auth/permissions.zig");
@@ -300,7 +301,13 @@ fn writeScaffoldFile(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, 
     if (!force) {
         if (std.Io.Dir.cwd().access(io, full, .{})) |_| return else |_| {}
     }
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = full, .data = data });
+    // .env holds the project's secret: for its owner only
+    const secret = std.mem.eql(u8, rel, ".env") and std.Io.File.Permissions.has_executable_bit;
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = full,
+        .data = data,
+        .flags = .{ .permissions = if (comptime std.Io.File.Permissions.has_executable_bit) (if (secret) .fromMode(0o600) else .default_file) else .default_file },
+    });
 }
 
 fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -432,7 +439,7 @@ fn cmdBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         try out.print("Static bundle exported ({d} template(s)) -> {s}\n", .{ written, full_out });
         return 0;
     }
-    try out.print("Compiled {d} .lynz file(s) into {s}/{s}/gen/. Run `zig build -Doptimize=ReleaseFast` for native binary.\n", .{ written, target, scan.config.cache_dir });
+    try out.print("Compiled {d} .lynz file(s) into {s}/{s}/gen/. Run `zig build -Doptimize=ReleaseSafe` for native binary.\n", .{ written, target, scan.config.cache_dir });
     return 0;
 }
 
@@ -448,7 +455,68 @@ pub const DevPageCtx = struct {
     hmr_hub: ?*hmr_mod.HmrHub = null,
     demo: ?*demo_mod.DemoRuntime = null,
     status: u16 = 200,
+    /// Decides who sees elements with a `permission`. Without one they are always shown.
+    admin: ?*admin_mod.AdminPanel = null,
+
+    fn showsGated(self: *const DevPageCtx, req: *const req_mod.Request) bool {
+        const adm = self.admin orelse return true;
+        return adm.accessOf(req) != .none;
+    }
 };
+
+/// `lynz serve` has no user accounts: whoever may use the Admin Console passes `//lyn:auth` and `//lyn:permission`.
+/// That is the admin password in production, and any local request in development.
+fn serveGuard(raw: ?*anyopaque, req: *const req_mod.Request, _: []const u8, auth_required: bool, ability: ?[]const u8, permission: ?[]const u8) bool {
+    if (!auth_required and ability == null and permission == null) return true;
+    const adm: *admin_mod.AdminPanel = @ptrCast(@alignCast(raw.?));
+    return adm.accessOf(req) != .none;
+}
+
+/// Puts the `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` directives of the project on its routes and server
+/// functions (H-13). On a page `//lyn:permission` only declares keys, for the elements that use them.
+fn applyDirectives(app: *app_mod.App, scan: *const project.ProjectScan, adm: *admin_mod.AdminPanel) void {
+    app.rpc.setGuard(serveGuard, adm);
+    for (scan.files.items) |f| {
+        for (f.functions.items) |fnm| {
+            const d = &fnm.directives;
+            for (app.routes.routes.items) |*r| {
+                if (!std.mem.eql(u8, r.name, fnm.name) or !std.mem.eql(u8, r.source_file, f.source_path)) continue;
+                applyTo(r, d);
+                if (d.auth) |a| r.auth_redirect = a.redirect;
+                if (r.kind == .page) r.permission_key = null;
+            }
+            if (!fnm.is_component) if (app.rpc.entries.getPtr(fnm.name)) |e| applyTo(e, d);
+        }
+    }
+}
+
+fn applyTo(entry: anytype, d: *const directives_mod.FunctionDirectives) void {
+    if (d.auth) |a| {
+        entry.auth_required = true;
+        entry.auth_ability = a.ability;
+    }
+    if (d.permissions.items.len > 0) entry.permission_key = d.permissions.items[0].key;
+    if (d.rate_limit) |rl| {
+        entry.rate_limit_max = rl.max;
+        entry.rate_limit_decay = rl.decay_seconds;
+    }
+}
+
+/// The channels the project's components subscribe to, and no others.
+fn allowLiveChannels(hub: *live_mod.LiveHub, scan: *const project.ProjectScan) !void {
+    for (scan.files.items) |f| {
+        for (f.functions.items) |fnm| {
+            for (fnm.states.items) |st| {
+                if (st.kind == .live_channel) try hub.channel(st.channel_or_key orelse continue, null, null);
+            }
+        }
+    }
+}
+
+fn isGated(elem: *const jsx_parser.JsxElement) bool {
+    for (elem.attrs.items) |a| if (std.mem.eql(u8, a.name, "permission")) return true;
+    return false;
+}
 
 pub fn detectStylesheetHref(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) []const u8 {
     const candidates = [_]struct { file: []const u8, href: []const u8 }{
@@ -499,9 +567,11 @@ fn renderStaticLayoutElem(
     out: *std.ArrayList(u8),
     elem: *const jsx_parser.JsxElement,
     slot_html: []const u8,
+    show_gated: bool,
 ) std.mem.Allocator.Error!void {
+    if (!show_gated and isGated(elem)) return;
     if (elem.is_fragment) {
-        for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html);
+        for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
         return;
     }
     try out.append(allocator, '<');
@@ -525,7 +595,7 @@ fn renderStaticLayoutElem(
     }
     try out.append(allocator, '>');
     if (node_mod.isVoidElement(elem.tag)) return;
-    for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html);
+    for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
     try out.appendSlice(allocator, "</");
     try out.appendSlice(allocator, elem.tag);
     try out.append(allocator, '>');
@@ -566,10 +636,11 @@ fn renderStaticLayoutChild(
     out: *std.ArrayList(u8),
     ch: jsx_parser.JsxChild,
     slot_html: []const u8,
+    show_gated: bool,
 ) std.mem.Allocator.Error!void {
     switch (ch) {
         .text => |t| try writeJsxStaticText(allocator, out, t),
-        .element => |sub| try renderStaticLayoutElem(allocator, out, sub, slot_html),
+        .element => |sub| try renderStaticLayoutElem(allocator, out, sub, slot_html, show_gated),
         .expr => |e| {
             if (std.mem.eql(u8, std.mem.trim(u8, e, " \t\r\n"), "children")) {
                 try out.appendSlice(allocator, "<lyn-slot data-pe-slot=\"Layout\">");
@@ -585,6 +656,7 @@ const DevRenderState = struct {
     state_names: []const []const u8,
     state_inits: []const []const u8,
     rpc_names: []const []const u8,
+    show_gated: bool,
     active_select_val: ?[]const u8 = null,
     el_idx: usize = 0,
     text_idx: usize = 0,
@@ -679,6 +751,7 @@ const DevRenderState = struct {
     }
 
     fn renderElem(self: *DevRenderState, out: *std.ArrayList(u8), elem: *const jsx_parser.JsxElement, is_root: bool, comp_name: []const u8) std.mem.Allocator.Error!void {
+        if (!self.show_gated and isGated(elem)) return;
         if (elem.is_fragment) {
             for (elem.children.items) |ch| try self.renderChild(out, ch);
             return;
@@ -772,7 +845,11 @@ const DevRenderState = struct {
                     try out.append(self.allocator, ' ');
                     try out.appendSlice(self.allocator, attr.name);
                     try out.appendSlice(self.allocator, "=\"");
-                    try node_mod.escapeHtml(self.allocator, out, clean_init);
+                    if (node_mod.isUrlAttr(attr.name)) {
+                        const url = try node_mod.safeUrlFor(self.allocator, clean_init, attr.name);
+                        defer self.allocator.free(url);
+                        try node_mod.escapeHtml(self.allocator, out, url);
+                    } else try node_mod.escapeHtml(self.allocator, out, clean_init);
                     try out.append(self.allocator, '"');
 
                     const lowered = try self.rewriteExprForJs(e);
@@ -849,6 +926,7 @@ pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_m
         }
     }
 
+    const show_gated = ctx.showsGated(req);
     var pg = page_mod.Page.init(req.allocator);
     defer pg.deinit();
     pg.setTitle(ctx.symbol);
@@ -919,6 +997,7 @@ pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_m
                     .state_names = state_names.items,
                     .state_inits = state_inits.items,
                     .rpc_names = compiled.server_rpcs.items,
+                    .show_gated = show_gated,
                 };
                 defer rstate.deinit();
                 try rstate.renderElem(&page_buf, elem, is_interactive, ctx.symbol);
@@ -978,7 +1057,7 @@ pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_m
                             lelem.deinit(req.allocator);
                             req.allocator.destroy(lelem);
                         }
-                        try renderStaticLayoutElem(req.allocator, &body_buf, lelem, page_buf.items);
+                        try renderStaticLayoutElem(req.allocator, &body_buf, lelem, page_buf.items, show_gated);
                         pg.layout_name = "Layout";
                         wrapped_in_layout = true;
                         break;
@@ -1061,7 +1140,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 
     var live_hub = live_mod.LiveHub.init(allocator);
     defer live_hub.deinit();
-    try live_hub.channel("*", null, null);
+    try allowLiveChannels(&live_hub, &scan);
     app.mountLive(live_mod.LiveHub.handleHttp, &live_hub);
 
     var hmr_hub = hmr_mod.HmrHub.init(allocator, io);
@@ -1209,6 +1288,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
                 .hot = hot,
                 .hmr_hub = if (hot) &hmr_hub else null,
                 .demo = &demo,
+                .admin = &adm,
             });
             const ptr = &page_ctxs.items[page_ctxs.items.len - 1];
             try app.routes.add(.{
@@ -1235,6 +1315,8 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         }
     }
 
+    applyDirectives(&app, &scan, &adm);
+
     if (not_found_file) |nf| {
         page_ctxs.appendAssumeCapacity(.{
             .io = io,
@@ -1247,6 +1329,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
             .hot = hot,
             .hmr_hub = if (hot) &hmr_hub else null,
             .demo = &demo,
+            .admin = &adm,
             .status = 404,
         });
         const nf_ptr = &page_ctxs.items[page_ctxs.items.len - 1];
@@ -1344,19 +1427,19 @@ fn cmdUiExport(allocator: std.mem.Allocator, io: std.Io, args: []const []const u
 fn cmdUiInstall(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const bundle_path = firstPositional(args, "");
     if (bundle_path.len == 0) {
-        try out.writeAll("Usage: lynz ui:install <bundle.lyn-ui.json>\n");
+        try out.writeAll("Usage: lynz ui:install <bundle.lyn-ui.json> [--force]\n");
         return 1;
     }
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, bundle_path, allocator, .limited(4 * 1024 * 1024));
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, bundle_path, allocator, .limited(uikit.max_bundle_bytes)) catch |err| {
+        try out.print("ui:install failed: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     defer allocator.free(raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
-    defer parsed.deinit();
-    const fname = parsed.value.object.get("filename").?.string;
-    const src = parsed.value.object.get("source").?.string;
-    try std.Io.Dir.cwd().createDirPath(io, "ui/components");
-    const dest = try std.fs.path.join(allocator, &.{ "ui/components", fname });
+    const dest = uikit.installBundle(allocator, io, ".", raw, hasFlag(args, "--force")) catch |err| {
+        try out.print("ui:install failed: {s}{s}\n", .{ @errorName(err), if (err == error.FileAlreadyExists) " (use --force to replace it)" else "" });
+        return 1;
+    };
     defer allocator.free(dest);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = src });
     try out.print("Installed UI bundle -> {s}\n", .{dest});
     return 0;
 }
@@ -1617,4 +1700,136 @@ test "serve mode: production from env or .env, strong secret required; dev error
     // The state JSON ends at the real closing tag: the value's "</script>" did not end it early
     try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "\\u003c/script") != null);
     try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "<img") == null);
+}
+
+fn reachedHandler(_: ?*anyopaque, req: *req_mod.Request) anyerror!res_mod.Response {
+    return res_mod.Response.text(req.allocator, 200, "reached");
+}
+
+fn reachedFunction(_: ?*anyopaque, allocator: std.mem.Allocator, _: *req_mod.Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
+    return .{ .ok_json = try allocator.dupe(u8, "1") };
+}
+
+test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and permission= (H-13)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ui/pages");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/api.lynz", .data =
+        \\//lyn:route POST /api/import
+        \\//lyn:auth admin
+        \\pub fn importAll() ![]const u8 { return "{}"; }
+        \\//lyn:route GET /api/manage
+        \\//lyn:permission catalog.manage label="Manage"
+        \\pub fn manage() ![]const u8 { return "{}"; }
+        \\//lyn:route GET /api/open
+        \\//lyn:ratelimit 2 60
+        \\pub fn open() ![]const u8 { return "{}"; }
+        \\//lyn:auth
+        \\pub fn wipe() ![]const u8 { return "{}"; }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/index.lynz", .data =
+        \\//lyn:permission tasks.delete label="Delete"
+        \\pub fn Index() lyn.Node {
+        \\    var link = lyn.state("javascript:alert(1)");
+        \\    var job = lyn.liveChannel("job:42", "0");
+        \\    return (<main><a href={link}>go</a><button permission="tasks.delete" onClick={() => wipe()}>Wipe</button></main>);
+        \\}
+        \\
+    });
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var scan = try project.ProjectScan.scan(allocator, io, root);
+    defer scan.deinit();
+
+    var app = app_mod.App.init(allocator);
+    defer app.deinit();
+    app.production = true;
+    var adm = admin_mod.AdminPanel.init(allocator, .{ .production = true, .admin_password = "correct horse battery staple" });
+    defer adm.deinit();
+    adm.io = io;
+    for (scan.routes.items) |r| try app.routes.add(.{
+        .method = r.method,
+        .pattern = r.path,
+        .kind = if (std.mem.eql(u8, r.kind, "page")) .page else .endpoint,
+        .name = r.symbol,
+        .source_file = r.source_file,
+        .handler = reachedHandler,
+    });
+    try app.rpc.register(.{ .name = "wipe", .handler = reachedFunction });
+    applyDirectives(&app, &scan, &adm);
+
+    const call = struct {
+        fn run(a: *app_mod.App, method: []const u8, path: []const u8, cookie: ?[]const u8, body: []const u8) !u16 {
+            var req = try req_mod.Request.init(std.testing.allocator, method, path);
+            defer req.deinit();
+            if (cookie) |c| try req.addHeader("Cookie", c);
+            try req.addHeader("X-Lyn-RPC", "1");
+            req.remote_ip = "203.0.113.5";
+            req.body = body;
+            var res = try a.handle(&req);
+            defer res.deinit();
+            return res.status;
+        }
+    }.run;
+    const rpc_body = "{\"fn\":\"wipe\",\"args\":[]}";
+    try std.testing.expectEqual(@as(u16, 401), try call(&app, "POST", "/api/import", null, "{}"));
+    try std.testing.expectEqual(@as(u16, 401), try call(&app, "GET", "/api/manage", null, ""));
+    try std.testing.expectEqual(@as(u16, 401), try call(&app, "POST", "/_lyn/rpc", null, rpc_body));
+    try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/", null, ""));
+    try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/api/open", null, ""));
+    try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/api/open", null, ""));
+    try std.testing.expectEqual(@as(u16, 429), try call(&app, "GET", "/api/open", null, ""));
+
+    // Signed in to the Admin Console, the same calls go through
+    var login = try req_mod.Request.init(allocator, "POST", "/_lyn/admin/api/login");
+    defer login.deinit();
+    login.body = "{\"password\":\"correct horse battery staple\"}";
+    var lres = try admin_mod.AdminPanel.handleHttp(&adm, &login);
+    defer lres.deinit();
+    const set = lres.getHeader("Set-Cookie").?;
+    const cookie = set[0..std.mem.indexOfScalar(u8, set, ';').?];
+    try std.testing.expectEqual(@as(u16, 200), try call(&app, "POST", "/api/import", cookie, "{}"));
+    try std.testing.expectEqual(@as(u16, 200), try call(&app, "POST", "/_lyn/rpc", cookie, rpc_body));
+
+    // A gated element is left out of the page with its handler, and a state value can't become a script URL
+    const page_file = try std.fmt.allocPrint(allocator, "{s}/ui/pages/index.lynz", .{root});
+    defer allocator.free(page_file);
+    var ctx: DevPageCtx = .{ .io = io, .project_name = root, .route_path = "/", .symbol = "Index", .source_file = page_file, .hot = false, .admin = &adm };
+    inline for (.{ null, cookie }, .{ false, true }) |c, shown| {
+        var req = try req_mod.Request.init(allocator, "GET", "/");
+        defer req.deinit();
+        req.remote_ip = "203.0.113.5";
+        if (@as(?[]const u8, c)) |v| try req.addHeader("Cookie", v);
+        var res = try renderDevPage(&ctx, &req);
+        defer res.deinit();
+        try std.testing.expectEqual(shown, std.mem.indexOf(u8, res.body, ">Wipe</button>") != null);
+        try std.testing.expectEqual(shown, std.mem.indexOf(u8, res.body, "event:\"click\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "href=\"javascript:") == null);
+    }
+
+    // Only the channels the project uses can be followed
+    var hub = live_mod.LiveHub.init(allocator);
+    defer hub.deinit();
+    try allowLiveChannels(&hub, &scan);
+    var lreq = try req_mod.Request.init(allocator, "GET", "/_lyn/live");
+    defer lreq.deinit();
+    try std.testing.expect(hub.authorize(&lreq, "job:42"));
+    try std.testing.expect(!hub.authorize(&lreq, "users"));
+}
+
+test "lynz new writes a .env only its owner can read (H-03)" {
+    if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/app", .{tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, io, &.{ "lynz", "new", dir, "--minimal" }, &w.writer));
+    const st = try tmp.dir.statFile(io, "app/.env", .{});
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
 }

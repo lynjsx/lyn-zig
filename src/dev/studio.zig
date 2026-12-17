@@ -129,6 +129,15 @@ pub const Studio = struct {
                     return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Missing X-Lyn-Studio header or invalid origin\"}");
                 }
             }
+            // Whatever changes something takes a POST, and so the check above
+            for ([_][]const u8{
+                "impersonation/start", "impersonation/stop", "db/query",    "migrations/run", "migrations/rollback",
+                "queue/work",          "queue/retry",        "queue/forget", "profiler/clear", "ui/add",
+            }) |change| {
+                if (std.mem.eql(u8, action, change) and !std.ascii.eqlIgnoreCase(req.method, "POST")) {
+                    return Response.jsonRaw(req.allocator, 405, "{\"error\":\"Method Not Allowed\"}");
+                }
+            }
             if (std.mem.eql(u8, action, "overview")) return self.apiOverview(req);
             if (std.mem.eql(u8, action, "routes")) return self.apiRoutes(req);
             if (std.mem.eql(u8, action, "services")) return self.apiServices(req);
@@ -480,9 +489,10 @@ pub const Studio = struct {
                 }
             }
         }
+        const copy = try self.allocator.dupe(u8, email);
         self.mu.lock();
         if (self.impersonated_email) |old| self.allocator.free(old);
-        self.impersonated_email = try self.allocator.dupe(u8, email);
+        self.impersonated_email = copy;
         self.mu.unlock();
         return self.apiImpersonation(req);
     }
@@ -684,6 +694,8 @@ pub const Studio = struct {
 
     fn apiLive(self: *const Studio, req: *Request) !Response {
         const lv = self.live orelse return Response.jsonRaw(req.allocator, 200, "{\"channels\":[]}");
+        lv.mu.lock();
+        defer lv.mu.unlock();
         return Response.jsonValue(req.allocator, 200, .{ .channels = lv.versions.keys() });
     }
 
@@ -800,7 +812,9 @@ pub const Studio = struct {
         defer parsed.deinit();
         const name = if (parsed.value == .object) (if (parsed.value.object.get("name")) |v| (if (v == .string) v.string else "") else "") else "";
         if (name.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing component name\"}");
-        const dest = uikit_mod.addComponent(req.allocator, io, self.project_dir, name, true) catch {
+        const force = if (parsed.value.object.get("force")) |v| v == .bool and v.bool else false;
+        const dest = uikit_mod.addComponent(req.allocator, io, self.project_dir, name, force) catch |err| {
+            if (err == error.FileAlreadyExists) return Response.jsonRaw(req.allocator, 409, "{\"error\":\"The component is already installed\"}");
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown UI Kit component\"}");
         };
         defer req.allocator.free(dest);
@@ -979,4 +993,38 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
     const page = try renderDevErrorPage(allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
     defer allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
+}
+
+test "studio changes things only on POST, and keeps an edited component (H-43)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var stu = Studio.init(allocator, &app, &prof);
+    defer stu.deinit();
+    stu.io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    stu.project_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(stu.project_dir);
+
+    const call = struct {
+        fn run(st: *Studio, method: []const u8, path: []const u8, body: []const u8) !u16 {
+            var req = try Request.init(std.testing.allocator, method, path);
+            defer req.deinit();
+            try req.addHeader("Host", "localhost:8080");
+            if (body.len > 0) try req.addHeader("X-Lyn-Studio", "1");
+            req.body = body;
+            var res = try Studio.handleHttp(st, &req);
+            defer res.deinit();
+            return res.status;
+        }
+    }.run;
+    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/profiler/clear", ""));
+    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/impersonation/stop", ""));
+    const add = "/_lyn/studio/api/ui/add";
+    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
+    try std.testing.expectEqual(@as(u16, 409), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
+    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\",\"force\":true}"));
 }
