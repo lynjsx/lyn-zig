@@ -12,6 +12,7 @@ const rpc_mod = @import("rpc.zig");
 const context_mod = @import("../core/context.zig");
 const security = @import("security.zig");
 const node_mod = @import("../core/node.zig");
+const sync_mod = @import("../core/sync.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -167,6 +168,10 @@ pub const App = struct {
 
         // `/admin/` and `/admin` are the same route, so middlewares see the same path (`target` keeps the original)
         req.path = router_mod.normalizePath(req.path);
+
+        const outer_request = sync_mod.in_request;
+        sync_mod.in_request = true;
+        defer sync_mod.in_request = outer_request;
 
         // Component nodes built while handling this request
         var nodes = std.heap.ArenaAllocator.init(req.allocator);
@@ -626,4 +631,47 @@ test "a path that reaches a route is the one its middleware sees, and named midd
 
 fn plainFunction(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
     return .{ .ok_json = try allocator.dupe(u8, "1") };
+}
+
+const OverrideProbe = struct {
+    perms: @import("../auth/permissions.zig").Permissions,
+    app: App,
+
+    fn handler(raw: ?*anyopaque, req: *Request) anyerror!Response {
+        const self: *OverrideProbe = @ptrCast(@alignCast(raw.?));
+        if (std.mem.eql(u8, req.path, "/grant")) try self.perms.setGrantOverride(&.{"*"});
+        return Response.text(req.allocator, if (self.perms.allowed(req.user_id, "users.delete")) 200 else 403, "");
+    }
+
+    fn status(self: *OverrideProbe, path: []const u8) !u16 {
+        var req = try Request.init(std.testing.allocator, "GET", path);
+        defer req.deinit();
+        var res = try self.app.handle(&req);
+        defer res.deinit();
+        return res.status;
+    }
+
+    fn visitor(self: *OverrideProbe, out: *u16) void {
+        out.* = self.status("/x") catch 0;
+    }
+};
+
+test "permissions granted for a test or in a request don't reach other visitors (H-47)" {
+    const allocator = std.testing.allocator;
+    var p: OverrideProbe = .{ .perms = .init(allocator), .app = App.init(allocator) };
+    defer p.perms.deinit();
+    defer p.app.deinit();
+    for ([_][]const u8{ "/x", "/grant" }) |path| try p.app.routes.addEndpoint("GET", path, "probe", OverrideProbe.handler, &p);
+
+    try std.testing.expectError(error.GrantOverrideInRequest, p.status("/grant"));
+    try std.testing.expectEqual(@as(u16, 403), try p.status("/x"));
+    // Set by a test, it holds for the requests that this test makes, and not for another thread's
+    try p.perms.setGrantOverride(&.{"users.*"});
+    try std.testing.expectEqual(@as(u16, 200), try p.status("/x"));
+    var other: u16 = 0;
+    const t = try std.Thread.spawn(.{}, OverrideProbe.visitor, .{ &p, &other });
+    t.join();
+    try std.testing.expectEqual(@as(u16, 403), other);
+    try p.perms.setGrantOverride(null);
+    try std.testing.expectEqual(@as(u16, 403), try p.status("/x"));
 }

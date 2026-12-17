@@ -187,6 +187,11 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
         var keys: usize = 0;
         var it = TokenKvIter.init(d.args);
         while (it.next()) |tok| {
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "enforce")) {
+                    if (!std.ascii.eqlIgnoreCase(tok.val, "true") and !std.ascii.eqlIgnoreCase(tok.val, "false")) return "enforce= is true or false";
+                } else if (!isOneOf(k, &.{ "key", "label", "group", "category", "description" })) return "unknown option for //lyn:permission (options: label, group, description, enforce)";
+            }
             const is_key = if (tok.key) |k| std.ascii.eqlIgnoreCase(k, "key") else true;
             if (is_key and tok.val.len > 0) keys += 1;
         }
@@ -195,10 +200,7 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
         // A misspelled `ability=` would leave the panel to everyone in the console
         var it = TokenKvIter.init(d.args);
         while (it.next()) |tok| {
-            const known = if (tok.key) |k| for ([_][]const u8{ "group", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" }) |n| {
-                if (std.ascii.eqlIgnoreCase(k, n)) break true;
-            } else false else false;
-            if (!known) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
+            if (!isOneOf(tok.key orelse "", &.{ "group", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" })) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
         }
     } else if (std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) {
         var numbers: usize = 0;
@@ -213,11 +215,19 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
         }
         if (numbers > 2) return ratelimit_usage;
     } else if (std.ascii.eqlIgnoreCase(d.kind, "route")) {
-        if (d.args.len == 0) return "//lyn:route needs a path";
+        var it = std.mem.tokenizeAny(u8, d.args, " \t");
+        const first = it.next() orelse return "//lyn:route needs a path";
+        const path = it.next() orelse first;
+        if (path[0] != '/' or it.next() != null) return "//lyn:route is written as: //lyn:route GET /path (guards go on lines of their own)";
     } else if (std.ascii.eqlIgnoreCase(d.kind, "middleware")) {
         if (d.args.len == 0) return "//lyn:middleware needs a name";
     }
     return null;
+}
+
+fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+    return false;
 }
 
 const ratelimit_usage = "//lyn:ratelimit is written as: //lyn:ratelimit <max> <seconds>, both at least 1";

@@ -68,6 +68,7 @@ pub const Permissions = struct {
     groups: std.StringArrayHashMapUnmanaged(UserGroup) = .empty,
     user_roles: std.StringArrayHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
     grant_override: ?std.ArrayList([]u8) = null,
+    grant_override_thread: std.Thread.Id = 0,
 
     pub fn init(allocator: std.mem.Allocator) Permissions {
         return .{ .allocator = allocator };
@@ -418,7 +419,11 @@ pub const Permissions = struct {
         }
     }
 
+    /// For tests: checks made by the calling thread see these grants, whoever the user is. `null` ends it. It doesn't
+    /// reach the visitors of a running server (they have other threads), and a request handler that calls it gets
+    /// `error.GrantOverrideInRequest`: these grants would stay for whoever comes next (H-47).
     pub fn setGrantOverride(self: *Permissions, perms: ?[]const []const u8) !void {
+        if (sync_mod.in_request) return error.GrantOverrideInRequest;
         self.lock();
         defer self.unlock();
         if (self.grant_override) |*ov| {
@@ -430,6 +435,7 @@ pub const Permissions = struct {
             var list: std.ArrayList([]u8) = .empty;
             for (slice) |p| try list.append(self.allocator, try self.allocator.dupe(u8, p));
             self.grant_override = list;
+            self.grant_override_thread = std.Thread.getCurrentId();
         }
     }
 
@@ -440,7 +446,8 @@ pub const Permissions = struct {
         self.lock();
         defer self.unlock();
 
-        if (self.grant_override) |ov| {
+        const override = if (self.grant_override_thread == std.Thread.getCurrentId()) self.grant_override else null;
+        if (override) |ov| {
             for (ov.items) |k| try set.put(allocator, k, {});
         } else if (user_id) |uid| {
             // Direct user roles

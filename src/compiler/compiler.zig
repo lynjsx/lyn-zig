@@ -1006,6 +1006,11 @@ test "guards that would be ignored are errors (H-13)" {
         "/// @auth admin\n\npub fn f() void {}\n",
         "//lyn:auth admin\nexport fn f() void {}\n", // not a function the compiler reads
         "//lyn:permission a.view\n//lyn:permission a.edit\npub fn f() void {}\n", // only the first would be checked
+        "//lyn:permission a.view ability=admin\npub fn f() void {}\n", // the ability would not be checked
+        "//lyn:permission a.view enforce=no\npub fn f() void {}\n",
+        "//lyn:route GET /x auth=admin\npub fn f() void {}\n",
+        "//lyn:ratelimit LOGIN_LIMIT 60\npub fn f() void {}\n", // a constant: would be the default limit
+        "//lyn:ratelimit 5 60 burst=2\npub fn f() void {}\n",
         "//lyn:admin group=A abilty=a.run\npub fn f() void {}\n", // would be open to everyone in the console
     }) |source| {
         var c = try compileSource(a, source, "api.lynz");

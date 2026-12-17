@@ -27,6 +27,9 @@ pub const Mutex = struct {
     }
 };
 
+/// Set by `App.handle`: this thread is answering a request.
+pub threadlocal var in_request: bool = false;
+
 /// Blocks the calling thread for about `ms` milliseconds.
 pub fn sleepMs(ms: u32) void {
     if (@import("builtin").os.tag == .windows) {
