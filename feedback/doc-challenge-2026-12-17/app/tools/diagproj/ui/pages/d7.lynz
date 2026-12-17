@@ -1,0 +1,7 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d7
+pub fn D7() lyn.Node {
+    var t = lyn.state("");
+    return (<input value={t} onInput={(e) => t = e.target.value} /><p>{t}</p>);
+}

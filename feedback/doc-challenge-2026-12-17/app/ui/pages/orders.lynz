@@ -1,0 +1,23 @@
+// ui/pages/orders.lynz
+const lyn = @import("lyn");
+
+pub fn listOrders() ![]const u8 {
+    return "[]";
+}
+
+//lyn:route GET /orders
+pub fn OrderMonitor() lyn.Node {
+    // 1. Auto-refreshes whenever watched DB tables used by listOrders() mutate
+    var orders = lyn.live(listOrders());
+
+    // 2. Subscribes directly to an explicit channel (e.g., background job progress)
+    var exportStatus = lyn.liveChannel("job:daily-export", "Idle");
+
+    return (
+        <main class="card">
+            <h1>Live Order Queue</h1>
+            <p>Export job status: <strong>{exportStatus}</strong></p>
+            <pre>{orders}</pre>
+        </main>
+    );
+}

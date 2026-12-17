@@ -1,0 +1,15 @@
+// ui/pages/upload.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /upload
+pub fn UploadPage() lyn.Node {
+    var upload = lyn.call("/api/upload", .{ .method = "POST", .lazy = true });
+
+    return (
+        <main class="card">
+            <h1>Upload Attachment</h1>
+            <input type="file" onChange={(e) => upload.run(e.target.files[0])} />
+            <p>Upload status: {upload}</p>
+        </main>
+    );
+}

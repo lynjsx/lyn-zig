@@ -1,0 +1,13 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/lists","settle":1200},
+{"label":"ssr","eval":"[document.querySelector('#tern').textContent, document.querySelector('#count').textContent, document.querySelector('#json').textContent]"},
+{"click":"#inc"},
+{"label":"after inc","eval":"[document.querySelector('#tern').textContent, document.querySelector('#count').textContent, document.querySelector('#json').textContent]"},
+{"type":["#draft","ab"]},{"click":"#add"},
+{"label":"validation","eval":"document.querySelector('#err').textContent"},
+{"type":["#draft","New task #x #y"]},{"click":"#add"},
+{"label":"after add","eval":"[document.querySelector('#err').textContent, document.querySelector('#count').textContent, document.querySelector('#json').textContent]"},
+{"click":"#edit"},{"click":"#del"},
+{"label":"after edit+del","eval":"[document.querySelector('#count').textContent, document.querySelector('#json').textContent]"},
+{"click":"#rev"},
+{"label":"after reverse","eval":"document.querySelector('#json').textContent"}
+]}

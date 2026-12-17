@@ -1,0 +1,6 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/counter","settle":1200},
+{"label":"200 rapid clicks","eval":"(async()=>{const b=document.querySelectorAll('main .toolbar button')[1]; const t=performance.now(); for(let i=0;i<200;i++) b.click(); await new Promise(r=>setTimeout(r,300)); return [document.querySelector('main strong').textContent, Math.round(performance.now()-t)]})()"},
+{"label":"type 2000 inputs","eval":"(async()=>{const inp=document.querySelector('main input'); for(let i=0;i<2000;i++){inp.value=String(i%7); inp.dispatchEvent(new Event('input',{bubbles:true}));} await new Promise(r=>setTimeout(r,200)); document.querySelectorAll('main .toolbar button')[1].click(); await new Promise(r=>setTimeout(r,200)); return document.querySelector('main strong').textContent})()"},
+{"nav":"http://127.0.0.1:9261/values","settle":800},
+{"label":"bump 100 parallel","eval":"(async()=>{const r=await Promise.all(Array.from({length:100},()=>__lyn.callServer('bump',[1]))); return [r.length, new Set(r).size]})()"}
+]}

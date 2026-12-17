@@ -1,0 +1,6 @@
+{"steps":[{"nav":"http://127.0.0.1:9261/xss?tag=script","settle":800},
+{"eval":"document.getElementById('tag') && document.getElementById('tag').outerHTML"},
+{"nav":"http://127.0.0.1:9261/xss?s=%7B%22a%22%3A%22b%22%7D","settle":800},
+{"label":"json-in-script","eval":"(()=>{const t=document.querySelector('script[type=\"application/json\"]').textContent; try{return ['parsed',JSON.parse(t)]}catch(e){return ['PARSE-FAIL',t]}})()"},
+{"label":"style text","eval":"document.querySelector('style').textContent"}
+]}

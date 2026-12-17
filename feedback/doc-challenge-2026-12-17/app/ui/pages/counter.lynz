@@ -1,0 +1,28 @@
+// ui/pages/counter.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /counter
+pub fn Counter() lyn.Node {
+    var count = lyn.state(0);
+    var step = lyn.state(1);
+
+    return (
+        <main class="card">
+            <h1>Interactive Counter</h1>
+            <p>Current value: <strong>{count}</strong></p>
+            <label>
+                Step size:
+                <input
+                    type="number"
+                    value={step}
+                    onInput={(e) => step = parseInt(e.target.value, 10)}
+                />
+            </label>
+            <div class="toolbar">
+                <button onClick={() => count = @max(0, count - step)}>-</button>
+                <button onClick={() => count += step}>+</button>
+                <button onClick={() => count = 0}>Reset</button>
+            </div>
+        </main>
+    );
+}

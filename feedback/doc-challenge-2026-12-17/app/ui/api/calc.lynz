@@ -1,0 +1,6 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/calc
+pub fn calc() ![]const u8 {
+    return "{\"answer\":42}";
+}

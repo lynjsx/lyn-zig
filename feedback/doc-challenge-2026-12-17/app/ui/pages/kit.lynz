@@ -1,0 +1,11 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /kit
+pub fn KitPage() lyn.Node {
+    return (
+        <section>
+            <h1>Kit</h1>
+            <DataTable title="Rows" rows_count={42} />
+        </section>
+    );
+}

@@ -1,0 +1,1 @@
+__lyn.register("Index",{state:["draft","saved","saveCount"],handlers:{h0:async function(e,s){draft = e.target.value},h1:async function(e,s){saved = (await __lyn.rpc("saveNote",[draft])); saveCount += 1; draft = "";}}});

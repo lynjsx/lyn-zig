@@ -1,0 +1,7 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d2
+pub fn D2() lyn.Node {
+    const x = "<b>x</b>";
+    return (<div html={x}><p>Loading...</p></div>);
+}

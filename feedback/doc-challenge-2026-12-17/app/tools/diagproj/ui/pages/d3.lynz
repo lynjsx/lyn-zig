@@ -1,0 +1,6 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d3
+pub fn D3() lyn.Node {
+    return (<div><span></div>);
+}

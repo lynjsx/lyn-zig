@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+.lyn-cache/
+.lyn-demo.db*
+*.db
+*.sqlite*
+storage/

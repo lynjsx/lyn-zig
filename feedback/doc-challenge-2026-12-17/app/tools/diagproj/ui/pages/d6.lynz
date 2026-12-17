@@ -1,0 +1,17 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d1
+pub fn D6() lyn.Node {
+    return (<p>dup</p>);
+}
+
+//lyn:route GET /d6
+pub fn D6b() lyn.Node {
+    var n = lyn.state(0);
+    while (n < 3) {
+        var bad = lyn.state(1);
+        n += 1;
+    }
+    var a = lyn.state([_]i64{ 1, 2 });
+    return (<p onClick={() => { for (a) |v| { n += v; } }}>{n}</p>);
+}

@@ -1,0 +1,8 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/","settle":1500},
+{"eval":"document.querySelector('main').outerHTML"},
+{"click":"main button:nth-of-type(1)"},{"click":"main button:nth-of-type(1)"},
+{"click":"main button:nth-of-type(2)","settle":800},
+{"eval":"document.querySelector('main').outerHTML"},
+{"nav":"http://127.0.0.1:9260/client","settle":1500},
+{"click":"#b1"},{"eval":"document.querySelector('#total').textContent"}
+]}

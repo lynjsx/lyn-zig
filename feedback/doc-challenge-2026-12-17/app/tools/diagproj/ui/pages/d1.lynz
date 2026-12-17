@@ -1,0 +1,9 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d1
+pub fn D1(show: bool) lyn.Node {
+    if (show) {
+        var count = lyn.state(0);
+    }
+    return (<p>Hi</p>);
+}

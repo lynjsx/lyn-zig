@@ -1,0 +1,10 @@
+{"steps":[{"nav":"http://127.0.0.1:9261/values","settle":1000},
+{"label":"200 parallel callServer","eval":"(async()=>{const t=performance.now(); const r=await Promise.all(Array.from({length:200},()=>__lyn.callServer('bump',[1]))); const s=new Set(r); return {ms:Math.round(performance.now()-t), n:r.length, distinct:s.size, min:Math.min(...r), max:Math.max(...r)}})()"},
+{"label":"200 sequential callServer","eval":"(async()=>{const t=performance.now(); let last; for(let i=0;i<200;i++) last=await __lyn.callServer('bump',[1]); return {ms:Math.round(performance.now()-t), last}})()"},
+{"label":"batch body","eval":"(async()=>{const r=await fetch('/_lyn/rpc',{method:'POST',headers:{'Content-Type':'application/json','X-Lyn-Rpc':'1'},body:JSON.stringify({batch:[{fn:'bump',args:[1]},{fn:'typed',args:[1]},{fn:'nope',args:[]}]})}); return [r.status, await r.text()]})()"},
+{"label":"callServer error shape","eval":"(async()=>{try{await __lyn.callServer('typed',[1.5,null,1,'s',true]); return 'no error'}catch(e){return {name:e.name,msg:e.message,status:e.status,data:e.data}}})()"},
+{"label":"1MB string RPC","eval":"(async()=>{const s='x'.repeat(1000000); const t=performance.now(); try{const r=await __lyn.callServer('inspect',[s]); return {ms:Math.round(performance.now()-t), r}}catch(e){return {err:e.message,status:e.status}}})()"},
+{"label":"1.1MB string RPC","eval":"(async()=>{const s='x'.repeat(1100000); try{const r=await __lyn.callServer('inspect',[s]); return r}catch(e){return {err:e.message,status:e.status}}})()"},
+{"label":"ctrl chars RPC","eval":"(async()=>{const s='a\\u0000b\\u0001\\u001f\\u2028\\ud83d\\ude00\\ud800'; try{const r=await __lyn.callServer('inspect',[s]); return r}catch(e){return {err:e.message,status:e.status}}})()"},
+{"label":"jsonStringify -0","eval":"[__pe.zig.jsonStringify(-0), __pe.zig.jsonStringify({a:-0}), __pe.zig.urlDecode('a+b%20c'), __pe.zig.urlDecode('100%'), __pe.zig.urlDecode('%E2%82%AC%zz')]"}
+]}

@@ -1,0 +1,5 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/upload","settle":1200},
+{"label":"change","eval":"(async()=>{const inp=document.querySelector('input[type=file]'); const dt=new DataTransfer(); dt.items.add(new File(['hello'],'a.txt',{type:'text/plain'})); inp.files=dt.files; inp.dispatchEvent(new Event('change',{bubbles:true})); await new Promise(r=>setTimeout(r,800)); return document.querySelector('main p').textContent})()"},
+{"nav":"http://127.0.0.1:9260/orders","settle":2500},
+{"label":"orders","eval":"document.querySelector('main pre').textContent + ' | ' + document.querySelector('main strong').textContent"}
+]}
