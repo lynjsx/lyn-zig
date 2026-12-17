@@ -255,7 +255,9 @@ pub const App = struct {
                 var res = Response.init(req.allocator, 200);
                 errdefer res.deinit();
                 try res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-                try res.setHeader("Cache-Control", if (self.hot) "no-store" else "public, max-age=31536000, immutable");
+                // Kept only under the address of this version: never an older runtime with a newer page
+                const current = if (req.query("v")) |v| std.mem.eql(u8, v, runtime_mod.version) else false;
+                try res.setHeader("Cache-Control", if (self.hot) "no-store" else if (current) "public, max-age=31536000, immutable" else "no-cache");
                 res.setBodyOwned(try req.allocator.dupe(u8, script));
                 return res;
             }
@@ -489,6 +491,15 @@ test "App routes pages, embedded runtime assets, and 404s" {
     defer res2.deinit();
     try std.testing.expectEqual(@as(u16, 200), res2.status);
     try std.testing.expect(res2.body.len > 1000);
+    try std.testing.expectEqualStrings("no-cache", res2.getHeader("Cache-Control").?);
+
+    inline for (.{ .{ "/_lyn/lyn.js?v=" ++ runtime_mod.version, "public, max-age=31536000, immutable" }, .{ "/_lyn/lyn.js?v=older", "no-cache" } }) |case| {
+        var req_v = try Request.init(allocator, "GET", case[0]);
+        defer req_v.deinit();
+        var res_v = try app.handle(&req_v);
+        defer res_v.deinit();
+        try std.testing.expectEqualStrings(case[1], res_v.getHeader("Cache-Control").?);
+    }
 
     var req3 = try Request.init(allocator, "GET", "/does-not-exist");
     defer req3.deinit();

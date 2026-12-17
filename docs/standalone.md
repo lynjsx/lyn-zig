@@ -45,7 +45,7 @@ Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection 
 `lynz new` makes an app that `lynz serve` runs and `lynz build` turns into `dist/app`, with no `build.zig` of its own. To write your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.4.0   # use the release tag you want
+zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.4.1   # use the release tag you want
 ```
 
 Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* package name: if it is missing or wrong, `zig build` stops and prints the value to use. For a local checkout, use `.path` instead of `.url` and `.hash`:
@@ -57,7 +57,7 @@ Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* 
     .fingerprint = 0x542b89b0369aa47b, // the value zig prints for .my_app
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.4.0", .hash = "..." },
+        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.4.1", .hash = "..." },
         // or: .lyn = .{ .path = "../lyn-zig" },
     },
     .paths = .{""},
@@ -461,7 +461,7 @@ Dev tools only answer requests from the same machine, with a loopback `Host` (`l
 ## Try It Yourself
 
 1. Build both `zig build -Doptimize=ReleaseSafe` and `zig build -Doptimize=ReleaseSmall -Dsqlite=false` and compare the binary sizes with `ls -lh zig-out/bin/lynz`.
-2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and verify `curl -I http://127.0.0.1:8080/_lyn/lyn.js` returns `Cache-Control: public, max-age=31536000, immutable` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
+2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and open the page's source: it links `/_lyn/lyn.js?v=...`. Verify that `curl -I` of that address returns `Cache-Control: public, max-age=31536000, immutable`, and without `?v=...` `no-cache` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
 3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_SECRET` and watch it refuse to start. Then add `APP_SECRET="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
 
 ## Next Steps
