@@ -127,9 +127,9 @@ pub const ReplayCache = struct {
                 const k = e.key_ptr.*;
                 self.seen.removeByPtr(e.key_ptr);
                 self.allocator.free(k);
-                it = self.seen.iterator();
             }
         }
+        if (self.seen.capacity() > 0) self.seen.rehash(std.hash_map.StringContext{}); // drop the tombstones
     }
 
     /// True the first time `jti` is seen (and remembered until `exp`); false for a replay or when full.
@@ -240,10 +240,12 @@ pub const Mesh = struct {
         return ep.nextUrl();
     }
 
-    /// Checks `X-Lyn-Hops` header against MAX_HOPS (returns error.LoopDetected -> HTTP 508).
+    /// Checks `X-Lyn-Hops` header against MAX_HOPS (returns error.LoopDetected -> HTTP 508; also for a value that
+    /// isn't a number from 0 to 255).
     pub fn checkHopCount(hops_header: ?[]const u8) !u8 {
         const raw = hops_header orelse return 1;
-        const current = std.fmt.parseInt(u8, raw, 10) catch return 1;
+        // A count that can't be read is a loop too: treating 999 (or junk) as the first hop let a call go round forever
+        const current = std.fmt.parseInt(u8, raw, 10) catch return error.LoopDetected;
         if (current >= MAX_HOPS) return error.LoopDetected;
         return current + 1;
     }

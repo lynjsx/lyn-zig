@@ -132,27 +132,36 @@ pub const Cors = struct {
             var res = Response.noContent(req.allocator);
             errdefer res.deinit();
             if (cfg.isOriginAllowed(origin.?)) {
-                try res.setHeader("Access-Control-Allow-Origin", if (cfg.allow_credentials) origin.? else "*");
+                try cfg.setAllowOrigin(&res, origin.?);
                 try res.setHeader("Access-Control-Allow-Methods", cfg.allowed_methods);
                 try res.setHeader("Access-Control-Allow-Headers", cfg.allowed_headers);
-                if (cfg.allow_credentials) try res.setHeader("Access-Control-Allow-Credentials", "true");
                 var buf: [32]u8 = undefined;
                 const age_s = std.fmt.bufPrint(&buf, "{d}", .{cfg.max_age}) catch "86400";
                 try res.setHeader("Access-Control-Max-Age", age_s);
             }
+            if (!cfg.sameForAllOrigins()) try res.addVary("Origin");
             return res;
         }
 
         var res = try next(next_ctx, req);
         errdefer res.deinit();
         if (origin) |o| {
-            if (cfg.isOriginAllowed(o)) {
-                try res.setHeader("Access-Control-Allow-Origin", if (cfg.allow_credentials) o else "*");
-                try res.setHeader("Vary", "Origin");
-                if (cfg.allow_credentials) try res.setHeader("Access-Control-Allow-Credentials", "true");
-            }
+            if (cfg.isOriginAllowed(o)) try cfg.setAllowOrigin(&res, o);
         }
+        // Also without an Origin, and for a refused one: a cache must not hand that copy to an allowed origin (H-46)
+        if (!cfg.sameForAllOrigins()) try res.addVary("Origin");
         return res;
+    }
+
+    fn sameForAllOrigins(self: *const Cors) bool {
+        if (self.allow_credentials) return false;
+        for (self.allowed_origins) |o| if (std.mem.eql(u8, o, "*")) return true;
+        return false;
+    }
+
+    fn setAllowOrigin(self: *const Cors, res: *Response, origin: []const u8) !void {
+        try res.setHeader("Access-Control-Allow-Origin", if (self.sameForAllOrigins()) "*" else origin);
+        if (self.allow_credentials) try res.setHeader("Access-Control-Allow-Credentials", "true");
     }
 };
 
@@ -268,33 +277,34 @@ pub const RateLimiter = struct {
         return .{ .allowed = true, .remaining = max_requests - 1, .retry_after_sec = 0 };
     }
 
+    /// One pass (H-36): this runs with the lock held, and the number of buckets is up to the clients.
     fn sweepLocked(self: *RateLimiter, now_sec: i64) void {
-        while (true) {
-            var it = self.buckets.iterator();
-            const victim: ?[]const u8 = while (it.next()) |e| {
-                if (now_sec >= e.value_ptr.reset_at_sec) break e.key_ptr.*;
-            } else null;
-            const k = victim orelse return;
-            _ = self.buckets.remove(k);
-            self.allocator.free(k);
-        }
+        self.removeExpiring(now_sec, std.math.maxInt(usize));
     }
 
     fn evictLocked(self: *RateLimiter, n: usize) void {
+        const times = self.allocator.alloc(i64, self.buckets.count()) catch return self.removeExpiring(std.math.maxInt(i64), n);
+        defer self.allocator.free(times);
+        var it = self.buckets.valueIterator();
+        for (times) |*t| t.* = it.next().?.reset_at_sec;
+        std.mem.sortUnstable(i64, times, {}, std.sort.asc(i64));
+        self.removeExpiring(times[@min(n, times.len) - 1], n);
+    }
+
+    /// Removes up to `limit` buckets that reset at or before `at_sec`.
+    fn removeExpiring(self: *RateLimiter, at_sec: i64, limit: usize) void {
         var removed: usize = 0;
-        while (removed < n and self.buckets.count() > 0) : (removed += 1) {
-            var it = self.buckets.iterator();
-            var oldest_key: []const u8 = undefined;
-            var oldest_at: i64 = std.math.maxInt(i64);
-            while (it.next()) |e| {
-                if (e.value_ptr.reset_at_sec < oldest_at) {
-                    oldest_at = e.value_ptr.reset_at_sec;
-                    oldest_key = e.key_ptr.*;
-                }
-            }
-            _ = self.buckets.remove(oldest_key);
-            self.allocator.free(oldest_key);
+        var it = self.buckets.iterator();
+        while (it.next()) |e| {
+            if (removed == limit) break;
+            if (e.value_ptr.reset_at_sec > at_sec) continue;
+            const k = e.key_ptr.*;
+            self.buckets.removeByPtr(e.key_ptr);
+            self.allocator.free(k);
+            removed += 1;
         }
+        // Removed slots stay behind as tombstones that every later lookup has to step over
+        if (removed > 0) self.buckets.rehash(std.hash_map.StringContext{});
     }
 
     pub fn count(self: *RateLimiter) usize {
@@ -336,7 +346,7 @@ test "middleware pipeline, security headers, cors, same-origin, and rate limiter
     var res = try pipe.run(&req, okEndpoint, null);
     defer res.deinit();
     try std.testing.expectEqualStrings("nosniff", res.getHeader("X-Content-Type-Options").?);
-    try std.testing.expectEqualStrings("*", res.getHeader("Access-Control-Allow-Origin").?);
+    try std.testing.expectEqualStrings("https://app.example.com", res.getHeader("Access-Control-Allow-Origin").?);
 
     try std.testing.expect(!verifySameOrigin(&req, &.{}));
     try std.testing.expect(verifySameOrigin(&req, &.{"https://app.example.com"}));
@@ -388,4 +398,50 @@ test "cors never reflects a wildcard with credentials; bearer-only CSRF exemptio
     defer req3.deinit();
     try req3.addHeader("Authorization", "Bearer api:u1:1:2.0123456789abcdef");
     try std.testing.expect(hasBearerAuthorization(&req3));
+}
+
+fn varyEndpoint(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var res = try Response.text(req.allocator, 200, "hello");
+    try res.setHeader("Vary", "Accept-Language");
+    return res;
+}
+
+test "CORS answers that depend on the origin say so to caches (H-46)" {
+    const allocator = std.testing.allocator;
+    var cors: Cors = .{ .allowed_origins = &.{"https://app.example.com"} };
+    for ([_]?[]const u8{ null, "https://evil.example", "https://app.example.com" }) |origin| {
+        for ([_][]const u8{ "GET", "OPTIONS" }) |method| {
+            var req = try Request.init(allocator, method, "/");
+            defer req.deinit();
+            if (origin) |o| try req.addHeader("Origin", o);
+            var res = try Cors.handle(&cors, &req, varyEndpoint, null);
+            defer res.deinit();
+            const preflight = origin != null and std.mem.eql(u8, method, "OPTIONS");
+            try std.testing.expectEqualStrings(if (preflight) "Origin" else "Accept-Language, Origin", res.getHeader("Vary").?);
+            const allowed = origin != null and std.mem.endsWith(u8, origin.?, "app.example.com");
+            try std.testing.expectEqual(allowed, res.getHeader("Access-Control-Allow-Origin") != null);
+        }
+    }
+}
+
+test "sweeping and evicting rate-limit buckets is one pass (H-36)" {
+    const allocator = std.heap.smp_allocator; // the testing allocator records a stack trace for every free
+    const io = std.testing.io;
+    var rl = RateLimiter.init(allocator);
+    defer rl.deinit();
+    rl.max_buckets = 40_000;
+    rl.sweep_every = std.math.maxInt(u32);
+    var buf: [32]u8 = undefined;
+    for (0..rl.max_buckets) |i| _ = try rl.hit(try std.fmt.bufPrint(&buf, "ip:{d}", .{i}), 5, if (i < 5000) 30 else 60, 1000);
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    _ = try rl.hit("one more", 5, 60, 1001); // evicts 4001 buckets
+    try std.testing.expectEqual(@as(usize, 40_000 - 4001 + 1), rl.count());
+    try std.testing.expect(rl.buckets.contains("ip:39999")); // the soonest to expire went first
+    _ = try rl.hit("ip:39999", 5, 60, 1001);
+    rl.hits_since_sweep = rl.sweep_every - 1;
+    _ = try rl.hit("later", 5, 60, 5000); // sweeps everything else
+    try std.testing.expectEqual(@as(usize, 1), rl.count());
+    // Was 40000^2/2 steps under the lock (seconds in this build); now a few milliseconds
+    const ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start, std.time.ns_per_ms);
+    try std.testing.expect(ms < 1000);
 }
