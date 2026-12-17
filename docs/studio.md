@@ -129,7 +129,7 @@ return lyn.Response.htmlOwned(req.allocator, 500, err_html);
 - **Automatic `.env` Redaction**: Any env key containing `SECRET`, `PASSWORD`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `DSN`, or `AUTH` displays as `••••••••` in `api/overview`.
 - **Hardened Headers**: Studio sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **Changes Need `POST`**: every action that changes something answers `405` to a `GET`, so a link or an image can't trigger it.
-- **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed.
+- **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed. So are `PRAGMA`s that set a value (`PRAGMA foreign_keys = OFF`), also behind `EXPLAIN`.
 - **Bounded Paging**: `?page=` values are capped at 1,000,000, so a huge page number can't overflow and crash the server.
 
 ---
