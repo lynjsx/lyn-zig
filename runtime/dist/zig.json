@@ -60,6 +60,10 @@
   "formatNumber": "formatNumber(r,t){const a=Number(r)||0,e=void 0===t?0:Math.max(0,Math.trunc(t)),o=a.toFixed(e).split(\".\");return o[0]=o[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g,\",\"),o.join(\".\")}",
   "parseInt": "parseInt(r,t){const e=t||10,n=trimSet(String(r??\"\"),void 0,!0,!0),o=/^([+-]?)([0-9a-zA-Z]+(?:_[0-9a-zA-Z]+)*)$/.exec(n);if(!o||e<2||e>36)return 0;let a=0n;for(const r of o[2].replace(/_/g,\"\").toLowerCase()){const t=parseInt(r,36);if(t>=e)return 0;a=a*BigInt(e)+BigInt(t)}return\"-\"===o[1]&&(a=-a),a>9223372036854775807n||a<-9223372036854775808n?0:Number(a)}",
   "parseFloat": "parseFloat(e){const t=trimSet(String(e??\"\"),void 0,!0,!0);if(/^[+-]?(inf|infinity)$/i.test(t))return\"-\"===t[0]?-1/0:1/0;if(/^[+-]?nan$/i.test(t))return NaN;const r=/^([+-]?)0[xX]([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?(?:\\.([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?)?(?:[pP]([+-]?\\d+(?:_\\d+)*))?$/.exec(t);if(r){const e=(r[2]||\"\").replace(/_/g,\"\"),t=(r[3]||\"\").replace(/_/g,\"\");if(\"\"===e&&\"\"===t)return 0;const n=Number(BigInt(\"0x\"+(e+t||\"0\")))*Math.pow(2,Number((r[4]||\"0\").replace(/_/g,\"\"))-4*t.length);return\"-\"===r[1]?-n:n}return/^[+-]?(\\d+(_\\d+)*(\\.(\\d+(_\\d+)*)?)?|\\.\\d+(_\\d+)*)([eE][+-]?\\d+(_\\d+)*)?$/.test(t)?Number(t.replace(/_/g,\"\")):0}",
+  "parseIntStrict": "parseIntStrict(r,e){const t=void 0===e?10:e;let o=String(r??\"\"),n=!1;\"+\"!==o[0]&&\"-\"!==o[0]||(n=\"-\"===o[0],o=o.slice(1));let a=t;if(0===a){const r=/^0([xob])/i.exec(o);a=r?{x:16,o:8,b:2}[r[1].toLowerCase()]:10,r&&(o=o.slice(2))}if(a<2||a>36||!/^[0-9a-zA-Z]+(?:_[0-9a-zA-Z]+)*$/.test(o))throw new Error(\"InvalidCharacter\");let i=0n;for(const r of o.replace(/_/g,\"\").toLowerCase()){const e=parseInt(r,36);if(e>=a)throw new Error(\"InvalidCharacter\");i=i*BigInt(a)+BigInt(e)}if(n&&(i=-i),i>9223372036854775807n||i<-9223372036854775808n)throw new Error(\"Overflow\");return Number(i)}",
+  "parseFloatStrict": "parseFloatStrict(r){const t=String(r??\"\");if(\"\"===t||t!==t.trim())throw new Error(\"InvalidCharacter\");const a=php.parseFloat(t);if(0===a&&!/^[+-]?(0[xX])?[0._]*([eEpP][+-]?[\\d_]*)?$/.test(t))throw new Error(\"InvalidCharacter\");return a}",
+  "eqlIgnoreCase": "eqlIgnoreCase:(o,r)=>php.toLower(String(o??\"\"))===php.toLower(String(r??\"\"))",
+  "concatAll": "concatAll(a){const r=valuesOf(a);return r.some(a=>Array.isArray(raw(a)))?[].concat(...r.map(a=>raw(a))):r.map(a=>String(a??\"\")).join(\"\")}",
   "str": "str:r=>\"number\"==typeof r?decimal(r):String(r??\"\")",
   "int": "int:r=>Math.trunc(Number(r)||0)",
   "float": "float:a=>Number(a)||0",
@@ -184,6 +188,14 @@
   "parseFloat": [
    "trimSet"
   ],
+  "parseIntStrict": [],
+  "parseFloatStrict": [
+   "parseFloat"
+  ],
+  "eqlIgnoreCase": [
+   "toLower"
+  ],
+  "concatAll": [],
   "str": [
    "decimal"
   ],

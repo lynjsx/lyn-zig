@@ -6,6 +6,8 @@ pub const PermissionCheckFn = *const fn (ctx: ?*anyopaque, key: []const u8) bool
 pub const PermissionContext = struct {
     ctx: ?*anyopaque = null,
     check_fn: ?PermissionCheckFn = null,
+    /// Inside `<select value=...>`: the value whose `<option>` is shown selected
+    select_value: ?[]const u8 = null,
 
     pub fn isAllowed(self: PermissionContext, key: []const u8) bool {
         if (self.check_fn) |f| return f(self.ctx, key);
@@ -114,6 +116,11 @@ pub fn enterScope(allocator: std.mem.Allocator) ?std.mem.Allocator {
 
 pub fn leaveScope(previous: ?std.mem.Allocator) void {
     scope_allocator = previous;
+}
+
+/// Where nodes built now live: the request's arena inside a scope (see `enterScope`), else a thread-wide arena.
+pub fn scratchAllocator() std.mem.Allocator {
+    return nodeAllocator();
 }
 
 fn nodeAllocator() std.mem.Allocator {
@@ -513,7 +520,30 @@ fn renderInto(
             // Tells the browser runtime (inHtml) that island markers in here are not Lyn's
             if (has_html) try out.appendSlice(allocator, " data-pe-html");
 
+            // <select value={v}>: HTML has no value attribute on a select, the option of that value is selected
+            var inner = perms;
+            const is_select = std.mem.eql(u8, elem.tag, "select");
+            if (!is_select and !std.mem.eql(u8, elem.tag, "option") and !std.mem.eql(u8, elem.tag, "optgroup")) inner.select_value = null;
+            var value_buf: [32]u8 = undefined;
+            if (is_select) for (elem.attrs) |attr| if (std.mem.eql(u8, attr.name, "value")) {
+                inner.select_value = switch (attr.value) {
+                    .string => |v| v,
+                    .int => |v| std.fmt.bufPrint(&value_buf, "{d}", .{v}) catch null,
+                    else => null,
+                };
+            };
+            if (std.mem.eql(u8, elem.tag, "option")) if (perms.select_value) |want| {
+                var already = false;
+                var matches_value = false;
+                for (elem.attrs) |attr| {
+                    if (std.mem.eql(u8, attr.name, "selected")) already = true;
+                    if (std.mem.eql(u8, attr.name, "value") and attr.value == .string and std.mem.eql(u8, attr.value.string, want)) matches_value = true;
+                }
+                if (matches_value and !already) try out.appendSlice(allocator, " selected");
+            };
+
             for (elem.attrs) |attr| {
+                if (is_select and std.mem.eql(u8, attr.name, "value")) continue;
                 // Skip compiler/framework-only attributes and event handlers on SSR
                 if (std.mem.eql(u8, attr.name, "permission") or
                     std.mem.eql(u8, attr.name, "html") or
@@ -628,7 +658,7 @@ fn renderInto(
                 try renderRawChildren(allocator, out, raw_kind, elem.children, perms, depth + 1);
             } else {
                 for (elem.children) |child| {
-                    try renderInto(allocator, out, child, perms, depth + 1);
+                    try renderInto(allocator, out, child, inner, depth + 1);
                 }
             }
 
@@ -766,6 +796,19 @@ fn deepChain(a: std.mem.Allocator, levels: usize) !Node {
         n = .{ .element = .{ .tag = "div", .children = kids } };
     }
     return n;
+}
+
+test "<select value=...> renders its option of that value selected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opt = struct {
+        fn f(v: []const u8) Node {
+            return el("option", &.{Attr.str("value", v)}, &.{text(v)});
+        }
+    }.f;
+    const html = try render(a, el("select", &.{Attr.str("value", "medium")}, &.{ opt("high"), opt("medium"), opt("low") }));
+    try std.testing.expectEqualStrings("<select><option value=\"high\">high</option><option selected value=\"medium\">medium</option><option value=\"low\">low</option></select>", html);
 }
 
 test "a tree nested deeper than max_render_depth fails that render, never the process (DC-17)" {

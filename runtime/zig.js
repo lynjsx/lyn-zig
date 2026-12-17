@@ -419,6 +419,50 @@
       if (!/^[+-]?(\d+(_\d+)*(\.(\d+(_\d+)*)?)?|\.\d+(_\d+)*)([eE][+-]?\d+(_\d+)*)?$/.test(str)) return 0;
       return Number(str.replace(/_/g, ''));
     },
+    parseIntStrict(s, radix) {
+      // std.fmt.parseInt(i64, s, radix) in browser code: throws where Zig returns an error, so `catch` works
+      const str = String(s ?? '');
+      const base = radix === undefined ? 10 : radix;
+      let body = str, neg = false;
+      if (body[0] === '+' || body[0] === '-') {
+        neg = body[0] === '-';
+        body = body.slice(1);
+      }
+      let b = base;
+      if (b === 0) {
+        const pre = /^0([xob])/i.exec(body);
+        b = pre ? { x: 16, o: 8, b: 2 }[pre[1].toLowerCase()] : 10;
+        if (pre) body = body.slice(2);
+      }
+      if (b < 2 || b > 36 || !/^[0-9a-zA-Z]+(?:_[0-9a-zA-Z]+)*$/.test(body)) throw new Error('InvalidCharacter');
+      let n = 0n;
+      for (const c of body.replace(/_/g, '').toLowerCase()) {
+        const d = parseInt(c, 36);
+        if (d >= b) throw new Error('InvalidCharacter');
+        n = n * BigInt(b) + BigInt(d);
+      }
+      if (neg) n = -n;
+      if (n > 9223372036854775807n || n < -9223372036854775808n) throw new Error('Overflow');
+      return Number(n);
+    },
+    parseFloatStrict(s) {
+      // std.fmt.parseFloat(f64, s) in browser code: throws on what Zig rejects (no spaces allowed)
+      const str = String(s ?? '');
+      if (str === '' || str !== str.trim()) throw new Error('InvalidCharacter');
+      const n = php.parseFloat(str);
+      if (n === 0 && !/^[+-]?(0[xX])?[0._]*([eEpP][+-]?[\d_]*)?$/.test(str)) throw new Error('InvalidCharacter');
+      return n;
+    },
+    eqlIgnoreCase(a, b) {
+      // std.ascii.eqlIgnoreCase: ASCII letters only
+      return php.toLower(String(a ?? '')) === php.toLower(String(b ?? ''));
+    },
+    concatAll(parts) {
+      // std.mem.concat(allocator, T, &.{ a, b, c })
+      const list = valuesOf(parts);
+      if (list.some((x) => Array.isArray(raw(x)))) return [].concat(...list.map((x) => raw(x)));
+      return list.map((x) => String(x ?? '')).join('');
+    },
     str(v) {
       return typeof v === 'number' ? decimal(v) : String(v ?? ''); // numbers as {d}
     },
