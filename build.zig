@@ -100,11 +100,35 @@ pub fn build(b: *std.Build) void {
     }
     const run_parity_tests = b.addRunArtifact(parity_tests);
 
+    // Random input for the parsers; `zig build fuzz -Dfuzz-rounds=N` for a longer run
+    const fuzz_options = b.addOptions();
+    fuzz_options.addOption(usize, "rounds", b.option(usize, "fuzz-rounds", "Inputs per parser in the fuzz test (default 500)") orelse 500);
+    const fuzz_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fuzz_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = enable_sqlite,
+            .imports = &.{
+                .{ .name = "lyn", .module = lyn_mod },
+                .{ .name = "fuzz_options", .module = fuzz_options.createModule() },
+            },
+        }),
+    });
+    if (enable_sqlite) {
+        fuzz_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    }
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_parity_tests.step);
+    test_step.dependOn(&run_fuzz_tests.step);
+
+    const fuzz_step = b.step("fuzz", "Run only the parser fuzz test");
+    fuzz_step.dependOn(&run_fuzz_tests.step);
 
     const parity_step = b.step("parity", "Run only the server/browser parity test (needs node)");
     parity_step.dependOn(&run_parity_tests.step);

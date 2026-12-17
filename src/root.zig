@@ -18,6 +18,7 @@ pub const rpc = @import("http/rpc.zig");
 pub const app = @import("http/app.zig");
 pub const server = @import("http/server.zig");
 pub const wire = @import("http/wire.zig");
+pub const security = @import("http/security.zig");
 
 pub const jsx_parser = @import("compiler/jsx_parser.zig");
 pub const directives = @import("compiler/directives.zig");

@@ -385,9 +385,10 @@ pub const Request = struct {
 
             const next_delim = findDelimiter(self.body, part_start, delim) orelse break;
             var part_end = next_delim;
-            if (part_end >= 2 and std.mem.eql(u8, self.body[part_end - 2 .. part_end], "\r\n")) {
+            // The line break before the delimiter, unless it is the one that ended the delimiter before (an empty part)
+            if (part_end >= part_start + 2 and std.mem.eql(u8, self.body[part_end - 2 .. part_end], "\r\n")) {
                 part_end -= 2;
-            } else if (part_end >= 1 and self.body[part_end - 1] == '\n') {
+            } else if (part_end > part_start and self.body[part_end - 1] == '\n') {
                 part_end -= 1;
             }
 
@@ -653,4 +654,16 @@ test "multipart: long boundaries refused, delimiters only at line starts, names 
     const f = mp.file("file").?;
     try std.testing.expectEqualStrings("name=role;", f.filename);
     try std.testing.expect(std.mem.endsWith(u8, f.data, "admin"));
+}
+
+test "multipart: two delimiters in a row don't stop the server (H-37)" {
+    for ([_][]const u8{ "--B\r\n--B--\r\n", "--B\n--B--", "--B\r\n--B\r\n--B--" }) |body| {
+        var req = try Request.init(std.testing.allocator, "POST", "/upload");
+        defer req.deinit();
+        try req.addHeader("Content-Type", "multipart/form-data; boundary=B");
+        req.body = body;
+        var form = try req.parseMultipart(std.testing.allocator);
+        defer form.deinit();
+        try std.testing.expectEqual(@as(usize, 0), form.fields.count() + form.files.items.len);
+    }
 }
