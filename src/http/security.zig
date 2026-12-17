@@ -86,6 +86,21 @@ pub fn isSafeHeaderValue(value: []const u8) bool {
     return std.mem.indexOfAny(u8, value, "\r\n\x00") == null;
 }
 
+/// Text from a request as it may appear in a log line or on a terminal (H-40): control characters, DEL and
+/// non-ASCII bytes become `\\xNN`, at most 512 bytes are kept. Returns "?" when out of memory.
+pub fn logSafe(allocator: std.mem.Allocator, s: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s[0..@min(s.len, 512)]) |c| {
+        if (c >= 0x20 and c < 0x7f) {
+            out.append(allocator, c) catch return "?";
+        } else {
+            out.print(allocator, "\\x{x:0>2}", .{c}) catch return "?";
+        }
+    }
+    if (s.len > 512) out.appendSlice(allocator, "...") catch return "?";
+    return out.toOwnedSlice(allocator) catch "?";
+}
+
 /// A header/cookie name: RFC 7230 token characters only.
 pub fn isToken(name: []const u8) bool {
     if (name.len == 0) return false;
