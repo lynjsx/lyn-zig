@@ -171,6 +171,7 @@ pub fn authWalkthrough(
     const signed_cookie = try mgr.createSession(io, "user-42", 86400, now_sec);
     defer allocator.free(signed_cookie);
 
+    // `sess` stays valid for the rest of this request, even if another request logs the user out
     if (mgr.lookupSession(signed_cookie, now_sec + 60)) |sess| {
         // effectiveUserId() returns impersonating_user_id orelse user_id
         try mgr.startImpersonation(sess, "user-99");
@@ -183,6 +184,8 @@ pub fn authWalkthrough(
     defer allocator.free(rotated_cookie);
     // On logout, end the session on the server (not only by clearing the browser cookie)
     _ = mgr.destroySession(rotated_cookie);
+    // After a password change, end all of the user's sessions except this one (null: all of them)
+    _ = mgr.destroyUserSessions("user-42", rotated_cookie);
     _ = mgr.pruneExpired(now_sec + 90000);
 
     // 5. Stateless HMAC-SHA256 Bearer API tokens with instant revocation
@@ -263,9 +266,13 @@ var cors = lyn.middleware.Cors{
 try app.use("Cors", lyn.middleware.Cors.handle, &cors);
 ```
 
+The answer names the caller's own origin when it is on the list, and always carries `Vary: Origin`, so a shared cache can't give one site's answer to another.
+
 With `.allow_credentials = true`, a `"*"` entry in `allowed_origins` never matches: list your real origins. (Otherwise every website could make logged-in requests and read the answers.)
 
-`RateLimiter` keeps its memory bounded: expired buckets are swept every 1,024 hits and at most 100,000 buckets are kept (the oldest are dropped first).
+`RateLimiter` keeps its memory bounded: expired buckets are swept every 1,024 hits and at most 100,000 buckets are kept (the oldest are dropped first). Route, server function and admin login limits count an IPv6 /64 network as one address, because one customer usually has a whole /64.
+
+Responses for one user (a `Cookie` or `Authorization` header on the request, `req.user_id`, or a new cookie) get `Cache-Control: private, no-cache` unless your handler sets its own, so a CDN does not keep them.
 
 Note that `lyn.App.handle` runs **Admin Console (`/_lyn/admin`)** and **Lyn Studio (`/_lyn/studio`)** outside global CORS middleware so Admin can enforce its own stricter `X-Frame-Options: DENY` and zero-CORS rules.
 
@@ -276,13 +283,19 @@ Attach any combination of security directives directly above a `pub fn` (both `/
 | Directive | Example | Effect |
 | --- | --- | --- |
 | `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. `redirect=` must be a local path such as `/login`. |
-| `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | Declares and enforces a Granular RBAC Permission Object. |
+| `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | The page, endpoint or server function needs this permission (one per function; `a\|b` means either). With `enforce=false` it only lists the key in the Admin Console. |
 | `//lyn:ratelimit` | `//lyn:ratelimit 10 60 key=login` | Limits calls to `max` requests per `decay` seconds per IP, returning HTTP `429` + `Retry-After`. |
-| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Attaches named custom middlewares to a route or function. |
+| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Runs named middlewares around a page, endpoint or server function. Register each with `app.defineMiddleware("AuditLog", handler, ctx)`; a name nobody registered fails the request. |
+
+In your own binary the directives become fields of `RouteEntry` and `RpcEntry` (`auth_required`, `auth_ability`, `permission_key`, `rate_limit_max`, `middlewares`). `lynz serve` sets them itself.
+
+**A guard that could not run is a compile error (`LYNZ011`)**: a misspelled directive (`//lyn:auht`), a blank line between it and the function, a second `//lyn:auth`, an option or constant it can't read (`//lyn:ratelimit LOGIN_LIMIT 60`), or a guard on a layout, a `NotFound` page or a component that isn't a page. For those, put the guard on the page, or `permission="key"` on the element.
 
 ### Guards Fail Closed: Register One with `app.rpc.setGuard`
 
-Lyn can check "is someone signed in?" by itself. But to check an **ability** (`//lyn:auth admin`) or a **permission** (`//lyn:permission tasks.delete`) it needs your code: a guard. If a route or RPC asks for an ability or permission and **no guard is registered**, Lyn denies the call (`401` without a user, `403` with one) and logs `needs an ability/permission but no guard is registered`. It never quietly lets the call through.
+Lyn can check "is someone signed in?" by itself. But to check an **ability** (`//lyn:auth admin`) or a **permission** (`//lyn:permission tasks.delete`) it needs your code: a guard. If a route or RPC asks for an ability or permission and **no guard is registered**, Lyn denies the call (`401` without a user, `403` with one) and logs `needs an ability/permission but no guard is registered`. It never quietly lets the call through. A guard on a page protects the page, not the server functions in the same file: give those their own.
+
+**Guards check calls from outside** (a browser request to a page, endpoint or server function). When your own Zig code calls a guarded function, for example a page that calls `listOrders()` while it renders, the function simply runs: check the permission in the page, or in the function. `lynz check` warns about a guarded function that no page calls from the browser and that has no route.
 
 One guard covers both RPCs and routes. It is called for every RPC, so return `true` when nothing is required:
 

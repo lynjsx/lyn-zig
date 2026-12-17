@@ -163,6 +163,9 @@ What the server already does for you, before your handlers run:
 
 - A body bigger than the limit gets **`413 Payload Too Large`** and the connection is closed. The limit is `app.max_upload_bytes` (default **10 MiB**) for endpoints and uploads, and `app.rpc.max_body_bytes` (**1 MiB**) for `POST /_lyn/rpc`. `ListenOptions.max_body_bytes` (32 MiB) is a hard cap on top of both.
 - Multipart bodies are capped at **100 files and 1000 fields**.
+- Requests that two servers could read differently are refused and the connection is closed: both `Content-Length` and `Transfer-Encoding`, repeated or odd lengths, spaces before the `:` of a header (`400`), headers that are too large (`431`).
+- A connection that does not finish its headers in 30 seconds (`header_timeout_ms`), or its body or response in 30 seconds plus 1 second per 1,000 bytes (`transfer_timeout_ms`), is closed, so slow clients can't use up the 512 connections. At most 32 streaming connections (`max_streams`) are open at once.
+- JSON bodies may nest 128 levels and have 10,000 keys.
 - When a handler returns an error, the error name is written to the server log. The browser only sees `Internal Server Error` unless you are in development (`app.debug` or `app.hot`, and not `app.production`).
 
 ---
@@ -246,6 +249,8 @@ What changes in production mode:
 | Lyn Studio (`/_lyn/studio`) | On (local requests only) | Off, even if mounted |
 | HMR (`/_lyn/hmr`) | On (local requests only) | Off |
 | `500` responses | Include the Zig error name | Plain `Internal Server Error` (the error name goes to the log) |
+| `//lyn:auth`, `//lyn:permission` | Local requests pass | Need a login to Lyn Admin, `401` otherwise |
+| `LYNZ011` (a guard that would not run) | Printed | The server does not start |
 | Lyn Admin (`/_lyn/admin`) | Dev quick-login for local requests | `403` until `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` is set; cookie gets `Secure` |
 
 **Admin password.** Prefer `ADMIN_PASSWORD_HASH` over a plain `ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
@@ -304,6 +309,28 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **Validation.** `numeric`, `min`, `max` and `between` accept plain decimals only (no `nan`, `inf`, hex or `_`). | Nothing, unless you relied on those forms. ([Auth & Middleware](auth-and-middleware.md)) |
 | **SSR.** `on*` attributes, `srcdoc` and odd attribute names are never rendered from data. `data:` URLs are kept only on `src`, `poster` and `srcset`. | Use `lyn.node.safeUrlFor(allocator, url, attr)` for your own attribute-aware URL checks. ([Components](components.md)) |
 | **Runtime build.** `node runtime/build.mjs` needs `npm ci` first (terser is pinned in `package-lock.json`). | Only for contributors. ([Contributing](contributing.md)) |
+
+### Second Hardening Round
+
+| What changed | What you do |
+| --- | --- |
+| **Directives are enforced by `lynz serve`.** Before, it ignored `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit`. | Sign in to Lyn Admin to use guarded pages and endpoints in production. |
+| **`//lyn:permission` on a page guards the page**, and only one per function can be checked. | Add `enforce=false` to keys that a page only lists. |
+| **New error `LYNZ011`** for directives that would not run. | Run `lynz check` and follow the messages. |
+| **Named middlewares run.** `RouteEntry.middlewares` was ignored before. | Register each with `app.defineMiddleware(name, handler, ctx)`, or requests fail with `error.UnknownMiddleware`. |
+| **`permission="..."` on a component tag is checked**, and `lyn.node.render` leaves gated content out. `lyn.Node` has a new variant `.gated`. | Use `renderWithPermissions`; add the variant to your own `switch`. |
+| **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability` and `login_attempts_per_minute`. |
+| **Strict HTTP.** Ambiguous framing gets `400`, `Expect` values other than `100-continue` `417`, large headers `431`; slow connections are closed. | Raise the timeouts in `ListenOptions` for very slow uploads. |
+| **Paths.** `req.path` has no slash at the end, and `//admin` no longer reaches `/admin`. | Use `req.target` for the original. |
+| **Responses for one user** get `Cache-Control: private, no-cache`. CORS answers name the caller's origin and send `Vary: Origin`. | Set your own `Cache-Control` if a CDN may keep the page. |
+| **Transactions belong to their thread.** Others wait up to 5 seconds, then get `error.DatabaseBusy`. `inTransaction` takes `*Connection` and answers for the calling thread. | Begin and end a transaction on one thread. |
+| **Sessions.** `AuthManager.sessions` holds pointers, `revoked_tokens` stores expiry times, and tokens with an upper-case signature are refused. New `destroyUserSessions`. | Use the methods, not the maps. Call `destroyUserSessions` when a password changes. |
+| **Permissions.** Deleting a role removes it from users and groups. `setGrantOverride` is for tests only. | Reading the maps while requests run needs `perms.lock()`. |
+| **Bounded memory.** 1,000 completed jobs, 10,000 live channels, 100,000 `MemoryCache` entries, 256 recorded events, CSV up to 100,000 rows. | Change the fields if you need more. `assertDispatched` now needs a `*EventBus`. |
+| **Redis and SMTP time out** after 10 and 30 seconds; one mail field holds one address. | Send one message per recipient. |
+| **Rate limits** count an IPv6 /64 as one address. | Nothing. |
+| **`ui:install` keeps existing files**, and Studio changes things only on `POST`. | Pass `--force` to replace a component. |
+| **CSV export** puts `'` before formulas. | Strip it if another program reads the file. |
 
 ---
 

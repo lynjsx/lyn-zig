@@ -174,7 +174,7 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App, bc: *lyn.events.
 | Method | Purpose |
 | --- | --- |
 | `EventBus.listen(event_name, cb, ctx)` | Subscribes a callback to a specific event name or `"*"`. |
-| `EventBus.dispatch(event_name, payload_json)` | Records event and invokes matching listeners (unless `faked == true`). |
+| `EventBus.dispatch(event_name, payload_json)` | Records event (the last 256; all of them when faked) and invokes matching listeners (unless `faked == true`). Can be called from any thread. |
 | `EventBus.fake()` / `assertDispatched(name)` | Test helper to assert events fired without invoking side effects. |
 | `BroadcastHub.channel(pattern, guard, ctx)` | Allows an exact channel name or trailing wildcard (`"room:*"`); with a guard, the guard decides per request. Nothing is allowed until you call it. |
 | `BroadcastHub.authorize(req, ch_name)` | Evaluates the deny-by-default channel rules and guard callbacks. |
@@ -193,7 +193,7 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App, bc: *lyn.events.
 ### What Reaches the Browser (Security)
 
 - `LiveHub` **never** broadcasts raw SQL rows over `/_lyn/live` — it only sends channel version numbers (`{"versions":{"orders":3}}`), and the browser re-fetches authorized data via your protected Server RPC.
-- Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names. The same goes for `BroadcastHub`, whose messages carry real data. (The `lynz serve` demo runtime registers `"*"` on its `LiveHub` for convenience; your own app should not.)
+- Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names. The same goes for `BroadcastHub`, whose messages carry real data. (`lynz serve` allows only the channels that your components subscribe to.) The hub remembers at most 10,000 channels and forgets those that changed longest ago.
 
 ---
 

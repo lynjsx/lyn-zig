@@ -9,7 +9,7 @@ In this guide you will learn:
 1. How to build MIME emails (plain text, HTML, multipart mixed, and base64 attachments) with `lyn.mail.Message`.
 2. How to render `.lynz` `lyn.Node` trees straight into HTML emails using `mailer.sendNode(...)`.
 3. How Lyn-Zig blocks **CRLF Email Header Injection** automatically (`validateHeaders`).
-4. What each of the 6 `TransportKind` values (`array`, `log`, `smtp`, `resend`, `postmark`, `mailgun`) really does today, and what does not work yet (TLS, timeouts, HTTP APIs).
+4. What each of the 6 `TransportKind` values (`array`, `log`, `smtp`, `resend`, `postmark`, `mailgun`) really does today, and what does not work yet (TLS, HTTP APIs).
 5. How to test email delivery cleanly using `Mailer.fake(allocator)` and `mailer.assertSent(...)`, and how to dispatch mail asynchronously via `lyn.queue.Queue`.
 
 ### Plain-English Mental Model: Why Header Validation & MIME Matter
@@ -56,7 +56,7 @@ Notice that `lyn.node.render` automatically HTML-escapes `user_name` and runs `s
 
 For invoices or reports, attach files with `lyn.mail.Attachment` and deliver via `sendSmtp` (pure-Zig TCP SMTP over `std.Io.net`, great with local Mailpit/MailHog on `127.0.0.1:1025` or a relay running on the same machine).
 
-**Know the limits before you deploy.** `sendSmtp` speaks plain SMTP only: there is no TLS or STARTTLS yet, and no network timeouts (an SMTP server that stops answering can hang the call). Because a password sent without TLS could be read on the network, `sendSmtp` **refuses to log in (AUTH) to any server that is not on loopback** (`127.x.x.x` or `::1`) and returns `error.SmtpAuthRequiresTls`. For a real mail provider, run a local relay (Postfix, or a TLS tunnel such as `stunnel`) on `127.0.0.1` and point `mailer.smtp` at it. `smtp.host` must be an IP address, not a hostname.
+**Know the limits before you deploy.** `sendSmtp` speaks plain SMTP only: there is no TLS or STARTTLS yet. A server that stops answering gives an error after 30 seconds (`smtp.timeout_ms`). Because a password sent without TLS could be read on the network, `sendSmtp` **refuses to log in (AUTH) to any server that is not on loopback** (`127.x.x.x` or `::1`) and returns `error.SmtpAuthRequiresTls`. For a real mail provider, run a local relay (Postfix, or a TLS tunnel such as `stunnel`) on `127.0.0.1` and point `mailer.smtp` at it. `smtp.host` must be an IP address, not a hostname.
 
 ```zig
 const std = @import("std");
@@ -93,7 +93,7 @@ pub fn sendInvoice(allocator: std.mem.Allocator, io: std.Io, csv_bytes: []const 
 }
 ```
 
-Addresses may use the `Name <user@example.com>` form. The address part must not contain spaces, `<`, `>`, `,`, `;`, quotes or backslashes (`error.InvalidAddress`), so it can't add extra SMTP parameters. Attachment file names can't contain quotes, slashes or control characters, and `content_type` must look like `type/subtype` (`error.InvalidAttachment`).
+Addresses may use the `Name <user@example.com>` form. The address part must not contain spaces, `<`, `>`, `,`, `;`, quotes or backslashes (`error.InvalidAddress`), so it can't add extra SMTP parameters. Each field holds **one** address: `a@x.com, b@y.com` is refused, so a form field can't add recipients. Put a name with a comma or other special characters in quotes (`"Doe, Jane" <jane@x.com>`). Attachment file names can't contain quotes, slashes or control characters, and `content_type` must look like `type/subtype` (`error.InvalidAttachment`).
 
 ### Building JSON Payloads for HTTP Email APIs (Resend / Postmark / Mailgun)
 
@@ -165,7 +165,7 @@ Sending SMTP or HTTP API emails synchronously inside a `POST /register` request 
 | `Mailer.fake(allocator)` | `Mailer` | Shorthand for `Mailer.init(allocator, .array)`. |
 | `Mailer.sendNode(to, subject, view)` | `!void` | Renders a `lyn.Node` into escaped HTML and sends it using `default_from`. |
 | `Mailer.send(msg)` | `!void` | Validates headers and dispatches for `.array` and `.log`. Returns `error.UseSendSmtp` for `.smtp` and `error.TransportNotImplemented` for the HTTP API drivers. |
-| `Mailer.sendSmtp(io, msg)` | `!void` | Connects over TCP (`smtp.host`:`smtp.port`), checks every reply, dot-stuffs the body, and sends AUTH PLAIN only to a loopback server (`error.SmtpAuthRequiresTls` otherwise). No TLS, no timeouts. |
+| `Mailer.sendSmtp(io, msg)` | `!void` | Connects over TCP (`smtp.host`:`smtp.port`), checks every reply, dot-stuffs the body, and sends AUTH PLAIN only to a loopback server (`error.SmtpAuthRequiresTls` otherwise). No TLS. |
 | `lyn.mail.envelopeAddress(addr)` | `![]const u8` | Returns the bare `user@host` part of `Name <user@host>`, or `error.InvalidAddress`. |
 | `Mailer.buildApiPayload(allocator, msg)` | `![]u8` | Serializes `from`, `to`, `subject`, `html`, and `text` as JSON. |
 | `Mailer.assertSent(to, subject_substr)` | `bool` | Case-insensitive `to` check plus `subject` substring check for tests. |

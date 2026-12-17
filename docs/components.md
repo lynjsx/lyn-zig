@@ -8,7 +8,7 @@ This guide explains the heart of Lyn-Zig: writing `.lynz` components. By the end
 2. Why static components ship **0 bytes of JavaScript** and how interactive **islands** hydrate.
 3. All five reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`).
 4. Event handlers, HTML5 drag-and-drop, XSS escaping, URL sanitization (`safeUrl`), trusted `html={...}`, and `permission="..."` gating.
-5. Every compiler diagnostic (`LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`) and how to fix it.
+5. Every compiler diagnostic (`LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`, `LYNZ011`) and how to fix it.
 
 ### Plain-English Glossary
 
@@ -105,7 +105,7 @@ When you call that function inside a browser event handler (`onClick`, `onSubmit
 2. It registers the function name as a **Server RPC** (`result.server_rpcs`).
 3. It rewrites the browser handler expression into `(await __lyn.rpc("fnName", [...]))` (and in dev mode `await __lyn.callServer("fnName", [...])`).
 4. On click, the browser sends `POST /_lyn/rpc` with header `X-Lyn-Rpc: 1` and JSON body `{"fn":"fnName","args":[...]}`.
-5. The server verifies CSRF/same-origin, checks that `args` is a JSON array (`400` otherwise), checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, executes the Zig function, and returns `{"ok":true,"result":...}`. An ability or permission check needs a guard registered with `app.rpc.setGuard(...)`; without one the call is denied (see [Auth & Middleware](auth-and-middleware.md)).
+5. The server verifies CSRF/same-origin, checks that `args` is a JSON array (`400` otherwise), checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, runs the `//lyn:middleware` middlewares, executes the Zig function, and returns `{"ok":true,"result":...}`. An ability or permission check needs a guard registered with `app.rpc.setGuard(...)`; without one the call is denied (see [Auth & Middleware](auth-and-middleware.md)).
 
 ```zig
 // ui/pages/tasks.lynz
@@ -260,7 +260,9 @@ Security is built into `src/core/node.zig` and `runtime/lyn.js` identically:
 <BillingPanel permission="billing.view" />
 ```
 
-The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `is_allowed("key")` call, and `//lyn:permission` directive so they appear immediately in `/_lyn/admin#rbac`. During SSR, `lyn.node.renderWithPermissions` omits unauthorized elements completely and **never emits** `permission="..."` into the HTML DOM.
+The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `is_allowed("key")` call, and `//lyn:permission` directive so they appear immediately in `/_lyn/admin#rbac`. During SSR, `lyn.node.renderWithPermissions` omits unauthorized elements completely and **never emits** `permission="..."` into the HTML DOM. On a component tag the key is checked too: without it the component is not rendered at all. `lyn.node.render` knows no permissions, so it leaves gated content out; use `renderWithPermissions`.
+
+A tag name from data that isn't a plain name renders nothing, and neither does an element whose `permission` is not a string.
 
 ---
 
@@ -283,7 +285,7 @@ The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `
 
 ---
 
-## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ010`)
+## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ011`)
 
 Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compiler.zig`, and `src/compiler/project.zig`:
 
@@ -294,6 +296,7 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 | `LYNZ003` | Error | Reactive declaration (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`) nested inside `if`, `for`, `while`, or an inner `{ ... }` block. | Move the declaration to the top level of the component function body. |
 | `LYNZ004` | Error | Empty `permission=""` attribute on a JSX tag. | Provide a non-empty permission key such as `permission="tasks.view"` or remove the attribute. |
 | `LYNZ010` | Error | Duplicate `//lyn:route` (`METHOD + path`) registered in two places in the project. | Remove or rename one of the conflicting routes; run `lynz list` to locate both files. |
+| `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
 
 ---
 

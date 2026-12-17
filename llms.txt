@@ -46,7 +46,7 @@ pub fn saveName(name: []const u8) ![]const u8 {
 }
 
 //lyn:route GET /
-//lyn:permission profile.edit label="Edit Profile" group="Profile"
+//lyn:permission profile.edit label="Edit Profile" group="Profile" enforce=false
 pub fn Index() lyn.Node {
     var name = lyn.state("");
     var status = lyn.state("");
@@ -70,10 +70,11 @@ pub fn Index() lyn.Node {
 - **Directives** (both `//lyn:...` and `/// @...` supported):
   - `//lyn:route [METHOD] /path/{param}`
   - `//lyn:auth [ability] [redirect=/login]`
-  - `//lyn:permission <key> [label="..."] [group="..."] [description="..."]`
+  - `//lyn:permission <key> [label="..."] [group="..."] [description="..."] [enforce=false]` (enforced on pages, endpoints and server functions; one enforced key per function; `enforce=false` only lists the key)
   - `//lyn:admin group=<Tab> type=<stats|table|chart|log|detail|form|import|action|custom> [title="..."] [order=N] [columns=a,b] [confirm="..."] [danger=true] [hidden=true] [ability="..."]`
   - `//lyn:ratelimit <max> <decay> [key=name]`
-  - `//lyn:middleware Name1,Name2`
+  - `//lyn:middleware Name1,Name2` (registered with `app.defineMiddleware`)
+  - A directive that would not run (misspelled, detached, on a component without a route) is the error `LYNZ011`
   - `//lyn:service <name>`
 - **Granular RBAC & Permission Objects**: Define permissions via `<div permission="key">`, `<Comp permission="key" />`, `//lyn:permission`, `isAllowed("key")` / `is_allowed("key")`, or `Permissions.define(...)`. Enforced identically in SSR and browser hydration via `<meta name="lyn-permissions">` without leaking `permission=` into DOM HTML. Persists to 7 `lyn_*` SQLite tables (`lyn_permission_objects`, `lyn_roles`, `lyn_role_permissions`, `lyn_user_groups`, `lyn_user_group_members`, `lyn_group_roles`, `lyn_user_roles`) with automatic in-memory fallback. Supports `*`, `prefix.*`, `prefix:*`, and `a|b`.
 - **Full-Stack Zero-Dependency Modules (`src/`)**:
@@ -82,7 +83,7 @@ pub fn Index() lyn.Node {
   - `lyn.env`, `lyn.validator`: `.env` parser with `${VAR:-default}` & secret redaction; fail-closed `validate()` returning HTTP 422 JSON errors.
   - `lyn.db`: Native SQLite3 C-ABI driver (WAL mode, prepared statements), multi-dialect SQL (`sqlite`/`postgres`/`mysql`/`sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT` transactions, `lockForUpdate()`, `upsert()`, `TableBuilder`, `Migrator`, `ModelRepo` (`fillable`, `soft_deletes`), read/write hooks & SQL profiler.
   - `lyn.auth`, `lyn.permissions`: PBKDF2-HMAC-SHA256, signed `HttpOnly` sessions + impersonation, revocable Bearer tokens, `hashPasswordDefault` (600k rounds) / `needsRehash` / `verifyDummy`, `regenerateSession` / `destroySession`, OAuth 2.0 PKCE S256 (GitHub/Google/Discord/Microsoft/OIDC), Granular RBAC.
-  - `lyn.cache`, `lyn.storage`, `lyn.mail`: Memory/DB/TCP RESP2 Redis cache; path- and symlink-hardened `LocalDisk` (HMAC temp URLs, required 32+ byte `signing_secret`) + pure-Zig AWS SigV4 `S3Disk` (S3/R2/MinIO); `.lynz` Node HTML emails, MIME/attachments, CRLF guard, TCP SMTP via `sendSmtp` (dot-stuffed, replies checked, no TLS/timeouts yet, AUTH only to loopback), Resend/Postmark/Mailgun payloads only (`send` returns `error.TransportNotImplemented`; `.smtp` with `send` returns `error.UseSendSmtp`).
+  - `lyn.cache`, `lyn.storage`, `lyn.mail`: Memory/DB/TCP RESP2 Redis cache; path- and symlink-hardened `LocalDisk` (HMAC temp URLs, required 32+ byte `signing_secret`) + pure-Zig AWS SigV4 `S3Disk` (S3/R2/MinIO); `.lynz` Node HTML emails, MIME/attachments, CRLF guard, TCP SMTP via `sendSmtp` (dot-stuffed, replies checked, no TLS yet, AUTH only to loopback), Resend/Postmark/Mailgun payloads only (`send` returns `error.TransportNotImplemented`; `.smtp` with `send` returns `error.UseSendSmtp`).
   - `lyn.queue`, `lyn.schedule`: Durable job queue with priority, delay, `unique_key` dedup, leases, exponential backoff, dead-letter retry, and live `job_ctx.progress()`; 5-field `CronExpression` + `Scheduler` with `noOverlap()`.
   - `lyn.live`, `lyn.events`, `lyn.service`: Realtime `LiveHub` (deny-by-default `channel()`, DB `watch()`, ETag `304`, SSE `?stream=1`), `EventBus`, deny-by-default `BroadcastHub` (`/_lyn/events`, `channel()`), and `--split` microservice `Mesh` (`ServiceAuth` bound to method/path/body, max 300 s TTL, `ReplayCache`, `X-Lyn-Hops` 508, round-robin failover, `SplitPlan`).
   - `lyn.admin`, `lyn.studio`, `lyn.lsp`, `lyn.uikit`, `lyn.testing`: Application Admin Console (`/_lyn/admin` — fail-closed in prod, 9 typed renderers, RFC-4180 CSV import/export, RBAC UI, 9-guide Docs dock), dev-only Lyn Studio (`/_lyn/studio`), HMR (`/_lyn/hmr`), LSP 3.17 stdio server (`lynz lsp`), 5 built-in UI Kit `.lynz` components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`), and `AppTester` + `BrowserSession` CDP.

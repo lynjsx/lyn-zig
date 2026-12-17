@@ -50,14 +50,14 @@ Honest engineering documentation tells you clearly what a framework does well **
 
 ---
 
-## 6. Outbound Connections: No TLS or Timeouts for SMTP and Redis; No HTTP Mail Drivers
+## 6. Outbound Connections: No TLS for SMTP and Redis; No HTTP Mail Drivers
 
 - **Current Limit**:
-  - `Mailer.sendSmtp` and `RedisResp2` connect over plain TCP. There is no TLS/STARTTLS, and no connect or read timeout, so an SMTP or Redis server that stops answering can hang the calling thread.
+  - `Mailer.sendSmtp` and `RedisResp2` connect over plain TCP. There is no TLS/STARTTLS. A server that stops answering gives an error after 30 seconds (SMTP) or 10 seconds (Redis), but the time to connect is up to the operating system.
   - Because a password must not travel in clear text, `sendSmtp` refuses SMTP AUTH to any server that is not on loopback (`error.SmtpAuthRequiresTls`).
   - The Resend, Postmark and Mailgun transports are not implemented: `mailer.send` returns `error.TransportNotImplemented`. Only the JSON body (`Mailer.buildApiPayload`) is provided.
   - Each open `/_lyn/hmr` SSE connection keeps one server thread (development only; local requests only, and counted in the 512-connection cap).
-- **Why**: Zig 0.17.1's `std.Io.Threaded` cannot yet connect with a timeout, and stream readers have no read timeout. Rather than pretend, Lyn-Zig reports these gaps as errors.
+- **Why**: Zig 0.17.1's `std.Io.Threaded` cannot yet connect with a timeout. Rather than pretend, Lyn-Zig reports these gaps as errors.
 - **Workaround**: Run a local mail relay (Postfix, or `stunnel` in front of your provider) and a local or private-network Redis; call them on `127.0.0.1`. Send through HTTP mail APIs with your own HTTPS client using `buildApiPayload`. Send mail from a queue job (see [Queue](queue.md)), so a slow mail server never blocks a web request.
 
 ---
@@ -88,7 +88,7 @@ Island state, RPC results and live events reach the browser as JSON, and browser
 | Auth, PBKDF2, Sessions, OAuth PKCE, RBAC | Complete (7 `lyn_*` SQL tables) | WebAuthn / Passkey helpers |
 | Admin Console (`/_lyn/admin`) & Studio | Complete (9 renderers, CSV, RBAC) | Custom chart themes & audit export |
 | Microservices (`--split`), Queue, Cron, S3 SigV4 | Complete, zero-dependency | Built-in HTTP/2 client pool for mesh forwarding |
-| Mail (SMTP) & Redis clients | Plain TCP, loopback AUTH only, no timeouts | TLS/STARTTLS, timeouts, HTTP mail API drivers |
+| Mail (SMTP) & Redis clients | Plain TCP, loopback AUTH only | TLS/STARTTLS, connect timeouts, HTTP mail API drivers |
 | LSP 3.17 (`lynz lsp`) & VS Code Extension | Diagnostics, hover, completion, symbols | Cross-file go-to-definition & rename |
 
 ---
@@ -103,7 +103,7 @@ Island state, RPC results and live events reach the browser as JSON, and browser
 | Browser expression lowering (`__pe.zig.*`) | No (full Zig works in SSR & RPCs) | Yes | Keep UI formatting in handlers; call a top-level `pub fn` RPC for systems Zig. |
 | Integers past 2^53, whole floats, unordered hash maps | Serialization | Hydration & updates | Send big integers as strings; use `ArrayHashMap`/`ObjectMap` and `orderedRemove` for ordered maps. |
 | HTTPS / TLS termination | Yes (`lyn.HttpServer` is HTTP/1.1) | Browser sees HTTPS | Put Caddy, Nginx, or Cloudflare Tunnel in front, set `app.trusted_proxies`, and enable HSTS. |
-| Outbound SMTP / Redis (no TLS, no timeouts) | Yes | No | Use a local relay or TLS tunnel on `127.0.0.1`; send mail from queue jobs. |
+| Outbound SMTP / Redis (no TLS) | Yes | No | Use a local relay or TLS tunnel on `127.0.0.1`; send mail from queue jobs. |
 
 ### What Reaches the Browser (Security)
 

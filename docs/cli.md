@@ -109,8 +109,8 @@ Applied 1 migration(s) to ./app.db
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
 | `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `ui/components/`, and `migrations/`. |
-| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--split`, `--replicas N`, `--service name` | Starts the native multi-threaded dev server with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`), Lyn Admin (`/_lyn/admin`), and live SQLite demo runtime. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
-| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ010`) with exact `file:line:col`. Exits `1` if any error exists. |
+| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--split`, `--replicas N`, `--service name` | Starts the native multi-threaded dev server with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`), Lyn Admin (`/_lyn/admin`), and live SQLite demo runtime. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced: whoever is signed in to Lyn Admin (or works on the same machine in development) passes, everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
+| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ011`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
 | `lynz compile <file or dir>` | `--out-zig=<path>`, `--out-js=<path>` | Compiles one `.lynz` file (printing or writing Zig SSR + browser JS) or precompiles an entire project into `.lyn-cache/gen/`. |
 | `lynz cache [target]` | none | Alias for `lynz compile [target]`; warms `.lyn-cache/gen/`. |
@@ -147,7 +147,7 @@ Applied 1 migration(s) to ./app.db
 | `lynz ui:list` | none | Lists the 5 built-in UI Kit components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`). |
 | `lynz ui:add <Name>` | `--force` | Copies a built-in UI Kit component into `ui/components/<Name>.lynz`. |
 | `lynz ui:export <path.lynz>` | none | Packages a `.lynz` component into a shareable `<stem>.lyn-ui.json` bundle (`lyn-ui-bundle/v1`). |
-| `lynz ui:install <bundle.lyn-ui.json>` | none | Installs a `.lyn-ui.json` bundle into `ui/components/`. |
+| `lynz ui:install <bundle.lyn-ui.json>` | `--force` | Installs a `.lyn-ui.json` bundle into `ui/components/`. The component name must be a plain name, and an existing file is kept unless you pass `--force`. |
 | `lynz lsp` | none | Starts the built-in LSP 3.17 stdio Language Server for editors. |
 | `lynz version` / `lynz help` | `-v`, `--version`, `-h`, `--help` | Prints CLI version or usage summary. |
 
@@ -218,7 +218,7 @@ Use `lynz check --format=json` in editor plugins or custom build scripts, and `l
 
 - `lynz compile` writes `.zig` and `.js` artifacts to `.lyn-cache/gen/`. Keep `.lyn-cache/` in `.gitignore` and never expose `.lyn-cache/` inside `public/`.
 - `lynz serve` binds to `127.0.0.1` by default so Lyn Studio (`/_lyn/studio`) and dev-mode Admin (`/_lyn/admin`) are unreachable from external networks. Even with `--host 0.0.0.0` (the server prints a warning), Studio, HMR and the admin dev login only answer requests from the machine itself, with a loopback `Host` and no proxy headers.
-- `lynz new` writes a random `APP_SECRET` into `.env` and a `.gitignore` that keeps `.env` out of Git. Don't copy one project's `.env` into another: each app should have its own secret.
+- `lynz new` writes a random `APP_SECRET` into `.env` (readable only by you) and a `.gitignore` that keeps `.env` out of Git. Don't copy one project's `.env` into another: each app should have its own secret.
 
 ---
 
@@ -250,7 +250,7 @@ By design, `lynz ui:add DataTable` refuses to overwrite a customized `ui/compone
 
 ### 5. `lynz check` exits with status `1`
 
-Read the `LYNZ001`–`LYNZ010` code and `file:line:col` printed by `lynz check`. For example:
+Read the `LYNZ001`–`LYNZ011` code and `file:line:col` printed by `lynz check`. For example:
 
 ```text
 ui/pages/index.lynz:14:9: error[LYNZ002]: Element with html={...} cannot also have children

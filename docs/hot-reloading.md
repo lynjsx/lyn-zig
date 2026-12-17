@@ -11,7 +11,7 @@ In this guide you will learn:
 1. How `HmrHub` computes independent SHA-256 content fingerprints for **code** (`.lynz`, `.zig`) and **CSS** (`.css`).
 2. Why **CSS-only edits** hot-swap stylesheets without resetting scroll position or form state, while **`.lynz` edits** recompile and swap DOM in place while preserving island state.
 3. How push **Server-Sent Events (SSE)** works by default and when to use the `--poll` fallback or `--no-hot`.
-4. How the live **compile error overlay** reports `LYNZ001`–`LYNZ010` errors in the browser and clears automatically the moment you save a fix.
+4. How the live **compile error overlay** reports `LYNZ001`–`LYNZ011` errors in the browser and clears automatically the moment you save a fix.
 
 ### Plain-English Mental Model: Two Separate Fingerprints (`code` vs. `css`)
 
@@ -145,5 +145,5 @@ HMR refuses any request that carries proxy headers (`X-Forwarded-For`, `Forwarde
 ## Next Steps
 
 - [Lyn Studio & Dev Error Page](studio.md) — inspect requests, routes, and diagnostics alongside HMR.
-- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ010` diagnostics right inside your editor before you even hit Save.
+- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ011` diagnostics right inside your editor before you even hit Save.
 - [CLI & Scaffolding (`lynz`)](cli.md) — review all `lynz serve` flags.

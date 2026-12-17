@@ -188,6 +188,7 @@ Notice how opening the primary dialog allocates `501`, opening the nested confir
 ### What Reaches the Browser (Security)
 
 - UI Kit components live inside `ui/components/` as normal `.lynz` files — they inherit all Lyn-Zig XSS escaping, `safeUrl()` filtering, and `permission="..."` RBAC stripping automatically.
+- A bundle can only create `ui/components/<Name>.lynz`, and never replaces a file unless you pass `--force`. It is still code that will run on your server.
 - Before running `lynz ui:install` on a `.lyn-ui.json` bundle from someone else, read its `"source"` field just like any other source file you add to your project.
 
 ---

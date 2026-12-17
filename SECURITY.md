@@ -27,5 +27,5 @@ This policy covers the Zig package (`src/`, the `lynz` CLI built from `src/main.
 `bin/lynz` wrapper) and the browser runtime in `runtime/`. The apps in `examples/` are demos:
 report problems in them too, but they are not supported releases.
 
-Security-relevant defaults and what changed in the hardening pass are described in
-`feedback/hardening-baseline.md`.
+Security-relevant defaults and what changed in the hardening passes are described in
+`feedback/hardening-baseline.md` and `feedback/hardening-round2.md`.

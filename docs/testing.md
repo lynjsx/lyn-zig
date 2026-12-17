@@ -12,7 +12,7 @@ Lyn-Zig builds directly on `zig build test` with two testing tools in `src/testi
 
 ### Plain-English Mental Model: Fast In-Process Tests + Real Browser E2E
 
-- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), and duplicate routes (`LYNZ010`).
+- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), duplicate routes (`LYNZ010`), and guards that would not run (`LYNZ011`).
 - **Layer 2 (Unit & Feature tests via `AppTester`)**: Sends real `lyn.Request` objects straight through `app.handle(&req)` — exercising your middleware pipeline, CSRF guards, rate limiters, SQLite queries, RBAC permissions, RPCs, LiveHub, and Admin Console in microseconds.
 - **Layer 3 (Headless Chrome E2E via `BrowserSession`)**: Navigates a real browser over Chrome DevTools Protocol (CDP) to verify client-side hydration, clicks, and zero JavaScript console errors.
 
@@ -158,7 +158,7 @@ Every I/O subsystem in Lyn-Zig has an in-memory test double so tests stay fast, 
 | Events (`lyn.events`) | `bus.fake()` | `bus.assertDispatched("order.created")` |
 | Storage (`lyn.storage`) | `MemoryDisk.init(allocator)` | `mem_disk.get("key")` |
 | Clock (`lyn.App`) | `app.now_sec_override = 1700000000` | Deterministic TTL, rate-limit, and token expiry tests |
-| RBAC (`lyn.permissions`) | `perms.setGrantOverride(&.{"tasks.*"})` | Override active user grants cleanly per test |
+| RBAC (`lyn.permissions`) | `perms.setGrantOverride(&.{"tasks.*"})` | Override the grants of every user, for checks made by the test's own thread. A request handler that calls it gets `error.GrantOverrideInRequest` |
 
 ---
 

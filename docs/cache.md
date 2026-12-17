@@ -145,15 +145,17 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 | `MemoryCache.init` / `deinit` | `(allocator)` / `(*MemoryCache)` | Initializes and frees all owned keys, values, and tags. |
 | `MemoryCache.put` | `(key, val, ttl_sec: ?i64, now_sec: i64)` | `!void` (`ttl_sec = null` means no expiration). |
 | `MemoryCache.putTagged` | `(key, val, tag: ?[]const u8, ttl_sec: ?i64, now_sec: i64)` | `!void` |
-| `MemoryCache.get` | `(key, now_sec: i64)` | `?[]const u8` (borrowed slice valid until key is deleted/replaced/evicted). |
+| `MemoryCache.get` | `(key, now_sec: i64)` | `?[]const u8` (borrowed slice valid until key is deleted/replaced/evicted, also by another thread). |
+| `MemoryCache.getAlloc` | `(allocator, key, now_sec: i64)` | `!?[]u8` (a copy you own: use this when threads share the cache). |
+| `MemoryCache.max_entries` | `usize = 100_000` | When full, expired entries and then others make room. |
 | `MemoryCache.delete` | `(key)` | `void` |
 | `MemoryCache.flushTag` | `(tag)` | `usize` (number of entries deleted). |
-| `MemoryCache.increment` | `(key, delta: i64, now_sec: i64)` | `!i64` (new counter value). |
+| `MemoryCache.increment` | `(key, delta: i64, now_sec: i64)` | `!i64` (new counter value). Keeps the expiry and tag of the entry. |
 | `DatabaseCache.ensureTable` | `()` | `!void` (creates `_lyn_cache` if missing). |
 | `DatabaseCache.put` | `(key, val, ttl_sec: ?i64, now_sec: i64)` | `!void` |
 | `DatabaseCache.get` | `(allocator, key, now_sec: i64)` | `!?[]u8` (owned slice — caller must free!). |
 | `RedisResp2.encodeCommand` | `(allocator, args: []const []const u8)` | `![]u8` |
-| `RedisResp2.sendCommand` | `(allocator, io, host, port, args)` | `![]u8` |
+| `RedisResp2.sendCommand` | `(allocator, io, host, port, args)` | `![]u8` (at most 10 s; `sendCommandTimeout` takes your own limit in ms). |
 
 ---
 
@@ -168,7 +170,7 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 
 - Never cache user-specific private data under a shared global key like `"dashboard:data"`. Always namespace private cache keys with the user or tenant ID, such as `"dashboard:user:42"`, so User B can never receive User A's cached HTML or JSON.
 - Protect Redis ports (`6379`) on a private VPC or loopback interface (`127.0.0.1`), never exposed directly to the public internet.
-- `RedisResp2` speaks plain TCP: there is no TLS and no connect or read timeout yet, so a Redis server that stops answering can hang the calling thread. Keep Redis on the same machine or a trusted private network, and use a local TLS tunnel (such as `stunnel`) for a managed Redis that requires TLS.
+- `RedisResp2` speaks plain TCP: there is no TLS. A server that stops answering gives an error after 10 seconds; only the time to connect is up to the operating system. Keep Redis on the same machine or a trusted private network, and use a local TLS tunnel (such as `stunnel`) for a managed Redis that requires TLS.
 
 ---
 
@@ -181,7 +183,7 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 
 ### 2. Thread safety when sharing `MemoryCache` across `HttpServer` threads
 
-`HttpServer` spawns a worker thread per TCP connection. If multiple request handlers mutate a shared global `MemoryCache`, guard reads and writes with `lyn.sync.Mutex` (`mu.lock(); defer mu.unlock();`).
+`HttpServer` spawns a worker thread per TCP connection. `MemoryCache` locks itself, so they can share one. But `get` returns a slice that another thread may free by replacing the key: use `getAlloc` in request handlers.
 
 ### 3. Forgetting to invalidate cache after a write
 

@@ -44,7 +44,7 @@ pub fn Index() lyn.Node {
 If you are brand new to Lyn-Zig, read the guides in this order:
 
 1. [Getting Started](getting-started.md) — install Zig 0.17.1+, scaffold your first app, run the 4 showcase apps.
-2. [Components, State & Server Functions](components.md) — learn `.lynz` syntax, islands, RPCs, and compiler diagnostics (`LYNZ001`–`LYNZ010`).
+2. [Components, State & Server Functions](components.md) — learn `.lynz` syntax, islands, RPCs, and compiler diagnostics (`LYNZ001`–`LYNZ011`).
 3. [Pages, Layouts & SPA Navigation](pages.md) — add multi-page routing, shared layouts, and instant navigation.
 4. [Database, Migrations & ORM](database.md) — persist data in native SQLite3 with migrations and transactions.
 5. [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — secure logins, sessions, validation, and rate limits.
@@ -63,7 +63,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 
 ## Frontend & UI
 
-- [Components, State & Server Functions](components.md) — Writing `.lynz` components, zero-JS static rendering, reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`), zero-`async`/`await` RPCs, drag-and-drop, XSS escaping, and `LYNZ001`–`LYNZ010`.
+- [Components, State & Server Functions](components.md) — Writing `.lynz` components, zero-JS static rendering, reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`), zero-`async`/`await` RPCs, drag-and-drop, XSS escaping, and `LYNZ001`–`LYNZ011`.
 - [Pages, Layouts & SPA Navigation](pages.md) — File-based routing (`ui/pages/`), `[slug].lynz`, `//lyn:route`, nested `Layout` + `<lyn-slot>`, reactive `lyn.Page`, and shallow History API navigation.
 - [Shared Context & Access Policies](context.md) — Sharing reactive state across islands with `lyn.context()` and protecting server-only secrets via `server_only`, `allow`, `guard`, and `strict` policies.
 - [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — How Zig expressions compile to JavaScript, `@embedFile` runtime assets, per-page tree-shaking, and all 60+ browser stdlib helpers.
