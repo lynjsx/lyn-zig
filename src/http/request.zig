@@ -238,7 +238,10 @@ pub const Request = struct {
     /// The request arrived over HTTPS (set by `App` from `X-Forwarded-Proto` of a trusted proxy, or by a TLS server).
     is_https: bool = false,
     params: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// The last value of each query key (see `query`); the strings are in `query_pairs`.
     query_params: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Every `key=value` of the query string, decoded, in order: repeated keys included (see `queryAll`).
+    query_pairs: std.ArrayList([2][]u8) = .empty,
     cookies: std.StringHashMapUnmanaged([]const u8) = .empty,
     user_id: ?[]const u8 = null,
     user_email: ?[]const u8 = null,
@@ -265,11 +268,11 @@ pub const Request = struct {
     pub fn deinit(self: *Request) void {
         self.headers.deinit(self.allocator);
         self.params.deinit(self.allocator);
-        var qit = self.query_params.iterator();
-        while (qit.next()) |e| {
-            self.allocator.free(e.key_ptr.*);
-            self.allocator.free(e.value_ptr.*);
+        for (self.query_pairs.items) |pair| {
+            self.allocator.free(pair[0]);
+            self.allocator.free(pair[1]);
         }
+        self.query_pairs.deinit(self.allocator);
         self.query_params.deinit(self.allocator);
         self.cookies.deinit(self.allocator);
     }
@@ -296,8 +299,22 @@ pub const Request = struct {
         return self.header("content-type") orelse "";
     }
 
+    /// The URL-decoded value of query key `key`. A key given more than once (`?tag=a&tag=b`) gives its last value
+    /// (`"b"`); `queryAll` gives them all. Keys are matched as written: `tag[]` is a key of its own, not `tag`.
     pub fn query(self: *const Request, key: []const u8) ?[]const u8 {
         return self.query_params.get(key);
+    }
+
+    /// Every value of query key `key`, in the order of the URL (`?tag=a&tag=&tag=b` gives `"a"`, `""`, `"b"`); empty
+    /// when there is none. Multi-selects and repeated filters send their values this way. The slice is allocated
+    /// with `allocator` (free it, or use the request's arena); the strings belong to the request.
+    pub fn queryAll(self: *const Request, allocator: std.mem.Allocator, key: []const u8) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.query_pairs.items) |pair| {
+            if (std.mem.eql(u8, pair[0], key)) try out.append(allocator, pair[1]);
+        }
+        return out.toOwnedSlice(allocator);
     }
 
     pub fn queryInt(self: *const Request, key: []const u8, default_val: i64) i64 {
@@ -347,7 +364,12 @@ pub const Request = struct {
             return std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
         }
         try checkJsonShape(self.body);
-        return std.json.parseFromSlice(std.json.Value, allocator, self.body, .{});
+        // One error for any text that isn't JSON (a syntax error, a lone surrogate, a duplicate key): App answers it,
+        // and the other two, with 400 when a handler returns them (`try req.parseJsonBody(...)`)
+        return std.json.parseFromSlice(std.json.Value, allocator, self.body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidJson,
+        };
     }
 
     pub fn parseMultipart(self: *const Request, allocator: std.mem.Allocator) !MultipartData {
@@ -455,10 +477,9 @@ pub const Request = struct {
             const v = try urlDecode(self.allocator, raw_v);
             errdefer self.allocator.free(v);
 
-            if (self.query_params.fetchRemove(k)) |old| {
-                self.allocator.free(old.key);
-                self.allocator.free(old.value);
-            }
+            try self.query_pairs.append(self.allocator, .{ k, v });
+            // The last value wins; its key string is the one kept
+            _ = self.query_params.remove(k);
             try self.query_params.put(self.allocator, k, v);
         }
     }
@@ -666,4 +687,25 @@ test "multipart: two delimiters in a row don't stop the server (H-37)" {
         defer form.deinit();
         try std.testing.expectEqual(@as(usize, 0), form.fields.count() + form.files.items.len);
     }
+}
+
+test "repeated query keys: query gives the last value, queryAll gives every one (DC-20)" {
+    const a = std.testing.allocator;
+    var req = try Request.init(a, "GET", "/api/query?tag=a&tag=&tag=b&tag%5B%5D=1&tag%5B%5D=2&q=x+y");
+    defer req.deinit();
+    try std.testing.expectEqualStrings("b", req.query("tag").?);
+    const tags = try req.queryAll(a, "tag");
+    defer a.free(tags);
+    try std.testing.expectEqual(@as(usize, 3), tags.len);
+    try std.testing.expectEqualStrings("a", tags[0]);
+    try std.testing.expectEqualStrings("", tags[1]);
+    try std.testing.expectEqualStrings("b", tags[2]);
+    const brackets = try req.queryAll(a, "tag[]");
+    defer a.free(brackets);
+    try std.testing.expectEqual(@as(usize, 2), brackets.len);
+    try std.testing.expectEqualStrings("2", req.query("tag[]").?);
+    try std.testing.expectEqualStrings("x y", req.query("q").?);
+    const none = try req.queryAll(a, "missing");
+    defer a.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
 }

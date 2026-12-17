@@ -136,14 +136,75 @@ pub const ServerRegistry = struct {
         if (parsed.value != .object) {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"RPC body must be a JSON object\"}");
         }
-        const fn_val = parsed.value.object.get("fn") orelse {
+        if (parsed.value.object.get("batch")) |batch| return self.handleBatch(req, batch, now_sec);
+        return self.callOne(req, parsed.value, now_sec);
+    }
+
+    /// The most calls one `{"batch": [...]}` request may make (the browser's server module sends at most this many).
+    pub const max_batch: usize = 100;
+
+    /// `{"batch": [{"fn": ..., "args": [...]}, ...]}`: the values markup asks the server for in one request (the
+    /// shared runtime's server module). Each call goes through the same checks, guards and rate limits as a call of its
+    /// own; the answer is `{"ok": true, "results": [...]}`, each result the body that call would have had, with its
+    /// `"status"` added when it failed.
+    fn handleBatch(self: *ServerRegistry, req: *Request, batch: std.json.Value, now_sec: i64) !Response {
+        if (batch != .array or batch.array.items.len == 0 or batch.array.items.len > max_batch) {
+            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'batch' must be a list of 1 to 100 calls\"}");
+        }
+        var out: std.Io.Writer.Allocating = .init(req.allocator);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("{\"ok\":true,\"results\":[");
+        for (batch.array.items, 0..) |call, i| {
+            if (i > 0) try w.writeByte(',');
+            var res = try self.callOne(req, call, now_sec);
+            defer res.deinit();
+            const ok = res.status >= 200 and res.status < 300 and std.mem.startsWith(u8, res.body, "{\"ok\":true");
+            if (ok) {
+                try w.writeAll(res.body);
+                continue;
+            }
+            // {"ok":false,"error":...,"status":N}, from the error body the call had (any shape)
+            var jw: std.json.Stringify = .{ .writer = w };
+            try jw.beginObject();
+            try jw.objectField("ok");
+            try jw.write(false);
+            var message: []const u8 = Response.statusPhrase(res.status);
+            var parsed_err: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, req.allocator, res.body, .{}) catch null;
+            defer if (parsed_err) |*p| p.deinit();
+            if (parsed_err) |p| if (p.value == .object) if (p.value.object.get("error")) |e| if (e == .string) {
+                message = e.string;
+            };
+            try jw.objectField("error");
+            try writeString(req.allocator, &jw, message, false);
+            if (parsed_err) |p| if (p.value == .object) if (p.value.object.get("errors")) |errs| {
+                try jw.objectField("errors");
+                try writeJson(req.allocator, &jw, errs, 0);
+            };
+            try jw.objectField("status");
+            try jw.write(res.status);
+            try jw.endObject();
+        }
+        try w.writeAll("]}");
+        var res = Response.init(req.allocator, 200);
+        try res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setBodyOwned(try out.toOwnedSlice());
+        return res;
+    }
+
+    /// One `{"fn": ..., "args": [...]}` call.
+    fn callOne(self: *ServerRegistry, req: *Request, call: std.json.Value, now_sec: i64) !Response {
+        if (call != .object) {
+            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"RPC call must be a JSON object\"}");
+        }
+        const fn_val = call.object.get("fn") orelse {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing 'fn' field\"}");
         };
         if (fn_val != .string or fn_val.string.len == 0) {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid 'fn' field\"}");
         }
         const fn_name = fn_val.string;
-        const args_val: std.json.Value = parsed.value.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
+        const args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
         if (args_val != .array) {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");
         }
@@ -267,6 +328,180 @@ pub const ServerRegistry = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------------------------------------------------
+// JSON for the browser
+
+/// The deepest JSON `encodeValue` writes: std.json.Stringify's own limit, past which it panics.
+pub const max_json_output_depth: usize = 256;
+
+pub const EncodeError = error{ OutOfMemory, WriteFailed, JsonTooDeep };
+
+/// `value` as JSON for the browser (an RPC result, island state, an endpoint's body), as `std.json.Stringify` writes it
+/// except where that wouldn't reach the browser intact:
+///  - a `[]const u8` that isn't valid UTF-8 is a string with U+FFFD for each bad byte (std.json writes an array of
+///    numbers), in values and in keys;
+///  - NaN, inf and -inf are `null`, as `JSON.stringify` writes them (std.json writes `"nan"` and `inf`, which isn't
+///    JSON);
+///  - nesting deeper than `max_json_output_depth` is `error.JsonTooDeep` (std.json would panic).
+/// Floats keep their shortest round-trip digits; integers stay integers at any size (past ±(2^53−1) the browser reads
+/// the nearest double: see docs/limits.md). Types with a `jsonStringify` method write themselves.
+pub fn encodeValue(allocator: std.mem.Allocator, value: anytype) EncodeError![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try writeValue(allocator, &jw, value);
+    return out.toOwnedSlice();
+}
+
+/// `encodeValue` onto a `std.json.Stringify` you already have (`allocator` is for repaired strings only).
+pub fn writeValue(allocator: std.mem.Allocator, jw: *std.json.Stringify, value: anytype) EncodeError!void {
+    return writeAt(allocator, jw, value, 0);
+}
+
+/// `.{ .ok_json = encodeValue(value) }`: what a server function returns for a value.
+pub fn okValue(allocator: std.mem.Allocator, value: anytype) EncodeError!RpcResult {
+    return .{ .ok_json = try encodeValue(allocator, value) };
+}
+
+fn writeString(allocator: std.mem.Allocator, jw: *std.json.Stringify, s: []const u8, key: bool) EncodeError!void {
+    if (std.unicode.utf8ValidateSlice(s)) {
+        return if (key) jw.objectField(s) else jw.write(s);
+    }
+    const fixed = try wellFormedUtf8(allocator, s);
+    defer allocator.free(fixed);
+    return if (key) jw.objectField(fixed) else jw.write(fixed);
+}
+
+/// `s` with each byte that doesn't start a valid UTF-8 sequence replaced by U+FFFD.
+pub fn wellFormedUtf8(allocator: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n > 0 and i + n <= s.len) {
+            if (std.unicode.utf8Decode(s[i .. i + n])) |_| {
+                try out.appendSlice(allocator, s[i .. i + n]);
+                i += n;
+                continue;
+            } else |_| {}
+        }
+        try out.appendSlice(allocator, "\u{FFFD}");
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn writeJson(allocator: std.mem.Allocator, jw: *std.json.Stringify, v: std.json.Value, depth: usize) EncodeError!void {
+    switch (v) {
+        .null => try jw.write(null),
+        .bool => |b| try jw.write(b),
+        .integer => |n| try jw.write(n),
+        .float => |f| if (std.math.isFinite(f)) try jw.write(f) else try jw.write(null),
+        .number_string => |n| try jw.print("{s}", .{n}),
+        .string => |str| try writeString(allocator, jw, str, false),
+        .array => |arr| {
+            if (depth >= max_json_output_depth) return error.JsonTooDeep;
+            try jw.beginArray();
+            for (arr.items) |item| try writeJson(allocator, jw, item, depth + 1);
+            try jw.endArray();
+        },
+        .object => |m| {
+            if (depth >= max_json_output_depth) return error.JsonTooDeep;
+            try jw.beginObject();
+            var it = m.iterator();
+            while (it.next()) |e| {
+                try writeString(allocator, jw, e.key_ptr.*, true);
+                try writeJson(allocator, jw, e.value_ptr.*, depth + 1);
+            }
+            try jw.endObject();
+        },
+    }
+}
+
+fn writeAt(allocator: std.mem.Allocator, jw: *std.json.Stringify, v: anytype, depth: usize) EncodeError!void {
+    const T = @TypeOf(v);
+    if (T == std.json.Value) return writeJson(allocator, jw, v, depth);
+    switch (@typeInfo(T)) {
+        .float => return if (std.math.isFinite(v)) jw.write(v) else jw.write(null),
+        .comptime_float => return writeAt(allocator, jw, @as(f64, v), depth),
+        .int, .comptime_int, .bool, .null, .@"enum", .enum_literal => return jw.write(v),
+        .error_set => return jw.write(@errorName(v)),
+        .optional => return if (v) |payload| writeAt(allocator, jw, payload, depth) else jw.write(null),
+        .pointer => |ptr| switch (ptr.size) {
+            .one => switch (@typeInfo(ptr.child)) {
+                .array => |arr| {
+                    if (arr.child == u8) return writeString(allocator, jw, v, false);
+                    return writeAt(allocator, jw, @as([]const arr.child, v), depth);
+                },
+                else => return writeAt(allocator, jw, v.*, depth),
+            },
+            .slice => {
+                if (ptr.child == u8) return writeString(allocator, jw, v, false);
+                if (depth >= max_json_output_depth) return error.JsonTooDeep;
+                try jw.beginArray();
+                for (v) |item| try writeAt(allocator, jw, item, depth + 1);
+                return jw.endArray();
+            },
+            else => @compileError("encodeValue: unsupported pointer type " ++ @typeName(T)),
+        },
+        .array => |arr| {
+            if (arr.child == u8) return writeString(allocator, jw, &v, false);
+            return writeAt(allocator, jw, @as([]const arr.child, &v), depth);
+        },
+        .vector => |vec| {
+            const arr: [vec.len]vec.child = v;
+            return writeAt(allocator, jw, arr, depth);
+        },
+        .@"struct" => |S| {
+            if (@hasField(T, "map") and @hasDecl(T, "jsonStringify") and @hasDecl(@TypeOf(v.map), "iterator")) {
+                // std.json.ArrayHashMap(V)
+                if (depth >= max_json_output_depth) return error.JsonTooDeep;
+                try jw.beginObject();
+                var it = v.map.iterator();
+                while (it.next()) |e| {
+                    try writeString(allocator, jw, e.key_ptr.*, true);
+                    try writeAt(allocator, jw, e.value_ptr.*, depth + 1);
+                }
+                return jw.endObject();
+            }
+            if (T == std.json.ObjectMap) return writeJson(allocator, jw, .{ .object = v }, depth);
+            if (T == std.json.Array) return writeJson(allocator, jw, .{ .array = v }, depth);
+            if (std.meta.hasFn(T, "jsonStringify")) return v.jsonStringify(jw);
+            if (depth >= max_json_output_depth) return error.JsonTooDeep;
+            if (S.is_tuple) {
+                try jw.beginArray();
+                inline for (S.field_names) |name| try writeAt(allocator, jw, @field(v, name), depth + 1);
+                return jw.endArray();
+            }
+            try jw.beginObject();
+            inline for (S.field_names, S.field_types) |name, FT| {
+                if (FT == void) continue;
+                try jw.objectField(name);
+                try writeAt(allocator, jw, @field(v, name), depth + 1);
+            }
+            return jw.endObject();
+        },
+        .@"union" => |U| {
+            if (std.meta.hasFn(T, "jsonStringify")) return v.jsonStringify(jw);
+            if (U.tag_type == null) @compileError("encodeValue: untagged union " ++ @typeName(T));
+            if (depth >= max_json_output_depth) return error.JsonTooDeep;
+            try jw.beginObject();
+            switch (v) {
+                inline else => |payload, tag| {
+                    try jw.objectField(@tagName(tag));
+                    if (@TypeOf(payload) == void) {
+                        try jw.beginObject();
+                        try jw.endObject();
+                    } else try writeAt(allocator, jw, payload, depth + 1);
+                },
+            }
+            return jw.endObject();
+        },
+        else => @compileError("encodeValue: unsupported type " ++ @typeName(T)),
+    }
+}
 
 pub const DecodeError = error{ InvalidArguments, OutOfMemory };
 
@@ -424,4 +659,116 @@ test "decodeArgs converts types and never truncates or panics on floats (H-24)" 
         defer p.deinit();
         try std.testing.expectError(error.InvalidArguments, decodeArgs(Args, p.value));
     }
+}
+
+test "encodeValue: invalid UTF-8 as U+FFFD, NaN and inf as null, numbers kept (DC-25)" {
+    const a = std.testing.allocator;
+    const Row = struct { name: []const u8, score: f64, big: i64, tags: []const []const u8, note: ?[]const u8 = null };
+    const text = try encodeValue(a, .{
+        .badutf8 = @as([]const u8, "h\xc3"),
+        .row = Row{ .name = "e\xcc\x81\xff.txt", .score = std.math.nan(f64), .big = 9007199254740993, .tags = &.{ "ok", "\xff" } },
+        .inf = std.math.inf(f64),
+        .neg = -std.math.inf(f32),
+        .floats = [_]f64{ 0.1, 2.5, -0.0, 0.30000000000000004, 1e21, 5e-324 },
+        .end = true,
+    });
+    defer a.free(text);
+    // std.json used to write "badutf8":[104,195] and "nan" / inf (not JSON)
+    try std.testing.expectEqualStrings(
+        "{\"badutf8\":\"h\u{FFFD}\",\"row\":{\"name\":\"e\u{301}\u{FFFD}.txt\",\"score\":null,\"big\":9007199254740993,\"tags\":[\"ok\",\"\u{FFFD}\"],\"note\":null},\"inf\":null,\"neg\":null,\"floats\":[0.1,2.5,-0,0.30000000000000004,1000000000000000000000,0." ++ @as([323]u8, @splat(0x30)) ++ "5],\"end\":true}",
+        text,
+    );
+    // Valid JSON, and the floats come back exactly
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer parsed.deinit();
+    const floats = parsed.value.object.get("floats").?.array.items;
+    try std.testing.expectEqual(@as(f64, 0.30000000000000004), floats[3].float);
+    try std.testing.expectEqual(@as(f64, 5e-324), floats[5].float);
+
+    // std.json.Value and ArrayHashMap, keys too
+    var m: std.json.ObjectMap = .empty;
+    defer m.deinit(a);
+    try m.put(a, "k\xfe", .{ .float = std.math.nan(f64) });
+    try m.put(a, "n", .{ .number_string = "123456789012345678901234567890" });
+    const vt = try encodeValue(a, std.json.Value{ .object = m });
+    defer a.free(vt);
+    try std.testing.expectEqualStrings("{\"k\u{FFFD}\":null,\"n\":123456789012345678901234567890}", vt);
+    var hm: std.json.ArrayHashMap(f64) = .{};
+    defer hm.deinit(a);
+    try hm.map.put(a, "b", 1.5);
+    try hm.map.put(a, "a", -std.math.inf(f64));
+    const ht = try encodeValue(a, hm);
+    defer a.free(ht);
+    try std.testing.expectEqualStrings("{\"b\":1.5,\"a\":null}", ht);
+}
+
+test "encodeValue refuses nesting std.json can't write, instead of panicking" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var v: std.json.Value = .{ .integer = 1 };
+    for (0..max_json_output_depth) |_| {
+        var arr = std.json.Array.init(arena.allocator());
+        try arr.append(v);
+        v = .{ .array = arr };
+    }
+    const ok = try encodeValue(a, v);
+    a.free(ok);
+    var arr = std.json.Array.init(arena.allocator());
+    try arr.append(v);
+    try std.testing.expectError(error.JsonTooDeep, encodeValue(a, std.json.Value{ .array = arr }));
+}
+
+fn echoArgsRpc(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, args: std.json.Value) anyerror!RpcResult {
+    if (args.array.items.len > 0 and args.array.items[0] == .string and std.mem.eql(u8, args.array.items[0].string, "fail")) {
+        return .{ .err = .{ .status = 422, .message = "bad input", .fields_json = "{\"x\":[\"required\"]}" } };
+    }
+    return okValue(allocator, args);
+}
+
+test "a {\"batch\": [...]} request calls each function and lists each result (DC-26)" {
+    const a = std.testing.allocator;
+    var reg = ServerRegistry.init(a);
+    defer reg.deinit();
+    try reg.register(.{ .name = "echo", .handler = echoArgsRpc });
+    try reg.register(.{ .name = "locked", .handler = echoArgsRpc, .auth_required = true });
+
+    var req = try Request.init(a, "POST", "/_lyn/rpc");
+    defer req.deinit();
+    try req.addHeader("X-Lyn-Rpc", "1");
+    // What the browser's server module sends for markup that calls server functions
+    req.body = "{\"batch\":[{\"fn\":\"echo\",\"args\":[1]},{\"fn\":\"echo\",\"args\":[\"fail\"]},{\"fn\":\"nope\",\"args\":[]},{\"fn\":\"locked\",\"args\":[]},{\"fn\":\"echo\",\"args\":[\"\u{e9}\"]}]}";
+    var res = try reg.handleHttp(&req, &.{}, 100);
+    defer res.deinit();
+    // It used to be refused: 400 Missing 'fn' field
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expectEqualStrings(
+        "{\"ok\":true,\"results\":[{\"ok\":true,\"result\":[1]},{\"ok\":false,\"error\":\"bad input\",\"errors\":{\"x\":[\"required\"]},\"status\":422},{\"ok\":false,\"error\":\"Unknown server function\",\"status\":404},{\"ok\":false,\"error\":\"Unauthorized\",\"status\":401},{\"ok\":true,\"result\":[\"\u{e9}\"]}]}",
+        res.body,
+    );
+
+    for ([_][]const u8{ "{\"batch\":[]}", "{\"batch\":{}}", "{\"batch\":[1]}" }) |body| {
+        var bad = try Request.init(a, "POST", "/_lyn/rpc");
+        defer bad.deinit();
+        try bad.addHeader("X-Lyn-Rpc", "1");
+        bad.body = body;
+        var bres = try reg.handleHttp(&bad, &.{}, 100);
+        defer bres.deinit();
+        if (std.mem.eql(u8, body, "{\"batch\":[1]}")) {
+            try std.testing.expectEqualStrings("{\"ok\":true,\"results\":[{\"ok\":false,\"error\":\"RPC call must be a JSON object\",\"status\":400}]}", bres.body);
+        } else try std.testing.expectEqual(@as(u16, 400), bres.status);
+    }
+    // 101 calls is one too many
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(a);
+    try many.appendSlice(a, "{\"batch\":[");
+    for (0..ServerRegistry.max_batch + 1) |i| try many.appendSlice(a, if (i > 0) ",{\"fn\":\"echo\"}" else "{\"fn\":\"echo\"}");
+    try many.appendSlice(a, "]}");
+    var big = try Request.init(a, "POST", "/_lyn/rpc");
+    defer big.deinit();
+    try big.addHeader("X-Lyn-Rpc", "1");
+    big.body = many.items;
+    var big_res = try reg.handleHttp(&big, &.{}, 100);
+    defer big_res.deinit();
+    try std.testing.expectEqual(@as(u16, 400), big_res.status);
 }

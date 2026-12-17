@@ -179,12 +179,10 @@ pub const Response = struct {
         return res;
     }
 
+    /// `value` as a JSON response, written by `lyn.rpc.encodeValue`: invalid UTF-8 as U+FFFD, NaN and inf as `null`.
     pub fn jsonValue(allocator: std.mem.Allocator, status: u16, value: anytype) !Response {
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        errdefer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.write(value);
-        const bytes = try out.toOwnedSlice();
+        const bytes = try @import("rpc.zig").encodeValue(allocator, value);
+        errdefer allocator.free(bytes);
         var res = Response.init(allocator, status);
         errdefer res.deinit();
         try res.setHeader("Content-Type", "application/json; charset=utf-8");
