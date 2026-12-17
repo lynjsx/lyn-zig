@@ -1,0 +1,45 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+const Todo = struct { id: i64, title: []const u8, done: bool };
+
+// Lists, conditionals, loops in handlers, helpers (DC-04, DC-05, DC-09, DC-11, DC-16)
+//lyn:route GET /lists
+pub fn Lists() lyn.Node {
+    var todos = lyn.state([_]Todo{ .{ .id = 1, .title = "Write", .done = false }, .{ .id = 2, .title = "Ship", .done = true } });
+    var nums = lyn.state([_]i64{ 3, 1, 2 });
+    var total = lyn.state(0);
+    var ok = lyn.state(false);
+    var draft = lyn.state("");
+    var label = lyn.state("");
+    return (
+        <main>
+            <ul id="todos">{lyn.map(todos, (t) => <li key={t.id} class={if (t.done) "done" else "open"}>{t.title}</li>)}</ul>
+            <p id="nums">{nums}</p>
+            <p id="ok">{ok}</p>
+            <p id="total">{total}</p>
+            <p id="label">{label}</p>
+            <input id="draft" value={draft} onInput={(e) => draft = e.target.value} />
+            <button id="sum" onClick={() => {
+                var n: i64 = 0;
+                for (nums) |x| {
+                    if (x == 2) continue;
+                    n += x;
+                }
+                total = n;
+                ok = true;
+            }}>sum</button>
+            <button id="add" onClick={() => {
+                todos = lyn.append(todos, .{ .id = 3, .title = std.mem.trim(u8, draft, " "), .done = false });
+                draft = "";
+            }}>add</button>
+            <button id="swap" onClick={() => {
+                var x: i64 = 1;
+                var y: i64 = 2;
+                x, y = .{ y, x };
+                const n = (std.fmt.parseInt(i64, "12abc", 10) catch 0) + (std.fmt.parseInt(i64, "40", 10) catch 1);
+                label = std.fmt.allocPrint(allocator, "{d}-{d}-{d}-{s}", .{ x, y, n, formatNumber(1234.5, 2) });
+            }}>swap</button>
+        </main>
+    );
+}

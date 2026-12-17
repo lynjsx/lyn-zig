@@ -322,7 +322,7 @@ const cases = [_]Case{
             return obj(a, &.{ .{ "two", flt(2.0) }, .{ "big", flt(1e21) }, .{ "comptime_float", flt(3.0) } }); // (std.json reads them back as integers too)
         }
     }.f },
-    .{ .name = "@max/@min, lowered by the compiler", .js = "[@max(1, 2.5), @min(-3, 2) + @max(4, 9)]", .lowered = true, .server = struct {
+    .{ .name = "@max/@min, lowered by the compiler", .js = ".{ @max(1, 2.5), @min(-3, 2) + @max(4, 9) }", .lowered = true, .server = struct {
         fn f(a: Allocator, _: Value) !Value {
             return list(a, &.{ flt(@max(1, 2.5)), int(@min(-3, 2) + @max(4, 9)) });
         }
@@ -342,6 +342,16 @@ const cases = [_]Case{
             std.mem.doNotOptimizeAway(&xs);
             var out: [4]Value = undefined;
             for (xs, 0..) |x, i| out[i] = try print(a, "{d}", .{x});
+            return list(a, &out);
+        }
+    }.f },
+    .{ .name = "numbers in markup: the browser's text is the server's {d} text (DC-16)", .js = "[__pe.php.strval(0.1 + 0.2), __pe.php.strval(1e21), __pe.php.strval(1.5e-7), __pe.php.strval(-0), __pe.php.strval(2), __pe.php.strval(123456789.125)]", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            var xs = [_]f64{ 0.1, 0.2, 1e21, 1.5e-7, -0.0, 2.0, 123456789.125 };
+            std.mem.doNotOptimizeAway(&xs);
+            const shown = [_]f64{ xs[0] + xs[1], xs[2], xs[3], xs[4], xs[5], xs[6] };
+            var out: [shown.len]Value = undefined;
+            for (shown, 0..) |x, i| out[i] = try print(a, "{d}", .{x});
             return list(a, &out);
         }
     }.f },
@@ -605,7 +615,6 @@ test "server and browser agree on maps, key order, JSON, numbers and strings" {
     const helpers = try lyn.runtime.bundleZigHelpers(a, @ptrCast(names));
 
     var texts: [cases.len]?[]const u8 = undefined;
-    const no_server_fns: std.StringHashMapUnmanaged(void) = .empty;
     var script: std.Io.Writer.Allocating = .init(a);
     const w = &script.writer;
     try w.writeAll(driver_head);
@@ -615,7 +624,7 @@ test "server and browser agree on maps, key order, JSON, numbers and strings" {
     try w.writeAll("const CASES = [\n");
     for (cases, 0..) |c, i| {
         texts[i] = if (c.sends) |send| try send(a) else null;
-        const js = if (c.lowered) try lyn.compiler.lowerZigExprToJs(a, c.js, &no_server_fns) else c.js;
+        const js = if (c.lowered) try lyn.codegen.exprToJs(a, c.js) else c.js;
         try w.print("  (T, D) => ({s}),\n", .{js});
     }
     try w.writeAll("];\nconst TEXTS = ");

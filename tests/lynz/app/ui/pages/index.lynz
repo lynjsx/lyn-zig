@@ -1,0 +1,34 @@
+const lyn = @import("lyn");
+
+// Plain server Zig function (does NOT return lyn.Node).
+// Calling it from an event handler automatically exposes it over POST /_lyn/rpc.
+pub fn saveNote(note: []const u8) ![]const u8 {
+    return note;
+}
+
+//lyn:route GET /
+pub fn Index() lyn.Node {
+    var draft = lyn.state("");
+    var saved = lyn.state("Nothing saved yet");
+    var saveCount = lyn.state(0);
+
+    return (
+        <main class="card">
+            <h1>Quick Notes</h1>
+            <p>Draft preview: <strong>{draft}</strong></p>
+            <input
+                value={draft}
+                onInput={(e) => draft = e.target.value}
+                placeholder="Type a note..."
+            />
+            <div style="margin-top:12px">
+                <button onClick={() => { saved = saveNote(draft); saveCount += 1; draft = ""; }}>
+                    Save to Server
+                </button>
+            </div>
+            <p>Last saved: {saved}</p>
+            <p>Total saves: {saveCount}</p>
+            <p><a href="/about">Read the 0-JS About Page</a></p>
+        </main>
+    );
+}

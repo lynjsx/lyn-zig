@@ -1,0 +1,14 @@
+const lyn = @import("lyn");
+
+// A route parameter reaches the page (DC-10); the context is the layout's (DC-12)
+pub fn ItemPage(slug: []const u8) lyn.Node {
+    var cartCount = lyn.context("cartCount", 0);
+    var qty = lyn.state(2);
+    return (
+        <section>
+            <h1 id="slug">Item: {slug}</h1>
+            <p id="incart">In cart: {cartCount}</p>
+            <button id="addcart" onClick={() => cartCount += qty}>Add</button>
+        </section>
+    );
+}

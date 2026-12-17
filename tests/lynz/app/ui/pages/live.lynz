@@ -1,0 +1,18 @@
+const lyn = @import("lyn");
+
+pub fn stockLevel() !i64 {
+    return 7;
+}
+
+// A live channel keeps its first value (DC-15)
+//lyn:route GET /live
+pub fn LivePage() lyn.Node {
+    var exportStatus = lyn.liveChannel("job:daily-export", "Idle");
+    var stock = lyn.live("stock", stockLevel());
+    return (
+        <main>
+            <strong id="status">{exportStatus}</strong>
+            <p id="stock">{stock}</p>
+        </main>
+    );
+}

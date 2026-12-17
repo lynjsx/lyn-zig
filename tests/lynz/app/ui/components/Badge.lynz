@@ -1,0 +1,5 @@
+const lyn = @import("lyn");
+
+pub fn Badge(label: []const u8) lyn.Node {
+    return (<span class="badge">{label}</span>);
+}

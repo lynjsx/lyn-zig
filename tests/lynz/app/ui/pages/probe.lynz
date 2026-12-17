@@ -1,0 +1,25 @@
+const lyn = @import("lyn");
+
+fn double(n: i64) i64 {
+    return n * 2;
+}
+
+// No state, no handlers: rendered on the server, no JavaScript (DC-02)
+//lyn:route GET /probe
+pub fn Probe() lyn.Node {
+    const a: i64 = 2 + 3;
+    const name = "World";
+    const show = a > 3;
+    const greeting = "<em>hi</em>";
+    const ratio: f64 = 0.1;
+    return (
+        <main>
+            <p id="a">{a}</p>
+            <p id="name">{name}</p>
+            <p id="cond">{if (show) "yes" else "no"}</p>
+            <p id="dbl">{double(21)}</p>
+            <p id="t">{greeting}</p>
+            <p id="f">{ratio + 0.2}</p>
+        </main>
+    );
+}

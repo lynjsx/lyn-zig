@@ -1,0 +1,12 @@
+const lyn = @import("lyn");
+
+// A layout with a shared value (DC-12): the pages' lyn.context("cartCount", ...) is the same value
+pub fn Layout(children: lyn.Node) lyn.Node {
+    var cartCount = lyn.context("cartCount", 0);
+    return (
+        <div class="shell">
+            <header><span id="badge">Cart ({cartCount})</span></header>
+            <main>{children}</main>
+        </div>
+    );
+}
