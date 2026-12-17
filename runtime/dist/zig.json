@@ -59,7 +59,7 @@
   "fmt": "fmt(e,...t){let r=0;return String(e??\"\").replace(/\\{\\{|\\}\\}|\\{([^{}]*)\\}/g,(e,n)=>{if(\"{{\"===e)return\"{\";if(\"}}\"===e)return\"}\";const u=/^([a-zA-Z]*)(?::(?:([^<^>]?)([<^>]))?(\\d+)?(?:\\.(\\d+))?)?$/.exec(n)||/^()()()()\\.(\\d+)$/.exec(n);if(!u||r>=t.length)return e;const[,a,o,f,i,l]=u,p=t[r++];let c;c=\"number\"!=typeof p||\"x\"!==a&&\"X\"!==a?\"number\"==typeof p&&\"b\"===a?inBase(p,2):\"number\"==typeof p&&\"o\"===a?inBase(p,8):\"number\"==typeof p?void 0!==l?fixed(p,Number(l)):decimal(p):null==p?\"any\"===a?\"null\":\"\":String(p):inBase(p,16,\"X\"===a);const m=Number(i||0)-utf8Length(c);if(m<=0)return c;const b=o||\" \",s=f||(\"number\"==typeof p?\">\":\"<\");return\"<\"===s?c+b.repeat(m):\">\"===s?b.repeat(m)+c:b.repeat(Math.floor(m/2))+c+b.repeat(Math.ceil(m/2))})}",
   "formatNumber": "formatNumber(r,t){const a=Number(r)||0,e=void 0===t?0:Math.max(0,Math.trunc(t)),o=a.toFixed(e).split(\".\");return o[0]=o[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g,\",\"),o.join(\".\")}",
   "parseInt": "parseInt(r,t){const e=t||10,n=trimSet(String(r??\"\"),void 0,!0,!0),o=/^([+-]?)([0-9a-zA-Z]+(?:_[0-9a-zA-Z]+)*)$/.exec(n);if(!o||e<2||e>36)return 0;let a=0n;for(const r of o[2].replace(/_/g,\"\").toLowerCase()){const t=parseInt(r,36);if(t>=e)return 0;a=a*BigInt(e)+BigInt(t)}return\"-\"===o[1]&&(a=-a),a>9223372036854775807n||a<-9223372036854775808n?0:Number(a)}",
-  "parseFloat": "parseFloat(t){const e=trimSet(String(t??\"\"),void 0,!0,!0);return/^[+-]?(inf|infinity)$/i.test(e)?\"-\"===e[0]?-1/0:1/0:/^[+-]?nan$/i.test(e)?NaN:/^[+-]?(\\d+(_\\d+)*(\\.(\\d+(_\\d+)*)?)?|\\.\\d+(_\\d+)*)([eE][+-]?\\d+)?$/.test(e)?Number(e.replace(/_/g,\"\")):0}",
+  "parseFloat": "parseFloat(e){const t=trimSet(String(e??\"\"),void 0,!0,!0);if(/^[+-]?(inf|infinity)$/i.test(t))return\"-\"===t[0]?-1/0:1/0;if(/^[+-]?nan$/i.test(t))return NaN;const r=/^([+-]?)0[xX]([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?(?:\\.([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?)?(?:[pP]([+-]?\\d+(?:_\\d+)*))?$/.exec(t);if(r){const e=(r[2]||\"\").replace(/_/g,\"\"),t=(r[3]||\"\").replace(/_/g,\"\");if(\"\"===e&&\"\"===t)return 0;const n=Number(BigInt(\"0x\"+(e+t||\"0\")))*Math.pow(2,Number((r[4]||\"0\").replace(/_/g,\"\"))-4*t.length);return\"-\"===r[1]?-n:n}return/^[+-]?(\\d+(_\\d+)*(\\.(\\d+(_\\d+)*)?)?|\\.\\d+(_\\d+)*)([eE][+-]?\\d+(_\\d+)*)?$/.test(t)?Number(t.replace(/_/g,\"\")):0}",
   "str": "str:r=>\"number\"==typeof r?decimal(r):String(r??\"\")",
   "int": "int:r=>Math.trunc(Number(r)||0)",
   "float": "float:a=>Number(a)||0",
@@ -73,10 +73,10 @@
   "sqrt": "sqrt:r=>Math.sqrt(Number(r)||0)",
   "pow": "pow:(o,r)=>Math.pow(Number(o)||0,Number(r)||0)",
   "clamp": "clamp:(m,a,r)=>Math.min(Number(r),Math.max(Number(a),Number(m)||0))",
-  "jsonStringify": "jsonStringify:o=>toJson(raw(o))",
+  "jsonStringify": "jsonStringify(t){let i=!1;const n=\"\\0lyn-0:\"+Math.random().toString(36).slice(2),o=toJson(raw(t),void 0,(t,o)=>Object.is(o,-0)?(i=!0,n):o);return i?o.split(JSON.stringify(n)).join(\"-0\"):o}",
   "jsonParse": "jsonParse(r){try{return parseJson(String(r??\"null\"))}catch(r){return null}}",
   "urlEncode": "urlEncode:n=>encodeURIComponent(String(n??\"\"))",
-  "urlDecode": "urlDecode(r){try{return decodeURIComponent(String(r??\"\").replace(/\\+/g,\" \"))}catch(e){return String(r??\"\")}}",
+  "urlDecode": "urlDecode(e){const t=[];for(const r of utf8Bytes(String(e??\"\")))t.push(r);const r=[];for(let e=0;e<t.length;e++){const o=t[e];43===o?r.push(32):37===o&&e+2<t.length&&/^[0-9a-fA-F]{2}$/.test(String.fromCharCode(t[e+1],t[e+2]))?(r.push(parseInt(String.fromCharCode(t[e+1],t[e+2]),16)),e+=2):r.push(o)}return(new TextDecoder).decode(new Uint8Array(r))}",
   "zIndex": "zIndex:(e,a)=>(zState().layers[String(e||\"base\").toLowerCase()]??0)+(Number(a)||0)",
   "zIndexNext": "zIndexNext(t){const a=zState(),e=String(t||\"modal\").toLowerCase(),s=a.layers[e]??500,r=a.stacks[e]||0;return a.stacks[e]=r+1,s+r+1}",
   "zIndexCurrent": "zIndexCurrent(r){const t=zState(),e=String(r||\"modal\").toLowerCase();return(t.layers[e]??500)+(t.stacks[e]||0)}",
@@ -204,7 +204,9 @@
   "jsonStringify": [],
   "jsonParse": [],
   "urlEncode": [],
-  "urlDecode": [],
+  "urlDecode": [
+   "utf8Bytes"
+  ],
   "zIndex": [
    "zState"
   ],

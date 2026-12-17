@@ -109,7 +109,9 @@
       // Each candidate is "URL [descriptor]"; one unsafe URL blanks the whole list
       const ok = url.split(',').every((c) => {
         const u = c.trim().split(/[\t\n\f\r ]+/)[0] || '';
-        return safeUrl(u, 'src') === u;
+        // The whole candidate without its whitespace too: java<TAB>script: is refused here as in href and src
+        const whole = c.replace(/[\t\n\f\r ]+/g, '');
+        return safeUrl(u, 'src') === u && safeUrl(whole, 'src') === whole;
       });
       return ok ? url : 'about:blank';
     }
@@ -404,12 +406,29 @@
     return r[NEXT] !== undefined && r[NEXT] > next ? r[NEXT] : next;
   }
 
-  /** v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. */
+  // A UTF-16 surrogate without its pair: JSON.stringify writes it as \ud800, which is no character, and a server's
+  // JSON parser (std.json, json_decode) refuses the whole text for it
+  const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+  /** s with each lone surrogate replaced by U+FFFD, as TextEncoder does: what the server gets is always UTF-8. */
+  function wellFormed(s) {
+    return typeof s.toWellFormed === 'function' ? s.toWellFormed() : s.replace(LONE_SURROGATE, '\ufffd');
+  }
+
+  /**
+   * v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. Strings, keys
+   * included, are made well-formed (a lone surrogate becomes U+FFFD), so the text is always valid JSON for the server.
+   */
   function toJson(v, space, replacer) {
     return JSON.stringify(v, function (k, x) {
       if (replacer) x = replacer.call(this, k, x);
+      if (typeof x === 'string') return wellFormed(x);
       if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
       const r = raw(x);
+      const keys = r[ORDER] ? ownKeys(r) : Object.keys(x);
+      if (keys.some((key) => wellFormed(key) !== key)) {
+        const copy = orderedObject(keys.map((key) => [wellFormed(key), r[key]]));
+        return copy[ORDER] ? new Proxy(copy, { ownKeys: () => ownKeys(copy) }) : copy;
+      }
       // JSON.stringify lists a proxy's keys from its ownKeys trap
       return r[ORDER] ? new Proxy(r, { ownKeys: () => ownKeys(r) }) : x;
     }, space);

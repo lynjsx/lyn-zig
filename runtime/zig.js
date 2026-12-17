@@ -407,7 +407,16 @@
       const str = trimSet(String(s ?? ''), undefined, true, true);
       if (/^[+-]?(inf|infinity)$/i.test(str)) return str[0] === '-' ? -Infinity : Infinity;
       if (/^[+-]?nan$/i.test(str)) return NaN;
-      if (!/^[+-]?(\d+(_\d+)*(\.(\d+(_\d+)*)?)?|\.\d+(_\d+)*)([eE][+-]?\d+)?$/.test(str)) return 0;
+      // Hexadecimal, as Zig reads it: 0x10, 0x1.8p1, 0x.8 (digits, then a binary exponent)
+      const hex = /^([+-]?)0[xX]([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?(?:\.([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)?)?(?:[pP]([+-]?\d+(?:_\d+)*))?$/.exec(str);
+      if (hex) {
+        const whole = (hex[2] || '').replace(/_/g, '');
+        const frac = (hex[3] || '').replace(/_/g, '');
+        if (whole === '' && frac === '') return 0;
+        const n = Number(BigInt('0x' + (whole + frac || '0'))) * Math.pow(2, Number((hex[4] || '0').replace(/_/g, '')) - 4 * frac.length);
+        return hex[1] === '-' ? -n : n;
+      }
+      if (!/^[+-]?(\d+(_\d+)*(\.(\d+(_\d+)*)?)?|\.\d+(_\d+)*)([eE][+-]?\d+(_\d+)*)?$/.test(str)) return 0;
       return Number(str.replace(/_/g, ''));
     },
     str(v) {
@@ -457,7 +466,11 @@
 
     // --- JSON & URL
     jsonStringify(v) {
-      return toJson(raw(v)); // maps' keys in their order
+      // Maps' keys in their order; -0 as std.json writes it (JSON.stringify writes 0), NaN and ±inf as null
+      let negZero = false;
+      const mark = '\u0000lyn-0:' + Math.random().toString(36).slice(2);
+      const text = toJson(raw(v), undefined, (k, x) => (Object.is(x, -0) ? ((negZero = true), mark) : x));
+      return negZero ? text.split(JSON.stringify(mark)).join('-0') : text;
     },
     jsonParse(s) {
       try { return parseJson(String(s ?? 'null')); } catch (_) { return null; }
@@ -466,7 +479,23 @@
       return encodeURIComponent(String(s ?? ''));
     },
     urlDecode(s) {
-      try { return decodeURIComponent(String(s ?? '').replace(/\+/g, ' ')); } catch (_) { return String(s ?? ''); }
+      // As the server decodes a query string: + is a space, each valid %XX is a byte and anything else stays as it
+      // is ('%E2%82%AC%zz' is '€%zz'); bytes that aren't UTF-8 read as U+FFFD, where Zig keeps them
+      const bytes = [];
+      for (const b of utf8Bytes(String(s ?? ''))) bytes.push(b);
+      const out = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes[i];
+        if (c === 0x2b) {
+          out.push(0x20);
+        } else if (c === 0x25 && i + 2 < bytes.length && /^[0-9a-fA-F]{2}$/.test(String.fromCharCode(bytes[i + 1], bytes[i + 2]))) {
+          out.push(parseInt(String.fromCharCode(bytes[i + 1], bytes[i + 2]), 16));
+          i += 2;
+        } else {
+          out.push(c);
+        }
+      }
+      return new TextDecoder().decode(new Uint8Array(out));
     },
 
     // --- Semantic Z-Index Layer Manager (parity with src/ui/zindex.zig)
