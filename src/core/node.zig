@@ -172,6 +172,22 @@ pub fn isRenderableAttrName(name: []const u8) bool {
     return true;
 }
 
+/// Element names: a letter, then letters, digits, `-`, `_`, `.` or `:` (custom elements, SVG).
+pub fn isTagName(tag: []const u8) bool {
+    if (tag.len == 0 or tag.len > 128 or !std.ascii.isAlphabetic(tag[0])) return false;
+    for (tag) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ':' or c == '.')) return false;
+    }
+    return true;
+}
+
+/// CSS property names, custom properties (`--gap`) included. Anything else could start another declaration.
+fn isStyleKey(key: []const u8) bool {
+    if (key.len == 0) return false;
+    for (key) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+    return true;
+}
+
 /// `safeUrl` for a given attribute, as `runtime/lyn.js` safeUrl(url, attr): `data:image/` only on image
 /// attributes, and for `srcset` every candidate URL is checked (one unsafe candidate blanks the list).
 pub fn safeUrlFor(allocator: std.mem.Allocator, url: []const u8, attr: []const u8) ![]u8 {
@@ -259,6 +275,8 @@ pub fn escapeCssValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), inp
             try out.append(allocator, c);
             try out.append(allocator, input[i + 1]);
             i += 1;
+        } else if (c == '\\') {
+            // A last backslash would escape the `;` that ends this declaration
         } else if (c == ';' or c == '{' or c == '}') {
             try out.append(allocator, '\\');
             try out.append(allocator, c);
@@ -319,9 +337,8 @@ fn renderInto(
             var trusted_html: ?[]const u8 = null;
             for (elem.attrs) |attr| {
                 if (std.mem.eql(u8, attr.name, "permission")) {
-                    if (attr.value == .string) {
-                        if (!perms.isAllowed(attr.value.string)) return;
-                    }
+                    // A permission that isn't a string (null from a missing setting, a boolean) can't be checked: hidden
+                    if (attr.value != .string or !perms.isAllowed(attr.value.string)) return;
                 } else if (std.mem.eql(u8, attr.name, "html")) {
                     if (attr.value == .string) {
                         trusted_html = attr.value.string;
@@ -329,6 +346,8 @@ fn renderInto(
                 }
             }
 
+            // A tag name from data ("img src=x onerror=...") would write its own attributes (H-48)
+            if (!isTagName(elem.tag)) return;
             try out.append(allocator, '<');
             try out.appendSlice(allocator, elem.tag);
 
@@ -378,8 +397,9 @@ fn renderInto(
                         try out.append(allocator, '"');
                     },
                     .float => |v| {
-                        var buf: [64]u8 = undefined;
-                        const s = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
+                        // Written without an exponent: 1e300 takes 301 characters
+                        const s = try std.fmt.allocPrint(allocator, "{d}", .{v});
+                        defer allocator.free(s);
                         try out.append(allocator, ' ');
                         try out.appendSlice(allocator, html_name);
                         try out.appendSlice(allocator, "=\"");
@@ -419,6 +439,7 @@ fn renderInto(
                         var css: std.ArrayList(u8) = .empty;
                         defer css.deinit(allocator);
                         for (entries) |st| {
+                            if (!isStyleKey(st.key)) continue;
                             if (css.items.len > 0) try css.append(allocator, ';');
                             try css.appendSlice(allocator, st.key);
                             try css.append(allocator, ':');
@@ -504,4 +525,23 @@ test "SSR: srcset checked, data: only on image attributes, on*/srcdoc and bad na
     const html = try render(allocator, ok);
     defer allocator.free(html);
     try std.testing.expect(std.mem.indexOf(u8, html, "data:image/png") != null);
+}
+
+test "attribute numbers, tag names, style keys and permissions from data (H-48)" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { Node, []const u8 }{
+        .{ el("p", &.{Attr.styles(&.{ .{ .key = "color:red;x", .value = "1" }, .{ .key = "--gap", .value = "2px\\" }, .{ .key = "top", .value = "1px" } })}, &.{}), "<p style=\"--gap:2px;top:1px\"></p>" },
+        .{ el("img src=x onerror=alert(1)", &.{}, &.{}), "" },
+        .{ el("p", &.{.{ .name = "permission", .value = .{ .null_val = {} } }}, &.{text("secret")}), "" },
+        .{ el("my-card", &.{Attr.float("data-n", 2.5)}, &.{}), "<my-card data-n=\"2.5\"></my-card>" },
+    };
+    for (cases) |c| {
+        const html = try render(a, c[0]);
+        defer a.free(html);
+        try std.testing.expectEqualStrings(c[1], html);
+    }
+    // Used to reach `unreachable` (a 64-byte buffer) and stop the server
+    const big = try render(a, el("progress", &.{Attr.float("value", -1.7976931348623157e308)}, &.{}));
+    defer a.free(big);
+    try std.testing.expect(big.len > 300);
 }
