@@ -55,9 +55,9 @@ Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr)
 
 1. **HTML Injection (`src/core/page.zig`)**: When `pg.hot = true`, every rendered page includes:
    - `<meta name="lyn-hmr" content="/_lyn/hmr">`
-   - `<script src="/_lyn/lyn.js" data-lyn-runtime></script>`
-   - `<script src="/_lyn/nav.js" data-lyn-runtime></script>` (`hmr.js` depends on `nav.js` for state-preserving DOM swaps)
-   - `<script src="/_lyn/hmr.js" data-lyn-runtime></script>`
+   - `<script src="/_lyn/lyn.js?v=..." data-lyn-runtime></script>`
+   - `<script src="/_lyn/nav.js?v=..." data-lyn-runtime></script>` (`hmr.js` depends on `nav.js` for state-preserving DOM swaps)
+   - `<script src="/_lyn/hmr.js?v=..." data-lyn-runtime></script>`
 2. **Rebuilds (`lynz serve`, `src/cli/cli.zig`)**: every 300 ms `lynz serve` fingerprints the `.lynz` files in `sources`, `lyn.json`, `.env` and the setup file. On a change it rebuilds and restarts the app (new and deleted files included, so new routes need no restart) and writes `ok …` or `error …` into the status file.
 3. **Background Watcher Thread (`src/dev/hmr.zig`, in the app)**:
    - Scans `code_dirs` (the status file) and `css_dirs` (`.css`) every **`80 ms`** (`scan_interval_ms`), capping at `MAX_FILES = 5000` and skipping `node_modules`, `vendor`, `.git`, `storage`, `.lyn-cache`, `.zig-cache`, and `zig-out`.
@@ -118,7 +118,7 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 - Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production). With `app.production = true` (what `LYN_ENV=production` does for `lynz serve`) the App never routes to `/_lyn/hmr`, even if a hub is mounted.
 - `/_lyn/hmr` and its SSE stream only answer local requests: a loopback peer, a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), no proxy headers, and not cross-site. Anything else gets `403 {"error":"Lyn HMR is restricted to localhost in development mode"}`.
 - The compile-error overlay HTML-escapes the error text, so a source snippet in it can't inject markup.
-- In production, `/_lyn/*.js` assets are served with `Cache-Control: public, max-age=31536000, immutable` instead of `no-store`.
+- In production, browsers keep `/_lyn/*.js` for a year, but only under the address with the version of the runtime (`/_lyn/lyn.js?v=...`), which changes when an upgrade changes the runtime. Any other address is answered with `Cache-Control: no-cache`.
 
 ---
 

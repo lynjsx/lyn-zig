@@ -145,13 +145,13 @@ pub const Page = struct {
 
         const needs_runtime = self.has_islands or self.spa or self.hot;
         if (needs_runtime) {
-            try appendScriptTag(allocator, &out, "/_lyn/lyn.js", self.csp_nonce, true);
+            try appendScriptTag(allocator, &out, "/_lyn/lyn.js?v=" ++ runtime_mod.version, self.csp_nonce, true);
             // hmr.js depends on modules.nav, so always load nav.js before hmr.js when hot is enabled
             if (self.spa or self.hot) {
-                try appendScriptTag(allocator, &out, "/_lyn/nav.js", self.csp_nonce, true);
+                try appendScriptTag(allocator, &out, "/_lyn/nav.js?v=" ++ runtime_mod.version, self.csp_nonce, true);
             }
             if (self.hot) {
-                try appendScriptTag(allocator, &out, "/_lyn/hmr.js", self.csp_nonce, true);
+                try appendScriptTag(allocator, &out, "/_lyn/hmr.js?v=" ++ runtime_mod.version, self.csp_nonce, true);
             }
 
             const ext_js = try runtime_mod.buildInlineExtensions(
@@ -246,7 +246,7 @@ test "static page ships zero javascript, interactive page injects runtime and pe
     try dyn_page.addIslandScript("__lyn.register('Counter',{});");
     const dyn_html = try dyn_page.renderDocument(allocator, "<div data-lyn=\"Counter\"></div>");
     defer allocator.free(dyn_html);
-    try std.testing.expect(std.mem.indexOf(u8, dyn_html, "/_lyn/lyn.js") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dyn_html, "<script src=\"/_lyn/lyn.js?v=" ++ runtime_mod.version ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, dyn_html, "lyn-permissions") != null);
     try std.testing.expect(std.mem.indexOf(u8, dyn_html, "__lyn.register('Counter'") != null);
 }

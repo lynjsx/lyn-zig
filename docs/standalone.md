@@ -461,7 +461,7 @@ Dev tools only answer requests from the same machine, with a loopback `Host` (`l
 ## Try It Yourself
 
 1. Build both `zig build -Doptimize=ReleaseSafe` and `zig build -Doptimize=ReleaseSmall -Dsqlite=false` and compare the binary sizes with `ls -lh zig-out/bin/lynz`.
-2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and verify `curl -I http://127.0.0.1:8080/_lyn/lyn.js` returns `Cache-Control: public, max-age=31536000, immutable` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
+2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and open the page's source: it links `/_lyn/lyn.js?v=...`. Verify that `curl -I` of that address returns `Cache-Control: public, max-age=31536000, immutable`, and without `?v=...` `no-cache` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
 3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_SECRET` and watch it refuse to start. Then add `APP_SECRET="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
 
 ## Next Steps

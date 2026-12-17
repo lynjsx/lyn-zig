@@ -23,6 +23,13 @@ pub const FeatureFlags = struct {
     hmr: bool = false,
 };
 
+/// The version of the embedded runtime: a hash of manifest.json, which has the hash of every runtime file. Pages link the
+/// scripts as `/_lyn/lyn.js?v=<version>`, so that a browser never runs an older script it kept with a newer page.
+pub const version: []const u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    break :blk std.fmt.comptimePrint("{x:0>16}", .{std.hash.Wyhash.hash(0, assets.manifest_json)});
+};
+
 pub fn coreScript() []const u8 {
     return assets.lyn_js;
 }
