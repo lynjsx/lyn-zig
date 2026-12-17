@@ -119,6 +119,36 @@ test "the UI Kit's DataTable in the fixture is the one lynz ui:add writes" {
     try std.testing.expectEqualStrings(lyn.uikit.findBuiltin("DataTable").?.source, @embedFile("lynz/app/ui/components/DataTable.lynz"));
 }
 
+fn allowReports(_: ?*anyopaque, key: []const u8) bool {
+    return std.mem.eql(u8, key, "reports.read");
+}
+
+test "what the server's conditions rule out is nowhere in the page: values, fields, states, operands of and/or, conditions in locals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var f: Fixture = undefined;
+    try f.init(std.testing.allocator);
+    defer f.deinit();
+
+    const guest = try f.body(a, "/if/secrets");
+    errdefer std.debug.print("{s}\n", .{guest});
+    try std.testing.expect(!has(guest, "SECRET-"));
+    try std.testing.expect(!has(guest, "987654"));
+    try std.testing.expect(has(guest, "data-pe-comp=\"AdminAndOpen\""));
+    // Each is there for who may see it (or the test above would say nothing)
+    f.setup.permission_check = allowReports;
+    const admin = try f.body(a, "/if/secrets?admin=true");
+    for ("abcdefghijklmnopqrstuv") |c| {
+        errdefer std.debug.print("SECRET-{c} isn't in the admin's page\n{s}\n", .{ c, admin });
+        try std.testing.expect(has(admin, &.{ 'S', 'E', 'C', 'R', 'E', 'T', '-', c }));
+    }
+    try std.testing.expect(has(admin, "987654"));
+    // permission="..." alone
+    const reader = try f.body(a, "/if/secrets");
+    try std.testing.expect(has(reader, "SECRET-l") and has(reader, "SECRET-m") and has(reader, "SECRET-n") and !has(reader, "SECRET-a"));
+}
+
 test "the pages of a lynz project work in a browser: getting-started, Counter, lists, layouts, components, one broken island, focus, numbers (runs node)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -130,10 +160,13 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
 
     const headers = .{ .@"Content-Type" = "text/html; charset=utf-8" };
     var pages: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers" }) |path| {
+    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets" }) |path| {
         const html = try f.body(a, path);
         try pages.put(a, path, try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .status = 200, .headers = headers, .body = html }, .{}), .{}));
     }
+    f.setup.permission_check = allowReports;
+    try pages.put(a, "/if/admin", try pageEntry(a, "text/html; charset=utf-8", try f.body(a, "/if/secrets?admin=true")));
+    f.setup.permission_check = null;
     // A component whose script doesn't load, before one that does: each is a script of its own
     {
         var pg = lyn.Page.init(a);

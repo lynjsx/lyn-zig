@@ -1,0 +1,83 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+// Locals computed from state, in each way Zig has: the browser computes them again when the state changes
+pub fn Forms() lyn.Node {
+    var n = lyn.state(0);
+    var seen = lyn.state("");
+
+    var chain: []const u8 = "zero";
+    if (n == 1) chain = "one" else if (n == 2) chain = "two" else if (n > 2) {
+        chain = "many";
+    }
+    var nested: []const u8 = undefined;
+    if (n > 0) {
+        if (n > 1) {
+            nested = "many";
+        } else {
+            nested = "some";
+        }
+    } else {
+        nested = "none";
+    }
+    const direct = if (n > 0) "some" else "zero";
+    const through = direct;
+    const labeled = blk: {
+        if (n == 0) break :blk "zero";
+        const twice = n * 2;
+        break :blk if (twice > 2) "big" else "small";
+    };
+    const switched = switch (n) {
+        0 => "zero",
+        1, 2 => "few",
+        3...9 => "many",
+        else => "lots",
+    };
+    var stated: []const u8 = "?";
+    switch (n) {
+        0 => stated = "zero",
+        1 => {
+            stated = "one";
+        },
+        else => {},
+    }
+    const maybe: ?[]const u8 = if (n > 1) "big" else null;
+    const or_else = maybe orelse "nothing";
+    var captured: []const u8 = "none";
+    if (maybe) |m| {
+        captured = m;
+    } else {
+        captured = "not yet";
+    }
+    const inline_capture = if (maybe) |m| m else "no";
+    var sum: i64 = 1;
+    sum += n;
+    if (n > 1) sum *= 10;
+    var looped: i64 = 0;
+    for ([_]i64{ 1, 2, 3 }) |k| {
+        if (k == n) continue;
+        looped += k;
+    }
+    var down: i64 = n;
+    var steps: i64 = 0;
+    while (down > 0) : (down -= 1) {
+        steps += 1;
+        if (steps == 2) break;
+    }
+    const lo, const hi = if (n > 1) .{ "l1", "h1" } else .{ "l0", "h0" };
+    const printed = std.fmt.allocPrint(lyn.node.scratchAllocator(), "{d} items", .{n}) catch "";
+    const cls = if (n > 0) "on" else "off";
+    var both: []const u8 = "a";
+    if (n > 0 and !(n == 2)) {
+        both = "b";
+    }
+
+    return (
+        <main id="forms">
+            <button id="inc" onClick={() => n += 1}>{n}</button>
+            <button id="see" onClick={() => seen = nested}>see</button>
+            <p id="seen">{seen}</p>
+            <p id="out" class={cls}>{chain} {nested} {through} {labeled} {switched} {stated} {or_else} {captured} {inline_capture} {sum} {looped} {steps} {lo} {hi} {printed} {both}</p>
+        </main>
+    );
+}

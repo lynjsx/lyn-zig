@@ -1,0 +1,74 @@
+const lyn = @import("lyn");
+
+// What a component returns, decided by state in each way Zig has: the browser switches between them
+fn Early() lyn.Node {
+    var open = lyn.state(true);
+    if (!open) return (<button id="early" onClick={() => open = true}>closed</button>);
+    return (<section id="early"><button onClick={() => open = false}>open</button></section>);
+}
+
+fn Both() lyn.Node {
+    var n = lyn.state(0);
+    const next = n + 1;
+    if (n == 0) {
+        return (<button id="both" onClick={() => n = next}>zero</button>);
+    } else if (n == 1) {
+        return (<button id="both" onClick={() => n = next}>one</button>);
+    } else {
+        const label = "back";
+        return (<button id="both" onClick={() => n = 0}>{label}</button>);
+    }
+}
+
+fn Switch(start: i64) lyn.Node {
+    var n = lyn.state(start);
+    switch (n) {
+        0 => return (<button id="switch" onClick={() => n = 1}>zero</button>),
+        1 => {
+            const text = if (start > 0) "started" else "one";
+            return (<button id="switch" onClick={() => n = 2}>{text}</button>);
+        },
+        else => {},
+    }
+    return if (n > 2) <button id="switch" onClick={() => n = 0}>many</button> else <button id="switch" onClick={() => n = 3}>few</button>;
+}
+
+fn Found() lyn.Node {
+    var id = lyn.state(1);
+    const name: ?[]const u8 = if (id == 1) "Ada" else null;
+    const found = name orelse return (<button id="found" onClick={() => id = 1}>nobody</button>);
+    if (name) |who| {
+        if (id > 5) return (<p>{who}</p>);
+    }
+    return (<button id="found" onClick={() => id = 2}>{found}</button>);
+}
+
+fn Nothing() lyn.Node {
+    var gone = lyn.state(false);
+    if (gone) return lyn.node.empty();
+    return (<button id="gone" onClick={() => gone = true}>hide</button>);
+}
+
+fn Nested(show: bool) lyn.Node {
+    var n = lyn.state(0);
+    if (show) {
+        if (n > 0) {
+            if (n > 1) return (<button id="nested" onClick={() => n = 0}>two</button>);
+            return (<button id="nested" onClick={() => n += 1}>one</button>);
+        }
+    }
+    return (<button id="nested" onClick={() => n += 1}>zero</button>);
+}
+
+pub fn Returns() lyn.Node {
+    return (
+        <main>
+            <Early />
+            <Both />
+            <Switch start={0} />
+            <Found />
+            <div id="nothing"><Nothing /></div>
+            <Nested show={true} />
+        </main>
+    );
+}

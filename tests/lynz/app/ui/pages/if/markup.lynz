@@ -1,0 +1,32 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+// Markup in locals: chosen by state, with handlers, shown twice
+pub fn Markup() lyn.Node {
+    var n = lyn.state(0);
+    var hits = lyn.state(0);
+    var chosen: lyn.Node = <b>zero</b>;
+    if (n > 0) {
+        chosen = <button id="hit" onClick={() => hits += 1}>hit {n}</button>;
+    }
+    const bar = <button id="bar" onClick={() => hits += 10}>bar {hits}</button>;
+    const twice = <i onClick={() => hits += 100}>{hits}</i>;
+    const picked = switch (n) {
+        0 => <u>none</u>,
+        else => <s>{n}</s>,
+    };
+    const plain = <em>plain</em>;
+    const rows = lyn.map([_]i64{ 1, 2, 3 }, (x) => <li>{x * n}</li>);
+    return (
+        <main id="markup">
+            <button id="inc" onClick={() => n += 1}>+</button>
+            <p id="hits">{hits}</p>
+            <p id="chosen">{chosen}</p>
+            <p id="bars">{bar}</p>
+            <p id="twice">{twice}{twice}</p>
+            <p id="picked">{picked}</p>
+            <p id="plain">{plain}{if (n > 1) plain else null}</p>
+            <ul id="rows">{rows}</ul>
+        </main>
+    );
+}

@@ -176,6 +176,38 @@ pub const IslandDef = struct {
     helpers: []const []const u8 = &.{},
 };
 
+/// Whether the browser needs a value, and it: what only other users' markup reads isn't sent.
+pub fn some(v: anytype) if (@TypeOf(v) == @TypeOf(null)) ?bool else ?State(@TypeOf(v)) {
+    return v;
+}
+
+/// What a condition decides: a bool as it is, else whether there is a value (`if (x) |v|`, `x catch ...`).
+pub fn holds(v: anytype) bool {
+    return switch (@typeInfo(@TypeOf(v))) {
+        .bool => v,
+        .optional => v != null,
+        .null => false,
+        .error_union => if (v) |_| true else |_| false,
+        else => true,
+    };
+}
+
+/// `a == b` as the browser compares: text by what it says.
+pub fn same(a: anytype, b: anytype) bool {
+    const A = @TypeOf(a);
+    const B = @TypeOf(b);
+    if (comptime @typeInfo(A) == .optional and @typeInfo(B) != .null) return if (a) |x| same(x, b) else (comptime @typeInfo(B) == .optional) and b == null;
+    if (comptime @typeInfo(B) == .optional and @typeInfo(A) != .null) return if (b) |x| same(a, x) else false;
+    if (comptime isString(A) and isString(B)) return std.mem.eql(u8, a, b);
+    return a == b;
+}
+
+/// A condition of the component's body: keeps what it decided for the browser's copy, so it runs once.
+pub fn note(into: *?bool, v: anytype) @TypeOf(v) {
+    into.* = holds(v);
+    return v;
+}
+
 /// What the islands rendered for one page need (see `renderPage`).
 pub const RenderCtx = struct {
     allocator: std.mem.Allocator,
@@ -197,7 +229,9 @@ pub fn endRender(prev: ?*RenderCtx) void {
 
 /// The root element of an interactive component, marked as an island, followed by its state:
 /// `<root data-pe-id="isl-N" data-pe-comp="Name">` and `<script type="application/json" data-pe-state="isl-N">`.
-/// `data` is `.{ .state = .{...}, .props = .{...} }` (and `.live` for live values).
+/// `data` is `.{ .state = .{...}, .props = .{...} }` (and `.live` for live values). Its `.gated_state` and
+/// `.gated_props` are read only by markup with a `permission`: each is `.{ "name", value, permissions }`, sent to who
+/// has them all.
 pub fn island(def: *const IslandDef, data: anytype, root: Node) Node {
     const a = node.scratchAllocator();
     var id_buf: [32]u8 = undefined;
@@ -224,17 +258,53 @@ pub fn island(def: *const IslandDef, data: anytype, root: Node) Node {
     attrs[el.attrs.len + 1] = Attr.str("data-pe-comp", def.name);
     el.attrs = attrs;
 
-    const json = rpc.encodeValue(a, data) catch |err| blk: {
-        std.log.err("island {s}: its state can't be sent to the browser: {s}", .{ def.name, @errorName(err) });
-        break :blk "{}";
+    const open = std.fmt.allocPrint(a, "<script type=\"application/json\" data-pe-state=\"{s}\">", .{id}) catch return root;
+    const D = @TypeOf(data);
+    if (comptime @hasField(D, "gated_state") or @hasField(D, "gated_props")) {
+        return node.fragment(&.{
+            .{ .element = el },
+            node.rawHtml(open),
+            node.rawHtml("{\"state\":"),
+            gatedJson(def, data.state, if (comptime @hasField(D, "gated_state")) data.gated_state else .{}),
+            node.rawHtml(",\"props\":"),
+            gatedJson(def, data.props, if (comptime @hasField(D, "gated_props")) data.gated_props else .{}),
+            node.rawHtml(if (comptime @hasField(D, "live")) ",\"live\":" else ""),
+            node.rawHtml(if (comptime @hasField(D, "live")) dataJson(def, data.live) else ""),
+            node.rawHtml("}</script>"),
+        });
+    }
+    return node.fragment(&.{ .{ .element = el }, node.rawHtml(open), node.rawHtml(dataJson(def, data)), node.rawHtml("</script>") });
+}
+
+/// `values` as JSON, with those of `gated` (see island()) for who has their permissions.
+fn gatedJson(def: *const IslandDef, values: anytype, gated: anytype) Node {
+    const a = node.scratchAllocator();
+    var parts: std.ArrayList(Node) = .empty;
+    inline for (gated) |g| if (g[1]) |v| {
+        var one = node.rawHtml(std.fmt.allocPrint(a, "\"{s}\":{s},", .{ g[0], dataJson(def, v) }) catch return node.rawHtml("{}"));
+        for (g[2]) |permission| one = node.gated(permission, one);
+        parts.append(a, one) catch return node.rawHtml("{}");
     };
-    var script: std.ArrayList(u8) = .empty;
-    script.appendSlice(a, "<script type=\"application/json\" data-pe-state=\"") catch return root;
-    script.appendSlice(a, id) catch return root;
-    script.appendSlice(a, "\">") catch return root;
-    security.appendScriptJson(a, &script, json) catch return root;
-    script.appendSlice(a, "</script>") catch return root;
-    return node.fragment(&.{ .{ .element = el }, node.rawHtml(script.items) });
+    // (each of those ends in a comma: something follows)
+    const rest = dataJson(def, values);
+    return node.fragment(&.{ node.rawHtml("{"), node.fragment(parts.items), node.rawHtml(if (rest.len > 2) rest[1..] else "\"__g\":0}") });
+}
+
+fn dataJson(def: *const IslandDef, v: anytype) []const u8 {
+    const a = node.scratchAllocator();
+    const json = rpc.encodeValue(a, v) catch |err| {
+        std.log.err("island {s}: its state can't be sent to the browser: {s}", .{ def.name, @errorName(err) });
+        return "{}";
+    };
+    var out: std.ArrayList(u8) = .empty;
+    security.appendScriptJson(a, &out, json) catch return "{}";
+    return out.items;
+}
+
+/// An island whose root is the browser's to change (what the component returns depends on state) or isn't known to be
+/// one element: in a `<div>` that takes no part in the layout.
+pub fn islandOf(def: *const IslandDef, data: anytype, inner: Node) Node {
+    return island(def, data, node.el("div", &.{Attr.str("style", "display:contents")}, &.{inner}));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

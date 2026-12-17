@@ -271,6 +271,99 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  /** Locals computed from state: if/else, switch, labeled blocks, orelse, captures, +=, loops, through other locals */
+  async ifForms() {
+    const p = open('/if/forms');
+    const out = () => p.text('[id="out"]') + ' ' + p.$('[id="out"]').getAttribute('class');
+    assert.strictEqual(out(), 'zero none zero zero zero zero nothing not yet no 1 6 0 l0 h0 0 items a off');
+    await p.click('[id="inc"]');
+    assert.strictEqual(out(), 'one some some small few one nothing not yet no 2 5 1 l0 h0 1 items b on');
+    await p.click('[id="see"]');
+    assert.strictEqual(p.text('[id="seen"]'), 'some', 'a handler reads what the local is now');
+    await p.click('[id="inc"]');
+    assert.strictEqual(out(), 'two many some big few ? big big big 30 4 2 l1 h1 2 items a on');
+    await p.click('[id="inc"]');
+    assert.strictEqual(out(), 'many many some big many ? big big big 40 3 2 l1 h1 3 items b on');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  /** Markup in locals: chosen by state, with handlers, shown twice, in a list */
+  async ifMarkup() {
+    const p = open('/if/markup');
+    const texts = () => ['hits', 'chosen', 'bars', 'twice', 'picked', 'plain', 'rows'].map((id) => p.text('[id="' + id + '"]')).join('|');
+    assert.strictEqual(texts(), '0|zero|bar 0|00|none|plain|000');
+    await p.click('[id="bar"]');
+    assert.strictEqual(texts(), '10|zero|bar 10|1010|none|plain|000');
+    await p.click('[id="inc"]');
+    assert.strictEqual(texts(), '10|hit 1|bar 10|1010|1|plain|123');
+    await p.click('[id="hit"]');
+    assert.strictEqual(texts(), '11|hit 1|bar 11|1111|1|plain|123');
+    p.$('[id="twice"]').querySelectorAll('i')[1].click();
+    await p.settle(20);
+    await p.click('[id="inc"]');
+    assert.strictEqual(texts(), '111|hit 2|bar 111|111111|2|plainplain|246');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  /** Returns decided by state switch both ways, with working handlers in each */
+  async ifReturns() {
+    const p = open('/if/returns');
+    const through = async (id, sel, want) => {
+      for (const text of want) {
+        assert.strictEqual(p.text('[id="' + id + '"]'), text, id);
+        await p.click('[id="' + id + '"]' + sel);
+      }
+    };
+    assert.strictEqual(p.$('[id="early"]').tagName, 'SECTION');
+    for (let i = 0; i < 2; i++) {
+      p.$('[id="early"]').querySelector('button').click();
+      await p.settle(20);
+      assert.strictEqual(p.$('[id="early"]').tagName, 'BUTTON');
+      await p.click('[id="early"]');
+      assert.strictEqual(p.text('[id="early"]'), 'open');
+    }
+    await through('both', '', ['zero', 'one', 'back', 'zero']);
+    await through('switch', '', ['zero', 'one', 'few', 'many', 'zero']);
+    await through('found', '', ['Ada', 'nobody', 'Ada']);
+    await through('nested', '', ['zero', 'one', 'two', 'zero']);
+    await p.click('[id="gone"]');
+    assert.ok(!p.$('[id="gone"]'), 'returned nothing');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  /** What the server decides stays decided: a guest's page works without the admins' values */
+  async ifGuest() {
+    const p = open('/if/secrets');
+    for (const id of 'bcdefghiklopqrstuv') for (let n = 0; n < 2; n++) await p.click('[id="' + id + '"]');
+    assert.strictEqual(p.text('[id="b-line"]'), 'open');
+    for (const id of 'cdeopqrv') assert.strictEqual(p.text('[id="' + id + '"]'), 'show');
+    assert.strictEqual(p.text('[id="h"]'), 'no');
+    assert.strictEqual(p.text('[id="s"]'), 'no');
+    assert.strictEqual(p.text('[id="t"]'), 'no');
+    assert.strictEqual(p.text('[id="u"]'), 'wrong');
+    assert.strictEqual(p.text('[id="r-line"]'), 'closed closed');
+    assert.strictEqual(p.text('[id="k-line"]'), '2');
+    assert.ok(!p.$('[id="l-line"]'));
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifAdmin() {
+    const p = open('/if/admin');
+    for (const id of 'abcdefghijklnopqrstuv') await p.click('[id="' + id + '"]');
+    for (const id of 'acdehopqrstv') assert.strictEqual(p.text('[id="' + id + '"]'), 'SECRET-' + id);
+    assert.strictEqual(p.text('[id="b-line"]'), 'SECRET-b');
+    assert.strictEqual(p.text('[id="f-ok"]'), 'right');
+    assert.strictEqual(p.text('[id="u"]'), 'right');
+    assert.strictEqual(p.text('[id="g-name"]'), 'AdaSECRET-g 987654');
+    assert.strictEqual(p.text('[id="i-line"]'), 'SECRET-i');
+    assert.strictEqual(p.text('[id="r-line"]'), 'SECRET-r SECRET-r');
+    assert.strictEqual(p.text('[id="j"]'), 'saved');
+    assert.strictEqual(p.text('[id="k-line"]'), 'SECRET-k 1 SECRET-k');
+    assert.strictEqual(p.text('[id="l-line"]'), 'SECRET-l');
+    assert.strictEqual(p.text('[id="n"]'), 'seen');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** Components of other files and the UI Kit's DataTable (DC-07, DC-08) */
   async shop() {
     const p = open('/shop');

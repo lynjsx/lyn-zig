@@ -426,7 +426,39 @@ pub fn looksLikeJsxStart(source: []const u8, pos: usize) bool {
     // Check keywords like `return` or `else`
     if (back >= 6 and std.mem.eql(u8, source[back - 6 .. back], "return")) return true;
     if (back >= 4 and std.mem.eql(u8, source[back - 4 .. back], "else")) return true;
+    if (back >= 6 and std.mem.eql(u8, source[back - 6 .. back], "orelse")) return true;
+    if (back >= 5 and std.mem.eql(u8, source[back - 5 .. back], "catch")) return true;
+    // if (cond) <p>...</p>: after any other `)` it is a comparison
+    if (prev == ')') {
+        var depth: usize = 0;
+        var i = back;
+        while (i > 0) {
+            i -= 1;
+            if (source[i] == ')') depth += 1;
+            if (source[i] == '(') {
+                depth -= 1;
+                if (depth == 0) break;
+            }
+            if (source[i] == ';') return false;
+        }
+        while (i > 0 and std.ascii.isWhitespace(source[i - 1])) i -= 1;
+        return i >= 2 and std.mem.eql(u8, source[i - 2 .. i], "if") and (i == 2 or !(std.ascii.isAlphanumeric(source[i - 3]) or source[i - 3] == '_'));
+    }
     return false;
+}
+
+test "markup starts after if (...), not after another )" {
+    const starts = struct {
+        fn f(src: []const u8) bool {
+            return looksLikeJsxStart(src, std.mem.indexOfScalar(u8, src, '<').?);
+        }
+    }.f;
+    try std.testing.expect(starts("if (a) <p>x</p>"));
+    try std.testing.expect(starts("return if ((a) and f(b))\n    <p>x</p>"));
+    try std.testing.expect(starts("x orelse <p>x</p>"));
+    try std.testing.expect(!starts("(a) <b"));
+    try std.testing.expect(!starts("notif (a) <b"));
+    try std.testing.expect(!starts("if (f(a) <b) c"));
 }
 
 test "jsx parser parses nested elements, components, fragments, handlers, and permissions" {

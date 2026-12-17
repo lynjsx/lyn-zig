@@ -51,6 +51,12 @@ const targets = [_]Target{
         "//lyn:route GET /x\n//lyn:auth admin\npub fn Page() lyn.Node {\n    var n = lyn.state(0);\n    return (<main class=\"a\" {...p}><b onClick={() => n += 1}>{n}</b><><i/></></main>);\n}\n",
         "pub fn f(a: u8) ![]const u8 { return \"}\"; }\n//lyn:ratelimit 1 2 key=\"\\",
     } },
+    .{ .name = "lynz component bodies", .run = componentBodies, .seeds = &.{
+        @embedFile("lynz/app/ui/pages/if/forms.lynz"),
+        @embedFile("lynz/app/ui/pages/if/markup.lynz"),
+        @embedFile("lynz/app/ui/pages/if/returns.lynz"),
+        "pub fn P(a: ?i64) !lyn.Node {\n    var n = lyn.state(0);\n    const v = a orelse return (<p>{n}</p>);\n    for (0..3) |i| { if (i == n) return error.X; }\n    const s = b: { while (n > v) : (n -= 1) { break :b \"x\"; } };\n    return if (n > 0) <b permission=\"k\" onClick={() => n = v}>{s}</b> else <i/>;\n}\n",
+    } },
     .{ .name = "language server", .run = languageServer, .seeds = &.{
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\"},\"position\":{\"line\":0,\"character\":4}}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a\",\"text\":\"<b/>\"}}}",
@@ -183,6 +189,12 @@ fn urlsAndCss(input: []const u8) !void {
 fn lynzSource(input: []const u8) !void {
     var c = try lyn.compiler.compileSource(allocator, input, "fuzz.lynz");
     c.deinit();
+}
+
+fn componentBodies(input: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    _ = try lyn.codegen.generate(arena.allocator(), &.{.{ .path = "fuzz.lynz", .rel = "fuzz.lynz", .src = input }});
 }
 
 fn languageServer(input: []const u8) !void {
