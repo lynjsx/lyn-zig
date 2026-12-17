@@ -76,7 +76,7 @@ pub const MemoryCache = struct {
         var it = self.entries.iterator();
         while (it.next()) |e| {
             if (now_sec) |now| {
-                if (now <= e.value_ptr.expires_at_sec orelse continue) continue;
+                if (now <= (e.value_ptr.expires_at_sec orelse continue)) continue;
             } else {
                 if (left == 0) return;
                 left -= 1;
