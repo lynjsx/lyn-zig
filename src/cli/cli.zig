@@ -933,7 +933,7 @@ test "cli version, help, ui:list, and check commands" {
     defer w.deinit();
 
     try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "version" }, &w.writer));
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "lynz v0.2.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "lynz v0.3.0") != null);
 
     w.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "ui:list" }, &w.writer));

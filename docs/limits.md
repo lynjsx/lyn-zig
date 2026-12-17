@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the nine current architectural limits of Lyn-Zig `v0.2.0`, why each exists, and the cleanest workaround today.
+Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the nine current architectural limits of Lyn-Zig `v0.3.0`, why each exists, and the cleanest workaround today.
 
 ---
 
@@ -114,7 +114,7 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 ## Summary Comparison Table
 
-| Area | Available Today (`v0.2.0`) | Planned Roadmap |
+| Area | Available Today (`v0.3.0`) | Planned Roadmap |
 | --- | --- | --- |
 | Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | `lyn.call`, nested layouts, more of Zig in the browser (section 9) |
 | SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |
