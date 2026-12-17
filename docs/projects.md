@@ -34,7 +34,7 @@ Think of `lyn.json` as the project map read by `lynz check`, `lynz list`, `lynz 
 
 | Key | Default | Accepted Types | Purpose |
 | --- | --- | --- | --- |
-| `sources` | `"ui"` | string (e.g. `"ui"`) or object (e.g. `{"ui": "app"}`) | Root directory recursively scanned for `.lynz` files. |
+| `sources` | `"ui"` | string (e.g. `"ui"`) or object (e.g. `{"ui": "app"}`) | Root directory recursively scanned for `.lynz` files. In the object form the **key** is the folder, as in Lyn PHP (where the value is that folder's PHP namespace); Lyn-Zig has no namespaces, so the value is ignored, and only the first key is scanned. `{"ui": "app"}` scans `ui/`; write `"sources": "app"` to scan `app/`. |
 | `cache` | `".lyn-cache"` | string | Directory where `lynz compile` / `lynz cache` / `lynz serve` emit `<cache>/gen/`. |
 | `pages` | `"ui/pages"` | string | Folder containing file-based page components (`index.lynz`, `[slug].lynz`, `layout.lynz`, `not_found.lynz`). |
 | `public` | `"public"` | string | Static assets served directly by `lyn.App` (CSS, images, fonts) and watched by HMR for CSS hot swaps. |

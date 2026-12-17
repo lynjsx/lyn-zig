@@ -289,13 +289,29 @@ fn addErr(outcome: *ValidationOutcome, field: []const u8, comptime fmt: []const 
     try outcome.errors.append(outcome.allocator, .{ .field = field, .message = msg });
 }
 
+/// One address as people type it: `local@domain`, nothing that could be another header line or a second address.
+///  - local part: 1 to 64 bytes, no control characters (NUL, CR, LF, tab...), spaces or `"(),:;<>[\]`, and no `@`;
+///  - domain: dot-separated labels of letters, digits, `-` (not first or last) or UTF-8 (international names), each 1
+///    to 63 bytes, at least two of them;
+///  - 254 bytes at most in all.
 fn isValidEmail(s: []const u8) bool {
+    if (s.len > 254) return false;
     const at = std.mem.indexOfScalar(u8, s, '@') orelse return false;
-    if (at == 0 or at + 3 >= s.len) return false;
-    if (std.mem.indexOfScalarPos(u8, s, at + 1, '@') != null) return false;
+    const local = s[0..at];
     const domain = s[at + 1 ..];
-    const dot = std.mem.lastIndexOfScalar(u8, domain, '.') orelse return false;
-    return dot > 0 and dot + 1 < domain.len;
+    if (local.len == 0 or local.len > 64) return false;
+    for (local) |c| {
+        if (c < 0x21 or c == 0x7f) return false;
+        if (std.mem.indexOfScalar(u8, "\"(),:;<>@[\\]", c) != null) return false;
+    }
+    if (local[0] == '.' or local[local.len - 1] == '.' or std.mem.indexOf(u8, local, "..") != null) return false;
+    var labels = std.mem.splitScalar(u8, domain, '.');
+    var count: usize = 0;
+    while (labels.next()) |label| : (count += 1) {
+        if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return false;
+        for (label) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c >= 0x80)) return false;
+    }
+    return count >= 2 and std.unicode.utf8ValidateSlice(s);
 }
 
 fn isValidUuid(s: []const u8) bool {
@@ -338,12 +354,17 @@ pub fn parseDecimal(s: []const u8) ?f64 {
     return f;
 }
 
+/// A real calendar date `YYYY-MM-DD` (year 1900 or later): `2000-02-30` and `2023-02-29` are not.
 fn isValidIsoDate(s: []const u8) bool {
     if (s.len != 10 or s[4] != '-' or s[7] != '-') return false;
+    for (s, 0..) |c, i| if (i != 4 and i != 7 and !std.ascii.isDigit(c)) return false;
     const y = std.fmt.parseInt(u16, s[0..4], 10) catch return false;
     const m = std.fmt.parseInt(u8, s[5..7], 10) catch return false;
     const d = std.fmt.parseInt(u8, s[8..10], 10) catch return false;
-    return y >= 1900 and m >= 1 and m <= 12 and d >= 1 and d <= 31;
+    if (y < 1900 or m < 1 or m > 12 or d < 1) return false;
+    const leap = (y % 4 == 0 and y % 100 != 0) or y % 400 == 0;
+    const days = [_]u8{ 31, if (leap) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return d <= days[m - 1];
 }
 
 test "validator enforces rules, returns only validated keys, and fails closed on unknown rule" {
@@ -396,4 +417,19 @@ test "numeric rules refuse NaN, inf and non-decimal forms (H-23)" {
     var ok = try validate(allocator, &.{.{ .name = "qty", .value = "2.5" }}, &.{.{ .field = "qty", .rules = "numeric|min:1|max:10" }});
     defer ok.deinit();
     try std.testing.expect(ok.ok());
+}
+
+test "email refuses control characters and odd shapes, date refuses days that don't exist (DC-27)" {
+    for ([_][]const u8{ "\x00@y.io", "a\x00b@y.io", "a\r\nBcc: x@evil.io@y.io", "a b@y.io", "\t@y.io", "a@y\x00.io", "a@y.io\n", "a@b@y.io", "a@y", "a@.io", "a@y..io", "a@-y.io", "<a>@y.io", ".a@y.io", "a..b@y.io", "a@y.io\xff" }) |bad| {
+        try std.testing.expect(!isValidEmail(bad));
+    }
+    for ([_][]const u8{ "ada@lynjsx.com", "first.last+tag@mail.example.co.uk", "o'brien@x-y.io", "user@b\xc3\xbccher.de" }) |good| {
+        try std.testing.expect(isValidEmail(good));
+    }
+    for ([_][]const u8{ "2000-02-30", "2023-02-29", "1900-02-29", "2024-04-31", "2024-13-01", "2024-00-10", "2024-01-00", "+024-01-01", "2024-1-01", "1899-12-31" }) |bad| {
+        try std.testing.expect(!isValidIsoDate(bad));
+    }
+    for ([_][]const u8{ "2000-02-29", "2024-02-29", "2023-12-31", "1900-01-01" }) |good| {
+        try std.testing.expect(isValidIsoDate(good));
+    }
 }

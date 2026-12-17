@@ -80,6 +80,26 @@ pub const ProjectConfig = struct {
     }
 };
 
+test "lyn.json sources: a string is the folder, in an object the key is (DC-29)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][2][]const u8{
+        .{ "{\"sources\": \"app\"}", "app" },
+        .{ "{\"sources\": {\"ui\": \"app\"}}", "ui" },
+        .{ "{\"sources\": {\"web\": \"does-not-exist\"}}", "web" },
+        .{ "{}", "ui" },
+    }) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "lyn.json", .data = c[0] });
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(root);
+        var cfg = try ProjectConfig.loadOrDefault(a, io, root);
+        defer cfg.deinit(a);
+        try std.testing.expectEqualStrings(c[1], cfg.sources_dir);
+    }
+}
+
 pub const DiscoveredRoute = struct {
     method: []u8,
     path: []u8,
