@@ -231,6 +231,8 @@ pub fn isRenderableAttrName(name: []const u8) bool {
 /// Element names: a letter, then letters, digits, `-`, `_`, `.` or `:` (custom elements, SVG).
 pub fn isTagName(tag: []const u8) bool {
     if (tag.len == 0 or tag.len > 128 or !std.ascii.isAlphabetic(tag[0])) return false;
+    // Nothing ends a <plaintext>: the rest of the page would become its text
+    if (std.ascii.eqlIgnoreCase(tag, "plaintext")) return false;
     for (tag) |c| {
         if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ':' or c == '.')) return false;
     }
@@ -256,6 +258,13 @@ pub fn safeUrlFor(allocator: std.mem.Allocator, url: []const u8, attr: []const u
             const checked = try safeUrlImpl(allocator, u, true);
             defer allocator.free(checked);
             if (!std.mem.eql(u8, checked, u)) return allocator.dupe(u8, "about:blank");
+            // The whole candidate without its whitespace too: `java<TAB>script:` is refused here as in href and src
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(allocator);
+            for (t) |c| if (!(c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c)) try joined.append(allocator, c);
+            const whole = try safeUrlImpl(allocator, joined.items, true);
+            defer allocator.free(whole);
+            if (!std.mem.eql(u8, whole, joined.items)) return allocator.dupe(u8, "about:blank");
         }
         return allocator.dupe(u8, url);
     }
@@ -342,7 +351,16 @@ pub fn escapeCssValue(allocator: std.mem.Allocator, out: *std.ArrayList(u8), inp
     }
 }
 
-pub fn render(allocator: std.mem.Allocator, node: Node) ![]u8 {
+/// How deeply nodes may nest in one render (elements, fragments, islands and gated content each count one level).
+/// Rendering is recursive: a tree built from data (a comment thread, a JSON document) could otherwise use up the stack
+/// and stop the whole process. 1,000 levels fit the 16 MiB stack of a server thread with room to spare, and the 8 MiB
+/// main thread too; browsers themselves stop nesting at 512. A deeper tree fails with `error.RenderTooDeep` (a 500 for
+/// that request only).
+pub const max_render_depth: usize = 1000;
+
+pub const RenderError = std.mem.Allocator.Error || error{RenderTooDeep};
+
+pub fn render(allocator: std.mem.Allocator, node: Node) RenderError![]u8 {
     return renderWithPermissions(allocator, node, .{});
 }
 
@@ -350,11 +368,89 @@ pub fn renderWithPermissions(
     allocator: std.mem.Allocator,
     node: Node,
     perms: PermissionContext,
-) ![]u8 {
+) RenderError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try renderInto(allocator, &out, node, perms);
+    try renderInto(allocator, &out, node, perms, 0);
     return out.toOwnedSlice(allocator);
+}
+
+/// Elements whose content the HTML parser reads as raw text, not markup: entities are not decoded in them, and only
+/// their own end tag ends them.
+pub const RawTextKind = enum { none, script_code, script_data, style, other };
+
+pub fn rawTextKind(tag: []const u8, attrs: []const Attr) RawTextKind {
+    if (std.ascii.eqlIgnoreCase(tag, "script")) {
+        for (attrs) |a| {
+            if (!std.ascii.eqlIgnoreCase(a.name, "type") or a.value != .string) continue;
+            return if (isScriptCodeType(a.value.string)) .script_code else .script_data;
+        }
+        return .script_code;
+    }
+    if (std.ascii.eqlIgnoreCase(tag, "style")) return .style;
+    for ([_][]const u8{ "xmp", "iframe", "noembed", "noframes", "noscript" }) |t| {
+        if (std.ascii.eqlIgnoreCase(tag, t)) return .other;
+    }
+    return .none;
+}
+
+/// A `<script type>` the browser runs: none, a JavaScript MIME type or `module`. Anything else (`application/json`,
+/// `application/ld+json`, `text/template`) is data.
+fn isScriptCodeType(type_attr: []const u8) bool {
+    const t = std.mem.trim(u8, type_attr, " \t\n\r\x0c");
+    if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "module")) return true;
+    const essence = std.mem.trim(u8, t[0 .. std.mem.indexOfScalar(u8, t, ';') orelse t.len], " \t");
+    for ([_][]const u8{ "text/javascript", "application/javascript", "application/ecmascript", "text/ecmascript", "application/x-javascript", "text/jscript", "text/livescript", "text/x-javascript", "text/x-ecmascript" }) |m| {
+        if (std.ascii.eqlIgnoreCase(essence, m)) return true;
+    }
+    return false;
+}
+
+/// Text inside a raw-text element. Entity escaping would show `&lt;` literally (and break JSON), so `text()` there is
+/// written so that it can't end the element:
+///  - `<script>` that runs (no type, a JavaScript type, `module`): text is never written. Text is data, and data
+///    must not become code; put your own code in with `rawHtml` (or a `src`).
+///  - `<script type="application/json">` and other data types: `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`... JSON
+///    reads them back the same (they can only be in its strings), and `</script>` can't appear.
+///  - `<style>`: `<` as the CSS escape `\3c ` (and `\` kept), so `</style>` can't appear.
+///  - other raw-text elements (`noscript`, `iframe`, `xmp`...): entity-escaped as everywhere else.
+fn writeRawText(allocator: std.mem.Allocator, out: *std.ArrayList(u8), kind: RawTextKind, s: []const u8) !void {
+    switch (kind) {
+        .none, .other => try escapeHtml(allocator, out, s),
+        .script_code => {},
+        .script_data => {
+            var i: usize = 0;
+            while (i < s.len) : (i += 1) {
+                const c = s[i];
+                switch (c) {
+                    '<' => try out.appendSlice(allocator, "\\u003c"),
+                    '>' => try out.appendSlice(allocator, "\\u003e"),
+                    '&' => try out.appendSlice(allocator, "\\u0026"),
+                    0xE2 => if (i + 2 < s.len and s[i + 1] == 0x80 and (s[i + 2] == 0xA8 or s[i + 2] == 0xA9)) {
+                        try out.appendSlice(allocator, if (s[i + 2] == 0xA8) "\\u2028" else "\\u2029");
+                        i += 2;
+                    } else try out.append(allocator, c),
+                    else => try out.append(allocator, c),
+                }
+            }
+        },
+        .style => for (s) |c| {
+            if (c == '<') try out.appendSlice(allocator, "\\3c ") else try out.append(allocator, c);
+        },
+    }
+}
+
+/// The children of a raw-text element: text as `writeRawText` says, `rawHtml` as it is (it is trusted), and elements
+/// dropped (there are none in raw text).
+fn renderRawChildren(allocator: std.mem.Allocator, out: *std.ArrayList(u8), kind: RawTextKind, children: []const Node, perms: PermissionContext, depth: usize) RenderError!void {
+    if (depth > max_render_depth) return error.RenderTooDeep;
+    for (children) |child| switch (child) {
+        .text => |s| try writeRawText(allocator, out, kind, s),
+        .raw_html => |s| try out.appendSlice(allocator, s),
+        .fragment => |list| try renderRawChildren(allocator, out, kind, list, perms, depth + 1),
+        .gated => |g| if (perms.isAllowed(g.permission)) try renderRawChildren(allocator, out, kind, g.children, perms, depth + 1),
+        .empty, .element, .island => {},
+    };
 }
 
 fn renderInto(
@@ -362,19 +458,21 @@ fn renderInto(
     out: *std.ArrayList(u8),
     node: Node,
     perms: PermissionContext,
-) std.mem.Allocator.Error!void {
+    depth: usize,
+) RenderError!void {
+    if (depth > max_render_depth) return error.RenderTooDeep;
     switch (node) {
         .empty => {},
         .text => |s| try escapeHtml(allocator, out, s),
         .raw_html => |s| try out.appendSlice(allocator, s),
         .fragment => |children| {
             for (children) |child| {
-                try renderInto(allocator, out, child, perms);
+                try renderInto(allocator, out, child, perms, depth + 1);
             }
         },
         .gated => |g| {
             if (!perms.isAllowed(g.permission)) return;
-            for (g.children) |child| try renderInto(allocator, out, child, perms);
+            for (g.children) |child| try renderInto(allocator, out, child, perms, depth + 1);
         },
         .island => |isl| {
             if (isl.permission) |perm_key| {
@@ -389,7 +487,7 @@ fn renderInto(
             try out.appendSlice(allocator, "\" data-lyn-state=\"");
             try escapeHtml(allocator, out, isl.state_json);
             try out.appendSlice(allocator, "\">");
-            try renderInto(allocator, out, isl.inner.*, perms);
+            try renderInto(allocator, out, isl.inner.*, perms, depth + 1);
             try out.appendSlice(allocator, "</div>");
         },
         .element => |elem| {
@@ -523,11 +621,14 @@ fn renderInto(
             try out.append(allocator, '>');
             if (isVoidElement(elem.tag)) return;
 
+            const raw_kind = rawTextKind(elem.tag, elem.attrs);
             if (trusted_html) |raw| {
                 try out.appendSlice(allocator, raw);
+            } else if (raw_kind != .none) {
+                try renderRawChildren(allocator, out, raw_kind, elem.children, perms, depth + 1);
             } else {
                 for (elem.children) |child| {
-                    try renderInto(allocator, out, child, perms);
+                    try renderInto(allocator, out, child, perms, depth + 1);
                 }
             }
 
@@ -655,4 +756,71 @@ test "elements with html={...} are marked for the browser, whatever their value"
     const object = try render(a, el("object", &.{Attr.str("data", "/files/a.pdf")}, &.{}));
     defer a.free(object);
     try std.testing.expectEqualStrings("<object data=\"/files/a.pdf\"></object>", object);
+}
+
+fn deepChain(a: std.mem.Allocator, levels: usize) !Node {
+    var n = text("leaf");
+    for (0..levels) |_| {
+        const kids = try a.alloc(Node, 1);
+        kids[0] = n;
+        n = .{ .element = .{ .tag = "div", .children = kids } };
+    }
+    return n;
+}
+
+test "a tree nested deeper than max_render_depth fails that render, never the process (DC-17)" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    // 7,000 levels used to overflow the stack of a server thread and stop the whole server (Bus error)
+    try std.testing.expectError(error.RenderTooDeep, render(a, try deepChain(arena.allocator(), 7000)));
+    try std.testing.expectError(error.RenderTooDeep, render(a, try deepChain(arena.allocator(), max_render_depth + 1)));
+    const ok = try render(a, try deepChain(arena.allocator(), max_render_depth - 1));
+    defer a.free(ok);
+    try std.testing.expect(std.mem.indexOf(u8, ok, "<div>leaf</div>") != null);
+    // Fragments count too
+    var frag = text("x");
+    for (0..max_render_depth + 1) |_| {
+        const kids = try arena.allocator().alloc(Node, 1);
+        kids[0] = frag;
+        frag = .{ .fragment = kids };
+    }
+    try std.testing.expectError(error.RenderTooDeep, render(a, frag));
+}
+
+test "text in raw-text elements never runs and can't end them (DC-18)" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { Node, []const u8 }{
+        // A tag name from data that is `script`: its text is data, so it is not written (it used to run)
+        .{ el("script", &.{Attr.str("id", "tag")}, &.{text("tag-from-data")}), "<script id=\"tag\"></script>" },
+        .{ el("SCRIPT", &.{Attr.str("type", "module")}, &.{text("alert(1)")}), "<SCRIPT type=\"module\"></SCRIPT>" },
+        .{ el("script", &.{Attr.str("type", " text/javascript; charset=utf-8")}, &.{text("alert(1)")}), "<script type=\" text/javascript; charset=utf-8\"></script>" },
+        // Your own code: rawHtml
+        .{ el("script", &.{}, &.{rawHtml("window.x = 1;")}), "<script>window.x = 1;</script>" },
+        // JSON data: readable by JSON.parse, and </script> can't appear
+        .{ el("script", &.{Attr.str("type", "application/json")}, &.{text("{\"a\":\"b</script><script>alert(1)</script>&\u{2028}\"}")}), "<script type=\"application/json\">{\"a\":\"b\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\\u0026\\u2028\"}</script>" },
+        .{ el("style", &.{}, &.{text("a > b { color: red } </style><script>alert(1)</script>")}), "<style>a > b { color: red } \\3c /style>\\3c script>alert(1)\\3c /script></style>" },
+        .{ el("noscript", &.{}, &.{text("</noscript><img src=x onerror=alert(1)>")}), "<noscript>&lt;/noscript&gt;&lt;img src=x onerror=alert(1)&gt;</noscript>" },
+        // Elements have no place in raw text
+        .{ el("script", &.{Attr.str("type", "application/json")}, &.{ el("b", &.{}, &.{text("x")}), text("1") }), "<script type=\"application/json\">1</script>" },
+        // Nothing would end it
+        .{ el("plaintext", &.{}, &.{text("x")}), "" },
+    };
+    for (cases) |c| {
+        const html = try render(a, c[0]);
+        defer a.free(html);
+        try std.testing.expectEqualStrings(c[1], html);
+    }
+}
+
+test "srcset: a candidate split by whitespace is checked whole too (DC-19)" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "java\tscript:alert(1)", "/a.png 1x, java\nscript:alert(1) 2x", "  java\x0cscript:alert(1)" }) |v| {
+        const html = try render(a, el("img", &.{Attr.str("srcset", v)}, &.{}));
+        defer a.free(html);
+        try std.testing.expectEqualStrings("<img srcset=\"about:blank\">", html);
+    }
+    const ok = try render(a, el("img", &.{Attr.str("srcset", "/a.png 1x, https://cdn.example/b.png 2x")}, &.{}));
+    defer a.free(ok);
+    try std.testing.expectEqualStrings("<img srcset=\"/a.png 1x, https://cdn.example/b.png 2x\">", ok);
 }
