@@ -1,0 +1,15 @@
+const lyn = @import("lyn");
+
+const Row = struct { id: i64, name: []const u8 };
+
+// A keyed list the browser reorders: the row whose input has the focus keeps it
+//lyn:route GET /focus
+pub fn Focus() lyn.Node {
+    var rows = lyn.state([_]Row{ .{ .id = 1, .name = "a" }, .{ .id = 2, .name = "b" }, .{ .id = 3, .name = "c" } });
+    return (
+        <main>
+            <ul id="rows">{lyn.map(rows, (r) => <li key={r.id}><input class={r.name} value={r.name} /></li>)}</ul>
+            <button id="rotate" onClick={() => rows = .{ rows[2], rows[0], rows[1] }}>rotate</button>
+        </main>
+    );
+}

@@ -412,6 +412,17 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **Validation.** `email` refuses control characters, spaces and odd shapes (`a..b@x.com`, `a@-x.com`); `date` refuses days that don't exist (`2025-02-30`). | Nothing, unless you stored such values. |
 | **Batch RPC.** `POST /_lyn/rpc` also takes `{"batch": [...]}` (up to 100 calls). | Nothing. |
 
+### Browser Runtime: Island Isolation (December 2026)
+
+| What changed | What you do |
+| --- | --- |
+| **One island's error no longer stops the others.** An island that throws while it registers or on its first render, or whose script fails after SPA navigation or a hot reload, is reported as a `lyn:error` event (`component`, `where`). The other islands keep working. `lynz` wraps each island's code in `__lyn.guard("Name", ...)`, and the runtime has `__lyn.report`. | Nothing. For islands you write by hand with `Page.addIslandScript`, wrap the code in `__lyn.guard("Name", () => { ... })` so a report names the component. ([Components](components.md#when-browser-code-fails)) |
+| **SPA navigation loads the new page's `<script src>` files** in its `<body>`, once each and with the nonce, before its components run. | Nothing. Tests that run `nav.js` in a fake DOM that never fires a script's `onload` must set `__lyn.loadScript = async (src) => {}`. ([Pages](pages.md)) |
+| **A keyed row that moves keeps the focus** and the caret of its input. | Give reorderable `lyn.map` rows a `key={...}`. |
+| **On the first load, numbers keep the server's text** when the browser would write them another way, for example an `i64` past 2^53. The text changes when the value does. A browser setting, `__lyn.keepServerText = true` (set before the components' code), keeps all of the server's text until it changes. | Nothing. |
+| **`__pe.h` never makes a `<script>` or `<base>`** (any case, SVG too), nor an element whose tag isn't a tag name. Such an element renders nothing and is reported once. Compiled `.lynz` markup always names its tags, so it isn't affected. The server's `lyn.node` writer already refuses tag names that aren't names. | Nothing. |
+| **`call()` in the shared runtime** exposes `errorData` and the HTTP status `code`. | Nothing: `lynz` doesn't support `lyn.call` (`LYNZ013`), so no Zig page uses it. |
+
 ---
 
 ## Common Mistakes & Troubleshooting

@@ -1390,8 +1390,12 @@ const CompGen = struct {
         const fd = self.fd.?;
         for (self.em.rpcs_used.keys()) |name| try self.fg.p.expose(self.fg.file, fd.start, name);
 
+        // In lyn.guard(): an exception while it registers is reported with its name, and when its script is run
+        // again (navigation, a hot reload) the report says which component it was
         var js: std.ArrayList(u8) = .empty;
-        try js.appendSlice(a, "__lyn.register(");
+        try js.appendSlice(a, "__lyn.guard(");
+        try zx.appendJsString(a, &js, fd.name);
+        try js.appendSlice(a, ",()=>{__lyn.register(");
         try zx.appendJsString(a, &js, fd.name);
         try js.appendSlice(a, ",{");
         var sections: usize = 0;
@@ -1415,7 +1419,7 @@ const CompGen = struct {
             sections += 1;
             try js.print(a, "{s}:{s}{s}{s}", .{ sec.name, sec.open, sec.body, sec.close });
         }
-        try js.appendSlice(a, "});");
+        try js.appendSlice(a, "});});");
 
         var has_live = false;
         for (self.states.items) |s| {

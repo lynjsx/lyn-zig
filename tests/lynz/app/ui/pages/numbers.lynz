@@ -1,0 +1,25 @@
+const lyn = @import("lyn");
+
+const Pair = struct { id: i64, a: i64, b: i64 };
+
+// Numbers as Zig's {d} writes them, which the browser may write another way: hydration keeps the server's text
+//lyn:route GET /numbers
+pub fn Numbers() lyn.Node {
+    var n = lyn.state(@as(i64, 0));
+    var big = lyn.state(@as(i64, 9007199254740993));
+    var neg = lyn.state(@as(f64, -0.0));
+    var clicks = lyn.state(@as(i64, 0));
+    var pairs = lyn.state([_]Pair{.{ .id = 1, .a = 0, .b = 0 }});
+    return (
+        <main>
+            <p id="nn">{n}{n}</p>
+            <p id="big">{big}</p>
+            <p id="neg">{neg}</p>
+            <p id="clicks">{clicks}</p>
+            <ul id="pairs">{lyn.map(pairs, (p) => <li key={p.id}>{p.a}{p.b}</li>)}</ul>
+            <button id="other" onClick={() => clicks += 1}>other</button>
+            <button id="small" onClick={() => big = 5}>small</button>
+            <button id="one" onClick={() => n = 1}>one</button>
+        </main>
+    );
+}

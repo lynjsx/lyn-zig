@@ -10,11 +10,21 @@ const fs = require('fs');
 const file = (name) => path.join(__dirname, name);
 console.error = () => {};
 
-function open(url) {
+/** The page at url in a fake browser; with loading, its scripts run while the document is still loading, as a real
+ * browser runs those at the end of the <body>: the islands hydrate together, on DOMContentLoaded. */
+function open(url, loading) {
   const pages = JSON.parse(fs.readFileSync(file('pages.json'), 'utf8'));
   const answers = JSON.parse(fs.readFileSync(file('rpc.json'), 'utf8'));
   const { installBrowser, settle } = require('./fake-browser.js');
   const b = installBrowser(pages, url);
+  // As a browser: an element that leaves the document (a row moved, or a whole page swapped) loses the focus
+  const { FakeNode } = require('./fake-dom.js');
+  const removeChild = FakeNode.prototype.removeChild;
+  FakeNode.prototype.removeChild = function (node) {
+    const active = global.document && global.document.activeElement;
+    if (active && typeof node.contains === 'function' && node.contains(active)) global.document.activeElement = global.document.body;
+    return removeChild.call(this, node);
+  };
   const pageFetch = global.fetch;
   const calls = [];
   global.fetch = async (u, opts) => {
@@ -28,7 +38,12 @@ function open(url) {
     }
     return pageFetch(u, opts);
   };
+  if (loading) b.document.readyState = 'loading';
   b.start(file('lyn.js'));
+  if (loading) {
+    b.document.readyState = 'interactive';
+    b.document.dispatchEvent({ type: 'DOMContentLoaded' });
+  }
   const text = (sel) => b.$(sel).textContent;
   const type = async (sel, value) => {
     const el = b.$(sel);
@@ -40,7 +55,27 @@ function open(url) {
     b.$(sel).click();
     await settle(20);
   };
-  return { ...b, calls, text, type, click, settle };
+  return { ...b, pages, calls, text, type, click, settle };
+}
+
+/** The errors reported, as "component: where: message" (the error's name for code that doesn't parse). */
+const failures = (p) => p.errors.map((e) => e.component + ': ' + e.where + ': ' + (e.error instanceof SyntaxError ? 'SyntaxError' : e.error && e.error.message));
+
+/** Whether the island of comp counts a click. */
+async function works(p, comp) {
+  const el = p.$('[data-pe-comp="' + comp + '"]');
+  el.querySelector('button').click();
+  await p.settle(20);
+  return el.querySelector('button').textContent === '1';
+}
+
+/** The islands of /first-render: Broken's code throws on its first render, First and Third work. */
+async function brokenOnFirstRender(p) {
+  assert.ok(await works(p, 'First'), 'the island before it works');
+  assert.ok(await works(p, 'Third'), 'the island after it works');
+  assert.ok(!(await works(p, 'Broken')), 'the broken one stays as the server rendered it');
+  // (an error no lyn.guard() or hydration took would be here as { script }: thrown out of the page's script)
+  assert.deepStrictEqual(failures(p), ['Broken: hydrating: broken on first render'], 'reported once, with its component');
 }
 
 const scenarios = {
@@ -137,6 +172,103 @@ const scenarios = {
     const p = open('/isolated');
     await p.click('[id="tally"]');
     assert.strictEqual(p.text('[id="tally"]'), '1');
+  },
+
+  /** An island whose code throws on its first render is reported, and the islands before and after it work */
+  async firstRender() {
+    await brokenOnFirstRender(open('/first-render', true));
+  },
+
+  /** The same when each island hydrates as its component registers (the document had loaded) */
+  async firstRenderLoaded() {
+    await brokenOnFirstRender(open('/first-render', false));
+  },
+
+  /** One of three component scripts doesn't parse after SPA navigation: the others still run (as on a first load) */
+  async navigating() {
+    const p = open('/trio-home');
+    await window.__lyn.navigate('/trio');
+    await p.settle(30);
+    assert.deepStrictEqual(p.fullLoads, [], 'swapped in place');
+    assert.strictEqual(location.pathname, '/trio');
+    assert.deepStrictEqual(failures(p), ['Broken: navigating: SyntaxError'], 'the broken script is reported once, with its component');
+    assert.ok(await works(p, 'First'), 'the island before it works');
+    assert.ok(await works(p, 'Third'), 'the island after it works');
+
+    // As a browser runs an added <script>: its error isn't thrown to the code that added it, but fired on the window
+    window.__lyn.evalScript = null;
+    const body = document.body;
+    const appendChild = body.appendChild;
+    const prevented = [];
+    body.appendChild = function (node) {
+      const out = appendChild.call(this, node);
+      if (node.tagName === 'SCRIPT' && !node.hasAttribute('type')) {
+        try {
+          (0, eval)(node.textContent);
+        } catch (error) {
+          const event = { type: 'error', error, message: String(error), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+          window.dispatchEvent(event);
+          prevented.push(event.defaultPrevented);
+        }
+      }
+      return out;
+    };
+    await window.__lyn.navigate('/trio-home');
+    await p.settle(30);
+    p.errors.length = 0;
+    await window.__lyn.navigate('/trio-browser');
+    await p.settle(30);
+    assert.strictEqual(location.pathname, '/trio-browser');
+    assert.deepStrictEqual(failures(p), ['Broken: navigating: SyntaxError'], 'reported once, from the error event');
+    assert.deepStrictEqual(prevented, [true], 'and not also left to the browser as uncaught');
+    assert.ok(await works(p, 'First'), 'the island before it works');
+    assert.ok(await works(p, 'Third'), 'the island after it works');
+  },
+
+  /** One of three component scripts doesn't parse after a hot reload: the others still get their code */
+  async hotReload() {
+    const p = open('/hot');
+    assert.strictEqual(window.__lyn.hmrMode(), 'poll');
+    await p.settle(10);
+    window.__lyn.hmrInterval = 1e9;
+    assert.ok(await works(p, 'Broken'), 'all three work before the edit');
+    assert.deepStrictEqual(p.errors, []);
+    p.pages['/hot'] = p.pages['/hot-edited'];
+    p.pages['/_lyn/hmr'].body = '{"code":"b","css":"a"}';
+    assert.strictEqual(await window.__lyn.hmrCheck(), 'code');
+    assert.deepStrictEqual(failures(p), ['Broken: hot reload: SyntaxError'], 'reported once, with its component');
+    assert.ok(await works(p, 'First'), 'the island before it works');
+    assert.ok(await works(p, 'Third'), 'the island after it works');
+  },
+
+  /** A keyed row that the browser moves keeps the focus (keepingFocus in blocks.js) */
+  async focus() {
+    const p = open('/focus');
+    const order = () => p.$('[id="rows"]').querySelectorAll('input').map((el) => el.getAttribute('class')).join('');
+    assert.strictEqual(order(), 'abc');
+    for (const [name, after] of [['c', 'cab'], ['a', 'bca']]) {
+      const input = p.$('[class="' + name + '"]');
+      input.focus();
+      await p.click('[id="rotate"]');
+      // (the click on the button doesn't take the focus in the fake browser)
+      assert.strictEqual(order(), after);
+      // (assert.ok: a failed strictEqual would print two whole DOM trees)
+      assert.ok(document.activeElement === input, 'the row ' + name + ' keeps the focus when it moves');
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  /** Numbers as Zig's {d} writes them: {n}{n} stays "00", and an i64 past 2^53 keeps the server's text until it changes */
+  async numbers() {
+    const p = open('/numbers');
+    const shown = () => ['nn', 'big', 'neg', 'clicks', 'pairs'].map((id) => p.text('[id="' + id + '"]')).join(' ');
+    assert.strictEqual(shown(), '00 9007199254740993 -0 0 00', 'as the server wrote it');
+    await p.click('[id="other"]');
+    assert.strictEqual(shown(), '00 9007199254740993 -0 1 00', 'after hydration and an update of another value');
+    await p.click('[id="one"]');
+    await p.click('[id="small"]');
+    assert.strictEqual(shown(), '11 5 -0 1 00', 'a value that changes is written');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
   /** Components of other files and the UI Kit's DataTable (DC-07, DC-08) */

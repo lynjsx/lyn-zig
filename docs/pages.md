@@ -226,7 +226,7 @@ fn productPage(ctx: ?*anyopaque, req: *lyn.Request) !lyn.Response {
 | `addHead(raw_head)` | `!void` | Appends trusted raw `<head>` HTML such as `<link rel="stylesheet" href="/app.css">`. |
 | `redirect(url, code)` | `void` | Records `redirect_url` and `redirect_status` (defaults `0` to `302`). When you turn it into a response, `Response.redirect` accepts only local paths (`/login`); use `Response.redirectExternal` for a deliberate off-site target. |
 | `markNotFound()` | `void` | Sets `not_found = true` and `status = 404`. |
-| `addIslandScript(js)` | `!void` | Sets `has_islands = true` and queues an inline island registration script. |
+| `addIslandScript(js)` | `!void` | Sets `has_islands = true` and queues an inline island registration script, rendered as a `<script data-lyn-components>` of its own. Wrap hand-written code in `__lyn.guard("Name", () => { ... })`, as `lynz` does, so an error in it is reported with the component's name. |
 | `useHelper(name)` | `!void` | Marks a `__pe.zig.*` helper for tree-shaken inline bundling. |
 | `spa` | `bool = true` | Wraps `body_html` in `<lyn-slot data-pe-slot="">` and emits `/_lyn/nav.js` plus `lyn-navigation`, `lyn-version`, and `lyn-layouts` meta tags. |
 | `hot` | `bool = false` | Emits `<meta name="lyn-hmr" content="/_lyn/hmr">` and loads `/_lyn/nav.js` and `/_lyn/hmr.js`. |
@@ -248,6 +248,11 @@ When `spa` navigation is enabled, `/_lyn/nav.js` exposes `__lyn.navigate(url, op
 | `__lyn.navigate("/login", { reload: true })` | Forces a full browser navigation (best practice right after sign-in or sign-out so cookies and permissions reload cleanly). |
 
 On standard HTML links, add `data-reload` (`<a href="/logout" data-reload>`) whenever you want to bypass SPA interception and perform a full document load.
+
+What a navigation runs, in this order:
+
+1. **Script files.** The new page may have `<script src>` files in its `<body>` that the current page doesn't (a runtime module, a script you added). Each is loaded once, in page order, with the page's CSP nonce, before the new page's components run.
+2. **Component scripts.** The new page's `<script data-lyn-components>` scripts run one by one, as on a first load. One that throws is reported as a `lyn:error` event (`where: "navigating"`, `component` its name), and the scripts after it still run. The other islands work; the broken one stays as the server rendered it. See [When Browser Code Fails](components.md#when-browser-code-fails).
 
 ---
 
