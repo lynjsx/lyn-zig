@@ -147,5 +147,5 @@ HMR refuses any request that carries proxy headers (`X-Forwarded-For`, `Forwarde
 ## Next Steps
 
 - [Lyn Studio & Dev Error Page](studio.md) — inspect requests, routes, and diagnostics alongside HMR.
-- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ013` diagnostics right inside your editor before you even hit Save.
+- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ014` diagnostics right inside your editor before you even hit Save.
 - [CLI & Scaffolding (`lynz`)](cli.md) — review all `lynz serve` flags.

@@ -112,7 +112,7 @@ Applied 1 migration(s) to ./app.db
 | --- | --- | --- |
 | `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `ui/components/`, and `migrations/`. |
 | `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or the setup file changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced: whoever is signed in to Lyn Admin (or works on the same machine in development) passes, everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
-| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ013`) with exact `file:line:col`. Exits `1` if any error exists. |
+| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ014`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
 | `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
 | `lynz cache [target]` | none | Alias for `lynz compile [target]`: writes `<cache>/app/`. |
@@ -253,7 +253,7 @@ By design, `lynz ui:add DataTable` refuses to overwrite a customized `ui/compone
 
 ### 5. `lynz check` exits with status `1`
 
-Read the `LYNZ001`–`LYNZ013` code and `file:line:col` printed by `lynz check`. For example:
+Read the `LYNZ001`–`LYNZ014` code and `file:line:col` printed by `lynz check`. For example:
 
 ```text
 ui/pages/index.lynz:14:9: error[LYNZ002]: Element with html={...} cannot also have children

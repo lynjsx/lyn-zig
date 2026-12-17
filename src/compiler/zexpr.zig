@@ -203,10 +203,35 @@ pub const Expr = struct {
         unwrap: *Expr,
         binary: struct { op: []const u8, lhs: *Expr, rhs: *Expr },
         catch_expr: struct { lhs: *Expr, capture: ?[]const u8, rhs: *Expr },
-        if_expr: struct { cond: *Expr, capture: ?[]const u8, then: *Expr, otherwise: ?*Expr },
+        if_expr: struct { cond: *Expr, capture: ?[]const u8, then: *Expr, else_capture: ?[]const u8 = null, otherwise: ?*Expr },
+        switch_expr: *Switch,
+        /// `blk: { ... break :blk value; }`
+        block_expr: struct { label: []const u8, stmts: []const *Stmt },
+        /// `return x` inside an expression: `opt orelse return x`
+        return_expr: ?*Expr,
         lambda: Lambda,
         paren: *Expr,
         jsx: *jsx.JsxElement,
+        /// Code a lenient parser couldn't read (see `Parser.lenient`), and why
+        opaque_code: Opaque,
+    };
+};
+
+pub const Opaque = struct { pos: usize, msg: []const u8 };
+
+/// `switch (subject) { a, b...c => body, else => body }`: as a value each prong has an `expr`, as a statement a `stmt`.
+pub const Switch = struct {
+    subject: *Expr,
+    prongs: []const Prong,
+
+    pub const Pattern = struct { from: *Expr, to: ?*Expr = null };
+    pub const Prong = struct {
+        start: usize,
+        /// Empty for `else`
+        patterns: []const Pattern,
+        capture: ?[]const u8 = null,
+        expr: ?*Expr = null,
+        stmt: ?*Stmt = null,
     };
 };
 
@@ -222,18 +247,22 @@ pub const Stmt = struct {
     kind: Kind,
 
     pub const Kind = union(enum) {
-        var_decl: struct { is_const: bool, name: []const u8, init: ?*Expr },
+        var_decl: struct { is_const: bool, name: []const u8, type_src: []const u8 = "", init: ?*Expr },
         destructure: struct { targets: []const Target, value: *Expr },
         assign: struct { op: []const u8, target: *Expr, value: *Expr },
         discard: *Expr,
         expr: *Expr,
         block: struct { label: ?[]const u8, stmts: []const *Stmt },
-        if_stmt: struct { cond: *Expr, capture: ?[]const u8, then: *Stmt, otherwise: ?*Stmt },
-        while_stmt: struct { label: ?[]const u8, cond: *Expr, cont: ?*Stmt, body: *Stmt },
+        if_stmt: struct { cond: *Expr, capture: ?[]const u8, then: *Stmt, else_capture: ?[]const u8 = null, otherwise: ?*Stmt },
+        switch_stmt: *Switch,
+        while_stmt: struct { label: ?[]const u8, cond: *Expr, capture: ?[]const u8 = null, cont: ?*Stmt, body: *Stmt },
         for_stmt: struct { label: ?[]const u8, inputs: []const ForInput, captures: []const []const u8, body: *Stmt },
         break_stmt: ?[]const u8,
+        break_value: struct { label: ?[]const u8, value: *Expr },
         continue_stmt: ?[]const u8,
         return_stmt: ?*Expr,
+        /// Code a lenient parser couldn't read (see `Parser.lenient`), and why
+        opaque_code: Opaque,
     };
 
     pub const Target = struct { decl: ?enum { var_, const_ } = null, name: ?[]const u8 = null, expr: ?*Expr = null };
@@ -254,6 +283,15 @@ pub const Parser = struct {
     /// Set when the code uses something Zig has that this translation doesn't (rather than a typo)
     unsupported: bool = false,
     depth: usize = 0,
+    /// For the body of a component, which is any Zig: what this parser can't read becomes `opaque_code` (up to the end
+    /// of that expression or statement) instead of an error, so the ifs and returns around it are still understood
+    lenient: bool = false,
+    /// Markup in the source ([start, end], in order): skipped whole when code is skipped
+    markup: []const [2]usize = &.{},
+    /// In the body of a switch prong, which ends at a ','
+    in_prong: bool = false,
+    /// In the branch before an `else`, whose statement has no ';': `if (c) a = 1 else a = 2;`
+    before_else: bool = false,
 
     const max_depth = 200;
 
@@ -317,12 +355,96 @@ pub const Parser = struct {
 
     fn new(self: *Parser, start: usize, kind: Expr.Kind) ParseError!*Expr {
         const e = try self.arena.create(Expr);
-        e.* = .{ .start = start, .end = self.lex.pos, .kind = kind };
+        e.* = .{ .start = start, .end = @max(start, self.lex.pos), .kind = kind };
         return e;
     }
 
     pub fn atEnd(self: *Parser) bool {
         return self.peek().tag == .eof;
+    }
+
+    // --- code that can't be read (lenient)
+
+    /// The next token, with markup as one token.
+    fn skipToken(self: *Parser) Token {
+        const t = self.peek();
+        for (self.markup) |m| if (m[0] == t.start and t.tag != .eof) {
+            self.lex.pos = m[1];
+            return .{ .tag = .invalid, .start = m[0], .end = m[1] };
+        };
+        return self.advance();
+    }
+
+    /// Skips to the end of the expression: a ';', ',', ')', ']', '}' of the code around it, or the `else` of an if
+    /// around it.
+    fn skipExpr(self: *Parser) void {
+        var depth: usize = 0;
+        var ifs: usize = 0;
+        while (true) {
+            const t = self.peek();
+            if (t.tag == .eof) return;
+            if (depth == 0) {
+                if (self.isP(t, ";") or self.isP(t, ",") or self.isP(t, ")") or self.isP(t, "]") or self.isP(t, "}")) return;
+                if (self.isP(t, "if") or self.isP(t, "for") or self.isP(t, "while")) ifs += 1;
+                if (self.isP(t, "else")) {
+                    if (ifs == 0) return;
+                    ifs -= 1;
+                }
+            }
+            if (self.isP(t, "(") or self.isP(t, "[") or self.isP(t, "{")) depth += 1;
+            if (self.isP(t, ")") or self.isP(t, "]") or self.isP(t, "}")) depth -= 1;
+            _ = self.skipToken();
+        }
+    }
+
+    /// Skips a statement: to its ';', or to the '}' that ends it (a loop's or a block's).
+    fn skipStmt(self: *Parser) void {
+        const start = self.lex.pos;
+        const first = self.peek();
+        const blocky = for ([_][]const u8{ "for", "while", "inline", "switch", "if", "comptime", "defer", "errdefer", "nosuspend", "{" }) |k| {
+            if (self.isP(first, k)) break true;
+        } else first.tag == .ident and self.isP(self.peekN(1), ":");
+        var depth: usize = 0;
+        while (true) {
+            const t = self.peek();
+            if (t.tag == .eof) return;
+            if (depth == 0 and self.isP(t, "}")) {
+                if (self.lex.pos == start) _ = self.advance(); // (never without progress)
+                return;
+            }
+            _ = self.skipToken();
+            if (self.isP(t, "(") or self.isP(t, "[") or self.isP(t, "{")) depth += 1;
+            if (self.isP(t, ")") or self.isP(t, "]") or self.isP(t, "}")) {
+                depth -|= 1;
+                if (depth == 0 and blocky and self.isP(t, "}") and !self.isP(self.peek(), "else")) return;
+            }
+            if (depth == 0 and self.isP(t, ";")) return;
+        }
+    }
+
+    /// parseExpr(); in a lenient parser, code it can't read (or that goes on after it) is `opaque_code`.
+    fn exprOr(self: *Parser) ParseError!*Expr {
+        if (!self.lenient) return self.parseExpr();
+        const saved = self.lex;
+        const start = self.peek().start;
+        const depth = self.depth;
+        if (self.parseExpr()) |e| {
+            const t = self.peek();
+            if (t.tag == .eof) return e;
+            for ([_][]const u8{ ";", ",", ")", "]", "}", "else", "|", "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "+%=", "-%=", "*%=", "+|=", "-|=", "*|=", "<<|=", ".." }) |p| {
+                if (self.isP(t, p)) return e;
+            }
+            self.err_pos = t.start;
+            self.err_msg = "unexpected code here";
+        } else |err| if (err == error.OutOfMemory) return err;
+        const why: Opaque = .{ .pos = self.err_pos, .msg = self.err_msg };
+        self.err_msg = "";
+        self.unsupported = false;
+        self.depth = depth;
+        self.lex = saved;
+        self.skipExpr();
+        const e = try self.new(start, .{ .opaque_code = why });
+        return e;
     }
 
     // --- expressions
@@ -620,6 +742,14 @@ pub const Parser = struct {
         switch (t.tag) {
             .eof => return self.failAt(t.start, "expected an expression"),
             .ident => {
+                if (self.isP(self.peekN(1), ":") and self.isP(self.peekN(2), "{")) {
+                    _ = self.advance();
+                    _ = self.advance();
+                    _ = self.advance();
+                    const list = try self.parseStmtsUntil("}");
+                    _ = try self.expect("}");
+                    return self.new(t.start, .{ .block_expr = .{ .label = s, .stmts = list } });
+                }
                 _ = self.advance();
                 return self.new(t.start, .{ .ident = identName(s) });
             },
@@ -663,7 +793,31 @@ pub const Parser = struct {
                     return self.new(t.start, .undefined_lit);
                 }
                 if (std.mem.eql(u8, s, "if")) return self.parseIfExpr();
-                if (std.mem.eql(u8, s, "const") or std.mem.eql(u8, s, "error") or std.mem.eql(u8, s, "anyerror")) return self.parseTypeExpr();
+                if (std.mem.eql(u8, s, "switch")) {
+                    const sw = try self.parseSwitch(true);
+                    return self.new(t.start, .{ .switch_expr = sw });
+                }
+                if (std.mem.eql(u8, s, "return") and self.lenient) {
+                    _ = self.advance();
+                    var value: ?*Expr = null;
+                    const nx = self.peek();
+                    if (nx.tag != .eof and !self.isP(nx, ";") and !self.isP(nx, "}") and !self.isP(nx, ",") and !self.isP(nx, "else")) value = try self.parseExpr();
+                    return self.new(t.start, .{ .return_expr = value });
+                }
+                if (std.mem.eql(u8, s, "const")) return self.parseTypeExpr();
+                if (std.mem.eql(u8, s, "error") or std.mem.eql(u8, s, "anyerror")) {
+                    // error.NotFound, error{ A, B }
+                    _ = self.advance();
+                    if (self.isP(self.peek(), ".")) {
+                        _ = self.advance();
+                        _ = self.advance();
+                    } else if (self.isP(self.peek(), "{")) while (true) {
+                        const u = self.advance();
+                        if (u.tag == .eof) return self.failAt(u.start, "unclosed '{'");
+                        if (self.isP(u, "}")) break;
+                    };
+                    return self.new(t.start, .{ .type_expr = std.mem.trim(u8, self.src[t.start..self.lex.pos], " \t\r\n") });
+                }
                 return self.unsupportedAt(t.start, try std.fmt.allocPrint(self.arena, "'{s}' can't be used in browser code", .{s}));
             },
             .punct => {
@@ -745,8 +899,62 @@ pub const Parser = struct {
         const capture = try self.parseCapture();
         const then = try self.parseExpr();
         var otherwise: ?*Expr = null;
-        if (self.eat("else")) otherwise = try self.parseExpr();
-        return self.new(start, .{ .if_expr = .{ .cond = cond, .capture = capture, .then = then, .otherwise = otherwise } });
+        var else_capture: ?[]const u8 = null;
+        if (self.eat("else")) {
+            else_capture = try self.parseCapture();
+            otherwise = try self.parseExpr();
+        }
+        return self.new(start, .{ .if_expr = .{ .cond = cond, .capture = capture, .then = then, .else_capture = else_capture, .otherwise = otherwise } });
+    }
+
+    /// `switch (x) { ... }`, as a value or as a statement.
+    fn parseSwitch(self: *Parser, as_value: bool) ParseError!*Switch {
+        _ = try self.expect("switch");
+        _ = try self.expect("(");
+        const subject = try self.parseExpr();
+        _ = try self.expect(")");
+        _ = try self.expect("{");
+        const was_prong = self.in_prong;
+        const was_else = self.before_else;
+        defer {
+            self.in_prong = was_prong;
+            self.before_else = was_else;
+        }
+        var prongs: std.ArrayList(Switch.Prong) = .empty;
+        while (!self.isP(self.peek(), "}")) {
+            _ = self.eat("inline");
+            var prong: Switch.Prong = .{ .start = self.peek().start, .patterns = &.{} };
+            if (!self.eat("else")) {
+                var pats: std.ArrayList(Switch.Pattern) = .empty;
+                while (!self.isP(self.peek(), "=>")) {
+                    var pat: Switch.Pattern = .{ .from = try self.parseExpr() };
+                    if (self.eat("...")) pat.to = try self.parseExpr();
+                    try pats.append(self.arena, pat);
+                    if (!self.eat(",")) break;
+                }
+                if (pats.items.len == 0) return self.failAt(self.peek().start, "expected the values of this switch prong");
+                prong.patterns = pats.items;
+            }
+            _ = try self.expect("=>");
+            prong.capture = try self.parseCapture();
+            if (as_value) {
+                prong.expr = try self.parseExpr();
+            } else {
+                self.in_prong = true;
+                self.before_else = false;
+                prong.stmt = try self.parseStmt();
+                self.in_prong = was_prong;
+            }
+            try prongs.append(self.arena, prong);
+            if (!self.eat(",") and !self.isP(self.peek(), "}")) {
+                // (a prong with a { block } may leave out its ',' only at the end)
+                return self.failAt(self.peek().start, "expected ',' after this switch prong");
+            }
+        }
+        _ = try self.expect("}");
+        const sw = try self.arena.create(Switch);
+        sw.* = .{ .subject = subject, .prongs = prongs.items };
+        return sw;
     }
 
     fn parseCapture(self: *Parser) ParseError!?[]const u8 {
@@ -762,20 +970,42 @@ pub const Parser = struct {
     // --- statements
 
     pub fn parseStmtsUntil(self: *Parser, close: ?[]const u8) ParseError![]const *Stmt {
+        const was_prong = self.in_prong;
+        const was_else = self.before_else;
+        self.in_prong = false;
+        self.before_else = false;
+        defer {
+            self.in_prong = was_prong;
+            self.before_else = was_else;
+        }
         var list: std.ArrayList(*Stmt) = .empty;
         while (true) {
             const t = self.peek();
             if (t.tag == .eof) break;
             if (close) |c| if (self.isP(t, c)) break;
             if (self.eat(";")) continue;
-            try list.append(self.arena, try self.parseStmt());
+            const saved = self.lex;
+            const depth = self.depth;
+            const s = self.parseStmt() catch |err| blk: {
+                if (err == error.OutOfMemory or !self.lenient) return err;
+                const why: Opaque = .{ .pos = self.err_pos, .msg = self.err_msg };
+                self.err_msg = "";
+                self.unsupported = false;
+                self.depth = depth;
+                self.in_prong = false;
+                self.before_else = false;
+                self.lex = saved;
+                self.skipStmt();
+                break :blk try self.newStmt(t.start, .{ .opaque_code = why });
+            };
+            try list.append(self.arena, s);
         }
         return list.toOwnedSlice(self.arena);
     }
 
     fn newStmt(self: *Parser, start: usize, kind: Stmt.Kind) ParseError!*Stmt {
         const s = try self.arena.create(Stmt);
-        s.* = .{ .start = start, .end = self.lex.pos, .kind = kind };
+        s.* = .{ .start = start, .end = @max(start, self.lex.pos), .kind = kind };
         return s;
     }
 
@@ -787,6 +1017,8 @@ pub const Parser = struct {
         }
         // The last statement of a handler body or a block may leave out its ';'
         if (t.tag == .eof or self.isP(t, "}")) return;
+        if (self.in_prong and self.isP(t, ",")) return;
+        if (self.before_else and self.isP(t, "else")) return;
         return self.failAt(t.start, "expected ';'");
     }
 
@@ -812,22 +1044,44 @@ pub const Parser = struct {
                 const n = self.advance();
                 if (n.tag != .ident) return self.failAt(n.start, "expected a name");
                 if (self.isP(self.peek(), ",")) return self.parseDestructure(t.start, .{ .decl = if (s[0] == 'v') .var_ else .const_, .name = identName(self.text(n)) });
-                if (self.eat(":")) _ = try self.parseTypeExpr();
+                var type_src: []const u8 = "";
+                if (self.eat(":")) {
+                    const type_start = self.peek().start;
+                    if (self.lenient) {
+                        while (true) {
+                            const u = self.peek();
+                            if (u.tag == .eof or self.isP(u, "=") or self.isP(u, ";")) break;
+                            _ = self.skipToken();
+                        }
+                    } else _ = try self.parseTypeExpr();
+                    type_src = std.mem.trim(u8, self.src[type_start..@max(type_start, self.lex.pos)], " \t\r\n");
+                }
                 var init_e: ?*Expr = null;
-                if (self.eat("=")) init_e = try self.parseExpr();
+                if (self.eat("=")) init_e = try self.exprOr();
                 try self.endStmt();
-                return self.newStmt(t.start, .{ .var_decl = .{ .is_const = s[0] == 'c', .name = identName(self.text(n)), .init = init_e } });
+                return self.newStmt(t.start, .{ .var_decl = .{ .is_const = s[0] == 'c', .name = identName(self.text(n)), .type_src = type_src, .init = init_e } });
             }
             if (std.mem.eql(u8, s, "if")) {
                 _ = self.advance();
                 _ = try self.expect("(");
-                const cond = try self.parseExpr();
+                const cond = try self.exprOr();
                 _ = try self.expect(")");
                 const capture = try self.parseCapture();
+                const was_else = self.before_else;
+                self.before_else = true;
                 const then = try self.parseBodyStmt();
+                self.before_else = was_else;
                 var otherwise: ?*Stmt = null;
-                if (self.eat("else")) otherwise = try self.parseBodyStmt();
-                return self.newStmt(t.start, .{ .if_stmt = .{ .cond = cond, .capture = capture, .then = then, .otherwise = otherwise } });
+                var else_capture: ?[]const u8 = null;
+                if (self.eat("else")) {
+                    else_capture = try self.parseCapture();
+                    otherwise = try self.parseBodyStmt();
+                }
+                return self.newStmt(t.start, .{ .if_stmt = .{ .cond = cond, .capture = capture, .then = then, .else_capture = else_capture, .otherwise = otherwise } });
+            }
+            if (std.mem.eql(u8, s, "switch")) {
+                const sw = try self.parseSwitch(false);
+                return self.newStmt(t.start, .{ .switch_stmt = sw });
             }
             if (std.mem.eql(u8, s, "while") or std.mem.eql(u8, s, "for") or std.mem.eql(u8, s, "inline")) return self.parseLabeled(t.start, null);
             if (std.mem.eql(u8, s, "break") or std.mem.eql(u8, s, "continue")) {
@@ -839,7 +1093,12 @@ pub const Parser = struct {
                     label = self.text(n);
                 }
                 const nx = self.peek();
-                if (nx.tag != .eof and !self.isP(nx, ";") and !self.isP(nx, "}")) return self.unsupportedAt(nx.start, "break with a value is not supported in browser code");
+                if (nx.tag != .eof and !self.isP(nx, ";") and !self.isP(nx, "}") and !self.isP(nx, ",") and !self.isP(nx, "else")) {
+                    if (s[0] == 'c') return self.failAt(nx.start, "continue takes no value");
+                    const value = try self.parseExpr();
+                    try self.endStmt();
+                    return self.newStmt(t.start, .{ .break_value = .{ .label = label, .value = value } });
+                }
                 try self.endStmt();
                 return self.newStmt(t.start, if (s[0] == 'b') .{ .break_stmt = label } else .{ .continue_stmt = label });
             }
@@ -847,11 +1106,11 @@ pub const Parser = struct {
                 _ = self.advance();
                 var value: ?*Expr = null;
                 const nx = self.peek();
-                if (nx.tag != .eof and !self.isP(nx, ";") and !self.isP(nx, "}")) value = try self.parseExpr();
+                if (nx.tag != .eof and !self.isP(nx, ";") and !self.isP(nx, "}") and !self.isP(nx, ",") and !self.isP(nx, "else")) value = try self.exprOr();
                 try self.endStmt();
                 return self.newStmt(t.start, .{ .return_stmt = value });
             }
-            for ([_][]const u8{ "switch", "defer", "errdefer", "comptime", "suspend", "nosuspend", "asm", "unreachable" }) |k| {
+            for ([_][]const u8{ "defer", "errdefer", "comptime", "suspend", "nosuspend", "asm", "unreachable" }) |k| {
                 if (std.mem.eql(u8, s, k)) return self.unsupportedAt(t.start, try std.fmt.allocPrint(self.arena, "'{s}' is not supported in browser code: move this into a server function", .{k}));
             }
         }
@@ -865,19 +1124,19 @@ pub const Parser = struct {
         if (t.tag == .ident and std.mem.eql(u8, s, "_") and self.isP(self.peekN(1), "=")) {
             _ = self.advance();
             _ = self.advance();
-            const e = try self.parseExpr();
+            const e = try self.exprOr();
             try self.endStmt();
             return self.newStmt(t.start, .{ .discard = e });
         }
         const lhs = try self.parseExpr();
-        if (self.isP(self.peek(), ",")) return self.parseDestructure(t.start, .{ .expr = lhs });
+        if (!self.in_prong and self.isP(self.peek(), ",")) return self.parseDestructure(t.start, .{ .expr = lhs });
         const op_t = self.peek();
         if (op_t.tag == .punct) {
             const op = self.text(op_t);
             for ([_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "+%=", "-%=", "*%=", "+|=", "-|=", "*|=", "<<|=" }) |a| {
                 if (std.mem.eql(u8, op, a)) {
                     _ = self.advance();
-                    const value = try self.parseExpr();
+                    const value = try self.exprOr();
                     try self.endStmt();
                     return self.newStmt(t.start, .{ .assign = .{ .op = a, .target = lhs, .value = value } });
                 }
@@ -924,7 +1183,7 @@ pub const Parser = struct {
             _ = try self.expect("(");
             const cond = try self.parseExpr();
             _ = try self.expect(")");
-            if (self.isP(self.peek(), "|")) return self.unsupportedAt(self.peek().start, "while with a capture (|x|) is not supported in browser code");
+            const capture = try self.parseCapture();
             var cont: ?*Stmt = null;
             if (self.eat(":")) {
                 _ = try self.expect("(");
@@ -937,9 +1196,12 @@ pub const Parser = struct {
                 cont = try self.newStmt(cs, .{ .assign = .{ .op = op, .target = target, .value = value } });
                 _ = try self.expect(")");
             }
+            const was_else = self.before_else;
+            self.before_else = false;
             const body = try self.parseStmt();
-            if (self.isP(self.peek(), "else")) return self.unsupportedAt(self.peek().start, "while ... else is not supported in browser code");
-            return self.newStmt(start, .{ .while_stmt = .{ .label = label, .cond = cond, .cont = cont, .body = body } });
+            self.before_else = was_else;
+            if (!was_else and self.isP(self.peek(), "else")) return self.unsupportedAt(self.peek().start, "while ... else is not supported in browser code");
+            return self.newStmt(start, .{ .while_stmt = .{ .label = label, .cond = cond, .capture = capture, .cont = cont, .body = body } });
         }
         if (self.eat("for")) {
             _ = try self.expect("(");
@@ -965,8 +1227,11 @@ pub const Parser = struct {
             }
             _ = try self.expect("|");
             if (caps.items.len != inputs.items.len) return self.failAt(start, "a for loop needs one capture for each thing it goes over");
+            const was_else = self.before_else;
+            self.before_else = false;
             const body = try self.parseStmt();
-            if (self.isP(self.peek(), "else")) return self.unsupportedAt(self.peek().start, "for ... else is not supported in browser code");
+            self.before_else = was_else;
+            if (!was_else and self.isP(self.peek(), "else")) return self.unsupportedAt(self.peek().start, "for ... else is not supported in browser code");
             return self.newStmt(start, .{ .for_stmt = .{ .label = label, .inputs = try inputs.toOwnedSlice(self.arena), .captures = try caps.toOwnedSlice(self.arena), .body = body } });
         }
         return self.failAt(t.start, "expected for, while or a block after the label");
@@ -1110,7 +1375,50 @@ pub const Resolver = struct {
     lookup: *const fn (ctx: *anyopaque, name: []const u8) NameKind,
 };
 
-pub const Diag = struct { pos: usize, message: []const u8 };
+pub const Diag = struct { pos: usize, message: []const u8, code: []const u8 = "" };
+
+/// A condition the server decided, and how (see `Host`): what is sent only when it holds.
+pub const Guard = struct { id: u32, yes: bool };
+
+/// What decides whether a branch runs: a condition (`if (c)`), an optional (`if (x) |v|`, `x orelse return`), an error
+/// (`f() catch return`) or the values of a switch prong.
+pub const Cond = struct {
+    kind: enum { bool_, some, is_null, is_error, prong },
+    expr: *const Expr,
+    patterns: []const Switch.Pattern = &.{},
+
+    /// The same for every reading of one condition of the source.
+    pub fn key(self: Cond) u64 {
+        const e = if (self.kind == .prong) self.patterns[0].from else self.expr;
+        return (@as(u64, e.start) << 35) | (@as(u64, e.end) << 3) | @intFromEnum(self.kind);
+    }
+};
+
+/// When a value is needed: as JavaScript, and as guards.
+pub const Need = struct { js: []const u8, guards: []const Guard };
+
+/// The component browser code is translated for (codegen.zig): it knows the locals, and decides on the server what
+/// doesn't depend on state.
+pub const Host = struct {
+    ctx: *anyopaque,
+    /// Writes the JavaScript of a name; false when it isn't a name of the component's (or the file's) code
+    ident: *const fn (ctx: *anyopaque, em: *Emitter, e: *const Expr, name: []const u8) Emitter.EmitError!bool,
+    /// Writes `a.b.c` as one value from the server, if none of it changes in the browser
+    field: *const fn (ctx: *anyopaque, em: *Emitter, e: *const Expr) Emitter.EmitError!bool,
+    /// Writes a condition that reads no state as what the server decided; null when the browser decides
+    cond: *const fn (ctx: *anyopaque, em: *Emitter, c: Cond) Emitter.EmitError!?Guard,
+    /// The code that follows runs only when these hold, until popGuards(what this returned)
+    pushGuards: *const fn (ctx: *anyopaque, guards: []const Guard) error{OutOfMemory}!usize,
+    popGuards: *const fn (ctx: *anyopaque, mark: usize) void,
+    /// What the server knows of a condition the browser decides: what must hold for it to be true, and to be false
+    truth: *const fn (ctx: *anyopaque, em: *Emitter, c: Cond) error{OutOfMemory}!Emitter.Branches,
+    /// Whether a value is true or false, as far as its declarations say
+    isBool: *const fn (ctx: *anyopaque, e: *const Expr) bool,
+    /// What must hold for the value `s` gives a local to be read (nothing gives it another one first); null: nothing
+    needed: *const fn (ctx: *anyopaque, s: *const Stmt) error{OutOfMemory}!?Need,
+    /// A state is assigned
+    assigned: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!void,
+};
 
 /// Names the browser runtime and generated code use: a user name that is one of them gets a `$` added.
 const reserved_js = [_][]const u8{
@@ -1159,6 +1467,15 @@ pub const Emitter = struct {
     jsx_hook: ?JsxHook = null,
     /// Inside a lambda (no RPC calls: they need the handler's await)
     lambda_depth: usize = 0,
+    host: ?Host = null,
+    /// The label of the `blk: { ... }` value being translated (null: not in one)
+    value_label: ?[]const u8 = null,
+    /// In a value the browser computes again: `x orelse return ...` is x there, since the return was not taken
+    recomputing: bool = false,
+    /// What holds for the statements after the one just written
+    rest: ?[]const Guard = null,
+    /// What is being called
+    callee: ?*const Expr = null,
 
     pub const JsxHook = struct {
         ctx: *anyopaque,
@@ -1188,7 +1505,7 @@ pub const Emitter = struct {
         try self.locals.append(self.arena, name);
     }
 
-    fn isLocal(self: *const Emitter, name: []const u8) bool {
+    pub fn isLocal(self: *const Emitter, name: []const u8) bool {
         var i = self.locals.items.len;
         while (i > 0) {
             i -= 1;
@@ -1215,7 +1532,32 @@ pub const Emitter = struct {
     pub fn stmts(self: *Emitter, list: []const *Stmt) EmitError!void {
         const mark = self.locals.items.len;
         defer self.locals.shrinkRetainingCapacity(mark);
-        for (list) |s| try self.stmt(s);
+        return self.stmtsOpen(list);
+    }
+
+    /// Statements whose locals the code after them can still read.
+    pub fn stmtsOpen(self: *Emitter, list: []const *Stmt) EmitError!void {
+        var before: ?usize = null;
+        defer if (before) |m| self.unguard(m);
+        for (list) |s| {
+            self.rest = null;
+            try self.stmt(s);
+            // if (!admin) return; what follows is for admins
+            if (self.rest) |g| {
+                const m = try self.guard(g);
+                if (before == null) before = m;
+            }
+            self.rest = null;
+        }
+    }
+
+    /// Whether what follows `s` in its block doesn't run after it.
+    fn leaves(s: *const Stmt) bool {
+        return switch (s.kind) {
+            .return_stmt, .break_stmt, .continue_stmt, .break_value => true,
+            .block => |b| b.label == null and b.stmts.len > 0 and leaves(b.stmts[b.stmts.len - 1]),
+            else => false,
+        };
     }
 
     pub fn stmt(self: *Emitter, s: *const Stmt) EmitError!void {
@@ -1223,12 +1565,19 @@ pub const Emitter = struct {
             .var_decl => |d| {
                 try self.w(if (d.is_const) "const " else "let ");
                 // The value is read before the name is in scope (Zig doesn't allow shadowing anyway)
+                const need = try self.needed(s);
+                const mark = if (need) |x| try self.guard(x.guards) else 0;
                 const init_out = try self.capture(d.init);
+                if (need != null) self.unguard(mark);
                 try self.pushLocal(d.name);
                 try self.localName(d.name);
                 try self.w(" = ");
+                if (need) |x| {
+                    try self.w(x.js);
+                    try self.w(" ? ");
+                }
                 try self.w(init_out);
-                try self.w(";");
+                try self.w(if (need != null) " : undefined;" else ";");
             },
             .destructure => |d| {
                 const value = try self.captureExpr(d.value);
@@ -1261,12 +1610,30 @@ pub const Emitter = struct {
                 if ((std.mem.indexOfScalar(u8, a.op, '%') != null and a.op.len > 2) or (std.mem.indexOfScalar(u8, a.op, '|') != null and a.op.len > 2)) {
                     return self.failFmt(s.start, "'{s}' (wrapping or saturating arithmetic) is not supported in browser code", .{a.op});
                 }
+                const need = if (std.mem.eql(u8, a.op, "=")) try self.needed(s) else null;
+                const mark = if (need) |x| try self.guard(x.guards) else 0;
+                defer if (need != null) self.unguard(mark);
+                if (need) |x| {
+                    try self.w("if ");
+                    try self.w(x.js);
+                    try self.w(" {");
+                }
                 try self.assignTarget(a.target);
                 try self.w(" ");
+                if (self.ofBools(a.op, a.target, a.value)) {
+                    try self.w("= !!(");
+                    try self.expr(a.target);
+                    try self.w(" ");
+                    try self.w(a.op[0..1]);
+                    try self.w(" ");
+                    try self.expr(a.value);
+                    try self.w(");");
+                    return;
+                }
                 try self.w(a.op);
                 try self.w(" ");
                 try self.expr(a.value);
-                try self.w(";");
+                try self.w(if (need != null) ";}" else ";");
             },
             .discard => |e| {
                 try self.expr(e);
@@ -1286,8 +1653,35 @@ pub const Emitter = struct {
                 try self.w("}");
             },
             .if_stmt => |i| {
+                if (i.else_capture != null) return self.fail(s.start, "if (x) |v| ... else |err| ... is not supported in browser code");
                 if (i.capture) |cap| {
                     // if (opt) |v| { ... }: v is the value, when there is one
+                    if (try self.hostCond(.{ .kind = .some, .expr = i.cond })) |c| {
+                        try self.w("if (");
+                        try self.w(c.js);
+                        try self.w(") {");
+                        const yes = try self.guard(&.{c.guard});
+                        const value = try self.captureExpr(i.cond);
+                        const mark = self.locals.items.len;
+                        try self.w("const ");
+                        try self.pushLocal(cap);
+                        try self.localName(cap);
+                        try self.w(" = ");
+                        try self.w(value);
+                        try self.w(";");
+                        try self.stmt(i.then);
+                        self.locals.shrinkRetainingCapacity(mark);
+                        try self.w("}");
+                        self.unguard(yes);
+                        if (i.otherwise) |o| {
+                            const no = try self.guard(&.{.{ .id = c.guard.id, .yes = !c.guard.yes }});
+                            defer self.unguard(no);
+                            try self.w(" else ");
+                            try self.blockOf(o);
+                        } else if (leaves(i.then)) self.rest = try self.arena.dupe(Guard, &.{.{ .id = c.guard.id, .yes = !c.guard.yes }});
+                        return;
+                    }
+                    const g = try self.truth(.{ .kind = .some, .expr = i.cond });
                     const t = try self.tmp();
                     try self.w("{const ");
                     try self.w(t);
@@ -1304,32 +1698,80 @@ pub const Emitter = struct {
                     try self.w(" = ");
                     try self.w(t);
                     try self.w(";");
+                    const yes = try self.guard(g.yes);
                     try self.stmt(i.then);
+                    self.unguard(yes);
                     self.locals.shrinkRetainingCapacity(mark);
                     try self.w("}");
                     if (i.otherwise) |o| {
+                        const no = try self.guard(g.no);
+                        defer self.unguard(no);
                         try self.w(" else ");
                         try self.stmt(o);
-                    }
+                    } else if (leaves(i.then)) self.rest = g.no;
                     try self.w("}");
                     return;
                 }
                 try self.w("if (");
-                try self.cond(i.cond);
+                const g = try self.condition(i.cond);
                 try self.w(") ");
-                try self.blockOf(i.then);
+                {
+                    const mark = try self.guard(g.yes);
+                    defer self.unguard(mark);
+                    try self.blockOf(i.then);
+                }
                 if (i.otherwise) |o| {
+                    const mark = try self.guard(g.no);
+                    defer self.unguard(mark);
                     try self.w(" else ");
                     try self.blockOf(o);
-                }
+                } else if (leaves(i.then)) self.rest = g.no;
             },
+            .switch_stmt => |sw| {
+                const subject = try self.switchSubject(sw);
+                if (subject.len > 0) try self.out.print(self.arena, "{{const {s};", .{subject});
+                var guards: std.ArrayList(Guard) = .empty;
+                var closed = false;
+                for (sw.prongs, 0..) |p, n| {
+                    if (p.capture != null) return self.fail(p.start, "a switch prong with a capture (|x|) is not supported in browser code");
+                    if (n > 0) try self.w(" else ");
+                    const mark = if (n > 0) try self.guard(guards.items) else 0;
+                    defer if (n > 0) self.unguard(mark);
+                    if (p.patterns.len > 0) {
+                        try self.w("if (");
+                        const g = try self.prongCond(sw, p, subject);
+                        try self.w(") ");
+                        const inner = try self.guard(g.yes);
+                        defer self.unguard(inner);
+                        try self.blockOf(p.stmt.?);
+                        try guards.appendSlice(self.arena, g.no);
+                    } else {
+                        if (n + 1 != sw.prongs.len) return self.fail(p.start, "write the else prong of a switch last in browser code");
+                        if (n == 0) try self.w("if (true) ");
+                        try self.blockOf(p.stmt.?);
+                        closed = true;
+                    }
+                }
+                if (subject.len > 0) try self.w("}");
+            },
+            .break_value => |b| {
+                const label = self.value_label orelse return self.fail(s.start, "break with a value is not supported here in browser code");
+                if (b.label == null or !std.mem.eql(u8, b.label.?, label)) return self.fail(s.start, "in browser code, break with a value leaves the innermost labeled block: name its label");
+                try self.w("return ");
+                try self.expr(b.value);
+                try self.w(";");
+            },
+            .opaque_code => |o| return self.failFmt(o.pos, "{s}", .{o.msg}),
             .while_stmt => |wh| {
+                if (wh.capture != null) return self.fail(s.start, "while with a capture (|x|) is not supported in browser code");
                 if (wh.label) |l| {
                     try self.localName(l);
                     try self.w(": ");
                 }
                 try self.w("for (; ");
-                try self.cond(wh.cond);
+                const g = try self.condition(wh.cond);
+                const mark = try self.guard(g.yes);
+                defer self.unguard(mark);
                 try self.w("; ");
                 if (wh.cont) |c| {
                     const a = c.kind.assign;
@@ -1360,6 +1802,7 @@ pub const Emitter = struct {
                 try self.w(";");
             },
             .return_stmt => |v| {
+                if (self.value_label != null) return self.fail(s.start, "return inside a labeled block that gives a value is not supported in browser code");
                 try self.w("return");
                 if (v) |e| {
                     try self.w(" ");
@@ -1459,6 +1902,7 @@ pub const Emitter = struct {
                 if (self.isLocal(name)) return self.localName(name);
                 switch (self.resolver.lookup(self.resolver.ctx, name)) {
                     .state => {
+                        if (self.host) |h| try h.assigned(h.ctx, name);
                         try self.w("__s.");
                         try self.w(name);
                     },
@@ -1466,7 +1910,12 @@ pub const Emitter = struct {
                     else => return self.failFmt(target.start, "'{s}' is not something browser code can assign to", .{name}),
                 }
             },
-            .member, .index, .deref, .paren => try self.expr(target),
+            .member, .index, .deref, .paren => {
+                const js = try self.captureExpr(target);
+                // ($d0 is a function of codegen.zig that computes a local: what it returned isn't kept)
+                if (std.mem.startsWith(u8, js, "$d")) return self.fail(target.start, "this is computed from state: change the state it comes from instead");
+                try self.w(js);
+            },
             else => return self.fail(target.start, "this can't be assigned to"),
         }
     }
@@ -1484,8 +1933,113 @@ pub const Emitter = struct {
         return self.out.items;
     }
 
-    fn cond(self: *Emitter, e: *const Expr) EmitError!void {
+    // --- conditions, and what the server decides of them
+
+    /// What holds in the branch taken when a condition is true, and in the other one.
+    pub const Branches = struct { yes: []const Guard = &.{}, no: []const Guard = &.{} };
+
+    pub fn guard(self: *Emitter, guards: []const Guard) EmitError!usize {
+        return if (self.host) |h| try h.pushGuards(h.ctx, guards) else 0;
+    }
+
+    pub fn unguard(self: *Emitter, mark: usize) void {
+        if (self.host) |h| h.popGuards(h.ctx, mark);
+    }
+
+    pub fn hostCond(self: *Emitter, c: Cond) EmitError!?struct { js: []const u8, guard: Guard } {
+        const h = self.host orelse return null;
+        const saved = self.out;
+        self.out = .empty;
+        defer self.out = saved;
+        const g = (try h.cond(h.ctx, self, c)) orelse return null;
+        return .{ .js = self.out.items, .guard = g };
+    }
+
+    fn decided(self: *Emitter, g: Guard) EmitError!Branches {
+        return .{ .yes = try self.arena.dupe(Guard, &.{g}), .no = try self.arena.dupe(Guard, &.{.{ .id = g.id, .yes = !g.yes }}) };
+    }
+
+    fn needed(self: *Emitter, s: *const Stmt) EmitError!?Need {
+        if (!self.recomputing) return null;
+        return if (self.host) |h| h.needed(h.ctx, s) else null;
+    }
+
+    /// What the server knows of a condition the browser decides.
+    pub fn truth(self: *Emitter, c: Cond) EmitError!Branches {
+        return if (self.host) |h| try h.truth(h.ctx, self, c) else .{};
+    }
+
+    /// Writes a condition. An operand of its `and`s and `or`s that reads no state is what the server decided, and
+    /// what comes after it (the next operands, the branches) is guarded by that. So it is when locals hold parts of
+    /// the condition (see `Host.truth`).
+    pub fn condition(self: *Emitter, e: *const Expr) EmitError!Branches {
+        if (try self.hostCond(.{ .kind = .bool_, .expr = e })) |c| {
+            try self.w(c.js);
+            return self.decided(c.guard);
+        }
+        switch (e.kind) {
+            .paren => |inner| return self.condition(inner),
+            .unary => |u| if (std.mem.eql(u8, u.op, "!")) {
+                try self.w("(!");
+                const b = try self.condition(u.operand);
+                try self.w(")");
+                return .{ .yes = b.no, .no = b.yes };
+            },
+            .binary => |b| {
+                const is_and = std.mem.eql(u8, b.op, "and");
+                if (is_and or std.mem.eql(u8, b.op, "or")) {
+                    try self.w("(");
+                    const l = try self.condition(b.lhs);
+                    try self.w(if (is_and) " && " else " || ");
+                    {
+                        const mark = try self.guard(if (is_and) l.yes else l.no);
+                        defer self.unguard(mark);
+                        _ = try self.condition(b.rhs);
+                    }
+                    try self.w(")");
+                    return self.truth(.{ .kind = .bool_, .expr = e });
+                }
+            },
+            else => {},
+        }
         try self.expr(e);
+        return self.truth(.{ .kind = .bool_, .expr = e });
+    }
+
+    /// `$t1 = subject` to declare before the prongs, or "" when the server decides all of them.
+    fn switchSubject(self: *Emitter, sw: *const Switch) EmitError![]const u8 {
+        for (sw.prongs) |p| if (p.patterns.len > 0) {
+            if ((try self.hostCond(.{ .kind = .prong, .expr = sw.subject, .patterns = p.patterns })) == null) {
+                const t = try self.tmp();
+                return std.fmt.allocPrint(self.arena, "{s} = {s}", .{ t, try self.captureExpr(sw.subject) });
+            }
+        };
+        return "";
+    }
+
+    /// Whether `subject` (`$t1 = ...`, see switchSubject()) is one of the prong's values.
+    fn prongCond(self: *Emitter, sw: *const Switch, p: Switch.Prong, subject: []const u8) EmitError!Branches {
+        const c: Cond = .{ .kind = .prong, .expr = sw.subject, .patterns = p.patterns };
+        if (subject.len == 0) if (try self.hostCond(c)) |x| {
+            try self.w(x.js);
+            return self.decided(x.guard);
+        };
+        try self.prongTest(p.patterns, subject[0 .. std.mem.indexOfScalar(u8, subject, ' ') orelse subject.len]);
+        return self.truth(c);
+    }
+
+    pub fn prongTest(self: *Emitter, patterns: []const Switch.Pattern, subject: []const u8) EmitError!void {
+        for (patterns, 0..) |pat, i| {
+            if (i > 0) try self.w(" || ");
+            const from = try self.captureExpr(pat.from);
+            if (pat.to) |to| {
+                try self.out.print(self.arena, "({s} >= {s} && {s} <= {s})", .{ subject, from, subject, try self.captureExpr(to) });
+            } else try self.out.print(self.arena, "{s} === {s}", .{ subject, from });
+        }
+    }
+
+    fn awaits(js: []const u8) bool {
+        return std.mem.indexOf(u8, js, "(await ") != null;
     }
 
     pub fn useHelper(self: *Emitter, name: []const u8) !void {
@@ -1522,7 +2076,7 @@ pub const Emitter = struct {
                 const inner = s[1 .. s.len - 1];
                 const as_str = try std.fmt.allocPrint(self.arena, "\"{s}\"", .{inner});
                 const v = (try decodeString(self.arena, as_str)) orelse return self.fail(e.start, "invalid character literal");
-                const cp = std.unicode.utf8Decode(v) catch if (v.len == 1) @as(u21, v[0]) else return self.fail(e.start, "invalid character literal");
+                const cp: u21 = if (v.len == 1) v[0] else if (v.len > 1 and v.len == (std.unicode.utf8ByteSequenceLength(v[0]) catch 0)) std.unicode.utf8Decode(v) catch return self.fail(e.start, "invalid character literal") else return self.fail(e.start, "invalid character literal");
                 try self.out.print(self.arena, "{d}", .{cp});
             },
             .bool_lit => |b| try self.w(if (b) "true" else "false"),
@@ -1592,38 +2146,101 @@ pub const Emitter = struct {
                 try self.w(";}})())");
             },
             .if_expr => |i| {
+                if (i.else_capture != null) return self.fail(e.start, "if (x) |v| ... else |err| ... is not supported in browser code");
                 if (i.capture) |cap| {
+                    if (try self.hostCond(.{ .kind = .some, .expr = i.cond })) |c| {
+                        try self.w("(");
+                        try self.w(c.js);
+                        try self.w(" ? ");
+                        {
+                            const mark = try self.guard(&.{c.guard});
+                            defer self.unguard(mark);
+                            const value = try self.captureExpr(i.cond);
+                            const then = try self.captureWith(cap, i.then);
+                            if (awaits(then.js)) try self.out.print(self.arena, "(await (async ({s}) => ({s}))({s}))", .{ then.name, then.js, value }) else try self.out.print(self.arena, "(({s}) => ({s}))({s})", .{ then.name, then.js, value });
+                        }
+                        try self.w(" : ");
+                        const mark = try self.guard(&.{.{ .id = c.guard.id, .yes = !c.guard.yes }});
+                        defer self.unguard(mark);
+                        if (i.otherwise) |o| try self.expr(o) else try self.w("null");
+                        try self.w(")");
+                        return;
+                    }
+                    const g = try self.truth(.{ .kind = .some, .expr = i.cond });
                     const t = try self.tmp();
-                    try self.w("((");
-                    try self.w(t);
-                    try self.w(") => ");
-                    try self.w(t);
-                    try self.w(" !== null && ");
-                    try self.w(t);
-                    try self.w(" !== undefined ? ((");
-                    const mark = self.locals.items.len;
-                    try self.pushLocal(cap);
-                    try self.localName(cap);
-                    try self.w(") => (");
-                    try self.expr(i.then);
-                    self.locals.shrinkRetainingCapacity(mark);
-                    try self.w("))(");
-                    try self.w(t);
-                    try self.w(") : ");
-                    if (i.otherwise) |o| try self.expr(o) else try self.w("null");
-                    try self.w(")(");
-                    try self.expr(i.cond);
-                    try self.w(")");
+                    const yes = try self.guard(g.yes);
+                    const then = try self.captureWith(cap, i.then);
+                    self.unguard(yes);
+                    const no = try self.guard(g.no);
+                    const otherwise = if (i.otherwise) |o| try self.captureExpr(o) else "null";
+                    self.unguard(no);
+                    const value = try self.captureExpr(i.cond);
+                    // (a server call in a branch: the functions around it wait too)
+                    const close = if (awaits(then.js)) ")" else "";
+                    const js = try std.fmt.allocPrint(self.arena, "({s}) => {s} !== null && {s} !== undefined ? {s}({s}) => ({s}))({s}){s} : {s}", .{ t, t, t, if (awaits(then.js)) "(await (async " else "(", then.name, then.js, t, close, otherwise });
+                    if (awaits(js)) try self.out.print(self.arena, "(await (async {s})({s}))", .{ js, value }) else try self.out.print(self.arena, "({s})({s})", .{ js, value });
                     return;
                 }
                 try self.w("(");
-                try self.expr(i.cond);
+                const g = try self.condition(i.cond);
                 try self.w(" ? ");
-                try self.expr(i.then);
+                {
+                    const mark = try self.guard(g.yes);
+                    defer self.unguard(mark);
+                    try self.expr(i.then);
+                }
                 try self.w(" : ");
+                const mark = try self.guard(g.no);
+                defer self.unguard(mark);
                 if (i.otherwise) |o| try self.expr(o) else try self.w("null");
                 try self.w(")");
             },
+            .switch_expr => |sw| {
+                const subject = try self.switchSubject(sw);
+                const saved_out = self.out;
+                self.out = .empty;
+                var guards: std.ArrayList(Guard) = .empty;
+                var closed = false;
+                for (sw.prongs, 0..) |p, n| {
+                    if (p.capture != null) return self.fail(p.start, "a switch prong with a capture (|x|) is not supported in browser code");
+                    const mark = if (n > 0) try self.guard(guards.items) else 0;
+                    defer if (n > 0) self.unguard(mark);
+                    if (p.patterns.len > 0) {
+                        try self.w("(");
+                        const g = try self.prongCond(sw, p, subject);
+                        try self.w(") ? ");
+                        const inner = try self.guard(g.yes);
+                        defer self.unguard(inner);
+                        try self.expr(p.expr.?);
+                        try self.w(" : ");
+                        try guards.appendSlice(self.arena, g.no);
+                    } else {
+                        if (n + 1 != sw.prongs.len) return self.fail(p.start, "write the else prong of a switch last in browser code");
+                        try self.expr(p.expr.?);
+                        closed = true;
+                    }
+                }
+                if (!closed) try self.w("null");
+                const js = self.out.items;
+                self.out = saved_out;
+                if (subject.len == 0) return self.out.print(self.arena, "({s})", .{js});
+                const eq = std.mem.indexOf(u8, subject, " = ").?;
+                if (awaits(js)) try self.out.print(self.arena, "(await (async ({s}) => ({s}))({s}))", .{ subject[0..eq], js, subject[eq + 3 ..] }) else try self.out.print(self.arena, "(({s}) => ({s}))({s})", .{ subject[0..eq], js, subject[eq + 3 ..] });
+            },
+            .block_expr => |b| {
+                const saved_out = self.out;
+                const saved_label = self.value_label;
+                self.out = .empty;
+                self.value_label = b.label;
+                const r = self.stmts(b.stmts);
+                const js = self.out.items;
+                self.out = saved_out;
+                self.value_label = saved_label;
+                try r;
+                if (awaits(js)) try self.out.print(self.arena, "(await (async () => {{{s}}})())", .{js}) else try self.out.print(self.arena, "((() => {{{s}}})())", .{js});
+            },
+            .return_expr => return self.fail(e.start, "'return' can't be used in browser code"),
+            .opaque_code => |o| return self.failFmt(o.pos, "{s}", .{o.msg}),
             .lambda => |lam| try self.lambda(lam),
             .jsx => |el| {
                 const hook = self.jsx_hook orelse return self.fail(e.start, "markup is not allowed here");
@@ -1632,9 +2249,27 @@ pub const Emitter = struct {
         }
     }
 
+    const Captured = struct { name: []const u8, js: []const u8 };
+
+    /// `e` with a name of its own, as in `if (x) |name| e`.
+    fn captureWith(self: *Emitter, name: []const u8, e: *const Expr) EmitError!Captured {
+        const mark = self.locals.items.len;
+        defer self.locals.shrinkRetainingCapacity(mark);
+        try self.pushLocal(name);
+        const saved = self.out;
+        self.out = .empty;
+        defer self.out = saved;
+        try self.localName(name);
+        const js_name = self.out.items;
+        return .{ .name = js_name, .js = try self.captureExpr(e) };
+    }
+
     pub fn lambda(self: *Emitter, lam: Lambda) EmitError!void {
         const mark = self.locals.items.len;
         defer self.locals.shrinkRetainingCapacity(mark);
+        const label = self.value_label;
+        self.value_label = null;
+        defer self.value_label = label;
         self.lambda_depth += 1;
         defer self.lambda_depth -= 1;
         try self.w("((");
@@ -1678,6 +2313,7 @@ pub const Emitter = struct {
 
     fn ident(self: *Emitter, e: *const Expr, name: []const u8) EmitError!void {
         if (self.isLocal(name)) return self.localName(name);
+        if (self.host) |h| if (try h.ident(h.ctx, self, e, name)) return;
         switch (self.resolver.lookup(self.resolver.ctx, name)) {
             .state => {
                 try self.w("__s.");
@@ -1716,6 +2352,8 @@ pub const Emitter = struct {
     }
 
     fn member(self: *Emitter, e: *const Expr, obj: *const Expr, name: []const u8) EmitError!void {
+        // (`rows.get` in rows.get(1) is a function, not a value)
+        if (self.callee != e) if (self.host) |h| if (try h.field(h.ctx, self, e)) return;
         if (rootName(obj)) |root| if (!self.isLocal(root)) {
             const k = self.resolver.lookup(self.resolver.ctx, root);
             if (k == .namespace or k == .unknown and (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "lyn"))) {
@@ -1804,6 +2442,9 @@ pub const Emitter = struct {
     fn call(self: *Emitter, e: *const Expr, callee: *const Expr, list: []const *Expr) EmitError!void {
         const path = try self.dottedPath(callee);
         if (path) |p| {
+            // Markup an if can return: nothing, and text
+            if (std.mem.eql(u8, p, "lyn.node.empty") and list.len == 0) return self.w("null");
+            if (std.mem.eql(u8, p, "lyn.node.text") and list.len == 1) return self.expr(list[0]);
             const root = rootName(callee).?;
             if (!self.isLocal(root)) {
                 if (std.mem.startsWith(u8, p, "lyn.") and std.mem.indexOfScalarPos(u8, p, 4, '.') == null) {
@@ -1877,7 +2518,9 @@ pub const Emitter = struct {
             }
         }
         // Calls of values (a lambda param, e.preventDefault(), a field)
+        self.callee = callee;
         try self.expr(callee);
+        self.callee = null;
         try self.w("(");
         try self.callArgs(list);
         try self.w(")");
@@ -1963,7 +2606,23 @@ pub const Emitter = struct {
         return self.failFmt(e.start, "{s} is not supported in browser code", .{name});
     }
 
+    /// `&`, `|` or `^` of two bools, which is a number in JavaScript: `(a & b) === true` is never true there.
+    fn ofBools(self: *const Emitter, op: []const u8, lhs: *const Expr, rhs: *const Expr) bool {
+        if (op.len == 0 or std.mem.indexOfScalar(u8, "&|^", op[0]) == null or (op.len == 2 and op[1] != '=')) return false;
+        const h = self.host orelse return false;
+        return h.isBool(h.ctx, lhs) or h.isBool(h.ctx, rhs);
+    }
+
     fn binary(self: *Emitter, e: *const Expr, op: []const u8, lhs: *const Expr, rhs: *const Expr) EmitError!void {
+        if (op.len == 1 and self.ofBools(op, lhs, rhs)) {
+            try self.w("!!(");
+            try self.expr(lhs);
+            try self.w(" ");
+            try self.w(op);
+            try self.w(" ");
+            try self.expr(rhs);
+            return self.w(")");
+        }
         const js: []const u8 = if (std.mem.eql(u8, op, "and"))
             "&&"
         else if (std.mem.eql(u8, op, "or"))
@@ -1986,13 +2645,39 @@ pub const Emitter = struct {
             return self.failFmt(e.start, "'{s}' is not supported in browser code", .{op})
         else
             op;
-        try self.w("(");
+        if (std.mem.eql(u8, op, "and") or std.mem.eql(u8, op, "or")) {
+            _ = try self.condition(e);
+            return;
+        }
+        if (std.mem.eql(u8, op, "orelse") and rhs.kind == .return_expr and self.recomputing) return self.expr(lhs);
+        if (std.mem.eql(u8, op, "orelse")) {
+            try self.w("(");
+            try self.expr(lhs);
+            try self.w(" ?? ");
+            const g = try self.truth(.{ .kind = .some, .expr = lhs });
+            const mark = try self.guard(g.no);
+            defer self.unguard(mark);
+            try self.expr(rhs);
+            return self.w(")");
+        }
+        // `.len / 2` is a whole number in Zig
+        const whole = std.mem.eql(u8, op, "/") and (countsItems(lhs) or countsItems(rhs));
+        try self.w(if (whole) "Math.trunc(" else "(");
         try self.expr(lhs);
         try self.w(" ");
         try self.w(js);
         try self.w(" ");
         try self.expr(rhs);
         try self.w(")");
+    }
+
+    fn countsItems(e: *const Expr) bool {
+        return switch (e.kind) {
+            .member => |m| std.mem.eql(u8, m.name, "len"),
+            .paren => |inner| countsItems(inner),
+            .binary => |b| b.op.len == 1 and (countsItems(b.lhs) or countsItems(b.rhs)),
+            else => false,
+        };
     }
 };
 
@@ -2088,7 +2773,9 @@ test "what can't run in the browser is an error at its position, never JavaScrip
         "total = std.fs.cwd();",
         "total = undefinedHelper(1);",
         "limit = 3;",
-        "switch (count) { else => {} }",
+        "switch (draft) { .text => |t| { total = t; }, else => {} }",
+        "total = blk: { return; };",
+        "total = outer: { total = inner: { break :outer 1; }; break :outer 2; };",
         "defer total = 1;",
         "total = lyn.db.query();",
         "total = count +% 1;",

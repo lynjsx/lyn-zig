@@ -44,7 +44,7 @@ pub fn Index() lyn.Node {
 If you are brand new to Lyn-Zig, read the guides in this order:
 
 1. [Getting Started](getting-started.md) — install Zig 0.17.1+, scaffold your first app, run the 4 showcase apps.
-2. [Components, State & Server Functions](components.md) — learn `.lynz` syntax, islands, RPCs, and compiler diagnostics (`LYNZ001`–`LYNZ013`).
+2. [Components, State & Server Functions](components.md) — learn `.lynz` syntax, islands, RPCs, and compiler diagnostics (`LYNZ001`–`LYNZ014`).
 3. [Pages, Layouts & SPA Navigation](pages.md) — add multi-page routing, shared layouts, and instant navigation.
 4. [Database, Migrations & ORM](database.md) — persist data in native SQLite3 with migrations and transactions.
 5. [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — secure logins, sessions, validation, and rate limits.

@@ -182,6 +182,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
+    const lynz_step = b.step("lynz", "Run only the tests of a .lynz project, tests/lynz/app (its browser part needs node)");
+    lynz_step.dependOn(&run_lynz_tests.step);
+
     const fuzz_step = b.step("fuzz", "Run only the parser fuzz test");
     fuzz_step.dependOn(&run_fuzz_tests.step);
 

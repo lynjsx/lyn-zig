@@ -9,6 +9,7 @@
 const std = @import("std");
 const jsx = @import("jsx_parser.zig");
 const zx = @import("zexpr.zig");
+const flow = @import("flow.zig");
 
 pub const Diagnostic = jsx.Diagnostic;
 
@@ -16,6 +17,8 @@ pub const Diagnostic = jsx.Diagnostic;
 pub const code_browser = "LYNZ012";
 /// Markup, components and hooks put together in a way the compiler doesn't support
 pub const code_structure = "LYNZ013";
+/// A value or a return that depends on state, computed in a way the browser can't follow
+pub const code_flow = "LYNZ014";
 /// The LYNZ013 message for `lyn.call(...)`, which `lynz` doesn't support: `lynz check` and the editor's LSP say the same
 pub const call_unsupported = "lyn.call is not supported by lynz: call the server function in an event handler (saved = save(draft)), or keep a value fresh with lyn.live(\"channel\", load())";
 
@@ -658,6 +661,42 @@ const Mode = enum {
 
 const Err = error{ Reported, OutOfMemory };
 
+/// A value of the server browser code reads: `js` is its name among the props (or the state).
+const Cap = struct {
+    js: []const u8,
+    value: union(enum) { zig: []const u8, cond: u32, state },
+    guards: []const zx.Guard,
+};
+
+/// Browser code in the returns of `mask`, and what it reads.
+const Piece = struct { mask: u64, caps: []const Cap };
+
+/// A local the browser computes again: a function of the state and the props.
+const Derived = struct {
+    decl: *flow.Decl,
+    /// With how many of its assignments (those before where it is read)
+    count: usize,
+    mask: u64,
+    anywhere: bool,
+    js: []const u8 = "",
+    name: []const u8 = "",
+    caps: []const Cap = &.{},
+    done: bool = false,
+};
+
+/// The ways something can hold, each the guards that must: `(admin and paid) or owner`.
+const Formula = []const []const zx.Guard;
+const always: Formula = &.{&.{}};
+const never: Formula = &.{};
+
+fn isAlways(f: Formula) bool {
+    for (f) |way| if (way.len == 0) return true;
+    return false;
+}
+
+/// Stands for a condition only the browser decides.
+const browser_decides: u32 = std.math.maxInt(u32);
+
 const CompGen = struct {
     fg: *FileGen,
     fd: ?*const FnDecl,
@@ -671,8 +710,35 @@ const CompGen = struct {
     texts: std.ArrayList(u8) = .empty,
     attrs: std.ArrayList(u8) = .empty,
     blocks: std.ArrayList(u8) = .empty,
-    first_edit: usize = 0,
     returned: bool = false,
+    /// An island's: what its body does
+    body: *flow.Body = undefined,
+    /// What the browser code being translated reads of the server's, and what must hold for it to
+    caps: std.ArrayList(Cap) = .empty,
+    guards: std.ArrayList(zx.Guard) = .empty,
+    /// The returns (a bit each) it can be in
+    mask: u64 = 0,
+    pieces: std.ArrayList(Piece) = .empty,
+    /// The locals browser code computes again
+    derived: std.ArrayList(*Derived) = .empty,
+    derived_js: std.ArrayList(u8) = .empty,
+    /// `user.name` -> its name among the props
+    fields: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// Conditions only safe to evaluate where they are
+    unsafe_conds: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// Conditions of event handlers the server decided
+    in_handlers: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    /// The local whose value is being translated
+    computing: ?*const Derived = null,
+    /// What truth() is in the middle of, and how far it went
+    tracing: std.ArrayList(struct { d: *const flow.Decl, pos: usize }) = .empty,
+    trace_steps: usize = 0,
+    trace_work: usize = 0,
+    asking: ?*const zx.Expr = null,
+    /// The conditions letCond() is in the middle of
+    letting: std.ArrayList(u32) = .empty,
+    /// Markup turned out to be the browser's after it was written as the server's: write it again
+    again: bool = false,
 
     fn alloc(self: *CompGen) std.mem.Allocator {
         return self.fg.arena();
@@ -704,35 +770,2071 @@ const CompGen = struct {
         self.em = zx.Emitter.init(self.alloc(), self.source(), .{ .ctx = self, .lookup = lookup });
         self.em.jsx_hook = .{ .ctx = self, .emit = jsxHook };
         try self.findLocals(fi);
-        self.first_edit = self.fg.edits.items.len;
-
-        const edit_mark = self.fg.edits.items.len;
         for (fi.sites.items, 0..) |site, i| {
             if (site.start < fd.body_start or site.start >= fd.body_end) continue;
             in_fn[i] = true;
+            if (self.interactive) continue;
             var out: std.ArrayList(u8) = .empty;
-            const root = self.interactive and isReturned(self.source(), site.start);
-            if (root) {
-                if (site.el.is_fragment or site.el.is_component) {
-                    _ = self.fail(site.start, code_structure, "a component with state or event handlers returns one element: wrap this in a <div> (the browser needs an element to attach to)") catch {};
-                    continue;
-                }
-                self.returned = true;
-                try out.print(self.alloc(), "lyn.lynz.island(&__lynz_isl_{s}, @@LYNZ_DATA@@, ", .{fd.name});
-            }
-            self.zigNode(&out, site.el, if (self.interactive) .island else .static) catch |err| switch (err) {
+            self.zigNode(&out, site.el, .static) catch |err| switch (err) {
                 error.Reported => continue,
                 else => return err,
             };
-            if (root) try out.append(self.alloc(), ')');
-            try self.fg.replaceSite(site, out.items, if (root) @as(usize, 1) else null);
+            try self.fg.replaceSite(site, out.items, null);
         }
-        if (!self.interactive) return;
+        if (self.interactive) try self.island();
+    }
+
+    // --- islands: what the server renders, and what the browser renders again
+
+    fn island(self: *CompGen) !void {
+        const a = self.alloc();
+        const fd = self.fd.?;
+        const fi = self.fg.info();
+        const body = try a.create(flow.Body);
+        const markup = try a.alloc([2]usize, fi.sites.items.len);
+        for (fi.sites.items, markup) |site, *m| m.* = .{ site.start, site.end };
+        const names = try a.alloc([]const u8, self.states.items.len);
+        for (self.states.items, names) |st, *n| n.* = st.name;
+        body.* = .{ .arena = a, .src = self.source(), .markup = markup, .states = names };
+        self.body = body;
+        for (fd.params) |prm| try body.param(prm.name, prm.type_src);
+        try body.read(fd.body_start + 1, fd.body_end - 1);
+        if (body.too_many) {
+            _ = self.fail(fd.start, code_flow, "this component returns in more than 64 places: split it into smaller ones") catch {};
+            return;
+        }
+        try self.shareMarkup();
+
+        const edit_mark = self.fg.edits.items.len;
+        const diag_mark = self.fg.p.diags.items.len;
+        while (true) {
+            self.again = false;
+            self.em = zx.Emitter.init(a, self.source(), .{ .ctx = self, .lookup = lookup });
+            self.em.jsx_hook = .{ .ctx = self, .emit = jsxHook };
+            self.em.host = .{ .ctx = self, .ident = hostIdent, .field = hostField, .cond = hostCond, .pushGuards = pushGuards, .popGuards = popGuards, .assigned = hostAssigned, .truth = hostTruth, .needed = hostNeeded, .isBool = hostIsBool };
+            self.el_seq = 0;
+            self.slot_seq = 0;
+            for ([_]*std.ArrayList(u8){ &self.events, &self.texts, &self.attrs, &self.blocks, &self.derived_js }) |list| list.* = .empty;
+            self.pieces = .empty;
+            self.derived = .empty;
+            self.returned = false;
+            try self.render();
+            if (!self.again) break;
+            self.fg.edits.shrinkRetainingCapacity(edit_mark);
+            self.fg.p.diags.shrinkRetainingCapacity(diag_mark);
+        }
         if (!self.returned) {
+            if (self.fg.p.diags.items.len > diag_mark) return; // (reported)
             _ = self.fail(fd.start, code_structure, "a component with state or event handlers must return its markup: return (<div>...</div>);") catch {};
             return;
         }
-        try self.finishIsland(edit_mark);
+        self.finishIsland(edit_mark) catch |err| if (err != error.Reported) return err;
+    }
+
+    fn allReturns(self: *const CompGen) u64 {
+        const n = self.body.rets.items.len;
+        return if (n >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(n)) - 1;
+    }
+
+    /// Markup of a local works where the server puts it when that is one place. In two, the browser renders it.
+    fn shareMarkup(self: *CompGen) !void {
+        const a = self.alloc();
+        for (self.body.rets.items) |r| {
+            const counts = try a.alloc(u32, self.body.decls.items.len);
+            @memset(counts, 0);
+            var steps: usize = 0;
+            try self.countReads(try self.returnNames(r), counts, 1, &steps);
+            for (self.body.decls.items) |d| if (d.live and counts[d.id] > 1) {
+                d.in_browser = true;
+            };
+        }
+    }
+
+    fn countReads(self: *CompGen, names: []const flow.Name, counts: []u32, times: u32, steps: *usize) Err!void {
+        for (names) |n| {
+            if (n.where == .handler) continue;
+            const d = self.body.resolve(n.name, n.pos) orelse continue;
+            steps.* += 1;
+            if (d.kind == .param or d.kind == .state or steps.* > 5000) continue;
+            const t = if (n.repeated) @as(u32, 2) else times;
+            counts[d.id] +|= t;
+            for (d.assigns.items) |x| if (x.kind == .set) if (x.value) |e| try self.countReads(try self.body.namesOf(e), counts, t, steps);
+        }
+    }
+
+    fn returnNames(self: *CompGen, r: *const flow.Ret) Err![]const flow.Name {
+        if (r.expr) |e| return self.body.namesOf(e);
+        const at = r.site orelse return &.{};
+        for (self.fg.info().sites.items) |site| if (site.start == at) return self.body.namesOfText(site.start, site.end, .code);
+        return &.{};
+    }
+
+    /// The returns that show the local `d`, directly or in another local.
+    fn returnsWith(self: *CompGen, d: *const flow.Decl) Err!u64 {
+        var mask: u64 = 0;
+        for (self.body.rets.items) |r| {
+            const seen = try self.alloc().alloc(bool, self.body.decls.items.len);
+            @memset(seen, false);
+            try self.reach(try self.returnNames(r), seen);
+            if (seen[d.id]) mask |= @as(u64, 1) << r.index;
+        }
+        return mask;
+    }
+
+    fn reach(self: *CompGen, names: []const flow.Name, seen: []bool) Err!void {
+        for (names) |n| {
+            const d = self.body.resolve(n.name, n.pos) orelse continue;
+            if (seen[d.id]) continue;
+            seen[d.id] = true;
+            for (d.assigns.items) |x| if (x.value) |e| try self.reach(try self.body.namesOf(e), seen);
+        }
+    }
+
+    fn render(self: *CompGen) !void {
+        const body = self.body;
+        const fd = self.fd.?;
+        var changes = false;
+        for (body.rets.items) |r| {
+            for (r.ctls) |c| if (body.anyChanges(c.names, .code)) {
+                changes = true;
+            };
+            if (r.expr) |e| if (strip(e).kind != .jsx and body.anyChanges(try body.namesOf(e), .code)) {
+                changes = true;
+            };
+        }
+        if (changes) {
+            self.renderReturned() catch |err| if (err != error.Reported) return err;
+        } else for (body.rets.items) |r| {
+            self.mask = @as(u64, 1) << r.index;
+            self.renderReturn(r) catch |err| if (err != error.Reported) return err;
+        }
+        // Markup of locals, and in calls. The last first: what reads a local decides who renders it
+        const sites = self.fg.info().sites.items;
+        var i = sites.len;
+        while (i > 0) {
+            i -= 1;
+            const site = sites[i];
+            if (site.start < fd.body_start or site.start >= fd.body_end) continue;
+            const place = body.sites.get(site.start) orelse {
+                // In a function declared in the body
+                var out: std.ArrayList(u8) = .empty;
+                self.zigNode(&out, site.el, .static) catch |err| if (err == error.Reported) continue else return err;
+                try self.fg.replaceSite(site, out.items, null);
+                continue;
+            };
+            if (place.owner == .ret) continue;
+            self.guards = .empty;
+            try self.guards.appendSlice(self.alloc(), place.known);
+            defer self.guards = .empty;
+            self.renderValue(site, place) catch |err| if (err != error.Reported) return err;
+        }
+        try self.useLocals();
+    }
+
+    /// Markup the body has outside its returns.
+    fn renderValue(self: *CompGen, site: Site, place: flow.Site) Err!void {
+        const body = self.body;
+        const a = self.alloc();
+        var mode: Mode = .island;
+        self.mask = 0;
+        if (place.owner == .decl) {
+            const d = place.owner.decl;
+            for (d.assigns.items) |x| {
+                // rows = lyn.map(items, (it) => <li>...</li>): Zig has no such function, so all of it is written
+                const e = x.value orelse continue;
+                if (site.start < e.start or site.start >= e.end or !mapsMarkup(e)) continue;
+                if (d.live and !d.reactive and !d.in_browser) {
+                    d.in_browser = true;
+                    self.again = true;
+                }
+                var out: std.ArrayList(u8) = .empty;
+                try self.zigMarkup(&out, e, if (d.live or d.reactive) .block_server else .static);
+                for (self.fg.edits.items) |ed| if (ed.start == e.start and ed.end == e.end) return; // (by another of its sites)
+                return self.fg.replaceSite(.{ .start = e.start, .end = e.end, .el = site.el }, out.items, null);
+            }
+            if (d.reactive or d.in_browser) mode = .block_server;
+            self.mask = try self.returnsWith(d);
+        }
+        if (mode == .island and place.loop) {
+            const names = try body.namesOfText(site.start, site.end, .code);
+            if (body.anyChanges(names, .code_and_markup) or zx.hasHandlerAttr(self.source(), site.start, site.end)) {
+                return self.fail(site.start, code_flow, "markup made in a loop can't have event handlers or show state, which the browser attaches to one element: write the list in the returned markup, as {lyn.map(items, (item) => <li>...</li>)}");
+            }
+        }
+        if (self.mask == 0) for (body.rets.items) |r| if (r.start > site.start) {
+            self.mask |= @as(u64, 1) << r.index;
+        };
+        var out: std.ArrayList(u8) = .empty;
+        try self.zigNode(&out, site.el, mode);
+        _ = a;
+        try self.fg.replaceSite(site, out.items, null);
+    }
+
+    /// A return the server decides on: its markup is the island, as it is.
+    fn renderReturn(self: *CompGen, r: *flow.Ret) Err!void {
+        const a = self.alloc();
+        const fd = self.fd.?;
+        const start = if (r.expr) |e| strip(e).start else r.site orelse return;
+        if (r.expr == null or strip(r.expr.?).kind == .jsx) {
+            const site = for (self.fg.info().sites.items) |x| {
+                if (x.start == start) break x;
+            } else return;
+            if (site.el.is_fragment or site.el.is_component) {
+                return self.fail(site.start, code_structure, "a component with state or event handlers returns one element: wrap this in a <div> (the browser needs an element to attach to)");
+            }
+            self.returned = true;
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(a, "lyn.lynz.island(&__lynz_isl_{s}, @@LYNZ_DATA@@, ", .{fd.name});
+            try self.zigNode(&out, site.el, .island);
+            try out.append(a, ')');
+            return self.fg.replaceSite(site, out.items, r.index);
+        }
+        // return if (admin) <p>..</p> else panel;
+        const e = r.expr.?;
+        var own: usize = 0;
+        for (self.fg.info().sites.items) |x| if (x.start >= e.start and x.start < e.end) {
+            own += 1;
+        };
+        var live = own > 0;
+        for (try self.body.namesOf(e)) |n| if (self.body.resolve(n.name, n.pos)) |d| if (d.live) {
+            live = true;
+        };
+        if (!live) return; // nothing of it runs in the browser
+        self.returned = true;
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(a, "lyn.lynz.islandOf(&__lynz_isl_{s}, @@LYNZ_DATA@@, ", .{fd.name});
+        if (own > 0 and strip(e).kind != .call) {
+            try self.zigExprChild(&out, self.source()[e.start..e.end], .island);
+            try out.append(a, ')');
+            return self.fg.replaceSite(.{ .start = e.start, .end = e.end, .el = undefined }, out.items, r.index);
+        }
+        // card("title", <p>...</p>): its markup in place
+        try self.fg.edits.append(a, .{ .start = e.start, .end = e.start, .text = out.items, .data_of = r.index });
+        for (self.fg.info().sites.items) |x| if (x.start >= e.start and x.start < e.end) {
+            var node: std.ArrayList(u8) = .empty;
+            try self.zigNode(&node, x.el, .island);
+            try self.fg.replaceSite(x, node.items, null);
+        };
+        try self.fg.edits.append(a, .{ .start = e.end, .end = e.end, .text = ")" });
+    }
+
+    /// What the component returns depends on state: all of it is one block, rendered again by the browser, which
+    /// decides between the returns as the body does.
+    fn renderReturned(self: *CompGen) Err!void {
+        const a = self.alloc();
+        const fd = self.fd.?;
+        self.mask = self.allReturns();
+        self.returned = true;
+        for (self.states.items) |st| {
+            const d = for (self.body.decls.items) |d| {
+                if (d.kind == .state and std.mem.eql(u8, d.name, st.name)) break d;
+            } else continue;
+            for (self.body.rets.items) |r| if (r.start < d.pos) {
+                return self.failFmt(d.pos, code_flow, "'{s}' is declared after a return, and what this component returns depends on state: declare its state before the first return", .{st.name});
+            };
+        }
+        const n = self.nextSlot();
+        try self.putBlock(n, try self.capture(rootInto, .{self}));
+        for (self.body.rets.items) |r| {
+            const e = r.expr orelse continue;
+            if (isErrorValue(e)) continue;
+            var out: std.ArrayList(u8) = .empty;
+            try out.print(a, "lyn.lynz.islandOf(&__lynz_isl_{s}, @@LYNZ_DATA@@, lyn.lynz.block({d}, ", .{ fd.name, n });
+            try self.zigMarkup(&out, e, .block_server);
+            try out.appendSlice(a, "))");
+            try self.fg.replaceSite(.{ .start = e.start, .end = e.end, .el = undefined }, out.items, r.index);
+        }
+    }
+
+    fn rootInto(self: *CompGen) zx.Emitter.EmitError!void {
+        for (self.body.rets.items) |r| if (r.unfollowed) return self.unfollowed(r.start);
+        try self.em.w("(__s, __p) => (");
+        try self.treeInto(try self.body.tree(), false);
+        try self.em.w(")");
+    }
+
+    fn unfollowed(self: *CompGen, pos: usize) zx.Emitter.EmitError {
+        return self.flowFail(pos, "what this component returns depends on state, so the browser decides it again when the state changes, and it can't follow this return: it is in a loop, or inside an expression. Choose what to return with if/else or switch at the top level of the component", .{});
+    }
+
+    fn treeInto(self: *CompGen, t: *const flow.Tree, by_state: bool) zx.Emitter.EmitError!void {
+        const em = &self.em;
+        switch (t.*) {
+            .end => return em.w("null"),
+            .unfollowed => |pos| return self.unfollowed(pos),
+            .leaf => |r| {
+                const e = r.expr orelse return em.w("null");
+                if (isErrorValue(e)) {
+                    if (by_state) return self.flowFail(r.start, "the browser can't return an error: this return depends on state. Return markup that says what is wrong", .{});
+                    return em.w("null");
+                }
+                if (strip(e).kind == .jsx) return em.expr(e);
+                const mark = em.diags.items.len;
+                em.expr(e) catch |err| return self.reword(err, mark, "what this component returns depends on state, so the browser renders it, and it can't run this: {s}", .{});
+            },
+            .node => |n| {
+                const mark = em.diags.items.len;
+                var g: zx.Emitter.Branches = .{};
+                var by_server = false;
+                try em.w("(");
+                if (n.cond.kind == .bool_) {
+                    g = em.condition(n.cond.expr) catch |err| return self.rewordCond(err, mark);
+                    by_server = !self.body.anyChanges(try self.body.namesOf(n.cond.expr), .code);
+                } else if (try em.hostCond(n.cond)) |c| {
+                    by_server = true;
+                    try em.w(c.js);
+                    g = .{ .yes = try self.alloc().dupe(zx.Guard, &.{c.guard}), .no = try self.alloc().dupe(zx.Guard, &.{.{ .id = c.guard.id, .yes = !c.guard.yes }}) };
+                } else {
+                    const x = em.captureExpr(n.cond.expr) catch |err| return self.rewordCond(err, mark);
+                    switch (n.cond.kind) {
+                        .some => try em.out.print(self.alloc(), "({s} ?? null) !== null", .{x}),
+                        .is_null => try em.out.print(self.alloc(), "({s} ?? null) === null", .{x}),
+                        .prong => em.prongTest(n.cond.patterns, x) catch |err| return self.rewordCond(err, mark),
+                        .is_error => return self.flowFail(n.cond.expr.start, "the browser can't tell whether this fails, and whether the component returns here depends on it: only the server runs it. Call it in an event handler and keep the result in a state", .{}),
+                        .bool_ => unreachable,
+                    }
+                    g = try em.truth(n.cond);
+                }
+                try em.w(" ? ");
+                {
+                    const m = try em.guard(g.yes);
+                    defer em.unguard(m);
+                    try self.treeInto(n.then, by_state or !by_server);
+                }
+                try em.w(" : ");
+                const m = try em.guard(g.no);
+                defer em.unguard(m);
+                try self.treeInto(n.otherwise, by_state or !by_server);
+                try em.w(")");
+            },
+        }
+    }
+
+    fn rewordCond(self: *CompGen, err: zx.Emitter.EmitError, mark: usize) zx.Emitter.EmitError {
+        return self.reword(err, mark, "whether the component returns here depends on state, so the browser decides it, and it can't run this: {s}", .{});
+    }
+
+    fn flowFail(self: *CompGen, pos: usize, comptime fmt: []const u8, args: anytype) zx.Emitter.EmitError {
+        try self.em.diags.append(self.alloc(), .{ .pos = pos, .code = code_flow, .message = try std.fmt.allocPrint(self.alloc(), fmt, args) });
+        return error.Unsupported;
+    }
+
+    /// Says why code the translation refused (the last diagnostic) has to run in the browser at all.
+    fn reword(self: *CompGen, err: zx.Emitter.EmitError, mark: usize, comptime fmt: []const u8, args: anytype) zx.Emitter.EmitError {
+        if (err == error.Unsupported) for (self.em.diags.items[mark..]) |*d| if (d.code.len == 0) {
+            d.code = code_flow;
+            d.message = try std.fmt.allocPrint(self.alloc(), fmt, args ++ .{d.message});
+        };
+        return err;
+    }
+
+    /// Zig wants every local used: those only browser code reads now are, in the body.
+    fn useLocals(self: *CompGen) !void {
+        const a = self.alloc();
+        for (self.body.decls.items) |d| {
+            if (!d.read) continue;
+            const use = try std.fmt.allocPrint(a, " _ = &{s};", .{d.name});
+            if (d.kind == .local) {
+                try self.fg.edits.append(a, .{ .start = d.after, .end = d.after, .text = use });
+            } else if (d.body) |b| {
+                if (b.kind == .block) {
+                    const brace = std.mem.indexOfScalarPos(u8, self.source(), b.start, '{').? + 1;
+                    try self.fg.edits.append(a, .{ .start = brace, .end = brace, .text = use });
+                } else {
+                    try self.fg.edits.append(a, .{ .start = b.start, .end = b.start, .text = try std.fmt.allocPrint(a, "{{{s} ", .{use}) });
+                    try self.fg.edits.append(a, .{ .start = b.end, .end = b.end, .text = if (self.source()[b.end - 1] == ';') " }" else "; }" });
+                }
+            }
+        }
+    }
+
+    // --- what browser code reads (zx.Host)
+
+    fn pushGuards(ctx: *anyopaque, list: []const zx.Guard) error{OutOfMemory}!usize {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        const mark = self.guards.items.len;
+        try self.guards.appendSlice(self.alloc(), list);
+        if (list.len == 0) try self.guards.append(self.alloc(), .{ .id = browser_decides, .yes = true });
+        return mark;
+    }
+
+    fn popGuards(ctx: *anyopaque, mark: usize) void {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        self.guards.shrinkRetainingCapacity(mark);
+    }
+
+    fn guardPermission(self: *CompGen, el: *const jsx.JsxElement) error{OutOfMemory}!void {
+        if (!self.interactive) return;
+        const at = el.getAttr("permission") orelse return;
+        if (at.value != .string_lit) return;
+        try self.guards.append(self.alloc(), .{ .id = try self.body.permissionId(at.value.string_lit), .yes = true });
+    }
+
+    /// The returns the code being translated can be in, with what is known where it is.
+    fn relevant(self: *const CompGen) u64 {
+        var mask = self.mask;
+        for (self.body.rets.items) |r| {
+            for (self.guards.items) |g| if (g.id != browser_decides and !self.canHold(g, r)) {
+                mask &= ~(@as(u64, 1) << r.index);
+            };
+        }
+        return mask;
+    }
+
+    fn canHold(self: *const CompGen, g: zx.Guard, r: *const flow.Ret) bool {
+        if (self.body.conds.items[g.id].any) |any| {
+            next: for (any) |way| {
+                for (way) |x| if (!self.canHold(x, r)) continue :next;
+                return true;
+            }
+            return false;
+        }
+        for (r.known) |k| if (g.id == k.id and g.yes != k.yes) return false;
+        return true;
+    }
+
+    /// Whether the server has the value `d` has at `pos`, in every return that needs it.
+    fn available(self: *const CompGen, d: *const flow.Decl, pos: usize) bool {
+        if (d.kind == .param) return true;
+        const mask = self.relevant();
+        const count = d.assignsBefore(pos);
+        for (self.body.rets.items) |r| {
+            if (mask & (@as(u64, 1) << r.index) == 0) continue;
+            if (r.start < d.after or r.start >= d.scope_end or d.assignsBefore(r.start) != count) return false;
+        }
+        return true;
+    }
+
+    fn addCap(self: *CompGen, js: []const u8, value: @FieldType(Cap, "value")) error{OutOfMemory}!void {
+        try self.caps.append(self.alloc(), .{ .js = js, .value = value, .guards = try self.alloc().dupe(zx.Guard, self.guards.items) });
+    }
+
+    fn hostAssigned(ctx: *anyopaque, name: []const u8) error{OutOfMemory}!void {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        try self.addCap(name, .state);
+    }
+
+    fn hostIdent(ctx: *anyopaque, em: *zx.Emitter, e: *const zx.Expr, name: []const u8) zx.Emitter.EmitError!bool {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        const d = self.body.resolve(name, e.start) orelse {
+            // A constant of the file, or a local of code that couldn't be read
+            if (lookup(self, name) != .server_value) return false;
+            try self.addCap(name, .{ .zig = name });
+            try em.w("__p.");
+            try em.w(name);
+            return true;
+        };
+        if (d.kind == .state) {
+            try self.addCap(name, .state);
+            try em.w("__s.");
+            try em.w(name);
+            return true;
+        }
+        if (d.kind == .param and std.mem.endsWith(u8, d.type_src, "Node")) {
+            try em.diags.append(self.alloc(), .{ .pos = e.start, .code = code_structure, .message = try std.fmt.allocPrint(self.alloc(), "'{s}' is markup from the server, and this is rendered by the browser (it changes with state, or has event handlers): put {{{s}}} in markup that doesn't change", .{ name, name }) });
+            return error.Unsupported;
+        }
+        d.read = true;
+        const markup = d.kind != .param and self.body.isMarkupDecl(d);
+        if (!d.reactive and !markup and self.available(d, e.start)) {
+            try self.addCap(name, .{ .zig = name });
+            try em.w("__p.");
+            try em.w(name);
+            return true;
+        }
+        if (d.live and !d.in_browser) {
+            d.in_browser = true;
+            self.again = true;
+        }
+        try self.computed(em, d, e.start);
+        return true;
+    }
+
+    /// `user.name` is sent as its value: not all of user.
+    fn hostField(ctx: *anyopaque, em: *zx.Emitter, e: *const zx.Expr) zx.Emitter.EmitError!bool {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        const root = fieldRoot(e) orelse return false;
+        if (em.isLocal(root)) return false;
+        if (self.body.resolve(root, e.start)) |d| {
+            if (d.reactive or d.kind == .state or !self.available(d, e.start) or self.body.isMarkupDecl(d) or std.mem.endsWith(u8, d.type_src, "Node")) return false;
+            d.read = true;
+        } else {
+            for (self.fg.info().consts.items) |c| {
+                if (std.mem.eql(u8, c.name, root)) break;
+            } else return false;
+            if (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "lyn") or !(std.ascii.isUpper(root[0]) or lookup(self, root) == .server_value)) return false;
+        }
+        // (the same text can be another value elsewhere: a name is per return too)
+        const key = try std.fmt.allocPrint(self.alloc(), "{s} {d}", .{ self.source()[e.start..e.end], if (self.body.resolve(root, e.start)) |d| d.id else std.math.maxInt(u32) });
+        const entry = try self.fields.getOrPut(self.alloc(), key);
+        const js = try std.fmt.allocPrint(self.alloc(), "__v{d}", .{entry.index});
+        try self.addCap(js, .{ .zig = self.source()[e.start..e.end] });
+        try em.w("__p.");
+        try em.w(js);
+        return true;
+    }
+
+    fn inMarkup(self: *const CompGen, pos: usize) bool {
+        for (self.body.markup) |m| if (pos >= m[0] and pos < m[1]) return true;
+        return false;
+    }
+
+    fn hostCond(ctx: *anyopaque, em: *zx.Emitter, c: zx.Cond) zx.Emitter.EmitError!?zx.Guard {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        if (em.recomputing and hasReturn(c.expr)) return null;
+        const in_handler = em.async_ok;
+        const d = (try self.decide(c, .{ .em = em, .handler = in_handler, .unsure = self.unsure(in_handler) })) orelse return null;
+        if (d.unsafe) {
+            // The server would run `rows[0].open` where the code around it says it may not: the browser decides,
+            // and nothing may depend on the server's answer (see dataFor())
+            if (c.kind != .bool_) return null;
+            try em.expr(c.expr);
+            return .{ .id = d.id, .yes = true };
+        }
+        const js = try std.fmt.allocPrint(self.alloc(), "__c{d}", .{d.id});
+        try self.addCap(js, .{ .cond = d.id });
+        try em.w("__p.");
+        try em.w(js);
+        return .{ .id = d.id, .yes = true };
+    }
+
+    /// Whether the code being translated runs only when the browser says so.
+    fn unsure(self: *const CompGen, in_handler: bool) bool {
+        if (in_handler) return true;
+        for (self.guards.items) |g| if (g.id == browser_decides) return true;
+        return false;
+    }
+
+    // --- what the server knows of a condition
+    //
+    // `if (show)` with `var show = n > 0; if (!admin) show = false;`: whether `show` can be true for this visitor is
+    // the server's to say, and what only its branch reads is sent only then. A condition is true in one of some ways,
+    // each a list of the server's conditions (a Formula); what the browser decides can always be either. Conditions on
+    // state are in it too, by their text, as `if (open) show = admin; if (open and show)` is never true for a guest
+    // whatever `show` was before; they are left out when it comes to what is sent (see settled()).
+
+    /// Both ways of a condition, as far as the server knows.
+    const Truth = struct { yes: Formula, no: Formula };
+
+    const either: Truth = .{ .yes = always, .no = always };
+    const neither: Truth = .{ .yes = never, .no = never };
+
+    /// What is asked of a value: whether it is true, isn't null, or compares (`len`: its length) to another.
+    const Asked = union(enum) { holds, some, cmp: struct { op: []const u8, with: *const zx.Expr, len: bool = false } };
+
+    const Place = struct {
+        /// Of browser code, whose names are its own first; null in the body of the component
+        em: ?*const zx.Emitter = null,
+        handler: bool = false,
+        /// Runs only when something the browser decides says so
+        unsure: bool = false,
+        /// Code of the body, also when the browser runs it again: the items of its loops are the server's
+        of_body: bool = true,
+        /// State may change between two conditions: in a handler
+        moving: bool = false,
+        /// `if (source) |name|` around the expression
+        captured: []const Captured = &.{},
+
+        const Captured = struct { name: []const u8, source: ?*const zx.Expr };
+
+        fn under(self: Place, dynamic: bool) Place {
+            var p = self;
+            p.unsure = self.unsure or dynamic;
+            return p;
+        }
+
+        fn with(self: Place, a: std.mem.Allocator, name: ?[]const u8, from: ?*const zx.Expr) error{OutOfMemory}!Place {
+            var p = self;
+            p.captured = try std.mem.concat(a, Captured, &.{ self.captured, &.{.{ .name = name orelse return self, .source = from }} });
+            return p;
+        }
+
+        fn capture(self: Place, name: []const u8) ?Captured {
+            for (self.captured) |c| if (std.mem.eql(u8, c.name, name)) return c;
+            return null;
+        }
+    };
+
+    fn one(self: *CompGen, g: zx.Guard) error{OutOfMemory}!Formula {
+        return self.alloc().dupe([]const zx.Guard, &.{try self.alloc().dupe(zx.Guard, &.{g})});
+    }
+
+    /// f or g
+    fn anyOf(self: *CompGen, f: Formula, g: Formula) error{OutOfMemory}!Formula {
+        if (isAlways(f) or isAlways(g)) return always;
+        return self.simpler(try std.mem.concat(self.alloc(), []const zx.Guard, &.{ f, g }));
+    }
+
+    /// More than is worth working out: an error, if a value is sent because of it.
+    fn tooMuch(self: *CompGen) error{OutOfMemory}!Formula {
+        return (if (self.asking) |e| try self.lostAt(e) else try self.lostAtPos(self.fd.?.body_start)).yes;
+    }
+
+    /// f and g
+    fn both(self: *CompGen, f: Formula, g: Formula) error{OutOfMemory}!Formula {
+        if (isAlways(f)) return g;
+        if (isAlways(g)) return f;
+        self.trace_work += f.len * g.len;
+        if (self.trace_work > 5000) return self.tooMuch();
+        if (f.len * g.len > 200) {
+            // Too much to keep apart
+            const f2 = try self.settled(f);
+            const g2 = try self.settled(g);
+            if (f2.len * g2.len > 200) return self.tooMuch();
+            if (isAlways(f2) or isAlways(g2) or f2.len * g2.len < f.len * g.len) return self.both(f2, g2);
+        }
+        var out: std.ArrayList([]const zx.Guard) = .empty;
+        for (f) |x| next: for (g) |y| {
+            var way: std.ArrayList(zx.Guard) = .empty;
+            try way.appendSlice(self.alloc(), x);
+            each: for (y) |b| {
+                for (x) |a| if (a.id == b.id) {
+                    if (a.yes != b.yes) continue :next;
+                    continue :each;
+                };
+                try way.append(self.alloc(), b);
+            }
+            try out.append(self.alloc(), way.items);
+        };
+        return self.simpler(out.items);
+    }
+
+    /// The same without ways that say no more than another: `a or (a and b)` is `a`, `(a and b) or (!a and b)` is `b`.
+    fn simpler(self: *CompGen, f: Formula) error{OutOfMemory}!Formula {
+        const a = self.alloc();
+        var ways: std.ArrayList([]const zx.Guard) = .empty;
+        try ways.appendSlice(a, f);
+        var i: usize = 0;
+        again: while (i < ways.items.len) {
+            for (ways.items, 0..) |other, j| {
+                if (i == j) continue;
+                const way = ways.items[i];
+                var flipped: ?usize = null;
+                const covers = for (other, 0..) |g, k| {
+                    const at = for (way) |h| {
+                        if (g.id == h.id) break h;
+                    } else break false;
+                    if (at.yes == g.yes) continue;
+                    if (flipped != null) break false;
+                    flipped = k;
+                } else true;
+                if (!covers) continue;
+                if (flipped) |k| {
+                    // `(!a and b) or (a and b and c)`: the second needs no `a`
+                    const id = other[k].id;
+                    var less: std.ArrayList(zx.Guard) = .empty;
+                    for (way) |h| if (h.id != id) try less.append(a, h);
+                    ways.items[i] = less.items;
+                    i = 0;
+                } else _ = ways.orderedRemove(i);
+                continue :again;
+            }
+            i += 1;
+        }
+        return ways.items;
+    }
+
+    /// What is left of it when the browser may decide its conditions either way.
+    fn settled(self: *CompGen, f: Formula) error{OutOfMemory}!Formula {
+        const conds = self.body.conds.items;
+        var out: std.ArrayList([]const zx.Guard) = .empty;
+        for (f) |way| {
+            var left: std.ArrayList(zx.Guard) = .empty;
+            for (way) |g| if (conds[g.id].dynamic == null) try left.append(self.alloc(), g);
+            try out.append(self.alloc(), left.items);
+        }
+        return self.simpler(out.items);
+    }
+
+    /// A condition on state: the same one wherever it is the same text and reads the same values.
+    fn onState(self: *CompGen, e: *const zx.Expr, asked: Asked, at: Place) error{OutOfMemory}!Truth {
+        if (at.moving or runsCode(e) or (asked == .cmp and runsCode(asked.cmp.with))) return either;
+        const a = self.alloc();
+        var key: std.ArrayList(u8) = .empty;
+        var flipped = false;
+        for ([_]?*const zx.Expr{ e, if (asked == .cmp) asked.cmp.with else null }) |part| for (try self.body.namesOf(part orelse continue)) |n| {
+            if (n.where != .code or n.repeated or at.capture(n.name) != null) return either;
+            const d = self.body.resolve(n.name, n.pos) orelse {
+                if (at.em) |em| if (em.isLocal(n.name)) return either;
+                continue;
+            };
+            switch (d.kind) {
+                .state, .param => {},
+                .local => {
+                    if (d.assigns.items.len != 1 or d.assigns.items[0].kind != .set) return either;
+                    for (d.assigns.items[0].ctls) |c| if (c.loop) return either;
+                    try key.print(a, "{d} ", .{d.pos});
+                },
+                .capture, .item => return either,
+            }
+        };
+        const src = self.source();
+        const x = std.mem.trim(u8, src[strip(e).start..strip(e).end], " ");
+        switch (asked) {
+            .holds => if (strip(e).kind == .binary and opposite(strip(e).kind.binary.op) != null) {
+                const b = strip(e).kind.binary;
+                flipped = try self.comparison(&key, b.lhs, false, b.op, b.rhs);
+            } else try key.appendSlice(a, x),
+            .some => try key.print(a, "{s}\n?", .{x}),
+            .cmp => |c| flipped = try self.comparison(&key, e, c.len, c.op, c.with),
+        }
+        const id = for (self.body.conds.items) |c| {
+            if (c.dynamic) |k| if (std.mem.eql(u8, k, key.items)) break c.id;
+        } else try self.body.newCond(.{ .id = 0, .cond = .{ .kind = .bool_, .expr = e }, .dynamic = key.items });
+        return .{ .yes = try self.one(.{ .id = id, .yes = !flipped }), .no = try self.one(.{ .id = id, .yes = flipped }) };
+    }
+
+    /// Writes one name for `n > 0`, `0 < n` and their opposites `n <= 0` and `0 >= n`. Returns whether it is the opposite.
+    fn comparison(self: *CompGen, key: *std.ArrayList(u8), lhs: *const zx.Expr, len: bool, op: []const u8, rhs: *const zx.Expr) error{OutOfMemory}!bool {
+        const src = self.source();
+        const turn = isLiteral(strip(lhs)) and !isLiteral(strip(rhs)) and !len;
+        const l = strip(if (turn) rhs else lhs);
+        const r = strip(if (turn) lhs else rhs);
+        var o = if (turn) opposite(op).? else op;
+        var flipped = false;
+        if (std.mem.eql(u8, o, "!=")) {
+            o = "==";
+            flipped = true;
+        } else if (o.len == 2 and o[0] != '=' and (len or (try self.isWhole(l) and try self.isWhole(r)))) {
+            // (not of floats: nan is neither)
+            o = if (o[0] == '<') ">" else "<";
+            flipped = true;
+        }
+        try key.print(self.alloc(), "{s}{s}\n{s}\n{s}", .{ src[l.start..l.end], if (len) ".len" else "", o, src[r.start..r.end] });
+        return flipped;
+    }
+
+    /// Whether `e` is an integer, as far as its declarations say.
+    fn isWhole(self: *CompGen, e: *const zx.Expr) error{OutOfMemory}!bool {
+        switch (e.kind) {
+            .int_lit => return true,
+            .member => |m| return std.mem.eql(u8, m.name, "len"),
+            .builtin_call => |c| return std.mem.eql(u8, c.name, "@as") and c.args.len == 2 and isIntType(self.source()[c.args[0].start..c.args[0].end]),
+            .ident => |name| {
+                const d = self.body.resolve(name, e.start) orelse return false;
+                if (d.type_src.len > 0 or d.kind == .param) return isIntType(d.type_src);
+                if (d.kind != .state or d.assigns.items.len == 0) return false;
+                const v = strip(d.assigns.items[0].value orelse return false);
+                return v.kind == .call and v.kind.call.args.len > 0 and try self.isWhole(strip(v.kind.call.args[0]));
+            },
+            else => return false,
+        }
+    }
+
+    /// A formula as guards, which all hold.
+    fn asGuards(self: *CompGen, f: Formula) error{OutOfMemory}![]const zx.Guard {
+        if (f.len == 1) return f[0];
+        const id = for (self.body.conds.items) |c| {
+            const any = c.any orelse continue;
+            if (any.len != f.len) continue;
+            for (any, f) |x, y| {
+                if (!sameGuards(x, y)) break;
+            } else break c.id;
+        } else try self.body.newCond(.{ .id = 0, .cond = undefined, .any = f });
+        return self.alloc().dupe(zx.Guard, &.{.{ .id = id, .yes = true }});
+    }
+
+    /// The server can't tell from `e`. Only an error if a value is sent because of it (see allOf()).
+    fn lostAt(self: *CompGen, e: *const zx.Expr) error{OutOfMemory}!Truth {
+        const id = for (self.body.conds.items) |c| {
+            if (c.lost and c.cond.expr.start == e.start) break c.id;
+        } else try self.body.newCond(.{ .id = 0, .cond = .{ .kind = .bool_, .expr = e }, .lost = true });
+        const f = try self.one(.{ .id = id, .yes = true });
+        return .{ .yes = f, .no = f };
+    }
+
+    const Decided = struct { id: u32, unsafe: bool };
+
+    /// The condition as the server's, if nothing of it changes in the browser.
+    fn decide(self: *CompGen, c: zx.Cond, at: Place) error{OutOfMemory}!?Decided {
+        var names: std.ArrayList(flow.Name) = .empty;
+        try names.appendSlice(self.alloc(), try self.body.namesOf(c.expr));
+        if (names.items.len == 0) return null; // (a literal)
+        for (c.patterns) |p| {
+            try names.appendSlice(self.alloc(), try self.body.namesOf(p.from));
+            if (p.to) |to| try names.appendSlice(self.alloc(), try self.body.namesOf(to));
+        }
+        if (!self.fixed(names.items, at)) return null;
+        // (a part of the condition of an `if` of the body, or of a local's value, is Zig that runs there)
+        const id = try self.body.condId(c, !self.inMarkup(c.expr.start));
+        if (!self.body.conds.items[id].in_body and !plain(c.expr, at.handler)) return null;
+        if (hasReturn(c.expr)) return null;
+
+        var unsafe = false;
+        if (at.unsure and mayFail(c.expr)) {
+            const mask = self.relevant();
+            const known = for (self.body.rets.items) |r| {
+                if (mask & (@as(u64, 1) << r.index) == 0) continue;
+                for (r.known) |k| {
+                    if (k.id == id) break;
+                } else break false;
+            } else true;
+            if (!known) {
+                if (c.kind == .bool_ and splits(c.expr)) return null;
+                try self.unsafe_conds.put(self.alloc(), id, {});
+                unsafe = true;
+            }
+        }
+        for (names.items) |n| if (self.body.resolve(n.name, n.pos)) |d| {
+            d.read = true;
+        };
+        if (at.handler) try self.in_handlers.put(self.alloc(), id, {});
+        return .{ .id = id, .unsafe = unsafe };
+    }
+
+    /// Whether the server has all of these.
+    fn fixed(self: *CompGen, names: []const flow.Name, at: Place) bool {
+        for (names) |n| {
+            if (n.where != .code or n.repeated or at.capture(n.name) != null) return false;
+            const d = self.body.resolve(n.name, n.pos) orelse {
+                if (at.em) |em| if (em.isLocal(n.name)) return false;
+                continue;
+            };
+            if (d.reactive or d.kind == .state or !self.available(d, n.pos)) return false;
+        }
+        return true;
+    }
+
+    fn hostTruth(ctx: *anyopaque, em: *zx.Emitter, c: zx.Cond) error{OutOfMemory}!zx.Emitter.Branches {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        const at: Place = .{ .em = em, .handler = em.async_ok, .unsure = self.unsure(em.async_ok), .of_body = em.recomputing, .moving = em.async_ok };
+        self.trace_steps = 0;
+        self.trace_work = 0;
+        self.asking = c.expr;
+        const t = try self.askCond(c, at);
+        const last: zx.Guard = .{ .id = browser_decides, .yes = true };
+        return .{
+            .yes = try std.mem.concat(self.alloc(), zx.Guard, &.{ try self.asGuards(t.yes), &.{last} }),
+            .no = try std.mem.concat(self.alloc(), zx.Guard, &.{ try self.asGuards(t.no), &.{last} }),
+        };
+    }
+
+    /// How a value of `e` can be what is asked, and how it can't.
+    fn ask(self: *CompGen, e: *const zx.Expr, asked: Asked, at: Place) error{OutOfMemory}!Truth {
+        self.trace_steps += 1;
+        if (self.trace_steps > 1500 or self.tracing.items.len > 60) return self.lostAt(e);
+        if (e.kind == .paren) return self.ask(e.kind.paren, asked, at);
+        // `show == false`: the other of `show`, when that is one of the two (an optional may be null)
+        if (asked == .cmp and !asked.cmp.len and strip(asked.cmp.with).kind == .bool_lit and self.isBool(e)) {
+            const t = try self.ask(e, .holds, at);
+            return if (strip(asked.cmp.with).kind.bool_lit == std.mem.eql(u8, asked.cmp.op, "==")) t else not(t);
+        }
+        if (asked != .cmp) if (try self.decide(.{ .kind = if (asked == .holds) .bool_ else .some, .expr = e }, at)) |d| {
+            return .{ .yes = try self.one(.{ .id = d.id, .yes = true }), .no = try self.one(.{ .id = d.id, .yes = false }) };
+        };
+        switch (e.kind) {
+            .unary => |u| if (asked == .holds and std.mem.eql(u8, u.op, "!")) {
+                const t = try self.ask(u.operand, .holds, at);
+                return not(t);
+            },
+            .binary => |b| {
+                if (std.mem.eql(u8, b.op, "orelse")) {
+                    const l = try self.ask(b.lhs, .some, at);
+                    const v = if (asked == .some) either else try self.ask(b.lhs, asked, at);
+                    const r = if (b.rhs.kind == .return_expr) neither else try self.ask(b.rhs, asked, at.under(true));
+                    if (asked == .some) return .{ .yes = try self.anyOf(l.yes, try self.both(l.no, r.yes)), .no = try self.both(l.no, r.no) };
+                    return self.choice(l, v, r);
+                }
+                if (asked != .holds) return self.leaf(e, asked, at);
+                if (std.mem.eql(u8, b.op, "and") or std.mem.eql(u8, b.op, "or") or std.mem.eql(u8, b.op, "&") or std.mem.eql(u8, b.op, "|")) {
+                    const l = try self.ask(b.lhs, .holds, at);
+                    const r = try self.ask(b.rhs, .holds, at.under(self.body.anyChanges(try self.body.namesOf(b.lhs), .code)));
+                    if (b.op[0] == 'a' or b.op[0] == '&') return self.and_(l, r);
+                    return .{ .yes = try self.anyOf(l.yes, try self.both(l.no, r.yes)), .no = try self.both(l.no, r.no) };
+                }
+                if (opposite(b.op) != null) return self.askCompared(e, b.lhs, b.op, b.rhs, at);
+                if (std.mem.eql(u8, b.op, "^")) return self.askCompared(e, b.lhs, "!=", b.rhs, at);
+            },
+            .call => |c| if (asked == .holds and c.args.len == 3 and isPath(c.callee, "std.mem.eql")) return self.askCompared(e, c.args[1], "==", c.args[2], at),
+            .if_expr => |f| {
+                if (f.else_capture != null) return self.lostAt(e);
+                const c = try self.ask(f.cond, if (f.capture != null) .some else .holds, at);
+                const in = at.under(true);
+                const then = try self.ask(f.then, asked, try in.with(self.alloc(), f.capture, f.cond));
+                return self.choice(c, then, if (f.otherwise) |o| try self.ask(o, asked, in) else neither);
+            },
+            .switch_expr => |sw| {
+                var out = neither;
+                var rest = always;
+                for (sw.prongs) |p| {
+                    const c: Truth = if (p.patterns.len == 0) .{ .yes = always, .no = never } else try self.askProng(sw.subject, p.patterns, at);
+                    const in = at.under(true);
+                    const v = try self.ask(p.expr.?, asked, try in.with(self.alloc(), p.capture, null));
+                    const taken = try self.both(rest, c.yes);
+                    out = .{ .yes = try self.anyOf(out.yes, try self.both(taken, v.yes)), .no = try self.anyOf(out.no, try self.both(taken, v.no)) };
+                    rest = try self.both(rest, c.no);
+                }
+                return out;
+            },
+            .block_expr, .opaque_code, .catch_expr => {
+                // (its value is made by more than one expression)
+                if (!self.body.anyChanges(try self.body.namesOf(e), .code) and !at.of_body) return either;
+                return if (try self.mixes(e, at)) self.lostAt(e) else either;
+            },
+            .ident => |name| {
+                if (at.capture(name)) |c| return if (c.source) |from| self.ask(from, asked, at) else self.lostAt(e);
+                const d = self.body.resolve(name, e.start) orelse return self.leaf(e, asked, at);
+                switch (d.kind) {
+                    .state => return self.onState(e, asked, at),
+                    .item => return if (d.reactive or !at.of_body) either else self.lostAt(e),
+                    .param => {},
+                    .capture => if (d.reactive or !self.available(d, e.start)) return self.ask(d.source.?, asked, at),
+                    .local => if (d.reactive or !self.available(d, e.start)) return self.askLocal(d, e, asked, at),
+                }
+            },
+            .member => if (try self.fieldValue(e, at)) |v| return self.ask(v, asked, at),
+            else => {},
+        }
+        return self.leaf(e, asked, at);
+    }
+
+    /// `flags.show` of `const flags = .{ .show = admin and n > 0 };`: the value the field was given.
+    fn fieldValue(self: *const CompGen, e: *const zx.Expr, at: Place) error{OutOfMemory}!?*const zx.Expr {
+        if (e.kind != .member) return null;
+        const obj = strip(e.kind.member.obj);
+        const x = switch (obj.kind) {
+            .ident => |name| blk: {
+                if (at.capture(name) != null) return null;
+                const d = self.body.resolve(name, e.start) orelse return null;
+                if (d.kind != .local or (!d.reactive and self.available(d, e.start))) return null;
+                if (d.assigns.items.len != 1 or d.assigns.items[0].kind != .set) return null;
+                break :blk strip(d.assigns.items[0].value orelse return null);
+            },
+            .member => strip((try self.fieldValue(obj, at)) orelse return null),
+            else => return null,
+        };
+        const fields = switch (x.kind) {
+            .anon_struct => |f| f,
+            .typed_struct => |t| t.fields,
+            else => return null,
+        };
+        for (fields) |f| if (std.mem.eql(u8, f.name, e.kind.member.name)) return f.value;
+        return null;
+    }
+
+    fn not(t: Truth) Truth {
+        return .{ .yes = t.no, .no = t.yes };
+    }
+
+    /// `l and r` (made apart from where it is assigned: `x = .{ .yes = ..., .no = f(x.yes) }` would read the new one)
+    fn and_(self: *CompGen, l: Truth, r: Truth) error{OutOfMemory}!Truth {
+        return .{ .yes = try self.both(l.yes, r.yes), .no = try self.anyOf(l.no, try self.both(l.yes, r.no)) };
+    }
+
+    /// `if (c) then else otherwise`.
+    fn choice(self: *CompGen, c: Truth, then: Truth, otherwise: Truth) error{OutOfMemory}!Truth {
+        return .{
+            .yes = try self.anyOf(try self.both(c.yes, then.yes), try self.both(c.no, otherwise.yes)),
+            .no = try self.anyOf(try self.both(c.yes, then.no), try self.both(c.no, otherwise.no)),
+        };
+    }
+
+    /// Whether `subject` is one of a prong's values.
+    fn askProng(self: *CompGen, subject: *const zx.Expr, patterns: []const zx.Switch.Pattern, at: Place) error{OutOfMemory}!Truth {
+        if (try self.decide(.{ .kind = .prong, .expr = subject, .patterns = patterns }, at)) |d| {
+            return .{ .yes = try self.one(.{ .id = d.id, .yes = true }), .no = try self.one(.{ .id = d.id, .yes = false }) };
+        }
+        var out: Truth = .{ .yes = never, .no = always };
+        for (patterns) |p| {
+            var t = try self.askSide(subject, if (p.to != null) ">=" else "==", p.from, at);
+            if (p.to) |to| {
+                const u = try self.askSide(subject, "<=", to, at);
+                t = try self.and_(t, u);
+            }
+            out = .{ .yes = try self.anyOf(out.yes, t.yes), .no = try self.both(out.no, t.no) };
+        }
+        return out;
+    }
+
+    fn askCompared(self: *CompGen, e: *const zx.Expr, lhs: *const zx.Expr, op: []const u8, rhs: *const zx.Expr, at: Place) error{OutOfMemory}!Truth {
+        for ([_][2]*const zx.Expr{ .{ lhs, rhs }, .{ rhs, lhs } }) |x| {
+            // `(admin and open) == true`
+            if (strip(x[1]).kind == .bool_lit and self.isBool(strip(x[0]))) return self.askSide(x[0], op, x[1], at);
+        }
+        const equal = std.mem.eql(u8, op, "==");
+        if ((equal or std.mem.eql(u8, op, "!=")) and self.isBool(strip(lhs)) and self.isBool(strip(rhs))) {
+            // `show == admin`: both, or neither
+            const r = try self.ask(rhs, .holds, at);
+            const t = try self.choice(try self.ask(lhs, .holds, at), r, not(r));
+            return if (equal) t else not(t);
+        }
+        if (self.followed(lhs, at)) return self.askSide(lhs, op, rhs, at);
+        if (self.followed(rhs, at)) return self.askSide(rhs, opposite(op).?, lhs, at);
+        return self.leaf(e, .holds, at);
+    }
+
+    fn askSide(self: *CompGen, x: *const zx.Expr, op: []const u8, with: *const zx.Expr, at: Place) error{OutOfMemory}!Truth {
+        const equal = std.mem.eql(u8, op, "==");
+        if (equal or std.mem.eql(u8, op, "!=")) {
+            if (strip(with).kind == .null_lit) {
+                const t = try self.ask(x, .some, at);
+                return if (equal) not(t) else t;
+            }
+        }
+        const s = strip(x);
+        if (s.kind == .member and std.mem.eql(u8, s.kind.member.name, "len") and try self.fieldValue(s, at) == null) return self.ask(s.kind.member.obj, .{ .cmp = .{ .op = op, .with = with, .len = true } }, at);
+        return self.ask(x, .{ .cmp = .{ .op = op, .with = with } }, at);
+    }
+
+    fn hostIsBool(ctx: *anyopaque, e: *const zx.Expr) bool {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        return self.isBool(e);
+    }
+
+    /// Whether `e` is true or false, and nothing else.
+    fn isBool(self: *const CompGen, e: *const zx.Expr) bool {
+        return self.isBoolIn(e, 0);
+    }
+
+    fn isBoolIn(self: *const CompGen, e: *const zx.Expr, depth: usize) bool {
+        switch (e.kind) {
+            .bool_lit => return true,
+            .paren => |x| return self.isBoolIn(x, depth),
+            .call => |c| return for ([_][]const u8{ "std.mem.eql", "std.mem.startsWith", "std.mem.endsWith", "std.ascii.eqlIgnoreCase" }) |p| {
+                if (isPath(c.callee, p)) break true;
+            } else false,
+            .unary => |u| return std.mem.eql(u8, u.op, "!"),
+            .binary => |b| return std.mem.eql(u8, b.op, "and") or std.mem.eql(u8, b.op, "or") or opposite(b.op) != null or
+                (b.op.len == 1 and std.mem.indexOfScalar(u8, "&|^", b.op[0]) != null and (self.isBoolIn(b.lhs, depth) or self.isBoolIn(b.rhs, depth))),
+            .if_expr => |f| return self.isBoolIn(f.then, depth) and f.otherwise != null and self.isBoolIn(f.otherwise.?, depth),
+            .switch_expr => |sw| return for (sw.prongs) |p| {
+                if (!self.isBoolIn(p.expr.?, depth)) break false;
+            } else true,
+            .ident => |name| {
+                const d = self.body.resolve(name, e.start) orelse return false;
+                if (d.type_src.len > 0 or d.kind == .param) return std.mem.eql(u8, d.type_src, "bool");
+                if ((d.kind != .local and d.kind != .state) or depth > 3 or d.assigns.items.len == 0) return false;
+                // (Zig gives it the type of its first value)
+                const first = d.assigns.items[0];
+                const v = strip(first.value orelse return false);
+                if (d.kind == .state) return v.kind == .call and v.kind.call.args.len > 0 and self.isBoolIn(v.kind.call.args[0], depth + 1);
+                return first.kind == .set and self.isBoolIn(v, depth + 1);
+            },
+            else => return false,
+        }
+    }
+
+    /// Whether `x` is a value that ask() sees through: a local, or a choice.
+    fn followed(self: *const CompGen, x: *const zx.Expr, at: Place) bool {
+        return switch (strip(x).kind) {
+            .ident => |name| at.capture(name) != null or if (self.body.resolve(name, x.start)) |d| (d.kind == .local or d.kind == .capture) and (d.reactive or !self.available(d, x.start)) else false,
+            .if_expr, .switch_expr => true,
+            .binary => |b| std.mem.eql(u8, b.op, "orelse"),
+            .member => |m| (std.mem.eql(u8, m.name, "len") and self.followed(m.obj, at)) or (self.fieldValue(strip(x), at) catch null) != null,
+            else => false,
+        };
+    }
+
+    /// The value of a local where `e` reads it: after each assignment, the new value if that ran, else the one before.
+    fn askLocal(self: *CompGen, d: *flow.Decl, e: *const zx.Expr, asked: Asked, from: Place) error{OutOfMemory}!Truth {
+        // (a value made from itself in a loop: what it can be comes from the others it is given)
+        for (self.tracing.items) |t| if (t.d == d and t.pos == e.start) return neither;
+        try self.tracing.append(self.alloc(), .{ .d = d, .pos = e.start });
+        defer _ = self.tracing.pop();
+
+        const read: Reading = .{ .d = d, .e = e, .asked = asked, .at = .{ .unsure = from.unsure, .moving = from.moving } };
+        // The loops that the value is read in and changed in, from the outside in
+        var loops: std.ArrayList(flow.Ctl) = .empty;
+        for (d.assigns.items) |x| for (read.ctlsOf(x)) |c| if (c.loop and read.within(c)) {
+            for (loops.items, 0..) |l, i| {
+                if (l.start == c.start) break;
+                if (l.start > c.start) {
+                    try loops.insert(self.alloc(), i, c);
+                    break;
+                }
+            } else try loops.append(self.alloc(), c);
+        };
+
+        var now = neither;
+        for (d.assigns.items) |x| if (read.before(x) and read.loopOf(x) == null) {
+            now = try self.assigned(read, x, now, null);
+        };
+        for (loops.items) |l| {
+            // What an earlier round left
+            var left = neither;
+            for (d.assigns.items) |x| for (x.ctls) |c| if (c.loop and c.start == l.start) {
+                left = try self.assigned(read, x, left, l);
+            };
+            now = try self.eitherOf(now, left);
+            for (d.assigns.items) |x| if (read.before(x) and read.loopOf(x) == l.start) {
+                now = try self.assigned(read, x, now, null);
+            };
+        }
+        return now;
+    }
+
+    const Reading = struct {
+        d: *const flow.Decl,
+        e: *const zx.Expr,
+        asked: Asked,
+        at: Place,
+
+        /// What decides whether `x` runs, once the local is declared
+        fn ctlsOf(self: Reading, x: flow.Assign) []const flow.Ctl {
+            const own = if (self.d.assigns.items.len > 0) self.d.assigns.items[0].ctls.len else 0;
+            return x.ctls[@min(own, x.ctls.len)..];
+        }
+
+        fn within(self: Reading, c: flow.Ctl) bool {
+            return c.start < self.e.start and self.e.start < c.end;
+        }
+
+        fn before(self: Reading, x: flow.Assign) bool {
+            // (the value of `show = show and admin` reads the one before)
+            return x.pos < self.e.start and !(x.value != null and x.value.?.start <= self.e.start and self.e.start < x.value.?.end);
+        }
+
+        /// The innermost loop around both.
+        fn loopOf(self: Reading, x: flow.Assign) ?usize {
+            var out: ?usize = null;
+            for (self.ctlsOf(x)) |c| if (c.loop and self.within(c)) {
+                out = c.start;
+            };
+            return out;
+        }
+    };
+
+    fn eitherOf(self: *CompGen, l: Truth, r: Truth) error{OutOfMemory}!Truth {
+        return .{ .yes = try self.anyOf(l.yes, r.yes), .no = try self.anyOf(l.no, r.no) };
+    }
+
+    /// What the value is after `x`, when it was `now` before. In an earlier round of `round`, or else in this one.
+    fn assigned(self: *CompGen, read: Reading, x: flow.Assign, now: Truth, round: ?flow.Ctl) error{OutOfMemory}!Truth {
+        var in = read.at;
+        const did = (try self.runs(read, x, round, &in)) orelse return now;
+        const v: Truth = switch (x.kind) {
+            .set => if (x.value) |value| try self.ask(value, read.asked, in) else neither,
+            .op => blk: {
+                if (read.asked == .holds and x.op.len == 2 and (x.op[0] == '&' or x.op[0] == '|')) {
+                    const t = try self.ask(x.value.?, .holds, in);
+                    break :blk if (x.op[0] == '&') try self.and_(now, t) else not(try self.and_(not(now), not(t)));
+                }
+                // (more or less than it was)
+                break :blk if (try self.body.assignChanges(x) or (try self.body.namesOf(x.value.?)).len == 0) either else try self.lostAt(x.value.?);
+            },
+            .many, .field, .call, .inner => if (x.value != null and !try self.mixes(x.value.?, in)) either else try self.lostAt(x.value orelse read.e),
+        };
+        var ran = did.truth;
+        if (did.list) |pos| {
+            // A loop over the server's list: whether it has anything in it isn't known. With a condition that compares
+            // its items with state it is the browser that looks through the list
+            const unknown = (try self.lostAtPos(pos)).yes;
+            const no = try self.anyOf(ran.no, unknown);
+            const by_state = did.by_state or self.looksThrough(if (x.value) |value| try self.body.namesOf(value) else &.{});
+            ran = .{ .yes = if (by_state) did.truth.yes else try self.both(did.truth.yes, unknown), .no = no };
+        }
+        return self.choice(ran, v, now);
+    }
+
+    /// `x.id == selected` in a loop: an item of it (or a counter), and state.
+    fn looksThrough(self: *const CompGen, names: []const flow.Name) bool {
+        if (!self.body.anyChanges(names, .code)) return false;
+        return for (names) |n| {
+            const d = self.body.resolve(n.name, n.pos) orelse continue;
+            if (d.kind == .item or (d.kind == .local and d.assigns.items.len > 1)) break true;
+        } else false;
+    }
+
+    /// `i < rows.len` or `it.next()`: goes through a list, and says nothing else.
+    fn onlyCounts(self: *const CompGen, e: *const zx.Expr) bool {
+        const x = strip(e);
+        const counter = switch (x.kind) {
+            .binary => |b| if (opposite(b.op) != null) strip(b.lhs) else return false,
+            .call => |c| if (c.args.len == 0 and c.callee.kind == .member) c.callee.kind.member.obj else return false,
+            else => return false,
+        };
+        if (counter.kind != .ident) return false;
+        const d = self.body.resolve(counter.kind.ident, counter.start) orelse return false;
+        return d.kind == .local and !d.reactive and d.assigns.items.len > 1;
+    }
+
+    const Run = struct {
+        truth: Truth,
+        /// Something on state decides it too
+        by_state: bool = false,
+        /// Where a loop starts that may have nothing to do
+        list: ?usize = null,
+    };
+
+    /// Whether `x` ran when the value is read; null: not at all.
+    fn runs(self: *CompGen, read: Reading, x: flow.Assign, round: ?flow.Ctl, in: *Place) error{OutOfMemory}!?Run {
+        var out: Run = .{ .truth = .{ .yes = always, .no = never } };
+        var first: ?usize = null; // the first that isn't known to have let it through
+        for (read.ctlsOf(x)) |c| {
+            const around = if (round) |l| c.start <= l.start and c.end >= l.end else read.within(c);
+            if (around) {
+                if (!c.loop and !(c.from <= read.e.start and read.e.start < c.to)) return null; // (it's in the other branch)
+                if (!c.loop or c.jumps.len == 0) continue;
+            }
+            if (first == null) first = c.start;
+            const r = try self.askCtl(c, around, in.*);
+            if (!c.loop and self.looksThrough(c.names)) out.by_state = true;
+            if (r.list) |l| out.list = l;
+            out.truth = try self.and_(out.truth, r.truth);
+            in.* = in.under(c.loop or self.body.anyChanges(c.names, .code));
+        }
+        // if (!admin) return ...; before it, in one of those
+        if (first) |start| for (x.known) |k| {
+            const t = (try self.askKnown(x, k, start, in.*)) orelse continue;
+            out.truth = try self.and_(out.truth, t);
+        };
+        return out;
+    }
+
+    /// Whether code under `c` runs (`around`: only whether a `break` or `continue` left it out).
+    fn askCtl(self: *CompGen, c: flow.Ctl, around: bool, in: Place) error{OutOfMemory}!Run {
+        var out: Run = .{ .truth = .{ .yes = always, .no = never } };
+        if (!c.loop) {
+            out.truth = switch (c.on) {
+                .other => if (self.body.anyChanges(c.names, .code)) either else try self.lostAtPos(c.start),
+                .cond => |i| blk: {
+                    const t = try self.ask(i.expr, if (i.some) .some else .holds, in);
+                    break :blk if (i.yes) t else not(t);
+                },
+                .prong => |i| try self.askTaken(i.of, i.index, in),
+            };
+            return out;
+        }
+        if (!around) {
+            if (c.while_cond) |cond| {
+                if (self.onlyCounts(cond.expr)) out.list = c.start else out.truth = try self.ask(cond.expr, if (cond.some) .some else .holds, in);
+            }
+            if (self.body.anyChanges(c.lists, .code)) out.truth = either else if (c.lists.len > 0) out.list = c.start;
+        }
+        for (c.jumps) |j| {
+            const t = try self.ask(j, .holds, in.under(true));
+            out.truth = try self.and_(out.truth, if (try self.undecided(t)) either else try self.lostAt(j));
+        }
+        return out;
+    }
+
+    /// What a condition whose branch left the component says of `x`, if it is in what starts at `start`.
+    fn askKnown(self: *CompGen, x: flow.Assign, k: zx.Guard, start: usize, in: Place) error{OutOfMemory}!?Truth {
+        const cond = self.body.conds.items[k.id].cond;
+        if (cond.expr.start <= start) return null;
+        for (x.ctls) |c| switch (c.on) {
+            .other => {},
+            .cond => |i| if (i.expr.start == cond.expr.start) return null,
+            .prong => |i| if (i.of.subject.start == cond.expr.start) return null,
+        };
+        const t = try self.askCond(cond, in);
+        return if (k.yes) t else not(t);
+    }
+
+    fn askCond(self: *CompGen, c: zx.Cond, at: Place) error{OutOfMemory}!Truth {
+        return switch (c.kind) {
+            .bool_ => self.ask(c.expr, .holds, at),
+            .some => self.ask(c.expr, .some, at),
+            .is_null => not(try self.ask(c.expr, .some, at)),
+            .is_error => if (self.body.anyChanges(try self.body.namesOf(c.expr), .code)) either else self.lostAt(c.expr),
+            .prong => self.askProng(c.expr, c.patterns, at),
+        };
+    }
+
+    fn lostAtPos(self: *CompGen, pos: usize) error{OutOfMemory}!Truth {
+        const e = try self.alloc().create(zx.Expr);
+        e.* = .{ .start = pos, .end = pos, .kind = .undefined_lit };
+        return self.lostAt(e);
+    }
+
+    fn askTaken(self: *CompGen, sw: *const zx.Switch, index: usize, at: Place) error{OutOfMemory}!Truth {
+        if (sw.prongs[index].patterns.len > 0) return self.askProng(sw.subject, sw.prongs[index].patterns, at);
+        var out: Truth = .{ .yes = always, .no = never };
+        for (sw.prongs) |p| if (p.patterns.len > 0) {
+            const t = try self.askProng(sw.subject, p.patterns, at);
+            out = try self.and_(out, not(t));
+        };
+        return out;
+    }
+
+    /// What can be said of a value as it is written.
+    fn leaf(self: *CompGen, e: *const zx.Expr, asked: Asked, at: Place) error{OutOfMemory}!Truth {
+        if (e.kind == .undefined_lit) return neither;
+        if (foldAsked(e, asked)) |yes| return if (yes) .{ .yes = always, .no = never } else .{ .yes = never, .no = always };
+        const names = try self.body.namesOf(e);
+        const others = if (asked == .cmp) try self.body.namesOf(asked.cmp.with) else &.{};
+        for ([_][]const flow.Name{ names, others }) |list| for (list) |n| {
+            // (an item of a list in markup: the browser decides for each)
+            if (at.capture(n.name) != null or n.repeated) return either;
+            const d = self.body.resolve(n.name, n.pos) orelse {
+                if (at.em) |em| if (em.isLocal(n.name)) return either;
+                continue;
+            };
+            if (d.kind == .item and !at.of_body) return either;
+        };
+        if (self.body.anyChanges(names, .code) or self.body.anyChanges(others, .code)) {
+            if (try self.mixes(e, at) or (asked == .cmp and try self.mixes(asked.cmp.with, at))) return self.lostAt(e);
+            return self.onState(e, asked, at);
+        }
+        // The server's value
+        if (asked != .cmp) return if (at.of_body) self.lostAt(e) else either;
+        const c = asked.cmp;
+        if (!self.fixed(names, at) or !self.fixed(others, at) or hasCall(e) or hasCall(c.with) or (at.unsure and (mayFail(e) or mayFail(c.with)))) return self.lostAt(e);
+        const a = self.alloc();
+        const x = try oneLine(a, self.source()[e.start..e.end]);
+        const y = try oneLine(a, self.source()[c.with.start..c.with.end]);
+        const text = if (c.len)
+            try std.fmt.allocPrint(a, "({s}).len {s} ({s})", .{ x, c.op, y })
+        else if (c.op.len == 2 and c.op[1] == '=' and (c.op[0] == '=' or c.op[0] == '!'))
+            try std.fmt.allocPrint(a, "{s}lyn.lynz.same({s}, {s})", .{ if (c.op[0] == '!') "!" else "", x, y })
+        else
+            try std.fmt.allocPrint(a, "({s}) {s} ({s})", .{ x, c.op, y });
+        const id = for (self.body.conds.items) |info| {
+            if (info.zig) |z| if (std.mem.eql(u8, z, text)) break info.id;
+        } else try self.body.newCond(.{ .id = 0, .cond = .{ .kind = .bool_, .expr = e }, .zig = text, .risky = mayFail(e) or mayFail(c.with) });
+        for ([_][]const flow.Name{ names, others }) |list| for (list) |n| if (self.body.resolve(n.name, n.pos)) |d| {
+            d.read = true;
+        };
+        return .{ .yes = try self.one(.{ .id = id, .yes = true }), .no = try self.one(.{ .id = id, .yes = false }) };
+    }
+
+    const Parts = struct {
+        /// The server chooses between values
+        chosen: bool = false,
+        /// One of them is the same whatever the state is
+        steady: bool = false,
+        /// And is the server's (not a literal)
+        own: bool = false,
+    };
+
+    /// Whether the value of `e`, which depends on state, may still be up to who the visitor is.
+    fn mixes(self: *CompGen, e: *const zx.Expr, at: Place) error{OutOfMemory}!bool {
+        var parts: Parts = .{};
+        try self.partsOf(e, at, &parts, false);
+        return parts.own or (parts.chosen and parts.steady);
+    }
+
+    fn partsOf(self: *CompGen, e: *const zx.Expr, at: Place, parts: *Parts, is_value: bool) error{OutOfMemory}!void {
+        self.trace_steps += 1;
+        if (self.trace_steps > 1500) {
+            parts.own = true;
+            return;
+        }
+        const names = try self.body.namesOf(e);
+        if (!self.body.anyChanges(names, .code)) {
+            if (is_value) {
+                if (names.len > 0) parts.own = true else if (e.kind != .undefined_lit) parts.steady = true;
+            }
+            return;
+        }
+        switch (e.kind) {
+            .paren => |x| return self.partsOf(x, at, parts, is_value),
+            .if_expr => |f| {
+                if (!try self.undecided(try self.ask(f.cond, if (f.capture != null) .some else .holds, at))) parts.chosen = true;
+                try self.partsOf(f.then, at, parts, true);
+                if (f.otherwise) |o| try self.partsOf(o, at, parts, true);
+                return;
+            },
+            .switch_expr => |sw| {
+                for (sw.prongs) |p| {
+                    if (p.patterns.len > 0 and !try self.undecided(try self.askProng(sw.subject, p.patterns, at))) parts.chosen = true;
+                    try self.partsOf(p.expr.?, at, parts, true);
+                }
+                return;
+            },
+            .binary => |b| if (std.mem.eql(u8, b.op, "and") or std.mem.eql(u8, b.op, "or")) {
+                if (!try self.undecided(try self.ask(e, .holds, at))) {
+                    parts.chosen = true;
+                    parts.steady = true;
+                }
+                return;
+            } else {
+                // (`orelse` gives one of two values)
+                const is_choice = std.mem.eql(u8, b.op, "orelse");
+                try self.partsOf(b.lhs, at, parts, is_value and is_choice);
+                return self.partsOf(b.rhs, at, parts, is_choice);
+            },
+            .ident => |name| if (self.body.resolve(name, e.start)) |d| if (d.kind == .local) {
+                for (self.tracing.items) |t| if (t.d == d and t.pos == e.start) return;
+                try self.tracing.append(self.alloc(), .{ .d = d, .pos = e.start });
+                defer _ = self.tracing.pop();
+                const read: Reading = .{ .d = d, .e = e, .asked = .holds, .at = .{ .unsure = true } };
+                for (d.assigns.items) |x| {
+                    if (!read.before(x) and read.loopOf(x) == null) continue;
+                    for (read.ctlsOf(x)) |c| if (!try self.undecided((try self.askCtl(c, read.within(c), read.at)).truth)) {
+                        parts.chosen = true;
+                    };
+                    if (x.value) |v| try self.partsOf(v, read.at, parts, true);
+                }
+                return;
+            },
+            .unary => |u| return self.partsOf(u.operand, at, parts, false),
+            .deref, .unwrap => |x| return self.partsOf(x, at, parts, false),
+            .member => |m| return self.partsOf((try self.fieldValue(e, at)) orelse m.obj, at, parts, false),
+            .index => |x| {
+                try self.partsOf(x.obj, at, parts, false);
+                return self.partsOf(x.idx, at, parts, false);
+            },
+            .slice => |x| {
+                try self.partsOf(x.obj, at, parts, false);
+                try self.partsOf(x.from, at, parts, false);
+                return if (x.to) |to| self.partsOf(to, at, parts, false);
+            },
+            .call => |c| {
+                try self.partsOf(c.callee, at, parts, false);
+                for (c.args) |x| try self.partsOf(x, at, parts, false);
+                return;
+            },
+            .builtin_call => |c| {
+                for (c.args) |x| try self.partsOf(x, at, parts, false);
+                return;
+            },
+            .anon_struct => |fields| {
+                for (fields) |f| try self.partsOf(f.value, at, parts, true);
+                return;
+            },
+            .typed_struct => |t| {
+                for (t.fields) |f| try self.partsOf(f.value, at, parts, true);
+                return;
+            },
+            .anon_list => |items| {
+                for (items) |x| try self.partsOf(x, at, parts, true);
+                return;
+            },
+            .typed_list => |t| {
+                for (t.items) |x| try self.partsOf(x, at, parts, true);
+                return;
+            },
+            .block_expr, .catch_expr, .opaque_code => for (names) |n| {
+                // Statements: if the server has a say in them, it isn't known which
+                if (n.where != .code or n.repeated) continue;
+                const d = self.body.resolve(n.name, n.pos) orelse continue;
+                if (d.kind != .state and d.kind != .item and !d.reactive) parts.own = true;
+            },
+            else => {},
+        }
+        for (names) |n| if (self.body.resolve(n.name, n.pos)) |d| if (d.kind == .local and d.reactive) {
+            const x = try self.alloc().create(zx.Expr);
+            x.* = .{ .start = n.pos, .end = n.pos + n.name.len, .kind = .{ .ident = d.name } };
+            try self.partsOf(x, at, parts, false);
+        };
+    }
+
+    /// Whether it is all the browser's.
+    fn undecided(self: *CompGen, t: Truth) error{OutOfMemory}!bool {
+        return isAlways(try self.settled(t.yes)) and isAlways(try self.settled(t.no));
+    }
+
+    /// `v = secret; if (!admin) v = "";`: who isn't an admin never sees the first value, so it isn't needed.
+    fn hostNeeded(ctx: *anyopaque, s: *const zx.Stmt) error{OutOfMemory}!?zx.Need {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        const x = self.computing orelse return null;
+        const d = x.decl;
+        const first = for (d.assigns.items) |a| {
+            if (a.pos >= s.start and a.pos < s.end) break a;
+        } else return null;
+        // (in a loop: what comes after it, as what is in it may come round again)
+        var from = s.end;
+        var after = s.end;
+        for (first.ctls) |c| if (c.loop and c.start < s.start and c.start >= d.pos) {
+            from = @min(from, c.start);
+            after = @max(after, c.end);
+        };
+        // (nothing of the server's in it)
+        for (if (first.value) |v| try self.body.namesOf(v) else &.{}) |n| {
+            const y = self.body.resolve(n.name, n.pos) orelse break;
+            if (y.kind != .state) break;
+        } else return null;
+        self.trace_steps = 0;
+        self.trace_work = 0;
+        self.asking = first.value;
+        var need: Formula = always;
+        for (d.assigns.items, 0..) |a, i| {
+            if (i >= x.count or a.pos < after or a.kind != .set or a.value == null) continue;
+            if (namesDecl(self, try self.body.namesOf(a.value.?), d)) continue;
+            // Read by something else before that?
+            if (try self.readBetween(d, from, a.pos)) continue;
+            var same_place: usize = 0;
+            const apart = while (same_place < a.ctls.len and same_place < first.ctls.len and first.ctls[same_place].start < s.start) : (same_place += 1) {
+                const c = a.ctls[same_place];
+                const f = first.ctls[same_place];
+                if (c.start != f.start) break false;
+                if (!sameBranch(c, f)) break true;
+            } else false;
+            if (apart) continue;
+            var ran: Truth = .{ .yes = always, .no = never };
+            var at: Place = .{ .unsure = self.unsure(false) };
+            const skip = for (a.ctls[same_place..]) |c| {
+                if (namesDecl(self, c.names, d)) break true;
+                const t = try self.askCtl(c, false, at);
+                if (t.list != null) break true;
+                ran = try self.and_(ran, t.truth);
+                at = at.under(c.loop or self.body.anyChanges(c.names, .code));
+            } else false;
+            if (!skip) need = try self.both(need, ran.no);
+        }
+        // if (!admin) return ...; before it, in the same branch
+        if (first.ctls.len > 0) for (first.known) |k| {
+            const t = (try self.askKnown(first, k, first.ctls[0].start, .{ .unsure = self.unsure(false) })) orelse continue;
+            need = try self.both(need, t.yes);
+        };
+        need = try self.settled(need);
+        if (isAlways(need)) return null;
+        // (the browser must not run it without what it reads: `secret[0..3]`)
+        var js: std.ArrayList(u8) = .empty;
+        for (need, 0..) |way, i| {
+            if (i > 0) try js.appendSlice(self.alloc(), " || ");
+            for (way, 0..) |g, k| {
+                const name = try std.fmt.allocPrint(self.alloc(), "__c{d}", .{g.id});
+                if (!self.body.conds.items[g.id].lost) try self.addCap(name, .{ .cond = g.id });
+                try js.print(self.alloc(), "{s}{s}__p.{s}", .{ if (k > 0) " && " else "", if (g.yes) "" else "!", name });
+            }
+        }
+        return .{ .js = try std.fmt.allocPrint(self.alloc(), "({s})", .{if (need.len == 0) "false" else js.items}), .guards = try self.asGuards(need) };
+    }
+
+    fn namesDecl(self: *const CompGen, names: []const flow.Name, d: *const flow.Decl) bool {
+        for (names) |n| if (self.body.resolve(n.name, n.pos) == d) return true;
+        return false;
+    }
+
+    /// Whether code of the body between the two reads `d`, other than to give it a new value.
+    fn readBetween(self: *CompGen, d: *const flow.Decl, from: usize, to: usize) error{OutOfMemory}!bool {
+        for (self.body.decls.items) |other| if (other != d) for (other.assigns.items) |a| if (a.pos >= from and a.pos < to) {
+            if (a.value) |v| if (namesDecl(self, try self.body.namesOf(v), d)) return true;
+            for (a.ctls) |c| if (c.start >= from and namesDecl(self, c.names, d)) return true;
+        };
+        return false;
+    }
+
+    // --- locals the browser computes again
+
+    /// Writes a call of the function that gives `d` as it is at `pos`.
+    fn computed(self: *CompGen, em: *zx.Emitter, d: *flow.Decl, pos: usize) zx.Emitter.EmitError!void {
+        const a = self.alloc();
+        const mask = self.relevant();
+        const count = d.assignsBefore(pos);
+        var anywhere = false;
+        for (self.guards.items) |g| if (g.id == browser_decides) {
+            anywhere = true;
+        };
+        const x = for (self.derived.items) |x| {
+            if (x.decl == d and x.count == count and x.mask == mask and x.anywhere == anywhere) break x;
+        } else blk: {
+            const x = try a.create(Derived);
+            x.* = .{ .decl = d, .count = count, .mask = mask, .anywhere = anywhere };
+            try self.derived.append(a, x);
+            try self.compute(em, x);
+            break :blk x;
+        };
+        if (!x.done) return self.flowFail(pos, "'{s}' is computed from itself in a way the browser can't follow: compute it in one expression", .{d.name});
+        try em.w(x.name);
+        try em.w("(__s, __p)");
+        for (x.caps) |c| try self.caps.append(a, .{ .js = c.js, .value = c.value, .guards = try std.mem.concat(a, zx.Guard, &.{ self.guards.items, c.guards }) });
+    }
+
+    fn compute(self: *CompGen, em: *zx.Emitter, x: *Derived) zx.Emitter.EmitError!void {
+        const a = self.alloc();
+        const d = x.decl;
+        const saved = em.*;
+        const saved_caps = self.caps;
+        const saved_guards = self.guards;
+        const saved_mask = self.mask;
+        const saved_computing = self.computing;
+        self.computing = x;
+        em.out = .empty;
+        em.locals = .empty;
+        em.async_ok = false;
+        em.lambda_depth = 0;
+        em.value_label = null;
+        em.recomputing = true;
+        em.callee = null;
+        self.caps = .empty;
+        self.guards = .empty;
+        if (x.anywhere) try self.guards.append(a, .{ .id = browser_decides, .yes = true });
+        self.mask = x.mask;
+        defer {
+            em.out = saved.out;
+            em.locals = saved.locals;
+            em.async_ok = saved.async_ok;
+            em.lambda_depth = saved.lambda_depth;
+            em.value_label = saved.value_label;
+            em.recomputing = saved.recomputing;
+            em.callee = saved.callee;
+            self.caps = saved_caps;
+            self.guards = saved_guards;
+            self.mask = saved_mask;
+            self.computing = saved_computing;
+        }
+        const mark = em.diags.items.len;
+        self.computeInto(em, d, x.count) catch |err| {
+            if (d.reactive) return self.reword(err, mark, "'{s}' depends on state, so the browser computes it again when the state changes, and it can't run this: {s}", .{d.name});
+            if (self.body.isMarkupDecl(d)) return self.reword(err, mark, "'{s}' is in markup the browser renders again, so the browser renders it too, and it can't run this: {s}", .{d.name});
+            return self.reword(err, mark, "'{s}' is computed after a return that depends on state (or only in one branch), and markup the browser can switch to reads it: the server may not have computed it. Compute it before the first such if (the browser can't do it instead: {s})", .{d.name});
+        };
+        x.js = em.out.items;
+        x.caps = self.caps.items;
+        // The same code for another return
+        for (self.derived.items) |y| if (y.done and y.decl == d and std.mem.eql(u8, y.js, x.js)) {
+            x.name = y.name;
+        };
+        if (x.name.len == 0) {
+            var n: usize = 0;
+            for (self.derived.items) |y| if (y.done) {
+                n += 1;
+            };
+            x.name = try std.fmt.allocPrint(a, "$d{d}", .{n});
+            try self.derived_js.print(a, "const {s} = {s};", .{ x.name, x.js });
+        }
+        x.done = true;
+    }
+
+    fn computeInto(self: *CompGen, em: *zx.Emitter, d: *flow.Decl, count: usize) zx.Emitter.EmitError!void {
+        if (d.kind == .item) return self.flowFail(d.pos, "'{s}' comes from code here that only the server runs, and what reads it depends on state: compute what you need in a local before it", .{d.name});
+        if (d.kind == .capture) {
+            try em.w("(__s, __p) => (");
+            try em.expr(d.source.?);
+            return em.w(")");
+        }
+        const before = d.assigns.items[0..@min(count, d.assigns.items.len)];
+        if (before.len == 0) return self.flowFail(d.pos, "'{s}' has no value yet where it is read", .{d.name});
+        if (before.len == 1 and before[0].kind == .set and before[0].value != null) {
+            try em.w("(__s, __p) => (");
+            try em.expr(before[0].value.?);
+            return em.w(")");
+        }
+        // The statements that make its value, run again
+        var end = d.pos + 1;
+        for (before) |x| {
+            end = @max(end, x.pos + 1);
+            // (the rest of a loop too: what the next round starts with, and its breaks)
+            for (x.ctls) |c| if (c.loop and c.start >= d.pos) {
+                end = @max(end, c.end);
+            };
+        }
+        var steps: Steps = .{ .cg = self, .d = d, .end = end };
+        const list = try steps.collect();
+        try em.w("(__s, __p) => {");
+        try em.stmtsOpen(list);
+        try em.w("return ");
+        try em.localName(d.name);
+        try em.w(";}");
+    }
+
+    /// The statements of the body that make the value of a local, up to `end`, without the rest.
+    const Steps = struct {
+        cg: *CompGen,
+        d: *flow.Decl,
+        end: usize,
+        vars: std.ArrayList(*flow.Decl) = .empty,
+
+        fn collect(self: *Steps) zx.Emitter.EmitError![]const *zx.Stmt {
+            const a = self.cg.alloc();
+            const body = self.cg.body;
+            try self.vars.append(a, self.d);
+            while (true) {
+                var first = self.d.index;
+                for (self.vars.items) |v| {
+                    if (v.list.ptr == self.d.list.ptr) first = @min(first, v.index);
+                    // (the one that brings state in first: `p.* = n`, not `const p = &x`)
+                    for ([_]bool{ true, false }) |by_state| for (v.assigns.items) |x| if (x.pos < self.end and (!by_state or try self.bringsState(v, x))) switch (x.kind) {
+                        .set, .op, .many => {},
+                        .field => return self.cg.flowFail(x.pos, "'{s}' depends on state, and the browser can't follow a change of one of its fields or items: assign the whole value with =", .{v.name}),
+                        .call, .inner => return self.cg.flowFail(x.pos, "'{s}' depends on state, and the browser can't follow how it is changed here (by a call, through a pointer, or in code it can't run): compute it with = and if/else, or keep it in a lyn.state that the event handlers change", .{v.name}),
+                    };
+                }
+                var out: std.ArrayList(*zx.Stmt) = .empty;
+                for (self.d.list[first..]) |s| {
+                    if (s.start >= self.end) break;
+                    if (try self.keep(s, false)) |k| try out.append(a, k);
+                }
+                var added = false;
+                for (out.items) |s| for (try body.namesOfStmt(s)) |n| {
+                    if (n.buffer or n.where == .handler) continue;
+                    const y = body.resolve(n.name, n.pos) orelse continue;
+                    if (y.kind != .local or self.has(y)) continue;
+                    const start = self.d.list[first].start;
+                    var needed = y.pos > start and y.list.ptr != self.d.list.ptr; // declared in one of the statements
+                    if (!needed) for (y.assigns.items) |x| {
+                        if (x.pos > n.pos and x.pos < self.end) needed = true;
+                        for (x.ctls) |c| if (c.loop and c.start >= start and n.pos >= c.start and n.pos < c.end) {
+                            needed = true;
+                        };
+                    };
+                    if (!needed) continue;
+                    if (y.pos < start and y.list.ptr != self.d.list.ptr) return self.cg.flowFail(n.pos, "'{s}' is read here and changed again later, so the browser can't tell which value '{s}' needs: give each value a const of its own", .{ y.name, self.d.name });
+                    try self.vars.append(a, y);
+                    added = true;
+                };
+                if (!added) return out.items;
+            }
+        }
+
+        fn bringsState(self: *const Steps, d: *const flow.Decl, x: flow.Assign) error{OutOfMemory}!bool {
+            for (if (x.value) |e| try self.cg.body.namesOf(e) else &.{}) |n| {
+                if (n.where == .code and self.cg.body.changes(n) and self.cg.body.resolve(n.name, n.pos) != d) return true;
+            }
+            return false;
+        }
+
+        fn has(self: *const Steps, d: *const flow.Decl) bool {
+            for (self.vars.items) |v| if (v == d) return true;
+            return false;
+        }
+
+        fn new(self: *Steps, s: *const zx.Stmt, kind: zx.Stmt.Kind) error{OutOfMemory}!*zx.Stmt {
+            const p = try self.cg.alloc().create(zx.Stmt);
+            p.* = .{ .start = s.start, .end = s.end, .kind = kind };
+            return p;
+        }
+
+        fn declares(self: *const Steps, s: *const zx.Stmt) bool {
+            for (self.vars.items) |v| if (v.pos == s.start and v.kind == .local) return true;
+            return false;
+        }
+
+        /// The part of `s` that makes the values, or null.
+        fn keep(self: *Steps, s: *zx.Stmt, in_loop: bool) error{OutOfMemory}!?*zx.Stmt {
+            const body = self.cg.body;
+            if (s.start >= self.end) return null;
+            switch (s.kind) {
+                .var_decl => return if (self.declares(s)) s else null,
+                .destructure => |t| {
+                    var any = self.declares(s);
+                    for (t.targets) |x| if (x.expr) |e| if (flow.rootName(e)) |n| if (body.resolve(n, e.start)) |d| if (self.has(d)) {
+                        any = true;
+                    };
+                    if (!any) return null;
+                    for (body.decls.items) |d| if (d.pos == s.start and d.kind == .local and !self.has(d)) try self.vars.append(self.cg.alloc(), d);
+                    return s;
+                },
+                .assign => |x| {
+                    const d = body.resolve(flow.rootName(x.target) orelse return null, x.target.start) orelse return null;
+                    return if (self.has(d)) s else null;
+                },
+                .break_stmt, .continue_stmt, .break_value => return if (in_loop) s else null,
+                .block => |b| {
+                    const list = try self.keepAll(b.stmts, in_loop or b.label != null);
+                    if (!self.changesAny(list)) if (!(in_loop and list.len > 0)) return null;
+                    return try self.new(s, .{ .block = .{ .label = b.label, .stmts = list } });
+                },
+                .if_stmt => |f| {
+                    const then = try self.keep(f.then, in_loop);
+                    const otherwise = if (f.otherwise) |o| try self.keep(o, in_loop) else null;
+                    if (then == null and otherwise == null) return null;
+                    return try self.new(s, .{ .if_stmt = .{ .cond = f.cond, .capture = f.capture, .then = then orelse try self.new(f.then, .{ .block = .{ .label = null, .stmts = &.{} } }), .else_capture = f.else_capture, .otherwise = otherwise } });
+                },
+                .switch_stmt => |sw| {
+                    const prongs = try self.cg.alloc().dupe(zx.Switch.Prong, sw.prongs);
+                    var any = false;
+                    for (prongs) |*p| {
+                        const k = try self.keep(p.stmt.?, in_loop);
+                        if (k != null) any = true;
+                        p.stmt = k orelse try self.new(p.stmt.?, .{ .block = .{ .label = null, .stmts = &.{} } });
+                    }
+                    if (!any) return null;
+                    const copy = try self.cg.alloc().create(zx.Switch);
+                    copy.* = .{ .subject = sw.subject, .prongs = prongs };
+                    return try self.new(s, .{ .switch_stmt = copy });
+                },
+                .while_stmt => |loop| {
+                    const inner = try self.keep(loop.body, true);
+                    const cont = if (loop.cont) |c| try self.keep(c, true) else null;
+                    if (cont == null and (inner == null or !self.changesAny(&.{inner.?}))) return null;
+                    return try self.new(s, .{ .while_stmt = .{ .label = loop.label, .cond = loop.cond, .capture = loop.capture, .cont = cont, .body = inner orelse try self.new(loop.body, .{ .block = .{ .label = null, .stmts = &.{} } }) } });
+                },
+                .for_stmt => |f| {
+                    const inner = try self.keep(f.body, true) orelse return null;
+                    if (!self.changesAny(&.{inner})) return null;
+                    return try self.new(s, .{ .for_stmt = .{ .label = f.label, .inputs = f.inputs, .captures = f.captures, .body = inner } });
+                },
+                // (what they change is reported in collect())
+                .discard, .expr, .return_stmt, .opaque_code => return null,
+            }
+        }
+
+        fn keepAll(self: *Steps, list: []const *zx.Stmt, in_loop: bool) error{OutOfMemory}![]const *zx.Stmt {
+            var out: std.ArrayList(*zx.Stmt) = .empty;
+            for (list) |s| if (try self.keep(s, in_loop)) |k| try out.append(self.cg.alloc(), k);
+            return out.items;
+        }
+
+        /// Whether more is left of the code than its breaks.
+        fn changesAny(self: *const Steps, list: []const *zx.Stmt) bool {
+            for (list) |s| switch (s.kind) {
+                .break_stmt, .continue_stmt, .break_value => {},
+                .block => |b| if (self.changesAny(b.stmts)) return true,
+                .if_stmt => |f| if (self.changesAny(&.{f.then}) or (f.otherwise != null and self.changesAny(&.{f.otherwise.?}))) return true,
+                .switch_stmt => |sw| for (sw.prongs) |p| if (self.changesAny(&.{p.stmt.?})) return true,
+                else => return true,
+            };
+            return false;
+        }
+    };
+
+    // --- what the island starts with
+
+    const Sent = struct {
+        js: []const u8,
+        value: @FieldType(Cap, "value"),
+        /// What each piece of code that reads it is guarded by: none needed when one has no guards
+        ways: std.ArrayList([]const zx.Guard) = .empty,
+        always: bool = false,
+    };
+
+    /// What of `guards` is still open in return `r`: one of the results must hold, none is never.
+    fn openWays(self: *CompGen, guards: []const zx.Guard, r: *const flow.Ret, may_be_lost: bool) Err!Formula {
+        self.trace_work = 0;
+        var out: Formula = always;
+        for (guards) |g| {
+            if (g.id == browser_decides) continue;
+            const info = self.body.conds.items[g.id];
+            if (info.lost and may_be_lost) continue;
+            out = try self.both(out, if (info.any) |any| any else try self.one(g));
+        }
+        var open: std.ArrayList([]const zx.Guard) = .empty;
+        next: for (out) |way| {
+            var left: std.ArrayList(zx.Guard) = .empty;
+            each: for (way) |g| {
+                if (self.body.conds.items[g.id].dynamic != null or (may_be_lost and self.body.conds.items[g.id].lost)) continue;
+                for (r.known) |k| if (k.id == g.id) {
+                    if (k.yes != g.yes) continue :next;
+                    continue :each;
+                };
+                try left.append(self.alloc(), g);
+            }
+            try open.append(self.alloc(), left.items);
+        }
+        return self.simpler(open.items);
+    }
+
+    /// The data of the island as return `r` renders it: its state, the server values its browser code reads, its live
+    /// values. What only code the server ruled out reads isn't in it.
+    fn dataFor(self: *CompGen, r: *const flow.Ret) Err![]const u8 {
+        const a = self.alloc();
+        const bit = @as(u64, 1) << r.index;
+        var sent: std.StringArrayHashMapUnmanaged(Sent) = .empty;
+        var used: std.StringArrayHashMapUnmanaged(void) = .empty; // states any return's code uses
+        for (self.pieces.items) |p| for (p.caps) |c| {
+            if (c.value == .state) try used.put(a, c.js, {});
+            if (p.mask & bit == 0) continue;
+            const open = try self.openWays(c.guards, r, c.value == .cond);
+            if (open.len == 0) continue;
+            const entry = try sent.getOrPut(a, c.js);
+            if (!entry.found_existing) entry.value_ptr.* = .{ .js = c.js, .value = c.value };
+            try entry.value_ptr.ways.appendSlice(a, open);
+        };
+        for (sent.values()) |*x| {
+            const ways = try self.simpler(x.ways.items);
+            x.ways = .empty;
+            try x.ways.appendSlice(a, ways);
+            x.always = isAlways(ways);
+        }
+
+        var lets: std.ArrayList(u8) = .empty;
+        var written: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+
+        var data: std.ArrayList(u8) = .empty;
+        // (an empty `.{}` would be sent as `[]`: lyn.lynz.empty is `{}`)
+        try data.appendSlice(a, ".{ .state = ");
+        var n: usize = 0;
+        var live: std.ArrayList(u8) = .empty;
+        var gated_state: std.ArrayList(u8) = .empty;
+        for (self.states.items) |s| {
+            const d = for (self.body.decls.items) |d| {
+                if (d.kind == .state and std.mem.eql(u8, d.name, s.name)) break d;
+            } else null;
+            if (d) |x| if (x.pos > r.start) continue; // declared after this return
+            var only_if: []const u8 = "";
+            if (s.kind != .context and used.contains(s.name)) {
+                const x = sent.get(s.name) orelse continue;
+                if (self.byPermission(x) and s.kind == .state) {
+                    try self.gate(&gated_state, x, s.name, r, &lets, &written);
+                    continue;
+                }
+                if (!x.always) only_if = try self.anyWay(x.ways.items, r, &lets, &written);
+            }
+            const text = if (only_if.len == 0) s.name else try std.fmt.allocPrint(a, "if ({s}) lyn.lynz.some({s}) else null", .{ only_if, s.name });
+            try data.print(a, "{s} .{s} = {s}", .{ if (n > 0) "," else ".{", s.name, text });
+            n += 1;
+            if (s.kind == .live or s.kind == .live_channel) try self.liveInto(&live, s, only_if);
+        }
+        try data.appendSlice(a, if (n == 0) "lyn.lynz.empty" else " }");
+
+        try data.appendSlice(a, ", .props = ");
+        n = 0;
+        var gated: std.ArrayList(u8) = .empty;
+        for (sent.values()) |x| {
+            if (x.value == .state) continue;
+            if (x.value == .cond) try self.letCond(x.value.cond, r, &lets, &written);
+            const value = if (x.value == .cond) x.js else try oneLine(a, x.value.zig);
+            if (self.byPermission(x)) {
+                try self.gate(&gated, x, value, r, &lets, &written);
+                continue;
+            }
+            const only_if = if (x.always) "" else try self.anyWay(x.ways.items, r, &lets, &written);
+            const text = if (only_if.len == 0) value else try std.fmt.allocPrint(a, "if ({s}) lyn.lynz.some({s}) else null", .{ only_if, value });
+            try data.print(a, "{s} .{s} = {s}", .{ if (n > 0) "," else ".{", x.js, text });
+            n += 1;
+        }
+        try data.appendSlice(a, if (n == 0) "lyn.lynz.empty" else " }");
+        if (gated_state.items.len > 0) try data.print(a, ", .gated_state = .{{{s} }}", .{std.mem.trimEnd(u8, gated_state.items, ",")});
+        if (gated.items.len > 0) try data.print(a, ", .gated_props = .{{{s} }}", .{std.mem.trimEnd(u8, gated.items, ",")});
+        if (live.items.len > 0) try data.print(a, ", .live = .{{{s} }}", .{live.items});
+        try data.appendSlice(a, " }");
+        if (lets.items.len == 0) return data.items;
+        const label = self.fg.label();
+        return std.fmt.allocPrint(a, "__lynz_d{d}: {{ {s}break :__lynz_d{d} {s}; }}", .{ label, lets.items, label, data.items });
+    }
+
+    fn byPermission(self: *const CompGen, x: Sent) bool {
+        if (!x.always) for (x.ways.items) |way| for (way) |g| if (self.body.conds.items[g.id].permission != null) return true;
+        return false;
+    }
+
+    /// A value only markup with a `permission` reads: who gets that markup gets the value, when the page is rendered.
+    fn gate(self: *CompGen, out: *std.ArrayList(u8), x: Sent, value: []const u8, r: *const flow.Ret, lets: *std.ArrayList(u8), written: *std.AutoArrayHashMapUnmanaged(u32, void)) Err!void {
+        const a = self.alloc();
+        next: for (x.ways.items, 0..) |way, i| {
+            for (x.ways.items[0..i]) |w2| if (sameGuards(w2, way)) continue :next;
+            const only_if = try self.allOf(way, r, lets, written);
+            try out.print(a, " .{{ \"{s}\", ", .{x.js});
+            if (std.mem.eql(u8, only_if, "true")) try out.print(a, "lyn.lynz.some({s})", .{value}) else try out.print(a, "if ({s}) lyn.lynz.some({s}) else null", .{ only_if, value });
+            try out.appendSlice(a, ", &[_][]const u8{");
+            var n: usize = 0;
+            for (way) |g| if (self.body.conds.items[g.id].permission) |key| {
+                if (n > 0) try out.appendSlice(a, ", ");
+                n += 1;
+                try appendZigString(a, out, key);
+            };
+            try out.appendSlice(a, "} },");
+        }
+    }
+
+    fn liveInto(self: *CompGen, out: *std.ArrayList(u8), s: StateVar, only_if: []const u8) Err!void {
+        const a = self.alloc();
+        try out.print(a, "{s} .{s} = ", .{ if (out.items.len > 0) "," else "", s.name });
+        if (only_if.len > 0) try out.print(a, "if ({s}) lyn.lynz.some(", .{only_if});
+        try out.appendSlice(a, ".{ .channels = .{");
+        const chans: []const []const u8 = if (s.kind == .live) s.live_channels else &.{s.key};
+        for (chans, 0..) |c, i| {
+            if (i > 0) try out.appendSlice(a, ", ");
+            try appendZigString(a, out, c);
+        }
+        try out.appendSlice(a, "}");
+        if (s.kind == .live) {
+            try out.appendSlice(a, ", .rpc = ");
+            try appendZigString(a, out, s.live_rpc);
+            try out.appendSlice(a, ", .args = .{");
+            for (s.live_args, 0..) |arg, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try out.appendSlice(a, arg);
+            }
+            try out.appendSlice(a, "}");
+        }
+        try out.appendSlice(a, " }");
+        if (only_if.len > 0) try out.appendSlice(a, ") else null");
+    }
+
+    /// `__c1 and !__c2`: what the guards (but permissions) say, in Zig.
+    fn allOf(self: *CompGen, way: []const zx.Guard, r: *const flow.Ret, lets: *std.ArrayList(u8), written: *std.AutoArrayHashMapUnmanaged(u32, void)) Err![]const u8 {
+        const a = self.alloc();
+        var out: std.ArrayList(u8) = .empty;
+        for (way) |g| {
+            const info = self.body.conds.items[g.id];
+            if (info.permission != null) continue;
+            if (info.lost) return self.fail(info.cond.expr.start, code_flow, "a condition depends on this, and the server can't tell from it whether the condition can hold for this visitor, so it can't tell whether to send the values it guards: give the local a value with =, if/else or switch (a bool in each branch), or write what the server decides as a condition of its own (if (is_admin and show))");
+            if (self.unsafe_conds.contains(g.id)) return self.fail(info.cond.expr.start, code_flow, "this condition reads no state, so the server decides it and sends only what it lets through, but it may not be safe to evaluate where the code around it isn't run: compute it in a const before the code that depends on state (const ok = ...;), and use that");
+            for (self.letting.items) |id| if (id == g.id) return self.fail(info.cond.expr.start, code_flow, "the server decides this condition, but whether it may be evaluated depends on another one that depends on it: compute it in a const before the code that depends on state (const ok = ...;), and use that");
+            try self.letCond(g.id, r, lets, written);
+            if (out.items.len > 0) try out.appendSlice(a, " and ");
+            try out.print(a, "{s}__c{d}", .{ if (g.yes) "" else "!", g.id });
+        }
+        return if (out.items.len == 0) "true" else out.items;
+    }
+
+    /// What one of them must say; "" when one needs nothing (but a permission).
+    fn anyWay(self: *CompGen, ways: []const []const zx.Guard, r: *const flow.Ret, lets: *std.ArrayList(u8), written: *std.AutoArrayHashMapUnmanaged(u32, void)) Err![]const u8 {
+        const a = self.alloc();
+        var out: std.ArrayList(u8) = .empty;
+        next: for (ways, 0..) |way, i| {
+            for (ways[0..i]) |w2| if (sameGuards(w2, way)) continue :next;
+            const all = try self.allOf(way, r, lets, written);
+            if (std.mem.eql(u8, all, "true")) return "";
+            if (out.items.len > 0) try out.appendSlice(a, " or ");
+            if (std.mem.indexOfScalar(u8, all, ' ') != null and ways.len > 1) try out.print(a, "({s})", .{all}) else try out.appendSlice(a, all);
+        }
+        return out.items;
+    }
+
+    /// Declares `__c<id>`: what the server decides of a condition in return `r`.
+    fn letCond(self: *CompGen, id: u32, r: *const flow.Ret, lets: *std.ArrayList(u8), written: *std.AutoArrayHashMapUnmanaged(u32, void)) Err!void {
+        if (written.contains(id)) return;
+        try written.put(self.alloc(), id, {});
+        const a = self.alloc();
+        for (r.known) |k| if (k.id == id) return lets.print(a, "const __c{d} = {}; ", .{ id, k.yes });
+        // Only where the code it is in runs: `user.?.admin` under `if (user != null)`
+        var ways: std.ArrayList([]const zx.Guard) = .empty;
+        for (self.pieces.items) |p| {
+            if (p.mask & (@as(u64, 1) << r.index) == 0) continue;
+            for (p.caps) |c| if (c.value == .cond and c.value.cond == id) {
+                try ways.appendSlice(a, try self.openWays(c.guards, r, true));
+            };
+        }
+        const info = &self.body.conds.items[id];
+        // (it is only sent where it is read, see dataFor(): what can be evaluated anywhere needs no more than that)
+        var only_if: []const u8 = "";
+        if (info.risky or mayFail(info.cond.expr) or hasCall(info.cond.expr)) {
+            // (`x and id` where `id` itself is read: that is `x`)
+            for (ways.items) |*way| {
+                var others: std.ArrayList(zx.Guard) = .empty;
+                for (way.*) |g| if (g.id != id) try others.append(a, g);
+                way.* = others.items;
+            }
+            try self.letting.append(a, id);
+            defer _ = self.letting.pop();
+            only_if = try self.anyWay(try self.simpler(ways.items), r, lets, written);
+        }
+        if (info.zig) |text| {
+            if (only_if.len > 0) return lets.print(a, "const __c{d} = ({s}) and ({s}); ", .{ id, only_if, text });
+            return lets.print(a, "const __c{d} = ({s}); ", .{ id, text });
+        }
+        const e = info.cond.expr;
+        const in_handler = self.in_handlers.contains(id);
+        const text = try oneLine(a, if (in_handler) try self.serverText(e) else self.source()[e.start..e.end]);
+        var value: []const u8 = undefined;
+        if (info.cond.kind == .prong) {
+            var pats: std.ArrayList(u8) = .empty;
+            for (info.cond.patterns) |p| try pats.print(a, "{s}, ", .{self.source()[p.from.start..if (p.to) |to| to.end else p.from.end]});
+            value = try std.fmt.allocPrint(a, "switch ({s}) {{ {s} => true, else => false }}", .{ text, std.mem.trimEnd(u8, pats.items, ", ") });
+        } else {
+            value = try std.fmt.allocPrint(a, "lyn.lynz.holds({s})", .{text});
+            const replaced = for (self.fg.edits.items) |ed| {
+                if (ed.end > ed.start and ed.start <= e.start and ed.end >= e.end) break true;
+            } else false;
+            if (info.in_body and hasCall(e) and !replaced) {
+                // It may have run in the body: not a second time
+                if (!info.noted) {
+                    info.noted = true;
+                    const top = self.fd.?.body_start + 1;
+                    try self.fg.edits.append(a, .{ .start = top, .end = top, .text = try std.fmt.allocPrint(a, " var __lynz_c{d}: ?bool = null;", .{id}) });
+                    try self.fg.edits.append(a, .{ .start = e.start, .end = e.start, .text = try std.fmt.allocPrint(a, "lyn.lynz.note(&__lynz_c{d}, (", .{id}) });
+                    try self.fg.edits.append(a, .{ .start = e.end, .end = e.end, .text = "))" });
+                }
+                value = try std.fmt.allocPrint(a, "(__lynz_c{d} orelse {s})", .{ id, value });
+            }
+            if (info.cond.kind == .is_null or info.cond.kind == .is_error) value = try std.fmt.allocPrint(a, "!{s}", .{value});
+        }
+        if (only_if.len > 0) {
+            try lets.print(a, "const __c{d} = ({s}) and {s}; ", .{ id, only_if, value });
+        } else try lets.print(a, "const __c{d} = {s}; ", .{ id, value });
+    }
+
+    /// A handler's condition as the server can evaluate it: `role == "admin"` compares the text, as in the browser.
+    fn serverText(self: *CompGen, e: *const zx.Expr) error{OutOfMemory}![]const u8 {
+        const a = self.alloc();
+        switch (e.kind) {
+            .paren => |x| return std.fmt.allocPrint(a, "({s})", .{try self.serverText(x)}),
+            .unary => |u| if (std.mem.eql(u8, u.op, "!")) return std.fmt.allocPrint(a, "!lyn.lynz.holds({s})", .{try self.serverText(u.operand)}),
+            .binary => |b| {
+                const l = try self.serverText(b.lhs);
+                const r = try self.serverText(b.rhs);
+                if (std.mem.eql(u8, b.op, "and") or std.mem.eql(u8, b.op, "or")) return std.fmt.allocPrint(a, "lyn.lynz.holds({s}) {s} lyn.lynz.holds({s})", .{ l, b.op, r });
+                if ((std.mem.eql(u8, b.op, "==") or std.mem.eql(u8, b.op, "!=")) and b.lhs.kind != .null_lit and b.rhs.kind != .null_lit) return std.fmt.allocPrint(a, "{s}lyn.lynz.same({s}, {s})", .{ if (b.op[0] == '!') "!" else "", l, r });
+            },
+            else => {},
+        }
+        return self.source()[e.start..e.end];
     }
 
     // --- hooks
@@ -888,25 +2990,10 @@ const CompGen = struct {
         return .unknown;
     }
 
-    /// Whether code src[start..end] reads state (so the browser keeps it up to date).
-    fn readsState(self: *CompGen, start: usize, end: usize, has_markup: bool) bool {
-        if (self.states.items.len == 0) return false;
-        if (has_markup) {
-            // Markup text can't be lexed as Zig: a word that is a state's name
-            const text = self.source()[start..end];
-            for (self.states.items) |s| if (containsWord(text, s.name)) return true;
-            return false;
-        }
-        const Scan = struct {
-            cg: *CompGen,
-            found: bool = false,
-            fn f(sc: *@This(), name: []const u8, _: usize) anyerror!void {
-                if (sc.cg.stateNamed(name) != null) sc.found = true;
-            }
-        };
-        var sc: Scan = .{ .cg = self };
-        zx.scanNames(self.source(), start, end, &sc, Scan.f) catch return true;
-        return sc.found;
+    /// Whether markup's code src[start..end] shows what changes with state, so the browser keeps it up to date.
+    fn readsState(self: *CompGen, start: usize, end: usize) Err!bool {
+        if (!self.interactive) return false;
+        return self.body.anyChanges(try self.body.namesOfText(start, end, .markup), .code_and_markup);
     }
 
     // --- markup on the server
@@ -928,6 +3015,9 @@ const CompGen = struct {
         }
         if (el.is_component) return self.zigComponent(out, el, mode);
         const a = self.alloc();
+        const mark = self.guards.items.len;
+        defer self.guards.shrinkRetainingCapacity(mark);
+        if (mode == .island) try self.guardPermission(el);
         var attrs: std.ArrayList(u8) = .empty;
         var el_id: ?u32 = null;
         for (el.attrs.items) |at| {
@@ -960,7 +3050,7 @@ const CompGen = struct {
                 .expr => |x| {
                     const start = self.offsetOf(x);
                     try self.checkServerCode(start, start + x.len);
-                    if (mode == .island and self.readsState(start, start + x.len, false)) {
+                    if (mode == .island and try self.readsState(start, start + x.len)) {
                         if (el_id == null) el_id = self.nextEl();
                         try self.addAttrBinding(el_id.?, at.name, x);
                     }
@@ -1065,7 +3155,7 @@ const CompGen = struct {
         }
         if (has_markup) {
             const e = parsed.?;
-            if (mode == .island and (self.readsState(start, end, true) or zx.hasHandlerAttr(self.source(), start, end))) {
+            if (mode == .island and (try self.readsState(start, end) or zx.hasHandlerAttr(self.source(), start, end))) {
                 const n = self.nextSlot();
                 try self.addBlock(n, e);
                 try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
@@ -1075,9 +3165,17 @@ const CompGen = struct {
             }
             return self.zigMarkup(out, e, if (mode == .island) .static else mode);
         }
-        if (mode == .island and self.readsState(start, end, false)) {
+        if (mode == .island and try self.readsState(start, end)) {
             const e = parsed orelse try self.parseOrFail(start, end);
             const n = self.nextSlot();
+            if (self.body.isMarkup(e)) {
+                // A local that holds markup
+                try self.addBlock(n, e);
+                try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
+                try self.zigMarkup(out, e, .block_server);
+                try self.w(out, ")");
+                return;
+            }
             try self.addText(n, e);
             try out.print(self.alloc(), "lyn.lynz.textSlot({d}, (", .{n});
             try self.w(out, x);
@@ -1129,6 +3227,24 @@ const CompGen = struct {
             },
             else => {},
         }
+        if (e.kind == .switch_expr and containsJsx(e)) {
+            const sw = e.kind.switch_expr;
+            try self.w(out, "(switch (");
+            try self.w(out, src[sw.subject.start..sw.subject.end]);
+            try self.w(out, ") { ");
+            for (sw.prongs) |p| {
+                if (p.patterns.len == 0) try self.w(out, "else");
+                for (p.patterns, 0..) |pat, i| {
+                    if (i > 0) try self.w(out, ", ");
+                    try self.w(out, src[pat.from.start..if (pat.to) |to| to.end else pat.from.end]);
+                }
+                try self.w(out, " => ");
+                if (p.capture) |cap| try out.print(self.alloc(), "|{s}| ", .{cap});
+                try self.zigMarkup(out, p.expr.?, mode);
+                try self.w(out, ", ");
+            }
+            return self.w(out, "})");
+        }
         if (containsJsx(e)) return self.fail(e.start, code_structure, "markup in code can be in lyn.map(items, (item) => <li>...</li>), in if (cond) <p>...</p> else <p>...</p>, or on its own");
         try self.w(out, "lyn.lynz.child((");
         try self.w(out, src[e.start..e.end]);
@@ -1138,7 +3254,7 @@ const CompGen = struct {
     fn zigComponent(self: *CompGen, out: *std.ArrayList(u8), el: *const jsx.JsxElement, mode: Mode) Err!void {
         const a = self.alloc();
         const pos = el.start_loc.offset;
-        if (mode == .block_server) return self.failFmt(pos, code_structure, "<{s}> is in markup the browser renders again (a lyn.map or if that reads state or has event handlers), where components can't be: write its markup here, or give the component its own state", .{el.tag});
+        if (mode == .block_server) return self.failFmt(pos, code_structure, "<{s}> is in markup the browser renders again (a lyn.map or if that reads state or has event handlers, or what a component returns when that depends on state), where components can't be: write its markup here, or give the component its own state", .{el.tag});
         const dot = std.mem.lastIndexOfScalar(u8, el.tag, '.');
         const short = if (dot) |d| el.tag[d + 1 ..] else el.tag;
         const found = self.fg.p.findComponent(self.fg.file, short) orelse
@@ -1160,7 +3276,7 @@ const CompGen = struct {
             if (mode == .island and at.value == .expr) {
                 const x = at.value.expr;
                 const start = self.offsetOf(x);
-                if (self.readsState(start, start + x.len, false)) return self.failFmt(at.loc.offset, code_structure, "what is passed to <{s}> can't depend on state (the server renders it once): show the value in this component, or give <{s}> its own lyn.state", .{ el.tag, el.tag });
+                if (try self.readsState(start, start + x.len)) return self.failFmt(at.loc.offset, code_structure, "what is passed to <{s}> can't depend on state (the server renders it once): show the value in this component, or give <{s}> its own lyn.state", .{ el.tag, el.tag });
             }
         }
         const has_children = el.children.items.len > 0;
@@ -1172,6 +3288,9 @@ const CompGen = struct {
             if (i > 0) try self.w(&call, ", ");
             if (std.mem.eql(u8, prm.name, "children")) {
                 try self.w(&call, "lyn.node.fragment(&.{");
+                const mark = self.guards.items.len;
+                defer self.guards.shrinkRetainingCapacity(mark);
+                if (mode == .island) try self.guardPermission(el);
                 try self.zigChildren(&call, el.children.items, mode);
                 try self.w(&call, "})");
                 continue;
@@ -1227,16 +3346,22 @@ const CompGen = struct {
     /// Runs `f` with the emitter writing into a buffer of its own; reports what it couldn't translate.
     fn capture(self: *CompGen, comptime f: anytype, args: anytype) Err![]const u8 {
         const saved = self.em.out;
+        const saved_caps = self.caps;
         self.em.out = .empty;
-        defer self.em.out = saved;
+        self.caps = .empty;
+        defer {
+            self.em.out = saved;
+            self.caps = saved_caps;
+        }
         const diag_mark = self.em.diags.items.len;
         @call(.auto, f, args) catch |err| switch (err) {
             error.Unsupported => {
-                for (self.em.diags.items[diag_mark..]) |d| try self.fg.p.diag(self.fg.file, d.pos, code_browser, d.message);
+                for (self.em.diags.items[diag_mark..]) |d| try self.fg.p.diag(self.fg.file, d.pos, if (d.code.len > 0) d.code else code_browser, d.message);
                 return error.Reported;
             },
             error.OutOfMemory => return error.OutOfMemory,
         };
+        try self.pieces.append(self.alloc(), .{ .mask = self.mask, .caps = self.caps.items });
         return self.em.out.items;
     }
 
@@ -1290,7 +3415,10 @@ const CompGen = struct {
     }
 
     fn addBlock(self: *CompGen, n: u32, e: *const zx.Expr) Err!void {
-        const js = try self.capture(exprInto, .{ self, e });
+        try self.putBlock(n, try self.capture(exprInto, .{ self, e }));
+    }
+
+    fn putBlock(self: *CompGen, n: u32, js: []const u8) Err!void {
         if (self.blocks.items.len > 0) try self.blocks.append(self.alloc(), ',');
         try self.blocks.print(self.alloc(), "\"{d}\":{s}", .{ n, js });
     }
@@ -1309,7 +3437,7 @@ const CompGen = struct {
     fn jsxHook(ctx: *anyopaque, em: *zx.Emitter, el: *const jsx.JsxElement) zx.Emitter.EmitError!void {
         const self: *CompGen = @ptrCast(@alignCast(ctx));
         const a = self.alloc();
-        if (el.is_component) return em.failFmt(el.start_loc.offset, "<{s}> is in markup the browser renders again (a lyn.map or if that reads state or has event handlers), where components can't be: write its markup here", .{el.tag});
+        if (el.is_component) return em.failFmt(el.start_loc.offset, "<{s}> is in markup the browser renders again (a lyn.map or if that reads state or has event handlers, or what a component returns when that depends on state), where components can't be: write its markup here", .{el.tag});
         if (el.is_fragment) {
             try em.w("__pe.frag(");
             try self.jsChildren(em, el.children.items, true);
@@ -1321,6 +3449,9 @@ const CompGen = struct {
             if (pa.value != .string_lit) return em.fail(pa.loc.offset, "permission is a key: permission=\"tasks.delete\"");
             permission = pa.value.string_lit;
         }
+        const mark = self.guards.items.len;
+        defer self.guards.shrinkRetainingCapacity(mark);
+        try self.guardPermission(el);
         if (permission) |perm| {
             try em.useHelper("isAllowed");
             try em.w("(__pe.zig.isAllowed(");
@@ -1387,7 +3518,7 @@ const CompGen = struct {
     }
 
     /// The island's browser code and its data, once all its markup is done.
-    fn finishIsland(self: *CompGen, edit_mark: usize) !void {
+    fn finishIsland(self: *CompGen, edit_mark: usize) Err!void {
         const a = self.alloc();
         const fd = self.fd.?;
         for (self.em.rpcs_used.keys()) |name| try self.fg.p.expose(self.fg.file, fd.start, name);
@@ -1397,7 +3528,9 @@ const CompGen = struct {
         var js: std.ArrayList(u8) = .empty;
         try js.appendSlice(a, "__lyn.guard(");
         try zx.appendJsString(a, &js, fd.name);
-        try js.appendSlice(a, ",()=>{__lyn.register(");
+        try js.appendSlice(a, ",()=>{");
+        try js.appendSlice(a, self.derived_js.items);
+        try js.appendSlice(a, "__lyn.register(");
         try zx.appendJsString(a, &js, fd.name);
         try js.appendSlice(a, ",{");
         var sections: usize = 0;
@@ -1443,59 +3576,246 @@ const CompGen = struct {
         try self.fg.tail.appendSlice(a, " };\n");
         self.fg.islands += 1;
 
-        // What the island starts with: its state, the server values its browser code reads, its live values
-        var data: std.ArrayList(u8) = .empty;
-        // (an empty `.{}` would be sent as `[]`: lyn.lynz.empty is `{}`)
-        try data.appendSlice(a, ".{ .state = ");
-        if (self.states.items.len == 0) try data.appendSlice(a, "lyn.lynz.empty") else {
-            try data.appendSlice(a, ".{");
-            for (self.states.items, 0..) |s, i| {
-                try data.print(a, "{s} .{s} = {s}", .{ if (i > 0) "," else "", s.name, s.name });
-            }
-            try data.appendSlice(a, " }");
-        }
-        try data.appendSlice(a, ", .props = ");
-        if (self.em.props_used.count() == 0) try data.appendSlice(a, "lyn.lynz.empty") else {
-            try data.appendSlice(a, ".{");
-            for (self.em.props_used.keys(), 0..) |name, i| {
-                try data.print(a, "{s} .{s} = {s}", .{ if (i > 0) "," else "", name, name });
-            }
-            try data.appendSlice(a, " }");
-        }
-        if (has_live) {
-            try data.appendSlice(a, ", .live = .{");
-            var n: usize = 0;
-            for (self.states.items) |s| {
-                if (s.kind != .live and s.kind != .live_channel) continue;
-                try data.print(a, "{s} .{s} = .{{ .channels = .{{", .{ if (n > 0) "," else "", s.name });
-                n += 1;
-                const chans: []const []const u8 = if (s.kind == .live) s.live_channels else &.{s.key};
-                for (chans, 0..) |c, i| {
-                    if (i > 0) try data.appendSlice(a, ", ");
-                    try appendZigString(a, &data, c);
-                }
-                try data.appendSlice(a, "}");
-                if (s.kind == .live) {
-                    try data.appendSlice(a, ", .rpc = ");
-                    try appendZigString(a, &data, s.live_rpc);
-                    try data.appendSlice(a, ", .args = .{");
-                    for (s.live_args, 0..) |arg, i| {
-                        if (i > 0) try data.appendSlice(a, ", ");
-                        try data.appendSlice(a, arg);
-                    }
-                    try data.appendSlice(a, "}");
-                }
-                try data.appendSlice(a, " }");
-            }
-            try data.appendSlice(a, " }");
-        }
-        try data.appendSlice(a, " }");
-        for (self.fg.edits.items[edit_mark..]) |*e| {
-            if (e.data_of == null) continue;
-            e.text = try std.mem.replaceOwned(u8, a, e.text, "@@LYNZ_DATA@@", data.items);
+        // (by index: dataFor() adds edits, for the conditions it notes)
+        const edit_end = self.fg.edits.items.len;
+        for (edit_mark..edit_end) |i| {
+            const index = self.fg.edits.items[i].data_of orelse continue;
+            const data = try self.dataFor(self.body.rets.items[index]);
+            self.fg.edits.items[i].text = try std.mem.replaceOwned(u8, a, self.fg.edits.items[i].text, "@@LYNZ_DATA@@", data);
         }
     }
 };
+
+fn strip(e: *const zx.Expr) *const zx.Expr {
+    return if (e.kind == .paren) strip(e.kind.paren) else e;
+}
+
+/// `return error.NotFound;`
+fn isErrorValue(e: *const zx.Expr) bool {
+    const x = strip(e);
+    return x.kind == .type_expr and std.mem.startsWith(u8, x.kind.type_expr, "error");
+}
+
+/// `user`, of `user.address.city`.
+fn fieldRoot(e: *const zx.Expr) ?[]const u8 {
+    return switch (e.kind) {
+        .member => |m| if (m.obj.kind == .ident) m.obj.kind.ident else fieldRoot(m.obj),
+        else => null,
+    };
+}
+
+fn sameBranch(x: flow.Ctl, y: flow.Ctl) bool {
+    return switch (x.on) {
+        .other => y.on == .other,
+        .cond => |c| y.on == .cond and y.on.cond.yes == c.yes,
+        .prong => |p| y.on == .prong and y.on.prong.index == p.index,
+    };
+}
+
+/// The operator with its sides swapped; null when it isn't a comparison.
+fn opposite(op: []const u8) ?[]const u8 {
+    for ([_][2][]const u8{ .{ "==", "==" }, .{ "!=", "!=" }, .{ "<", ">" }, .{ ">", "<" }, .{ "<=", ">=" }, .{ ">=", "<=" } }) |p| {
+        if (std.mem.eql(u8, op, p[0])) return p[1];
+    }
+    return null;
+}
+
+fn intOf(e: *const zx.Expr) ?i128 {
+    const x = strip(e);
+    return switch (x.kind) {
+        .int_lit => |s| std.fmt.parseInt(i128, s, 0) catch null,
+        .unary => |u| if (std.mem.eql(u8, u.op, "-")) -(intOf(u.operand) orelse return null) else null,
+        else => null,
+    };
+}
+
+/// `"text"` without escapes, or the name of `.red` and `Color.red`.
+fn nameOf(e: *const zx.Expr, comptime kind: enum { text, tag }) ?[]const u8 {
+    const x = strip(e);
+    return switch (x.kind) {
+        .string_lit => |s| if (kind == .text and std.mem.indexOfScalar(u8, s, '\\') == null and s.len >= 2) s[1 .. s.len - 1] else null,
+        .enum_lit => |s| if (kind == .tag) s else null,
+        .member => |m| if (kind == .tag and m.obj.kind == .ident and m.obj.kind.ident.len > 0 and std.ascii.isUpper(m.obj.kind.ident[0])) m.name else null,
+        else => null,
+    };
+}
+
+/// The answer when a value is written out: `false`, `null`, `0 > 0`, `"none" == "full"`.
+fn foldAsked(e: *const zx.Expr, asked: CompGen.Asked) ?bool {
+    switch (asked) {
+        .holds => return if (e.kind == .bool_lit) e.kind.bool_lit else null,
+        .some => return switch (e.kind) {
+            .null_lit => false,
+            .int_lit, .float_lit, .string_lit, .multiline_string, .char_lit, .bool_lit, .enum_lit, .anon_struct, .anon_list, .typed_struct, .typed_list, .jsx => true,
+            else => null,
+        },
+        .cmp => |c| {
+            const is_eq = std.mem.eql(u8, c.op, "==");
+            if (e.kind == .null_lit and !c.len) {
+                // (null is no value of the other side's)
+                if (foldAsked(strip(c.with), .some) orelse return null) return if (is_eq) false else if (std.mem.eql(u8, c.op, "!=")) true else null;
+                return null;
+            }
+            var x = intOf(e);
+            if (c.len) x = if (nameOf(e, .text)) |s| @as(i128, @intCast(s.len)) else null;
+            if (x) |l| if (intOf(c.with)) |r| {
+                if (is_eq) return l == r;
+                if (std.mem.eql(u8, c.op, "!=")) return l != r;
+                if (std.mem.eql(u8, c.op, "<")) return l < r;
+                if (std.mem.eql(u8, c.op, ">")) return l > r;
+                if (std.mem.eql(u8, c.op, "<=")) return l <= r;
+                return l >= r;
+            };
+            if (c.len or !(is_eq or std.mem.eql(u8, c.op, "!="))) return null;
+            if (e.kind == .bool_lit and strip(c.with).kind == .bool_lit) return (e.kind.bool_lit == strip(c.with).kind.bool_lit) == is_eq;
+            inline for (.{ .text, .tag }) |kind| if (nameOf(e, kind)) |l| if (nameOf(c.with, kind)) |r| return std.mem.eql(u8, l, r) == is_eq;
+            return null;
+        },
+    }
+}
+
+fn sameGuards(x: []const zx.Guard, y: []const zx.Guard) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |g, h| if (g.id != h.id or g.yes != h.yes) return false;
+    return true;
+}
+
+/// Code for the middle of a line: the lines after it stay where they are in the `.lynz` file.
+fn oneLine(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\n') == null or std.mem.indexOf(u8, text, "//") != null or std.mem.indexOf(u8, text, "\\\\") != null) return text;
+    const out = try a.dupe(u8, text);
+    for (out) |*c| if (c.* == '\n' or c.* == '\r') {
+        c.* = ' ';
+    };
+    return out;
+}
+
+fn splits(e: *const zx.Expr) bool {
+    return switch (e.kind) {
+        .paren => |x| splits(x),
+        .unary => |u| std.mem.eql(u8, u.op, "!"),
+        .binary => |b| std.mem.eql(u8, b.op, "and") or std.mem.eql(u8, b.op, "or"),
+        else => false,
+    };
+}
+
+/// Whether part of the expression is `what` says.
+fn anyPart(e: *const zx.Expr, comptime what: fn (*const zx.Expr) bool) bool {
+    if (what(e)) return true;
+    var buf: [2048]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    var it: flow.Children = .{};
+    it.of(fixed.allocator(), e) catch return true; // (too long to tell)
+    for (it.exprs.items) |x| if (anyPart(x, what)) return true;
+    return it.stmts.items.len > 0;
+}
+
+fn hasCall(e: *const zx.Expr) bool {
+    return anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return x.kind == .call or x.kind == .opaque_code;
+        }
+    }.f);
+}
+
+fn hasReturn(e: *const zx.Expr) bool {
+    return anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return x.kind == .return_expr;
+        }
+    }.f);
+}
+
+/// Whether Zig could stop the server on it (`rows[0]` of an empty list, `x.?` of null, a negative usize).
+fn mayFail(e: *const zx.Expr) bool {
+    return anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return switch (x.kind) {
+                .index, .slice, .unwrap, .opaque_code => true,
+                .binary => |b| for ([_][]const u8{ "-", "/", "%", "*", "+", "<<" }) |op| {
+                    if (std.mem.eql(u8, op, b.op)) break true;
+                } else false,
+                .builtin_call => |b| for ([_][]const u8{ "@min", "@max", "@as", "@tagName", "@intFromBool", "@floatFromInt" }) |n| {
+                    if (std.mem.eql(u8, n, b.name)) break false;
+                } else true,
+                else => false,
+            };
+        }
+    }.f);
+}
+
+/// Whether the server can decide a condition of markup or a handler by itself, with no other effect: comparisons of
+/// values. In a handler, which only the browser runs, only what is the same Zig and JavaScript.
+fn plain(e: *const zx.Expr, in_handler: bool) bool {
+    const no_calls = !anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return switch (x.kind) {
+                .call => |c| !comparesText(c.callee),
+                .opaque_code, .jsx, .lambda, .block_expr, .return_expr, .catch_expr, .type_expr => true,
+                .unary => |u| std.mem.eql(u8, u.op, "try"),
+                else => false,
+            };
+        }
+    }.f);
+    if (!no_calls or !in_handler) return no_calls;
+    return !anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return switch (x.kind) {
+                .ident, .member, .paren, .unwrap, .index, .call, .int_lit, .float_lit, .string_lit, .bool_lit, .null_lit, .enum_lit => false,
+                .unary => |u| !std.mem.eql(u8, u.op, "!"),
+                .binary => |b| for ([_][]const u8{ "and", "or", "==", "!=", "<", ">", "<=", ">=" }) |op| {
+                    if (std.mem.eql(u8, op, b.op)) break false;
+                } else true,
+                else => true,
+            };
+        }
+    }.f);
+}
+
+/// Whether evaluating it twice may give two answers, or do something.
+fn runsCode(e: *const zx.Expr) bool {
+    return anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return switch (x.kind) {
+                .call => |c| !comparesText(c.callee),
+                .opaque_code, .block_expr, .return_expr => true,
+                else => false,
+            };
+        }
+    }.f);
+}
+
+fn isIntType(t: []const u8) bool {
+    if (std.mem.eql(u8, t, "usize") or std.mem.eql(u8, t, "isize")) return true;
+    if (t.len < 2 or (t[0] != 'i' and t[0] != 'u')) return false;
+    return for (t[1..]) |c| {
+        if (!std.ascii.isDigit(c)) break false;
+    } else true;
+}
+
+fn isLiteral(e: *const zx.Expr) bool {
+    return switch (e.kind) {
+        .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit, .null_lit, .enum_lit => true,
+        .unary => |u| std.mem.eql(u8, u.op, "-") and isLiteral(u.operand),
+        else => false,
+    };
+}
+
+fn comparesText(callee: *const zx.Expr) bool {
+    for ([_][]const u8{ "std.mem.eql", "std.mem.startsWith", "std.mem.endsWith", "std.mem.indexOf", "std.mem.containsAtLeast", "std.mem.trim", "std.ascii.eqlIgnoreCase" }) |p| {
+        if (isPath(callee, p)) return true;
+    }
+    return false;
+}
+
+/// A value with `lyn.map(items, (item) => <li>...</li>)` in it.
+fn mapsMarkup(e: *const zx.Expr) bool {
+    return anyPart(e, struct {
+        fn f(x: *const zx.Expr) bool {
+            return x.kind == .lambda and containsJsx(x);
+        }
+    }.f);
+}
 
 fn isPath(e: *const zx.Expr, path: []const u8) bool {
     switch (e.kind) {
@@ -1519,6 +3839,9 @@ fn containsJsx(e: *const zx.Expr) bool {
         },
         .lambda => |l| if (l.body_expr) |b| containsJsx(b) else false,
         .binary => |b| containsJsx(b.lhs) or containsJsx(b.rhs),
+        .switch_expr => |sw| for (sw.prongs) |p| {
+            if (containsJsx(p.expr.?)) break true;
+        } else false,
         .catch_expr => |c| containsJsx(c.lhs) or containsJsx(c.rhs),
         else => false,
     };
@@ -1589,6 +3912,7 @@ test "what the browser can't do is an error with its line, never code that does 
         .{ .src = "const lyn = @import(\"lyn\");\npub fn load() i64 { return 1; }\npub fn P() lyn.Node {\n    var v = lyn.live(load());\n    return (<p>{v}</p>);\n}\n", .line = 4, .says = "channel first" },
         .{ .src = "const lyn = @import(\"lyn\");\npub fn Card(title: []const u8) lyn.Node { return (<h2>{title}</h2>); }\npub fn P() lyn.Node {\n    var t = lyn.state(\"x\");\n    return (<div><Card title={t} /></div>);\n}\n", .line = 5, .says = "can't depend on state" },
         .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    return (<><p>{n}</p></>);\n}\n", .line = 4, .says = "one element" },
+        .{ .src = "const lyn = @import(\"lyn\");\npub fn Card() lyn.Node { return (<h2>x</h2>); }\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    if (n > 0) return (<p>x</p>);\n    return (<div onClick={() => n += 1}><Card /></div>);\n}\n", .line = 6, .says = "when that depends on state" },
         // JavaScript's parseInt or alert never stand in for a name the file doesn't have (DC-06)
         .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    return (<button onClick={() => n = alert(1)}>x</button>);\n}\n", .line = 4, .says = "not a function of this project" },
         // Markup is rendered on the server first, where browser helpers aren't
@@ -1646,4 +3970,100 @@ test "lists and ifs that read state are rendered by the browser, with their hand
     try std.testing.expect(std.mem.indexOf(u8, code, ".props = .{ .limit = limit }") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "__pe.zig.map(__s.items, ((it) => (__pe.h(\\\"li\\\", {\\\"onClick\\\": async (__s, __p, $ev) => {(await __lyn.callServer(\\\"remove\\\", [it]));}}, it))))") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "((__pe.zig.len(__s.items) > __p.limit) ? __pe.h(\\\"p\\\", {}, \\\"Too many\\\") : null)") != null);
+}
+
+test "what depends on state and can't be followed by the browser is an error at its line, never a value that stays as it was" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const head = "const lyn = @import(\"lyn\");\npub fn load(n: i64) i64 { return n; }\npub fn P(items: []const i64, admin: bool) !lyn.Node {\n    var n = lyn.state(0);\n";
+    const tail = "}\n";
+    for ([_]struct { body: []const u8, line: usize = 5, says: []const u8 }{
+        // Computed by the server
+        .{ .body = "    const x = load(n);\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .says = "'x' depends on state" },
+        .{ .body = "    const x = load(n);\n    return (<b onClick={() => n = x}>go</b>);\n", .says = "'load' runs on the server" },
+        .{ .body = "    const x = if (n > 0) load(1) else 2;\n    const y = x;\n    return (<b onClick={() => n += 1}>{y}</b>);\n", .says = "'x' depends on state" },
+        // Changed through a pointer, a call or a field
+        .{ .body = "    var x: i64 = 0;\n    fill(&x, n);\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 6, .says = "can't follow how it is changed" },
+        .{ .body = "    var x: i64 = 0;\n    const p = &x;\n    p.* = n;\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 7, .says = "can't follow how it is changed" },
+        .{ .body = "    var x: ?i64 = 0;\n    if (x) |*v| v.* = n;\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 6, .says = "can't follow how it is changed" },
+        .{ .body = "    var x: List = .empty;\n    if (n > 0) x.add(1);\n    return (<b onClick={() => n += 1}>{x.len}</b>);\n", .line = 6, .says = "can't follow how it is changed" },
+        .{ .body = "    var x = [_]i64{ 1, 2 };\n    if (n > 0) x[0] = 3;\n    return (<b onClick={() => n += 1}>{x[0]}</b>);\n", .line = 6, .says = "one of its fields or items" },
+        // Returns
+        .{ .body = "    for (items) |x| {\n        if (x == n) return (<b>{x}</b>);\n    }\n    return (<b onClick={() => n += 1}>x</b>);\n", .line = 6, .says = "can't follow this return" },
+        .{ .body = "    if (n > 0) return error.Big;\n    return (<b onClick={() => n += 1}>x</b>);\n", .says = "can't return an error" },
+        .{ .body = "    const x = load(n) catch return (<b>failed</b>);\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .says = "whether the component returns here depends on state" },
+        .{ .body = "    if (load(n) > 0) return (<b>a</b>);\n    return (<b onClick={() => n += 1}>x</b>);\n", .says = "whether the component returns here depends on state" },
+        .{ .body = "    if (n > 0) return (<b onClick={() => n = 0}>back</b>);\n    const x = load(1);\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 6, .says = "'x' is computed after a return that depends on state" },
+        .{ .body = "    if (n > 0) return (<b onClick={() => n = 0}>back</b>);\n    var m = lyn.state(1);\n    return (<b onClick={() => m += 1}>{m}</b>);\n", .line = 6, .says = "'m' is declared after a return" },
+        .{ .body = "    var list: lyn.lynz.List = .{};\n    for (items) |x| list.add(<b onClick={() => n = x}>{x}</b>);\n    return (<p>{n}{list.done()}</p>);\n", .line = 6, .says = "markup made in a loop" },
+        // A condition of the server's that can't be evaluated before the browser's lets it run
+        .{ .body = "    const secret = load(1);\n    return (<b onClick={() => n += 1}>{if (n > 0 and items[0] == 1) secret else 2}</b>);\n", .line = 6, .says = "compute it in a const before" },
+        // Whether a local that holds a condition can be true for this visitor
+        .{ .body = "    const secret = load(1);\n    var show = false;\n    for (items) |x| {\n        if (x == 3) show = n > 0;\n    }\n    return (<b onClick={() => n += 1}>{if (show) secret else 2}</b>);\n", .line = 8, .says = "can't tell from it whether the condition can hold for this visitor" },
+        .{ .body = "    const secret = load(1);\n    var show = false;\n    for ([_]i64{ 1, 2 }) |_| {\n        if (!admin) break;\n        show = n > 0;\n    }\n    return (<b onClick={() => n += 1}>{if (show) secret else 2}</b>);\n", .line = 8, .says = "can't tell from it whether the condition can hold for this visitor" },
+        .{ .body = "    const secret = load(1);\n    const f = [_]bool{ admin and n > 0, false };\n    return (<b onClick={() => n += 1}>{if (f[0]) secret else 2}</b>);\n", .line = 7, .says = "can't tell from it whether the condition can hold for this visitor" },
+        .{ .body = "    const secret = load(1);\n    const show = admin and n > 0;\n    return (<b onClick={() => n += 1}>{if (@intFromBool(show) == 1) secret else 2}</b>);\n", .line = 7, .says = "can't tell from it whether the condition can hold for this visitor" },
+        .{ .body = "    const secret = load(1);\n    const show = blk: {\n        if (!admin) break :blk false;\n        break :blk n > 0;\n    };\n    return (<b onClick={() => n += 1}>{if (show) secret else 2}</b>);\n", .line = 6, .says = "can't tell from it whether the condition can hold for this visitor" },
+    }) |case| {
+        const src = try std.mem.concat(a, u8, &.{ head, case.body, tail });
+        errdefer std.debug.print("source:\n{s}\n", .{src});
+        const r = try genOne(a, src);
+        try std.testing.expect(r.diagnostics.len >= 1);
+        const d = r.diagnostics[0];
+        errdefer std.debug.print("got {d}: {s} {s}\n", .{ d.line, d.code, d.message });
+        try std.testing.expectEqualStrings(code_flow, d.code);
+        try std.testing.expectEqual(case.line, d.line);
+        try std.testing.expect(std.mem.indexOf(u8, d.message, case.says) != null);
+    }
+    // The same code is fine where nothing of it depends on state, or the browser doesn't read it
+    for ([_][]const u8{
+        "    const x = load(1);\n    return (<b onClick={() => n = x}>{x}</b>);\n",
+        "    const x = load(n);\n    _ = x;\n    return (<b onClick={() => n += 1}>x</b>);\n",
+        "    var x: i64 = 0;\n    fill(&x, 1);\n    return (<b onClick={() => n = x}>{x}</b>);\n",
+        "    for (items) |x| {\n        if (x == 3) return (<b onClick={() => n = x}>{x}</b>);\n    }\n    return (<b onClick={() => n += 1}>x</b>);\n",
+        "    if (!admin) return error.Forbidden;\n    const x = load(1);\n    var m = lyn.state(x);\n    return (<b onClick={() => m += n}>{m}</b>);\n",
+        "    const x = load(1) catch return (<b>failed</b>);\n    return (<b onClick={() => n += x}>{n}</b>);\n",
+        "    const ok = items[0] == 1;\n    const secret = load(1);\n    return (<b onClick={() => n += 1}>{if (n > 0 and ok) secret else 2}</b>);\n",
+        // The browser looks through the list; nothing is kept from anybody; the server has no say in it
+        "    const title = load(1);\n    var found = false;\n    for (items) |x| {\n        if (x == n) found = true;\n    }\n    return (<b onClick={() => n += 1}>{if (found) title else 2}</b>);\n",
+        "    var show = false;\n    for (items) |x| {\n        if (x == 3) show = n > 0;\n    }\n    return (<b onClick={() => n += 1}>{if (show) 1 else 2}</b>);\n",
+        "    const title = load(1);\n    var total: i64 = 0;\n    for (items) |x| total += x * n;\n    const many = total > 100;\n    return (<b onClick={() => n += 1}>{if (many) title else 2}</b>);\n",
+    }) |body| {
+        const src = try std.mem.concat(a, u8, &.{ head, body, tail });
+        errdefer std.debug.print("source:\n{s}\n", .{src});
+        const r = try genOne(a, src);
+        for (r.diagnostics) |d| std.debug.print("{d}: {s}\n", .{ d.line, d.message });
+        try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+    }
+}
+
+test "the server sends what only a branch reads when its own conditions let it: one value per field, per return" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = try genOne(a,
+        \\const lyn = @import("lyn");
+        \\pub fn P(admin: bool, user: User) lyn.Node {
+        \\    var open = lyn.state(false);
+        \\    if (!admin) return (<p>denied</p>);
+        \\    const secret = user.secret;
+        \\    if (open) return (<p>{secret} {user.name}</p>);
+        \\    return (<button onClick={() => open = true}>{user.name}</button>);
+        \\}
+        \\
+    );
+    for (r.diagnostics) |d| std.debug.print("{d}: {s}\n", .{ d.line, d.message });
+    try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+    const code = r.files[0].code;
+    errdefer std.debug.print("{s}\n", .{code});
+    var lines = std.mem.splitScalar(u8, code, '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        n += 1;
+        // The denied return: no value at all. The others: the fields, not the user
+        if (n == 4) try std.testing.expect(std.mem.indexOf(u8, line, "user") == null and std.mem.indexOf(u8, line, ".state = lyn.lynz.empty") != null);
+        if (n == 6 or n == 7) try std.testing.expect(std.mem.indexOf(u8, line, " = user.name") != null and std.mem.indexOf(u8, line, " = user,") == null and std.mem.indexOf(u8, line, " = user ") == null);
+    }
+    try std.testing.expect(n > 7);
 }
