@@ -11,8 +11,8 @@ pub fn rosterAddShift(dept: []const u8, shift_type: []const u8) ![]const u8 {
 }
 
 //lyn:route GET /
-//lyn:permission roster.view label="View Shift Schedule" group="Roster"
-//lyn:permission roster.manage label="Manage Hospital Roster" group="Roster"
+//lyn:permission roster.view label="View Shift Schedule" group="Roster" enforce=false
+//lyn:permission roster.manage label="Manage Hospital Roster" group="Roster" enforce=false
 pub fn Index() lyn.Node {
     var deptFilter = lyn.state("ALL");
     var openShifts = lyn.state(3);

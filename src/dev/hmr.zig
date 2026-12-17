@@ -288,6 +288,7 @@ pub const HmrHub = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     poll_only: bool = false,
+    scan_mu: @import("../core/sync.zig").Mutex = .{},
     heartbeat_ms: u64 = 15_000,
     scan_interval_ms: u64 = 80,
     settle_ms: u64 = 25,
@@ -512,7 +513,10 @@ pub const HmrHub = struct {
         if (self.watcher != null and self.watcher_thread == null) {
             if (self.io) |io| {
                 const w = &self.watcher.?;
+                // The scan updates the watcher's own state, and every open tab asks for one
+                self.scan_mu.lock();
                 var snap = w.scan(io) catch null;
+                self.scan_mu.unlock();
                 if (snap) |*s| {
                     defer s.deinit();
                     self.lock();

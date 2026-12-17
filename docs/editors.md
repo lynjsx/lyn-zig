@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-Writing `.lynz` files feels dramatically better when your editor highlights both Zig types and JSX tags, autocompletes `lyn.state` and `//lyn:admin`, outlines your components, and underlines `LYNZ001`–`LYNZ010` errors the instant you type — before you even switch to the terminal.
+Writing `.lynz` files feels dramatically better when your editor highlights both Zig types and JSX tags, autocompletes `lyn.state` and `//lyn:admin`, outlines your components, and underlines `LYNZ001`–`LYNZ011` errors the instant you type — before you even switch to the terminal.
 
 Lyn-Zig ships a zero-dependency **LSP 3.17 (Language Server Protocol)** JSON-RPC 2.0 server directly inside the `lynz` binary (`src/lsp/server.zig`). No separate Node.js language server process is required!
 
@@ -24,7 +24,7 @@ An **LSP server** is a background program your code editor launches over `stdin`
 | LSP Method | What You Get in Your Editor |
 | --- | --- |
 | `initialize` | Advertises `lynz-lsp` v0.2.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
-| `textDocument/didOpen` & `didChange` -> `publishDiagnostics` | Runs the `.lynz` compiler live on every edit, reporting `LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, and `LYNZ010` at exact zero-indexed `line:character` positions. |
+| `textDocument/didOpen` & `didChange` -> `publishDiagnostics` | Runs the `.lynz` compiler live on every edit, reporting `LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`, and `LYNZ011` at exact zero-indexed `line:character` positions. |
 | `textDocument/hover` | Markdown reference for `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.call()`, and directives (`//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`). |
 | `textDocument/completion` | Autocompletes `lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`, `//lyn:route`, `//lyn:admin`, `//lyn:permission`, `//lyn:service`, and `isAllowed`. |
 | `textDocument/documentSymbol` | Populates your editor's Outline / Symbol Picker (`Cmd+Shift+O` / `Ctrl+Shift+O`) with every Component (`kind: 5`) and Server Function/Endpoint (`kind: 12`) in the file. |
@@ -185,6 +185,6 @@ Make sure `vim.filetype.add({ extension = { lynz = "lynz" } })` runs before open
 
 ## Next Steps
 
-- [Components, State & Server Functions](components.md) — full list of `LYNZ001`–`LYNZ010` diagnostics.
+- [Components, State & Server Functions](components.md) — full list of `LYNZ001`–`LYNZ011` diagnostics.
 - [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — pair live editor diagnostics with instant browser reloads.
 - [Testing & Headless Browser E2E](testing.md) — run automated HTTP, RPC, and browser tests.

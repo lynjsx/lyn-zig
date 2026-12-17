@@ -20,9 +20,9 @@ pub fn computeSprintVelocity(sprint_id: i64) !i64 {
 }
 
 //lyn:route GET /
-//lyn:permission tasks.view label="View TaskBoard" group="Tasks"
-//lyn:permission tasks.create label="Create Tasks" group="Tasks"
-//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"
+//lyn:permission tasks.view label="View TaskBoard" group="Tasks" enforce=false
+//lyn:permission tasks.create label="Create Tasks" group="Tasks" enforce=false
+//lyn:permission tasks.delete label="Delete Tasks" group="Tasks" enforce=false
 pub fn Index() lyn.Node {
     var draft = lyn.state("");
     var priority = lyn.state("medium");

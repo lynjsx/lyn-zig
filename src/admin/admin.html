@@ -1321,7 +1321,7 @@ function import_admin_users(UploadedFile $file, bool $dryRun = false): array
           <div class="doc-flow">
             <div class="doc-step">
               <div class="doc-step-title">${svgIcon('key', 13)}<span>1. Permission Objects</span></div>
-              <div class="doc-step-body">Auto-discovered from <code>&lt;div permission="key"&gt;</code>, <code>//lyn:permission ('key')]</code>, <code>isAllowed('key')</code> / <code>is_allowed('key')</code>, or <code>Permissions::define()</code>.</div>
+              <div class="doc-step-body">Auto-discovered from <code>&lt;div permission="key"&gt;</code>, <code>//lyn:permission key</code>, <code>isAllowed('key')</code> / <code>is_allowed('key')</code>, or <code>Permissions::define()</code>.</div>
             </div>
             <div class="doc-arrow">${svgIcon('arrow-right', 15)}</div>
             <div class="doc-step">
@@ -1358,14 +1358,12 @@ function import_admin_users(UploadedFile $file, bool $dryRun = false): array
 // Supports OR permissions ('a|b') and dynamic expressions
 <div permission="tasks.edit|tasks.manage">...</div>`)}
 
-          <div class="doc-sub">${svgIcon('layers', 14)}<span>2. Component / Endpoint Attribute: //lyn:permission ('key')]</span></div>
-          <p class="muted" style="margin:0 0 8px">Attach <code>//lyn:permission (...)]</code> to a component (skips render or returns <code>fallback:</code> when denied), page component, <code>//lyn:route</code> endpoint, or RPC server function (returns HTTP 401/403):</p>
-          ${docCodeBlock(`use Lyn\\Permission;
-
-//lyn:permission ('analytics.view', label: 'View Sprint Analytics', group: 'Analytics', description: 'Access burndown & velocity charts')]
-function SprintAnalyticsCard(int $projectId): mixed
-{
-    return <section class="card">...</section>;
+          <div class="doc-sub">${svgIcon('layers', 14)}<span>2. Page / Endpoint / Server Function Directive: //lyn:permission key</span></div>
+          <p class="muted" style="margin:0 0 8px">Put <code>//lyn:permission</code> above a page, a <code>//lyn:route</code> endpoint or a server function: without the permission it answers HTTP 401/403. With <code>enforce=false</code> it only lists the key here. On any other component it is a compile error; use <code>permission="key"</code> on the element there:</p>
+          ${docCodeBlock(`//lyn:route GET /api/analytics
+//lyn:permission analytics.view label="View Sprint Analytics" group="Analytics" description="Access burndown and velocity charts"
+pub fn sprintAnalytics() ![]const u8 {
+    return loadAnalytics();
 }`)}
 
           <div class="doc-sub">${svgIcon('form', 14)}<span>3. Top Component Body &amp; 4. JSX Flow: isAllowed() / is_allowed()</span></div>
@@ -2993,12 +2991,17 @@ function tablePage(id, page) {
 }
 window.tablePage = tablePage;
 
+/** A spreadsheet runs cells that start with = + - @ (also after spaces, a tab or a line break) as formulas: those get a leading '. Plain numbers stay as they are. */
+function csvCell(v) {
+  const s = String(v ?? '');
+  return /^\s*[=+\-@]|^[\t\r\n]/.test(s) && !/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(s) ? "'" + s : s;
+}
 function exportCsv(id) {
   const it = (schema.items || []).find(x => x.id === id);
   const rows = extractRows(stOf(id).result);
   if (!rows || !rows.length || typeof rows[0] !== 'object') return;
   const cols = Object.keys(rows[0]);
-  const escCsv = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const escCsv = v => '"' + csvCell(v).replace(/"/g, '""') + '"';
   const lines = [cols.map(escCsv).join(','), ...rows.map(r => cols.map(c => escCsv(typeof r[c] === 'object' && r[c] !== null ? JSON.stringify(r[c]) : r[c])).join(','))];
   const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
   const a = document.createElement('a');

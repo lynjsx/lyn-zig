@@ -11,8 +11,13 @@ pub const Mutex = struct {
             if (spins < 32) {
                 std.atomic.spinLoopHint();
                 spins += 1;
-            } else {
+            } else if (spins < 256 or @import("builtin").os.tag == .windows) {
                 std.Thread.yield() catch std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                // Held for long (a slow query): wait without using up a processor
+                const pause: std.posix.timespec = .{ .sec = 0, .nsec = 100_000 };
+                _ = std.posix.system.nanosleep(&pause, null);
             }
         }
     }
@@ -21,6 +26,21 @@ pub const Mutex = struct {
         self.state.store(0, .release);
     }
 };
+
+/// Set by `App.handle`: this thread is answering a request.
+pub threadlocal var in_request: bool = false;
+
+/// Blocks the calling thread for about `ms` milliseconds.
+pub fn sleepMs(ms: u32) void {
+    if (@import("builtin").os.tag == .windows) {
+        const windows = std.os.windows;
+        const interval: windows.LARGE_INTEGER = -@as(windows.LARGE_INTEGER, ms) * 10_000; // 100 ns units, relative
+        _ = windows.ntdll.NtDelayExecution(.FALSE, &interval);
+        return;
+    }
+    const pause: std.posix.timespec = .{ .sec = ms / 1000, .nsec = @as(i64, ms % 1000) * 1_000_000 };
+    _ = std.posix.system.nanosleep(&pause, null);
+}
 
 test "Mutex protects concurrent ArrayList mutations across 8 threads" {
     const allocator = std.testing.allocator;

@@ -76,7 +76,7 @@ pub fn pruneSessions() ![]const u8 {
 | `confirm` | string (`null`) | Confirmation prompt text required before running an action. |
 | `danger` | `bool` (`false`) | Highlights destructive actions in red (auto-inferred for `DELETE` or `delete`/`purge`/`reset` names). |
 | `hidden` | `bool` (`false`) | Excludes the function from `/_lyn/admin` even if scanned. |
-| `ability` | string (`null`) | Specific auth gate or RBAC permission required to invoke this panel. |
+| `ability` | string (`null`) | Specific auth gate or RBAC permission required to invoke this panel. An option the compiler does not know (such as `abilty=`) is the error `LYNZ011`. |
 | `submitLabel` / `submit_label` | string | Custom submit button text (e.g. `"Run Sync"`). |
 | `autoLoad` / `auto_load` | `bool` | Whether the panel fetches data immediately on tab open (defaults `false` for `action` and `import`). |
 
@@ -140,17 +140,18 @@ Call it from `main` with `var adm: lyn.admin.AdminPanel = undefined;`, then `mou
 
 1. **Fail-Closed in Production**: When `production = true`, `AdminPanel.dispatch` checks `isConfiguredForProduction()`. If none of `guard`, `ability`, `admin_password`, or `admin_password_hash` are configured, every request to `/_lyn/admin` returns HTTP `403`.
 2. **Local-Only Dev Mode**: In development without explicit auth credentials, Admin only answers requests that really come from your own machine: the socket peer is loopback (`127.0.0.1`, `::1`), the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (this blocks DNS-rebinding tricks), there are no proxy headers (`X-Forwarded-For`, `Forwarded`, …), and the request is not cross-site. `POST /_lyn/admin/api/dev-login` is hard-blocked whenever `production = true` or any of these checks fail.
-3. **Rate-Limited Login & Strict Cookies**: `POST /_lyn/admin/login` (and `/api/login`) enforces **10 attempts per 60 seconds per IP** (`429 Too Many Requests`, lifted again once the minute is over), verifies PBKDF2 hashes with `lyn.auth.verifyPassword` (a plain `admin_password` is compared in constant time), and sets an `HttpOnly; SameSite=Strict` `_lyn_admin` cookie (`Max-Age=28800`, plus `Secure` in production or over HTTPS).
+3. **Rate-Limited Login & Strict Cookies**: `POST /_lyn/admin/login` (and `/api/login`) only answers same-origin requests, and enforces **10 attempts per 60 seconds per address** (an IPv6 /64 network counts as one address) plus **60 per minute from all addresses together** (`AdminOptions.login_attempts_per_minute`, 0 turns it off). More get `429 Too Many Requests` until the minute is over; sessions that are already open keep working. It verifies PBKDF2 hashes with `lyn.auth.verifyPassword` (a plain `admin_password` is compared in constant time), and sets an `HttpOnly; SameSite=Strict` `_lyn_admin` cookie (`Max-Age=28800`, plus `Secure` in production or over HTTPS).
 4. **Real Server-Side Sessions**: The cookie holds a random 256-bit token (needs `adm.io`). The session lives on the server for **8 hours** (`lyn.admin.admin_session_ttl_sec`), expired sessions are pruned at each new login, and `POST /_lyn/admin/api/logout` (same-origin only) deletes the session on the server, so a copied cookie stops working too.
-5. **Item Abilities Fail Closed**: A panel with `ability=...` is denied (`403`) unless an `AuthManager` is attached (`adm.attachAuth`) and says yes.
-6. **Hardened Response Headers on Every Response**: `AdminPanel.handleHttp` strips `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` and enforces:
+5. **Item Abilities Fail Closed**: A panel with `ability=...` is denied (`403`) unless an `AuthManager` is attached (`adm.attachAuth`) and says yes. `register` does not read `//lyn:auth` or `//lyn:permission`: repeat the key in `.ability`, or call `adm.attachRpc(&app.rpc)`. Panels then also ask your `app.rpc.setGuard` guard about the signed-in user, with the requirements of the server function named in `.fn_name`.
+6. **Access Control Is Bound by Your Own Permissions**: A user let in by `.guard` or `.ability` needs the permission `admin.rbac` (`AdminOptions.rbac_ability`) to change roles, groups and permissions, and can only grant, edit or remove what they hold themselves. The admin password and local dev mode are not limited. The role `admin` can't be deleted.
+7. **Hardened Response Headers on Every Response**: `AdminPanel.handleHttp` strips `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` and enforces:
    - `X-Content-Type-Options: nosniff`
    - `X-Frame-Options: DENY`
    - `Content-Security-Policy: frame-ancestors 'none'`
    - `Referrer-Policy: no-referrer`
    - `Cache-Control: no-store`
-7. **CSRF & Origin Protection**: Every `/_lyn/admin/api/*` endpoint requires header `X-Lyn-Admin: 1` and passes `middleware.verifySameOrigin`.
-8. **Built-In Documentation Dock**: The embedded `/_lyn/admin` UI includes Dark/Light theme switching, contextual Tab Docs, and a fixed 9-guide Documentation dock for operators.
+8. **CSRF & Origin Protection**: Every `/_lyn/admin/api/*` endpoint requires header `X-Lyn-Admin: 1` and passes `middleware.verifySameOrigin`.
+9. **Built-In Documentation Dock**: The embedded `/_lyn/admin` UI includes Dark/Light theme switching, contextual Tab Docs, and a fixed 9-guide Documentation dock for operators.
 
 ---
 
@@ -162,7 +163,7 @@ Call it from `main` with `var adm: lyn.admin.AdminPanel = undefined;`, then `mou
 
 1. **JSX HTML Element**: `<button permission="tasks.delete" onClick={() => deleteTask(id)}>Delete</button>`
 2. **JSX Component Tag**: `<BillingPanel permission="billing.view" />`
-3. **Directive**: `//lyn:permission tasks.import label="Bulk Import Tasks" group="Tasks" description="Upload task CSVs"`
+3. **Directive**: `//lyn:permission tasks.import label="Bulk Import Tasks" group="Tasks" description="Upload task CSVs"` above a page, endpoint or server function, which then needs the permission. `enforce=false` only lists the key.
 4. **Code Check (`isAllowed` / `is_allowed`)**: `isAllowed("tasks.create")` or `is_allowed("tasks.create")` in `.lynz` expressions and handlers (both camelCase `isAllowed` and snake_case `is_allowed` work identically in SSR and browser!).
 5. **Programmatic Registry**: `try perms.define("reports.export", "Export Reports", "Reports", "Download CSV reports");`
 
@@ -226,7 +227,7 @@ pub fn setupRbac(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !lyn.pe
 | --- | --- | --- |
 | `/_lyn/admin/api/schema` | `GET` | Lists groups, panel items, counts, and `rbacSummary`. |
 | `/_lyn/admin/api/invoke` | `POST` | Invokes an admin panel handler by `id` (enforcing `item.ability`). |
-| `/_lyn/admin/api/csv-preview` | `POST` | Parses RFC-4180 CSV text and returns row preview JSON. |
+| `/_lyn/admin/api/csv-preview` | `POST` | Parses RFC-4180 CSV text and returns row preview JSON (`413` above 100,000 rows or 1,000,000 cells, `error.CsvTooLarge` from `parseCsv`). |
 | `/_lyn/admin/api/rbac` | `GET` | Full RBAC snapshot (`permissions`, `roles`, `groups`, `users`). |
 | `/_lyn/admin/api/rbac/permissions` | `POST` / `DELETE` | Create or delete custom Permission Objects. |
 | `/_lyn/admin/api/rbac/roles` | `POST` / `DELETE` | Create, update permissions on, or delete Roles. |
@@ -241,7 +242,7 @@ pub fn setupRbac(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !lyn.pe
 | --- | --- | --- |
 | `AdminPanel.handleHttp` & `apiInvoke` | Verifies auth, `X-Lyn-Admin: 1`, origin, host allowlist, and panel `ability`. | Renders the embedded Admin Console SPA (`admin.html`). |
 | `Permissions` (`allowed`, `effectivePermissions`) | Enforces SSR omission (`renderWithPermissions`), RPC guards, and SQL persistence. | Reads `<meta name="lyn-permissions">` for `isAllowed` / `is_allowed` UI controls. |
-| `parseCsv` | Parses RFC-4180 CSV bytes natively in Zig. | Displays drag-and-drop preview before submitting import. |
+| `parseCsv` | Parses RFC-4180 CSV bytes natively in Zig. | Displays drag-and-drop preview before submitting import. CSV Export puts a `'` before cells that a spreadsheet would run as a formula (`=`, `+`, `-`, `@`; plain numbers stay as they are). |
 
 ### What Reaches the Browser (Security)
 

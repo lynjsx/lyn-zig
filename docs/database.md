@@ -215,6 +215,8 @@ try conn.commit(); // COMMIT outer transaction
 
 Write hooks (and therefore `LiveHub` updates) and jobs you `dispatch` to the queue inside a transaction are **held until the outermost `COMMIT`**. If the transaction rolls back, they are dropped: a browser is never told about a row that was never saved, and a job never runs for an order that doesn't exist. This also works for raw `conn.exec("BEGIN")` / `conn.exec("COMMIT")` / `conn.exec("ROLLBACK")`, and `ROLLBACK TO` a savepoint drops only what happened after that savepoint.
 
+**A transaction belongs to the thread that began it.** One `Connection` can be shared by all request threads. While a transaction is open, statements from other threads wait for it (up to 5 seconds, then `error.DatabaseBusy`), so they can't slip into it and be rolled back with it. Keep transactions short, always end them on the same thread (`errdefer conn.rollback() catch {};`), and give long jobs their own connection.
+
 You can hook your own work onto the end of a transaction with `conn.afterTransaction(callback, ctx, token)`. The callback gets `committed = true` after a commit and `false` after a rollback; outside a transaction it runs right away with `true`:
 
 ```zig

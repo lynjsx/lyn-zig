@@ -48,6 +48,8 @@ pub const Job = struct {
     last_error: ?[]u8 = null,
     /// Dispatched inside a database transaction that has not committed yet: not run until it does (B1).
     held: bool = false,
+    /// Position among completed jobs, 0 until then.
+    completed_seq: u64 = 0,
 
     pub fn deinit(self: *Job, allocator: std.mem.Allocator) void {
         allocator.free(self.queue);
@@ -90,6 +92,9 @@ pub const Queue = struct {
     progress_map: std.AutoHashMapUnmanaged(u64, JobProgress) = .empty,
     on_progress: ?ProgressNotifyFn = null,
     on_progress_ctx: ?*anyopaque = null,
+    /// Completed jobs kept in memory with their progress; older ones are forgotten. Failed ones stay for `retryFailed`.
+    keep_completed: usize = 1000,
+    completions: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) Queue {
         return .{ .allocator = allocator };
@@ -148,9 +153,30 @@ pub const Queue = struct {
 
         const id = self.next_id;
         self.next_id += 1;
+        {
+            var job: Job = .{
+                .id = id,
+                .queue = &.{},
+                .name = &.{},
+                .payload_json = &.{},
+                .priority = opts.priority,
+                .max_attempts = opts.max_attempts,
+                .available_at_sec = now_sec +| opts.delay_sec,
+                .held = self.db != null, // until its row is written
+            };
+            errdefer job.deinit(self.allocator);
+            job.queue = try self.allocator.dupe(u8, opts.queue);
+            job.name = try self.allocator.dupe(u8, name);
+            job.payload_json = try self.allocator.dupe(u8, payload_json);
+            if (opts.unique_key) |u| job.unique_key = try self.allocator.dupe(u8, u);
+            try self.jobs.append(self.allocator, job);
+        }
 
-        // Write the durable row first: if it fails there is no in-memory job either
         if (self.db) |conn| {
+            // Without the lock: the statement may wait for another thread's transaction, which can dispatch jobs too
+            self.mu.unlock();
+            locked = false;
+            errdefer self.forget(id); // no row, no job
             _ = try conn.execute(
                 "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &.{
@@ -160,35 +186,53 @@ pub const Queue = struct {
                     if (opts.unique_key) |u| .{ .text = u } else .{ .null_val = {} },
                     .{ .int = opts.priority },
                     .{ .int = opts.max_attempts },
-                    .{ .int = now_sec + opts.delay_sec },
+                    .{ .int = now_sec +| opts.delay_sec },
                 },
             );
+            // Releases the job when the transaction commits, or right away outside one; drops it on a rollback
+            try conn.afterTransaction(onTransactionEnd, self, id);
+            return id;
         }
-        const held = if (self.db) |conn| conn.inTransaction() else false;
-
-        try self.jobs.append(self.allocator, .{
-            .id = id,
-            .queue = try self.allocator.dupe(u8, opts.queue),
-            .name = try self.allocator.dupe(u8, name),
-            .payload_json = try self.allocator.dupe(u8, payload_json),
-            .unique_key = if (opts.unique_key) |u| try self.allocator.dupe(u8, u) else null,
-            .priority = opts.priority,
-            .max_attempts = opts.max_attempts,
-            .available_at_sec = now_sec + opts.delay_sec,
-            .status = .pending,
-            .held = held,
-        });
-
-        if (held) {
-            // Release the job when the transaction commits; drop it if it rolls back
-            try self.db.?.afterTransaction(onTransactionEnd, self, id);
-        } else {
-            try self.setProgressLocked(id, 0, "Queued", .pending, null);
-            self.mu.unlock();
-            locked = false;
-            self.notifyProgress(id, 0, "Queued");
-        }
+        try self.setProgressLocked(id, 0, "Queued", .pending, null);
+        self.mu.unlock();
+        locked = false;
+        self.notifyProgress(id, 0, "Queued");
         return id;
+    }
+
+    fn forget(self: *Queue, job_id: u64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.jobs.items, 0..) |j, idx| {
+            if (j.id != job_id) continue;
+            var gone = self.jobs.orderedRemove(idx);
+            gone.deinit(self.allocator);
+            return;
+        }
+    }
+
+    fn pruneCompletedLocked(self: *Queue) void {
+        var completed: usize = 0;
+        for (self.jobs.items) |j| {
+            if (j.status == .completed) completed += 1;
+        }
+        if (completed <= self.keep_completed) return;
+        // A tenth more than needed, so that this isn't done for every job
+        const drop_to = self.completions - (self.keep_completed - self.keep_completed / 10);
+        var kept: usize = 0;
+        for (self.jobs.items) |*j| {
+            if (j.status == .completed and j.completed_seq <= drop_to) {
+                if (self.progress_map.fetchRemove(j.id)) |kv| {
+                    var p = kv.value;
+                    p.deinit(self.allocator);
+                }
+                j.deinit(self.allocator);
+                continue;
+            }
+            self.jobs.items[kept] = j.*;
+            kept += 1;
+        }
+        self.jobs.shrinkRetainingCapacity(kept);
     }
 
     fn onTransactionEnd(raw: ?*anyopaque, job_id: u64, committed: bool) void {
@@ -241,25 +285,37 @@ pub const Queue = struct {
     ) !void {
         const clamped = @min(pct, 100);
         if (self.progress_map.getPtr(job_id)) |existing| {
-            self.allocator.free(existing.message);
-            if (existing.result_json) |r| self.allocator.free(r);
-            existing.percent = clamped;
-            existing.message = try self.allocator.dupe(u8, message);
-            existing.status = status;
-            existing.result_json = if (result_json) |r| try self.allocator.dupe(u8, r) else null;
+            var old = existing.*;
+            existing.* = try newProgress(self.allocator, job_id, clamped, message, status, result_json);
+            old.deinit(self.allocator);
         } else {
-            try self.progress_map.put(self.allocator, job_id, .{
-                .job_id = job_id,
-                .percent = clamped,
-                .message = try self.allocator.dupe(u8, message),
-                .status = status,
-                .result_json = if (result_json) |r| try self.allocator.dupe(u8, r) else null,
-            });
+            var p = try newProgress(self.allocator, job_id, clamped, message, status, result_json);
+            errdefer p.deinit(self.allocator);
+            try self.progress_map.put(self.allocator, job_id, p);
         }
     }
 
-    pub fn jobProgress(self: *const Queue, job_id: u64) ?JobProgress {
+    fn newProgress(allocator: std.mem.Allocator, job_id: u64, pct: u8, message: []const u8, status: JobStatus, result_json: ?[]const u8) !JobProgress {
+        const msg = try allocator.dupe(u8, message);
+        errdefer allocator.free(msg);
+        const result = if (result_json) |r| try allocator.dupe(u8, r) else null;
+        return .{ .job_id = job_id, .percent = pct, .message = msg, .status = status, .result_json = result };
+    }
+
+    /// The latest progress. `message` and `result_json` belong to the queue and are freed by the job's next update:
+    /// where a worker can be running (any request handler), use `jobProgressAlloc`.
+    pub fn jobProgress(self: *Queue, job_id: u64) ?JobProgress {
+        self.mu.lock();
+        defer self.mu.unlock();
         return self.progress_map.get(job_id);
+    }
+
+    /// A copy of the latest progress. Free it with `progress.deinit(allocator)`.
+    pub fn jobProgressAlloc(self: *Queue, allocator: std.mem.Allocator, job_id: u64) !?JobProgress {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const p = self.progress_map.get(job_id) orelse return null;
+        return try newProgress(allocator, job_id, p.percent, p.message, p.status, p.result_json);
     }
 
     /// Claims and executes the highest-priority ready job in `queue_name`. The handler runs without the lock.
@@ -317,8 +373,11 @@ pub const Queue = struct {
         if (outcome) |_| {
             j.status = .completed;
             j.reserved_until_sec = 0;
+            self.completions += 1;
+            j.completed_seq = self.completions;
+            self.pruneCompletedLocked();
             self.mu.unlock();
-            try self.reportProgress(job_id, 100, "Completed", .completed, null);
+            if (self.keep_completed > 0) try self.reportProgress(job_id, 100, "Completed", .completed, null);
         } else |err| {
             if (j.last_error) |e| self.allocator.free(e);
             j.last_error = self.allocator.dupe(u8, @errorName(err)) catch null;
@@ -430,4 +489,49 @@ test "a job dispatched inside a transaction runs only after COMMIT and is droppe
     _ = try q.dispatch("export_csv", "{}", .{}, 1000);
     try conn.commit();
     try std.testing.expect(try q.workNext("default", 1000));
+}
+
+fn chattyJob(_: ?*anyopaque, jctx: *JobContext) anyerror!void {
+    var buf: [64]u8 = undefined;
+    for (0..3000) |i| try jctx.progress(50, try std.fmt.bufPrint(&buf, "Exporting row {d} of many, please wait", .{i}), "{\"rows\":12}");
+}
+
+fn runOne(q: *Queue) void {
+    _ = q.workNext("default", 1000) catch {};
+}
+
+test "progress can be read while the job reports it (H-47)" {
+    const allocator = std.testing.allocator;
+    var q = Queue.init(allocator);
+    defer q.deinit();
+    try q.register("chatty", chattyJob, null);
+    const id = try q.dispatch("chatty", "{}", .{}, 1000);
+    const thread = try std.Thread.spawn(.{}, runOne, .{&q});
+    defer thread.join();
+    while (true) {
+        var p = (try q.jobProgressAlloc(allocator, id)).?;
+        defer p.deinit(allocator);
+        try std.testing.expect(std.mem.startsWith(u8, p.message, "Exporting row") or std.mem.eql(u8, p.message, "Queued") or std.mem.eql(u8, p.message, "Completed"));
+        if (p.status == .completed) break;
+    }
+}
+
+test "completed jobs are forgotten after a while (H-36)" {
+    const allocator = std.testing.allocator;
+    var q = Queue.init(allocator);
+    defer q.deinit();
+    q.keep_completed = 20;
+    try q.register("export_csv", exportCsvJob, null);
+    try q.register("boom", failingJob, null);
+    const failed = try q.dispatch("boom", "{}", .{ .max_attempts = 1 }, 1000);
+    _ = try q.workNext("default", 1000);
+    var last: u64 = 0;
+    for (0..200) |_| {
+        last = try q.dispatch("export_csv", "{}", .{}, 1000);
+        _ = try q.workNext("default", 1000);
+    }
+    try std.testing.expect(q.jobs.items.len <= 21);
+    try std.testing.expect(q.progress_map.count() <= 21);
+    try std.testing.expectEqual(JobStatus.completed, q.jobProgress(last).?.status);
+    try std.testing.expectEqual(@as(usize, 1), q.retryFailed(failed, 1000));
 }

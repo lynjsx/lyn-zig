@@ -129,6 +129,15 @@ pub const Studio = struct {
                     return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Missing X-Lyn-Studio header or invalid origin\"}");
                 }
             }
+            // Whatever changes something takes a POST, and so the check above
+            for ([_][]const u8{
+                "impersonation/start", "impersonation/stop", "db/query",    "migrations/run", "migrations/rollback",
+                "queue/work",          "queue/retry",        "queue/forget", "profiler/clear", "ui/add",
+            }) |change| {
+                if (std.mem.eql(u8, action, change) and !std.ascii.eqlIgnoreCase(req.method, "POST")) {
+                    return Response.jsonRaw(req.allocator, 405, "{\"error\":\"Method Not Allowed\"}");
+                }
+            }
             if (std.mem.eql(u8, action, "overview")) return self.apiOverview(req);
             if (std.mem.eql(u8, action, "routes")) return self.apiRoutes(req);
             if (std.mem.eql(u8, action, "services")) return self.apiServices(req);
@@ -154,7 +163,7 @@ pub const Studio = struct {
             }
             if (std.mem.eql(u8, action, "ui/catalog")) return self.apiUiCatalog(req);
             if (std.mem.eql(u8, action, "ui/add")) return self.apiUiAdd(req);
-            if (std.mem.eql(u8, action, "ui/remote")) return Response.jsonRaw(req.allocator, 200, "{\"items\":[],\"repo\":\"lynjsx/lyn-ui\",\"branch\":\"main\",\"note\":\"Use built-in UI Kit or lynz ui:install\"}");
+            if (std.mem.eql(u8, action, "ui/remote")) return Response.jsonRaw(req.allocator, 200, "{\"items\":[],\"repo\":\"lynjsx/zig-components\",\"branch\":\"main\",\"note\":\"Use built-in UI Kit or lynz ui:install\"}");
             if (std.mem.eql(u8, action, "diagnostics")) return self.apiDiagnostics(req);
         }
 
@@ -480,9 +489,10 @@ pub const Studio = struct {
                 }
             }
         }
+        const copy = try self.allocator.dupe(u8, email);
         self.mu.lock();
         if (self.impersonated_email) |old| self.allocator.free(old);
-        self.impersonated_email = try self.allocator.dupe(u8, email);
+        self.impersonated_email = copy;
         self.mu.unlock();
         return self.apiImpersonation(req);
     }
@@ -626,9 +636,7 @@ pub const Studio = struct {
         if (sql.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL query is required\"}");
         const allow_write = if (parsed.value.object.get("allowWrite")) |aw| (aw == .bool and aw.bool) else false;
 
-        const is_read_only = startsWithIgnoreCase(sql, "SELECT") or
-            startsWithIgnoreCase(sql, "PRAGMA") or
-            startsWithIgnoreCase(sql, "EXPLAIN");
+        const is_read_only = isReadOnlySql(sql);
         if (!is_read_only and !allow_write) {
             return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Write queries require enabling 'Allow write queries'\"}");
         }
@@ -684,6 +692,8 @@ pub const Studio = struct {
 
     fn apiLive(self: *const Studio, req: *Request) !Response {
         const lv = self.live orelse return Response.jsonRaw(req.allocator, 200, "{\"channels\":[]}");
+        lv.mu.lock();
+        defer lv.mu.unlock();
         return Response.jsonValue(req.allocator, 200, .{ .channels = lv.versions.keys() });
     }
 
@@ -800,7 +810,9 @@ pub const Studio = struct {
         defer parsed.deinit();
         const name = if (parsed.value == .object) (if (parsed.value.object.get("name")) |v| (if (v == .string) v.string else "") else "") else "";
         if (name.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing component name\"}");
-        const dest = uikit_mod.addComponent(req.allocator, io, self.project_dir, name, true) catch {
+        const force = if (parsed.value.object.get("force")) |v| v == .bool and v.bool else false;
+        const dest = uikit_mod.addComponent(req.allocator, io, self.project_dir, name, force) catch |err| {
+            if (err == error.FileAlreadyExists) return Response.jsonRaw(req.allocator, 409, "{\"error\":\"The component is already installed\"}");
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown UI Kit component\"}");
         };
         defer req.allocator.free(dest);
@@ -854,6 +866,32 @@ fn isValidSqlIdent(s: []const u8) bool {
         if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
     }
     return true;
+}
+
+/// SQL that Studio runs without "Allow write queries". Only the first statement of a text is ever run, and a SELECT
+/// can't write in SQLite, but a PRAGMA can, and it takes effect even behind EXPLAIN.
+fn isReadOnlySql(sql: []const u8) bool {
+    if (startsWithIgnoreCase(sql, "SELECT")) return true;
+    if (startsWithIgnoreCase(sql, "EXPLAIN")) return std.ascii.findIgnoreCase(sql, "PRAGMA") == null;
+    if (!startsWithIgnoreCase(sql, "PRAGMA")) return false;
+    // `PRAGMA name` or `PRAGMA name(table)`, and nothing else: no `=`, comment, quote or schema name
+    const rest = std.mem.trim(u8, sql["PRAGMA".len..], " \t\r\n;");
+    const open = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
+    const name = std.mem.trimEnd(u8, rest[0..open], " ");
+    for ([_][]const u8{ "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check" }) |p| {
+        if (!std.ascii.eqlIgnoreCase(name, p)) continue;
+        if (open == rest.len) return true;
+        const arg = rest[open + 1 ..];
+        if (arg.len < 2 or arg[arg.len - 1] != ')') return false;
+        for (arg[0 .. arg.len - 1]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        return true;
+    }
+    // These set a value when they get one in parentheses
+    if (open != rest.len) return false;
+    for ([_][]const u8{ "database_list", "collation_list", "compile_options", "function_list", "module_list", "pragma_list", "user_version", "schema_version", "application_id", "page_count", "page_size", "freelist_count", "encoding", "journal_mode", "foreign_keys", "data_version", "auto_vacuum", "cache_size", "synchronous", "busy_timeout" }) |p| {
+        if (std.ascii.eqlIgnoreCase(name, p)) return true;
+    }
+    return false;
 }
 
 fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
@@ -979,4 +1017,90 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
     const page = try renderDevErrorPage(allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
     defer allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
+}
+
+test "studio changes things only on POST, and keeps an edited component (H-43)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var stu = Studio.init(allocator, &app, &prof);
+    defer stu.deinit();
+    stu.io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    stu.project_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(stu.project_dir);
+
+    const call = struct {
+        fn run(st: *Studio, method: []const u8, path: []const u8, body: []const u8) !u16 {
+            var req = try Request.init(std.testing.allocator, method, path);
+            defer req.deinit();
+            try req.addHeader("Host", "localhost:8080");
+            if (body.len > 0) try req.addHeader("X-Lyn-Studio", "1");
+            req.body = body;
+            var res = try Studio.handleHttp(st, &req);
+            defer res.deinit();
+            return res.status;
+        }
+    }.run;
+    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/profiler/clear", ""));
+    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/impersonation/stop", ""));
+    const add = "/_lyn/studio/api/ui/add";
+    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
+    try std.testing.expectEqual(@as(u16, 409), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
+    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\",\"force\":true}"));
+}
+
+test "Studio's read-only SQL can't change the database or its settings" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (n INTEGER)");
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var stu = Studio.init(allocator, &app, &prof);
+    defer stu.deinit();
+    stu.db = &conn;
+
+    const Case = struct { []const u8, u16 };
+    for ([_]Case{
+        .{ "SELECT COUNT(*) AS n FROM t; DROP TABLE t", 200 }, // only the first statement runs
+        .{ "EXPLAIN QUERY PLAN SELECT * FROM t", 200 },
+        .{ "EXPLAIN DELETE FROM t", 200 }, // shown, not run
+        .{ "pragma table_info(t);", 200 },
+        .{ "PRAGMA user_version", 200 },
+        .{ "PRAGMA user_version = 7", 403 },
+        .{ "PRAGMA user_version(7)", 403 },
+        .{ "PRAGMA main.user_version = 7", 403 },
+        .{ "PRAGMA/**/foreign_keys=OFF", 403 },
+        .{ "PRAGMA foreign_keys -- \n = OFF", 403 },
+        .{ "EXPLAIN PRAGMA foreign_keys = OFF", 403 },
+        .{ "EXPLAIN /* */ pragma foreign_keys = OFF", 403 },
+        .{ "PRAGMA writable_schema = 1", 403 },
+        .{ "PRAGMA wal_checkpoint", 403 },
+        .{ "WITH x AS (SELECT 1) DELETE FROM t", 403 },
+        .{ "/* SELECT */ DROP TABLE t", 403 },
+        .{ "ATTACH 'x.db' AS x", 403 },
+    }) |case| {
+        var req = try Request.init(allocator, "POST", "/_lyn/studio/api/db/query");
+        defer req.deinit();
+        try req.addHeader("Host", "localhost:8080");
+        try req.addHeader("X-Lyn-Studio", "1");
+        const body = try std.json.Stringify.valueAlloc(allocator, .{ .sql = case[0] }, .{});
+        defer allocator.free(body);
+        req.body = body;
+        var res = try Studio.handleHttp(&stu, &req);
+        defer res.deinit();
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], res.status);
+    }
+    var left = try conn.query(allocator, "SELECT (SELECT foreign_keys FROM pragma_foreign_keys) AS fk, (SELECT user_version FROM pragma_user_version) AS v, COUNT(*) AS n FROM t", &.{});
+    defer left.deinit();
+    try std.testing.expectEqual(@as(?i64, 1), left.rows.items[0].getInt("fk"));
+    try std.testing.expectEqual(@as(?i64, 0), left.rows.items[0].getInt("v"));
 }

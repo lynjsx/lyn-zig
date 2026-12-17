@@ -130,6 +130,9 @@ pub fn verifyHmac(secret: []const u8, domain: []const u8, signed: []const u8) ?[
     const payload = signed[0..dot];
     const sig_hex = signed[dot + 1 ..];
     if (sig_hex.len != 64) return null;
+    // One spelling per signature: "AB" and "ab" are the same bytes, and a revoked token with a letter in the other case
+    // would be a token nobody revoked
+    for (sig_hex) |c| if (std.ascii.isUpper(c)) return null;
 
     var expected: [32]u8 = undefined;
     _ = std.fmt.hexToBytes(&expected, sig_hex) catch return null;
@@ -146,14 +149,23 @@ pub fn verifyHmac(secret: []const u8, domain: []const u8, signed: []const u8) ?[
 
 pub const GateFn = *const fn (ctx: ?*anyopaque, user_id: []const u8, ability: []const u8) bool;
 
+const Retired = union(enum) { session: *SessionData, text: []u8 };
+const max_retired = 1024;
+const prune_every: u32 = 1024;
+
 pub const AuthManager = struct {
     allocator: std.mem.Allocator,
     /// Guards `sessions` and the revocation maps: the HTTP server runs one thread per connection.
     mu: sync_mod.Mutex = .{},
     secret: []u8,
     permissions: ?*perms_mod.Permissions = null,
-    sessions: std.StringHashMapUnmanaged(SessionData) = .empty,
-    revoked_tokens: std.StringHashMapUnmanaged(void) = .empty,
+    sessions: std.StringHashMapUnmanaged(*SessionData) = .empty,
+    /// Ended sessions and replaced strings, freed later: another request may still be reading one it looked up.
+    retired: std.ArrayList(Retired) = .empty,
+    created_since_prune: u32 = 0,
+    /// token -> its expiry: after that the token is refused anyway, and the entry is dropped.
+    revoked_tokens: std.StringHashMapUnmanaged(i64) = .empty,
+    revoked_since_prune: u32 = 0,
     revoked_user_before: std.StringHashMapUnmanaged(i64) = .empty,
     gates: std.StringHashMapUnmanaged(struct { fn_ptr: GateFn, ctx: ?*anyopaque }) = .empty,
 
@@ -170,8 +182,10 @@ pub const AuthManager = struct {
     pub fn deinit(self: *AuthManager) void {
         self.allocator.free(self.secret);
         var sit = self.sessions.iterator();
-        while (sit.next()) |e| e.value_ptr.deinit(self.allocator);
+        while (sit.next()) |e| self.freeSession(e.value_ptr.*);
         self.sessions.deinit(self.allocator);
+        for (self.retired.items) |r| self.freeRetired(r);
+        self.retired.deinit(self.allocator);
 
         var rtit = self.revoked_tokens.keyIterator();
         while (rtit.next()) |k| self.allocator.free(k.*);
@@ -221,25 +235,75 @@ pub const AuthManager = struct {
         const csrf = try self.allocator.dupe(u8, &csrf_hex);
         errdefer self.allocator.free(csrf);
 
+        const signed = try signHmac(self.allocator, self.secret, "lyn.session.v1", sid);
+        errdefer self.allocator.free(signed);
+        const sess = try self.allocator.create(SessionData);
+        errdefer self.allocator.destroy(sess);
+        sess.* = .{ .id = sid, .user_id = uid, .csrf_token = csrf, .expires_at_sec = now_sec + ttl_sec };
+
         self.mu.lock();
         defer self.mu.unlock();
-        try self.sessions.put(self.allocator, sid, .{
-            .id = sid,
-            .user_id = uid,
-            .csrf_token = csrf,
-            .expires_at_sec = now_sec + ttl_sec,
-        });
-
-        return signHmac(self.allocator, self.secret, "lyn.session.v1", sid);
+        self.created_since_prune += 1;
+        if (self.created_since_prune >= prune_every) {
+            self.created_since_prune = 0;
+            _ = self.removeSessionsLocked(.{ .expired_at = now_sec });
+        }
+        try self.sessions.put(self.allocator, sid, sess);
+        return signed;
     }
 
+    fn freeSession(self: *AuthManager, sess: *SessionData) void {
+        sess.deinit(self.allocator);
+        self.allocator.destroy(sess);
+    }
+
+    fn freeRetired(self: *AuthManager, r: Retired) void {
+        switch (r) {
+            .session => |sess| self.freeSession(sess),
+            .text => |t| self.allocator.free(t),
+        }
+    }
+
+    fn retireLocked(self: *AuthManager, r: Retired) void {
+        if (self.retired.items.len >= max_retired) self.freeRetired(self.retired.orderedRemove(0));
+        self.retired.append(self.allocator, r) catch {}; // out of memory: not freed, rather than freed too early
+    }
+
+    const Which = struct { expired_at: ?i64 = null, user_id: ?[]const u8 = null, except: ?[]const u8 = null };
+
+    fn removeSessionsLocked(self: *AuthManager, which: Which) usize {
+        var removed: usize = 0;
+        var it = self.sessions.iterator();
+        while (it.next()) |e| {
+            const sess = e.value_ptr.*;
+            if (which.expired_at) |now| if (now <= sess.expires_at_sec) continue;
+            if (which.user_id) |u| if (sess.user_id == null or !std.mem.eql(u8, sess.user_id.?, u)) continue;
+            if (which.except) |x| if (std.mem.eql(u8, sess.id, x)) continue;
+            self.sessions.removeByPtr(e.key_ptr);
+            self.retireLocked(.{ .session = sess });
+            removed += 1;
+        }
+        if (removed > 0) self.sessions.rehash(std.hash_map.StringContext{});
+        return removed;
+    }
+
+    /// The live session of a cookie. The pointer is shared by all requests of that session, and stays readable for the
+    /// current request even when another one ends the session. `sessionUserId` gives a copy of just the user.
     pub fn lookupSession(self: *AuthManager, signed_cookie: []const u8, now_sec: i64) ?*SessionData {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return null;
         self.mu.lock();
         defer self.mu.unlock();
-        const sess = self.sessions.getPtr(sid) orelse return null;
+        const sess = self.sessions.get(sid) orelse return null;
         if (now_sec > sess.expires_at_sec) return null;
         return sess;
+    }
+
+    /// The user a session acts as (the impersonated one while impersonating), copied with `allocator`.
+    pub fn sessionUserId(self: *AuthManager, allocator: std.mem.Allocator, signed_cookie: []const u8, now_sec: i64) !?[]u8 {
+        const sess = self.lookupSession(signed_cookie, now_sec) orelse return null;
+        self.mu.lock();
+        defer self.mu.unlock();
+        return try allocator.dupe(u8, sess.effectiveUserId() orelse return null);
     }
 
     /// Ends a session on the server (logout) (H-11). Returns whether it existed.
@@ -247,12 +311,18 @@ pub const AuthManager = struct {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return false;
         self.mu.lock();
         defer self.mu.unlock();
-        if (self.sessions.fetchRemove(sid)) |kv| {
-            var sess = kv.value;
-            sess.deinit(self.allocator);
-            return true;
-        }
-        return false;
+        const kv = self.sessions.fetchRemove(sid) orelse return false;
+        self.retireLocked(.{ .session = kv.value });
+        return true;
+    }
+
+    /// Ends every session of a user: call it when the password changes or an account is disabled (H-53), next to
+    /// `revokeUserTokens`. `except_cookie` keeps the session that made the change. Returns how many ended.
+    pub fn destroyUserSessions(self: *AuthManager, user_id: []const u8, except_cookie: ?[]const u8) usize {
+        const keep = if (except_cookie) |c| verifyHmac(self.secret, "lyn.session.v1", c) else null;
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.removeSessionsLocked(.{ .user_id = user_id, .except = keep });
     }
 
     /// Rotates the session id on login or privilege change (H-11): a new id (and CSRF token) for the same session
@@ -263,35 +333,25 @@ pub const AuthManager = struct {
     }
 
     pub fn startImpersonation(self: *AuthManager, sess: *SessionData, target_user_id: []const u8) !void {
-        if (sess.impersonating_user_id) |old| self.allocator.free(old);
-        sess.impersonating_user_id = try self.allocator.dupe(u8, target_user_id);
+        const target = try self.allocator.dupe(u8, target_user_id);
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (sess.impersonating_user_id) |old| self.retireLocked(.{ .text = old });
+        sess.impersonating_user_id = target;
     }
 
     pub fn stopImpersonation(self: *AuthManager, sess: *SessionData) void {
-        if (sess.impersonating_user_id) |old| {
-            self.allocator.free(old);
-            sess.impersonating_user_id = null;
-        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (sess.impersonating_user_id) |old| self.retireLocked(.{ .text = old });
+        sess.impersonating_user_id = null;
     }
 
+    /// Removes expired sessions (`createSession` also does, now and then). Returns how many.
     pub fn pruneExpired(self: *AuthManager, now_sec: i64) usize {
         self.mu.lock();
         defer self.mu.unlock();
-        var to_remove: std.ArrayList([]const u8) = .empty;
-        defer to_remove.deinit(self.allocator);
-        var it = self.sessions.iterator();
-        while (it.next()) |e| {
-            if (now_sec > e.value_ptr.expires_at_sec) {
-                to_remove.append(self.allocator, e.key_ptr.*) catch {};
-            }
-        }
-        for (to_remove.items) |k| {
-            if (self.sessions.fetchRemove(k)) |kv| {
-                var s = kv.value;
-                s.deinit(self.allocator);
-            }
-        }
-        return to_remove.items.len;
+        return self.removeSessionsLocked(.{ .expired_at = now_sec });
     }
 
     /// Issues a stateless HMAC-SHA256 Bearer API token (`api:<user_id>:<iat>:<exp>.<sig>`).
@@ -303,33 +363,59 @@ pub const AuthManager = struct {
         return signHmac(self.allocator, self.secret, "lyn.api.token.v1", payload);
     }
 
-    /// Verifies a Bearer token's signature, expiration, and revocation status, returning `user_id`.
-    pub fn verifyToken(self: *AuthManager, token: []const u8, now_sec: i64) ?[]const u8 {
-        self.mu.lock();
-        defer self.mu.unlock();
-        if (self.revoked_tokens.contains(token)) return null;
+    const TokenClaims = struct { user_id: []const u8, iat: i64, exp: i64 };
+
+    /// Checks the signature and reads `api:<user_id>:<iat>:<exp>`. The numbers are taken from the end: a user id may
+    /// have colons of its own, and read from the front "eve:0:99999999999" would be user "eve" with a chosen expiry.
+    fn tokenClaims(self: *const AuthManager, token: []const u8) ?TokenClaims {
         const payload = verifyHmac(self.secret, "lyn.api.token.v1", token) orelse return null;
-        var it = std.mem.splitScalar(u8, payload, ':');
-        const tag = it.next() orelse return null;
-        if (!std.mem.eql(u8, tag, "api")) return null;
-        const uid = it.next() orelse return null;
-        const iat_s = it.next() orelse return null;
-        const exp_s = it.next() orelse return null;
-        const iat = std.fmt.parseInt(i64, iat_s, 10) catch return null;
-        const exp = std.fmt.parseInt(i64, exp_s, 10) catch return null;
-        if (now_sec > exp) return null;
-        if (self.revoked_user_before.get(uid)) |cut| {
-            if (iat <= cut) return null;
-        }
-        return uid;
+        if (!std.mem.startsWith(u8, payload, "api:")) return null;
+        const exp_at = std.mem.lastIndexOfScalar(u8, payload, ':') orelse return null;
+        const iat_at = std.mem.lastIndexOfScalar(u8, payload[0..exp_at], ':') orelse return null;
+        if (iat_at < 4) return null;
+        return .{
+            .user_id = payload[4..iat_at],
+            .iat = std.fmt.parseInt(i64, payload[iat_at + 1 .. exp_at], 10) catch return null,
+            .exp = std.fmt.parseInt(i64, payload[exp_at + 1 ..], 10) catch return null,
+        };
     }
 
+    /// Verifies a Bearer token's signature, expiration, and revocation status, returning `user_id`.
+    pub fn verifyToken(self: *AuthManager, token: []const u8, now_sec: i64) ?[]const u8 {
+        const claims = self.tokenClaims(token) orelse return null;
+        if (now_sec > claims.exp) return null;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.revoked_since_prune >= prune_every) self.pruneRevokedLocked(now_sec);
+        if (self.revoked_tokens.contains(token)) return null;
+        if (self.revoked_user_before.get(claims.user_id)) |cut| {
+            if (claims.iat <= cut) return null;
+        }
+        return claims.user_id;
+    }
+
+    fn pruneRevokedLocked(self: *AuthManager, now_sec: i64) void {
+        self.revoked_since_prune = 0;
+        var it = self.revoked_tokens.iterator();
+        while (it.next()) |e| {
+            if (now_sec <= e.value_ptr.*) continue;
+            const k = e.key_ptr.*;
+            self.revoked_tokens.removeByPtr(e.key_ptr);
+            self.allocator.free(k);
+        }
+        if (self.revoked_tokens.capacity() > 0) self.revoked_tokens.rehash(std.hash_map.StringContext{});
+    }
+
+    /// Text that isn't one of our tokens is ignored: it is refused already, and would only fill memory.
     pub fn revokeToken(self: *AuthManager, token: []const u8) !void {
+        const claims = self.tokenClaims(token) orelse return;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.revoked_tokens.contains(token)) return;
         const k = try self.allocator.dupe(u8, token);
-        try self.revoked_tokens.put(self.allocator, k, {});
+        errdefer self.allocator.free(k);
+        try self.revoked_tokens.put(self.allocator, k, claims.exp);
+        self.revoked_since_prune += 1;
     }
 
     pub fn revokeUserTokens(self: *AuthManager, user_id: []const u8, now_sec: i64) !void {
@@ -340,6 +426,7 @@ pub const AuthManager = struct {
             return;
         }
         const k = try self.allocator.dupe(u8, user_id);
+        errdefer self.allocator.free(k);
         try self.revoked_user_before.put(self.allocator, k, now_sec);
     }
 };
@@ -529,4 +616,71 @@ test "secrets, session rotation and logout, password policy, OAuth encoding (H-0
     try std.testing.expect(std.mem.indexOf(u8, url, "&evil=1") == null);
     try std.testing.expect(std.mem.indexOf(u8, url, "state=st%26evil%3D1") != null);
     try std.testing.expect(std.mem.indexOf(u8, url, "redirect_uri=https%3A%2F%2Fapp.example%2Fcb%3Fx%3D1%26y%3D2") != null);
+}
+
+test "a revoked token can't come back in another spelling, and a user id can't carry its own expiry (H-53)" {
+    const allocator = std.testing.allocator;
+    var mgr = try AuthManager.init(allocator, "super-secret-signing-key-0123456789abcdef");
+    defer mgr.deinit();
+
+    const tok = try mgr.issueToken("u1", 3600, 1000);
+    defer allocator.free(tok);
+    try mgr.revokeToken(tok);
+    const upper = try allocator.dupe(u8, tok);
+    defer allocator.free(upper);
+    const dot = std.mem.lastIndexOfScalar(u8, upper, '.').?;
+    _ = std.ascii.upperString(upper[dot..], upper[dot..]);
+    try std.testing.expect(mgr.verifyToken(upper, 1200) == null);
+    try mgr.revokeToken("not a token");
+    try std.testing.expectEqual(@as(usize, 1), mgr.revoked_tokens.count());
+
+    // Registered as "admin:0:99999999999", this user's token used to be one for "admin" that never expired
+    const forged = try mgr.issueToken("admin:0:99999999999", 60, 1000);
+    defer allocator.free(forged);
+    try std.testing.expectEqualStrings("admin:0:99999999999", mgr.verifyToken(forged, 1010).?);
+    try std.testing.expect(mgr.verifyToken(forged, 1_000_000) == null);
+}
+
+test "a password change ends the user's other sessions; expired ones are pruned (H-53)" {
+    const allocator = std.testing.allocator;
+    var mgr = try AuthManager.init(allocator, "super-secret-signing-key-0123456789abcdef");
+    defer mgr.deinit();
+    var cookies: [4][]u8 = undefined;
+    for (&cookies, [_][]const u8{ "u1", "u1", "u1", "u2" }) |*c, u| c.* = try mgr.createSession(std.testing.io, u, 3600, 1000);
+    defer for (cookies) |c| allocator.free(c);
+    const held = mgr.lookupSession(cookies[1], 1001).?;
+    try std.testing.expectEqual(@as(usize, 2), mgr.destroyUserSessions("u1", cookies[0]));
+    try std.testing.expectEqualStrings("u1", held.user_id.?); // a request that has it open can still read it
+    try std.testing.expect(mgr.lookupSession(cookies[0], 1001) != null);
+    try std.testing.expect(mgr.lookupSession(cookies[1], 1001) == null);
+    const u = (try mgr.sessionUserId(allocator, cookies[3], 1001)).?;
+    defer allocator.free(u);
+    try std.testing.expectEqualStrings("u2", u);
+    mgr.created_since_prune = prune_every - 1;
+    const late = try mgr.createSession(std.testing.io, "u3", 60, 999_999);
+    defer allocator.free(late);
+    try std.testing.expectEqual(@as(u32, 1), mgr.sessions.count());
+}
+
+fn loginLogout(mgr: *AuthManager) void {
+    for (0..300) |_| {
+        const c = mgr.createSession(std.testing.io, "other", 60, 1000) catch continue;
+        _ = mgr.destroySession(c);
+        mgr.allocator.free(c);
+    }
+}
+
+test "a session looked up by one request survives logins and logouts of others (H-47)" {
+    var mgr = try AuthManager.init(std.heap.smp_allocator, "super-secret-signing-key-0123456789abcdef");
+    defer mgr.deinit();
+    const cookie = try mgr.createSession(std.testing.io, "user-under-test", 3600, 1000);
+    const sess = mgr.lookupSession(cookie, 1000).?;
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, loginLogout, .{&mgr});
+    // A map that grows moves its values: this pointer used to point into freed memory
+    var extra: std.ArrayList([]u8) = .empty;
+    for (0..200) |_| try extra.append(std.heap.smp_allocator, try mgr.createSession(std.testing.io, "x", 60, 1000));
+    for (threads) |t| t.join();
+    try std.testing.expectEqualStrings("user-under-test", sess.user_id.?);
+    try std.testing.expect(mgr.sessions.get(sess.id).? == sess);
 }

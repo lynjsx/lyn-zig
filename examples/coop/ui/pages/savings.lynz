@@ -9,7 +9,7 @@ pub fn coopWithdraw(amount: i64) !i64 {
 }
 
 //lyn:route GET /savings
-//lyn:permission coop.savings label="Manage Savings & CBU" group="Coop"
+//lyn:permission coop.savings label="Manage Savings & CBU" group="Coop" enforce=false
 pub fn Savings() lyn.Node {
     var balance = lyn.state(28500);
     var amount = lyn.state(1000);

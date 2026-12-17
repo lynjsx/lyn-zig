@@ -157,8 +157,10 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 | `Queue.dispatch(name, payload_json, opts, now_sec)` | `!u64` | Enqueues (or deduplicates) a job and returns its `job_id`. Writes the `_lyn_jobs` row first; inside an open transaction the job is held until `COMMIT` and dropped on `ROLLBACK`. |
 | `Queue.workNext(queue_name, now_sec)` | `!bool` | Claims highest-priority ready or lease-expired job, executes it, handles backoff/dead-letter, returns `true` if a job ran. |
 | `Queue.reportProgress(job_id, pct, msg, status, result_json)` | `!void` | Updates clamped `0..100` progress entry and invokes progress listener. |
-| `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: read it on the worker's thread, or copy it right away. |
+| `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: use it on the worker's thread only. |
+| `Queue.jobProgressAlloc(allocator, job_id)` | `!?JobProgress` | The same, with copies of the strings that you own. Use this one in request handlers. |
 | `Queue.retryFailed(job_id: ?u64, now_sec)` | `usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. |
+| `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) stay in memory. Failed jobs stay until you retry them. |
 | `Queue.stats(now_sec)` | `QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed`. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |
 

@@ -138,14 +138,46 @@ pub fn addComponent(allocator: std.mem.Allocator, io: std.Io, project_dir: []con
     const dest = try std.fs.path.join(allocator, &.{ comp_dir, def.filename });
     errdefer allocator.free(dest);
 
-    if (!force) {
-        if (std.Io.Dir.cwd().access(io, dest, .{})) |_| {
-            return error.FileAlreadyExists;
-        } else |_| {}
-    }
-
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = def.source });
+    try writeComponent(io, dest, def.source, force);
     return dest;
+}
+
+/// Without `force` the file must not exist, not even as a dangling link to somewhere else.
+fn writeComponent(io: std.Io, dest: []const u8, source: []const u8, force: bool) !void {
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dest, .data = source, .flags = .{ .exclusive = !force } }) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.FileAlreadyExists,
+        else => return err,
+    };
+}
+
+pub const max_bundle_bytes: usize = 4 * 1024 * 1024;
+
+/// Installs a `.lyn-ui.json` bundle, which may come from anyone, into `ui/components` of the project (H-43). The file
+/// name in it must be a plain `Name.lynz`. Returns the path written.
+pub fn installBundle(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, bundle_json: []const u8, force: bool) ![]u8 {
+    if (bundle_json.len > max_bundle_bytes) return error.InvalidUiBundle;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, bundle_json, .{}) catch return error.InvalidUiBundle;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidUiBundle;
+    const filename = parsed.value.object.get("filename") orelse return error.InvalidUiBundle;
+    const source = parsed.value.object.get("source") orelse return error.InvalidUiBundle;
+    if (filename != .string or source != .string or !isComponentFilename(filename.string)) return error.InvalidUiBundle;
+
+    const comp_dir = try std.fs.path.join(allocator, &.{ project_dir, "ui", "components" });
+    defer allocator.free(comp_dir);
+    try std.Io.Dir.cwd().createDirPath(io, comp_dir);
+    const dest = try std.fs.path.join(allocator, &.{ comp_dir, filename.string });
+    errdefer allocator.free(dest);
+    try writeComponent(io, dest, source.string, force);
+    return dest;
+}
+
+fn isComponentFilename(name: []const u8) bool {
+    if (name.len > 128 or !std.mem.endsWith(u8, name, ".lynz")) return false;
+    const stem = name[0 .. name.len - ".lynz".len];
+    if (stem.len == 0) return false;
+    for (stem) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return true;
 }
 
 /// Exports a `.lynz` component file into a shareable `.lyn-ui.json` bundle.
@@ -175,4 +207,27 @@ test "ui kit lists built-ins and finds DataTable/Modal" {
     try std.testing.expect(findBuiltin("DataTable") != null);
     try std.testing.expect(findBuiltin("Modal") != null);
     try std.testing.expect(findBuiltin("NonExistent") == null);
+}
+
+test "a UI bundle can't write outside ui/components or over an existing file (H-43)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    for ([_][]const u8{
+        "{\"filename\":\"../../src/main.lynz\",\"source\":\"x\"}",
+        "{\"filename\":\"/tmp/x.lynz\",\"source\":\"x\"}",
+        "{\"filename\":\"build.zig\",\"source\":\"x\"}",
+        "{\"filename\":\".lynz\",\"source\":\"x\"}",
+        "{\"filename\":7,\"source\":\"x\"}",
+        "{\"filename\":\"A.lynz\"}",
+        "[]",
+        "nope",
+    }) |bad| try std.testing.expectError(error.InvalidUiBundle, installBundle(allocator, io, root, bad, true));
+    const good = "{\"filename\":\"Card.lynz\",\"source\":\"one\"}";
+    allocator.free(try installBundle(allocator, io, root, good, false));
+    try std.testing.expectError(error.FileAlreadyExists, installBundle(allocator, io, root, good, false));
+    allocator.free(try installBundle(allocator, io, root, good, true));
 }

@@ -70,6 +70,19 @@ pub const Response = struct {
         try self.headers.append(self.allocator, .{ .name = ncopy, .value = vcopy });
     }
 
+    /// Adds a name to `Vary`, keeping the ones that are there.
+    pub fn addVary(self: *Response, name: []const u8) !void {
+        const current = self.getHeader("Vary") orelse return self.setHeader("Vary", name);
+        var it = std.mem.splitScalar(u8, current, ',');
+        while (it.next()) |part| {
+            const v = std.mem.trim(u8, part, " \t");
+            if (std.mem.eql(u8, v, "*") or std.ascii.eqlIgnoreCase(v, name)) return;
+        }
+        const joined = try std.fmt.allocPrint(self.allocator, "{s}, {s}", .{ current, name });
+        defer self.allocator.free(joined);
+        try self.setHeader("Vary", joined);
+    }
+
     pub fn removeHeader(self: *Response, name: []const u8) void {
         var i: usize = 0;
         while (i < self.headers.items.len) {
@@ -209,7 +222,7 @@ pub const Response = struct {
         var res = Response.init(allocator, 200);
         errdefer res.deinit();
         try res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-        try res.setHeader("Cache-Control", "no-cache");
+        try res.setHeader("Cache-Control", "private, no-cache");
         try res.setHeader("Connection", "keep-alive");
         res.setBodyOwned(try allocator.dupe(u8, events_payload));
         return res;

@@ -172,8 +172,9 @@ fn matchPattern(
     path: []const u8,
     params: *std.StringHashMapUnmanaged([]const u8),
 ) !bool {
-    var pat_it = std.mem.splitScalar(u8, std.mem.trim(u8, pattern, "/"), '/');
-    var path_it = std.mem.splitScalar(u8, std.mem.trim(u8, path, "/"), '/');
+    // Only the one leading slash: `//admin` is not `/admin`, and a middleware that looks at the path sees the former
+    var pat_it = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, pattern, "/")) pattern[1..] else pattern, '/');
+    var path_it = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, path, "/")) path[1..] else path, '/');
 
     while (true) {
         const p_seg = pat_it.next();

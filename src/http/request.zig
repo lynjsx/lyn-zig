@@ -174,6 +174,36 @@ pub const UploadedFile = struct {
 pub const max_multipart_parts: usize = 100;
 pub const max_multipart_fields: usize = 1000;
 
+/// Limits on JSON request bodies (H-36).
+pub const max_json_depth: usize = 128;
+pub const max_json_keys: usize = 10_000;
+
+/// One pass over the raw text, before std.json builds anything. Invalid JSON is left for the parser to refuse.
+pub fn checkJsonShape(body: []const u8) error{ JsonTooDeep, JsonTooManyKeys }!void {
+    var keys: [max_json_depth + 1]usize = undefined;
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) switch (body[i]) {
+        '"' => {
+            i += 1;
+            while (i < body.len and body[i] != '"') : (i += 1) {
+                if (body[i] == '\\') i += 1;
+            }
+        },
+        '{', '[' => {
+            if (depth == max_json_depth) return error.JsonTooDeep;
+            depth += 1;
+            keys[depth] = 0;
+        },
+        '}', ']' => depth -|= 1,
+        ':' => if (depth > 0) {
+            keys[depth] += 1;
+            if (keys[depth] > max_json_keys) return error.JsonTooManyKeys;
+        },
+        else => {},
+    };
+}
+
 pub const MultipartData = struct {
     allocator: std.mem.Allocator,
     fields: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -309,10 +339,14 @@ pub const Request = struct {
             std.ascii.eqlIgnoreCase(self.method, "OPTIONS");
     }
 
+    /// Parses the body as JSON. Bodies nested deeper than `max_json_depth` or with more than `max_json_keys` keys in
+    /// one object are refused (H-36): std.json panics when a value nested deeper than 256 is written out again, and
+    /// its object maps hash with a fixed seed, so very large objects can be made slow on purpose.
     pub fn parseJsonBody(self: *const Request, allocator: std.mem.Allocator) !std.json.Parsed(std.json.Value) {
         if (self.body.len == 0) {
             return std.json.parseFromSlice(std.json.Value, allocator, "{}", .{});
         }
+        try checkJsonShape(self.body);
         return std.json.parseFromSlice(std.json.Value, allocator, self.body, .{});
     }
 
@@ -328,13 +362,15 @@ pub const Request = struct {
             boundary = std.mem.trim(u8, boundary[0..semi], " \t\"");
         }
         if (boundary.len == 0) return result;
+        // RFC 2046 allows 70 characters. The search below costs body length times boundary length at worst (H-36)
+        if (boundary.len > 70) return error.InvalidBoundary;
 
         const delim = try std.fmt.allocPrint(allocator, "--{s}", .{boundary});
         defer allocator.free(delim);
 
         var pos: usize = 0;
         var parts: usize = 0;
-        while (std.mem.indexOfPos(u8, self.body, pos, delim)) |start| {
+        while (findDelimiter(self.body, pos, delim)) |start| {
             parts += 1;
             if (parts > max_multipart_fields) return error.TooManyParts;
             var part_start = start + delim.len;
@@ -347,11 +383,12 @@ pub const Request = struct {
                 part_start += 1;
             }
 
-            const next_delim = std.mem.indexOfPos(u8, self.body, part_start, delim) orelse break;
+            const next_delim = findDelimiter(self.body, part_start, delim) orelse break;
             var part_end = next_delim;
-            if (part_end >= 2 and std.mem.eql(u8, self.body[part_end - 2 .. part_end], "\r\n")) {
+            // The line break before the delimiter, unless it is the one that ended the delimiter before (an empty part)
+            if (part_end >= part_start + 2 and std.mem.eql(u8, self.body[part_end - 2 .. part_end], "\r\n")) {
                 part_end -= 2;
-            } else if (part_end >= 1 and self.body[part_end - 1] == '\n') {
+            } else if (part_end > part_start and self.body[part_end - 1] == '\n') {
                 part_end -= 1;
             }
 
@@ -439,8 +476,28 @@ pub const Request = struct {
     }
 };
 
+/// The next boundary delimiter that starts a line: the same bytes inside a line are file content.
+fn findDelimiter(body: []const u8, from: usize, delim: []const u8) ?usize {
+    var pos = from;
+    while (std.mem.indexOfPos(u8, body, pos, delim)) |i| {
+        if (i == 0 or body[i - 1] == '\n') return i;
+        pos = i + 1;
+    }
+    return null;
+}
+
+/// A parameter of a Content-Disposition value (`needle` is `name=`). Only matched outside quotes and at the start of
+/// a parameter: `filename="name=x"` has no `name`.
 fn extractQuotedParam(header_val: []const u8, needle: []const u8) ?[]const u8 {
-    const idx = std.mem.indexOf(u8, header_val, needle) orelse return null;
+    const idx = blk: {
+        var quoted = false;
+        for (header_val, 0..) |c, i| {
+            if (c == '"') quoted = !quoted;
+            if (quoted or (i > 0 and header_val[i - 1] != ';' and header_val[i - 1] != ' ' and header_val[i - 1] != '\t')) continue;
+            if (std.ascii.startsWithIgnoreCase(header_val[i..], needle)) break :blk i;
+        }
+        return null;
+    };
     const after = header_val[idx + needle.len ..];
     if (after.len >= 2 and after[0] == '"') {
         const end = std.mem.indexOfScalarPos(u8, after, 1, '"') orelse return null;
@@ -555,4 +612,58 @@ test "uploads: content sniffing beats client name and MIME (H-29), multipart cap
     try std.testing.expect(isLoopbackAddress("::ffff:127.0.0.1"));
     try std.testing.expect(!isLoopbackAddress("127.evil"));
     try std.testing.expect(!isLoopbackAddress("2001:db8:0:0:0:0:0:7"));
+}
+
+test "JSON bodies have a depth and a key limit (H-36)" {
+    const a = std.testing.allocator;
+    var req = try Request.init(a, "POST", "/");
+    defer req.deinit();
+    const deep = "[" ++ @as([300]u8, @splat('[')) ++ "1" ++ @as([300]u8, @splat(']')) ++ "]";
+    req.body = deep;
+    // std.json.Stringify panics in safe builds when a handler sends this value back
+    try std.testing.expectError(error.JsonTooDeep, req.parseJsonBody(a));
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(a);
+    try many.appendSlice(a, "{\"k\":0");
+    for (0..max_json_keys) |i| try many.print(a, ",\"k{d}\":0", .{i});
+    try many.append(a, '}');
+    req.body = many.items;
+    try std.testing.expectError(error.JsonTooManyKeys, req.parseJsonBody(a));
+    req.body = "{\"a\":[{\"b\":\"[[[{{{::::\\\"\"}]}";
+    var ok = try req.parseJsonBody(a);
+    defer ok.deinit();
+}
+
+test "multipart: long boundaries refused, delimiters only at line starts, names not read from file names (H-36)" {
+    const a = std.testing.allocator;
+    var req = try Request.init(a, "POST", "/");
+    defer req.deinit();
+    const long: [71]u8 = @splat('b');
+    try req.addHeader("Content-Type", "multipart/form-data; boundary=" ++ &long);
+    try std.testing.expectError(error.InvalidBoundary, req.parseMultipart(a));
+
+    var req2 = try Request.init(a, "POST", "/");
+    defer req2.deinit();
+    try req2.addHeader("Content-Type", "multipart/form-data; boundary=BB");
+    req2.body = "--BB\r\nContent-Disposition: form-data; filename=\"name=role;\"; name=\"file\"\r\n\r\n" ++
+        "text --BB\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nadmin\r\n--BB--\r\n";
+    var mp = try req2.parseMultipart(a);
+    defer mp.deinit();
+    // The text "--BB" inside the upload used to end it there and start a "role" field
+    try std.testing.expect(mp.fields.get("role") == null);
+    const f = mp.file("file").?;
+    try std.testing.expectEqualStrings("name=role;", f.filename);
+    try std.testing.expect(std.mem.endsWith(u8, f.data, "admin"));
+}
+
+test "multipart: two delimiters in a row don't stop the server (H-37)" {
+    for ([_][]const u8{ "--B\r\n--B--\r\n", "--B\n--B--", "--B\r\n--B\r\n--B--" }) |body| {
+        var req = try Request.init(std.testing.allocator, "POST", "/upload");
+        defer req.deinit();
+        try req.addHeader("Content-Type", "multipart/form-data; boundary=B");
+        req.body = body;
+        var form = try req.parseMultipart(std.testing.allocator);
+        defer form.deinit();
+        try std.testing.expectEqual(@as(usize, 0), form.fields.count() + form.files.items.len);
+    }
 }

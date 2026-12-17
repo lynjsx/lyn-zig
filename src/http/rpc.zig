@@ -5,6 +5,7 @@ const std = @import("std");
 const Request = @import("request.zig").Request;
 const Response = @import("response.zig").Response;
 const middleware = @import("middleware.zig");
+const security = @import("security.zig");
 
 pub const RpcErrorPayload = struct {
     status: u16 = 400,
@@ -50,6 +51,9 @@ pub const RpcEntry = struct {
     permission_key: ?[]const u8 = null,
     rate_limit_max: u32 = 0,
     rate_limit_decay: u32 = 60,
+    /// Run around the function in this order, after its guards; added with `App.defineMiddleware`. An unknown name is
+    /// an error: the function is not called.
+    middlewares: []const []const u8 = &.{},
     service_name: ?[]const u8 = null,
     admin_only: bool = false,
     description: []const u8 = "",
@@ -64,18 +68,21 @@ pub const ServerRegistry = struct {
     forward_fn: ?ServiceForwardFn = null,
     forward_ctx: ?*anyopaque = null,
     rate_limiter: middleware.RateLimiter,
+    named: middleware.Pipeline,
     max_body_bytes: usize = 1024 * 1024, // 1 MiB
 
     pub fn init(allocator: std.mem.Allocator) ServerRegistry {
         return .{
             .allocator = allocator,
             .rate_limiter = middleware.RateLimiter.init(allocator),
+            .named = middleware.Pipeline.init(allocator),
         };
     }
 
     pub fn deinit(self: *ServerRegistry) void {
         self.entries.deinit(self.allocator);
         self.rate_limiter.deinit();
+        self.named.deinit();
     }
 
     pub fn register(self: *ServerRegistry, entry: RpcEntry) !void {
@@ -164,6 +171,15 @@ pub const ServerRegistry = struct {
         return self.invokeEntry(entry, req, args_val, now_sec);
     }
 
+    /// Whether this request passes the guard and the requirements of `entry`.
+    pub fn guardAllows(self: *const ServerRegistry, req: *const Request, entry: RpcEntry) bool {
+        if (self.guard_fn) |guard| return guard(self.guard_ctx, req, entry.name, entry.auth_required, entry.auth_ability, entry.permission_key);
+        if (entry.auth_required and req.user_id == null) return false;
+        if (entry.auth_ability == null and entry.permission_key == null) return true;
+        if (!@import("builtin").is_test) std.log.warn("server function {s} needs an ability/permission but no guard is registered (setGuard): denied", .{entry.name});
+        return false;
+    }
+
     fn invokeEntry(
         self: *ServerRegistry,
         entry: RpcEntry,
@@ -173,7 +189,8 @@ pub const ServerRegistry = struct {
     ) !Response {
         // Rate limit check
         if (entry.rate_limit_max > 0) {
-            const rl_key = try std.fmt.allocPrint(req.allocator, "rpc:{s}:{s}", .{ entry.name, req.remote_ip });
+            var ip_buf: [security.rate_key_len]u8 = undefined;
+            const rl_key = try std.fmt.allocPrint(req.allocator, "rpc:{s}:{s}", .{ entry.name, security.rateLimitAddress(&ip_buf, req.remote_ip) });
             defer req.allocator.free(rl_key);
             const check = try self.rate_limiter.hit(rl_key, entry.rate_limit_max, entry.rate_limit_decay, now_sec);
             if (!check.allowed) {
@@ -186,21 +203,31 @@ pub const ServerRegistry = struct {
         }
 
         // Auth / Permission guard. Fails closed (H-13): an ability or permission that no guard can check is denied.
-        if (entry.auth_required or entry.auth_ability != null or entry.permission_key != null or self.guard_fn != null) {
-            if (self.guard_fn) |guard| {
-                if (!guard(self.guard_ctx, req, entry.name, entry.auth_required, entry.auth_ability, entry.permission_key)) {
-                    const status: u16 = if (req.user_id == null) 401 else 403;
-                    return Response.jsonRaw(req.allocator, status, if (status == 401) "{\"error\":\"Unauthorized\"}" else "{\"error\":\"Forbidden\"}");
-                }
-            } else if (entry.auth_required and req.user_id == null) {
-                return Response.jsonRaw(req.allocator, 401, "{\"error\":\"Unauthorized\"}");
-            } else if (entry.auth_ability != null or entry.permission_key != null) {
-                if (!@import("builtin").is_test) std.log.warn("server function {s} needs an ability/permission but no guard is registered (setGuard): denied", .{entry.name});
-                const status: u16 = if (req.user_id == null) 401 else 403;
-                return Response.jsonRaw(req.allocator, status, if (status == 401) "{\"error\":\"Unauthorized\"}" else "{\"error\":\"Forbidden\"}");
-            }
+        if (!self.guardAllows(req, entry)) {
+            const status: u16 = if (req.user_id == null) 401 else 403;
+            return Response.jsonRaw(req.allocator, status, if (status == 401) "{\"error\":\"Unauthorized\"}" else "{\"error\":\"Forbidden\"}");
         }
 
+        var call: Call = .{ .registry = self, .entry = entry, .args = args_val };
+        if (entry.middlewares.len == 0) return Call.run(&call, req);
+        return self.named.runNamed(entry.middlewares, req, Call.run, &call) catch |err| {
+            if (err == error.UnknownMiddleware and !@import("builtin").is_test) std.log.err("server function {s} names a middleware that app.defineMiddleware() doesn't know", .{entry.name});
+            return err;
+        };
+    }
+
+    const Call = struct {
+        registry: *ServerRegistry,
+        entry: RpcEntry,
+        args: std.json.Value,
+
+        fn run(raw: ?*anyopaque, req: *Request) anyerror!Response {
+            const c: *Call = @ptrCast(@alignCast(raw.?));
+            return c.registry.callEntry(c.entry, req, c.args);
+        }
+    };
+
+    fn callEntry(self: *ServerRegistry, entry: RpcEntry, req: *Request, args_val: std.json.Value) !Response {
         // Transparent microservice offload if function belongs to a remote split service
         if (entry.service_name) |svc| {
             if (self.forward_fn) |fwd| {

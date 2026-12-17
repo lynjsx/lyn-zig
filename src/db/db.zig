@@ -3,6 +3,7 @@
 //! Nested Savepoint Transactions, Query Profiler, and Live Read/Write Tracking Hooks.
 const std = @import("std");
 const build_options = @import("lyn_build_options");
+const sync_mod = @import("../core/sync.zig");
 
 /// False when built with `-Dsqlite=false`: tests that need a database skip themselves.
 pub const sqlite_enabled = build_options.enable_sqlite;
@@ -19,6 +20,9 @@ const SQLITE_TEXT: c_int = 3;
 const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READWRITE: c_int = 0x00000002;
 const SQLITE_OPEN_CREATE: c_int = 0x00000004;
+/// Serialized mode whatever the library's default is (the SQLite that ships with macOS defaults to multi-thread mode,
+/// where two threads in one connection corrupt its memory). `Connection.mu` covers the rest of our state.
+const SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000;
 const SQLITE_TRANSIENT: isize = -1;
 
 extern "c" fn sqlite3_open_v2(filename: [*:0]const u8, ppDb: *?*sqlite3, flags: c_int, zVfs: ?[*:0]const u8) c_int;
@@ -210,13 +214,21 @@ pub const QueryLogEntry = struct {
     err_msg: ?[]u8 = null,
 };
 
+/// Safe to share between request threads: `mu` is held for each statement. A transaction belongs to the thread that
+/// began it (H-47): statements of other threads wait until it ends, up to `tx_wait_ms`, and then fail with
+/// `error.DatabaseBusy`. Keep transactions short, always end them, and don't wait for other threads inside one. Hooks
+/// and transaction callbacks run without the lock held, and may use the connection.
 pub const Connection = struct {
     allocator: std.mem.Allocator,
+    mu: sync_mod.Mutex = .{},
     name: []const u8 = "default",
     dsn: []u8,
     dialect: Dialect = .sqlite,
     handle: ?*sqlite3 = null,
     tx_depth: u32 = 0,
+    /// The thread in a transaction, set as it releases `mu`.
+    tx_owner: ?std.Thread.Id = null,
+    tx_wait_ms: u32 = 5000,
     log_bindings: bool = false,
     query_log: std.ArrayList(QueryLogEntry) = .empty,
     read_hook: ?ReadHookFn = null,
@@ -240,7 +252,7 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
         defer allocator.free(zpath);
 
         var db_ptr: ?*sqlite3 = null;
-        const rc = sqlite3_open_v2(zpath.ptr, &db_ptr, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null);
+        const rc = sqlite3_open_v2(zpath.ptr, &db_ptr, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, null);
         if (rc != SQLITE_OK or db_ptr == null) {
             if (db_ptr) |p| _ = sqlite3_close_v2(p);
             return error.SqliteOpenFailed;
@@ -282,8 +294,39 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
         self.allocator.free(self.dsn);
     }
 
-    /// True inside `begin()` or a raw `BEGIN` (SQLite autocommit off).
-    pub fn inTransaction(self: *const Connection) bool {
+    /// Takes `mu` for a statement, once no other thread is in a transaction.
+    fn acquire(self: *Connection) error{DatabaseBusy}!void {
+        const me = std.Thread.getCurrentId();
+        var waited: u32 = 0;
+        while (true) {
+            self.mu.lock();
+            const owner = self.tx_owner orelse return;
+            if (owner == me) return;
+            self.mu.unlock();
+            if (waited >= self.tx_wait_ms) return error.DatabaseBusy;
+            sync_mod.sleepMs(1);
+            waited += 1;
+        }
+    }
+
+    fn release(self: *Connection) void {
+        self.tx_owner = if (self.inTransactionLocked()) std.Thread.getCurrentId() else null;
+        self.mu.unlock();
+    }
+
+    /// True when the calling thread is inside `begin()` or a raw `BEGIN` (SQLite autocommit off).
+    pub fn inTransaction(self: *Connection) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.mineLocked();
+    }
+
+    fn mineLocked(self: *const Connection) bool {
+        const owner = self.tx_owner orelse return false;
+        return owner == std.Thread.getCurrentId();
+    }
+
+    fn inTransactionLocked(self: *const Connection) bool {
         if (self.tx_depth > 0) return true;
         if (comptime build_options.enable_sqlite) {
             if (self.handle) |h| return sqlite3_get_autocommit(h) == 0;
@@ -295,10 +338,13 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     /// never reaches live subscribers (B1).
     pub fn notifyWrite(self: *Connection, ev: WriteEvent) void {
         const hook = self.write_hook orelse return;
-        if (!self.inTransaction()) {
+        self.mu.lock();
+        if (!self.mineLocked()) {
+            self.mu.unlock();
             hook(self.write_hook_ctx, ev);
             return;
         }
+        defer self.mu.unlock();
         const t = self.allocator.dupe(u8, ev.table) catch return;
         self.tx_pending.append(self.allocator, .{ .write = .{ .table = t, .action = ev.action, .row_id = ev.row_id } }) catch {
             self.allocator.free(t);
@@ -307,48 +353,45 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 
     /// Runs `cb(ctx, token, committed)` when the current transaction ends, or right away (committed) outside one.
     pub fn afterTransaction(self: *Connection, cb: TxCallbackFn, ctx: ?*anyopaque, token: u64) !void {
-        if (!self.inTransaction()) {
+        self.mu.lock();
+        if (!self.mineLocked()) {
+            self.mu.unlock();
             cb(ctx, token, true);
             return;
         }
+        defer self.mu.unlock();
         try self.tx_pending.append(self.allocator, .{ .callback = .{ .cb = cb, .ctx = ctx, .token = token } });
     }
 
-    fn flushPending(self: *Connection) void {
-        const items = self.tx_pending.toOwnedSlice(self.allocator) catch return;
+    /// Held work from index `from` on, taken out of the connection so its callbacks can run without the lock.
+    fn takePendingLocked(self: *Connection, from: usize) []TxPending {
+        if (from >= self.tx_pending.items.len) return &.{};
+        const items = self.allocator.dupe(TxPending, self.tx_pending.items[from..]) catch return &.{};
+        self.tx_pending.shrinkRetainingCapacity(from);
+        return items;
+    }
+
+    /// Runs taken work: after a commit in order; after a rollback writes are forgotten and callbacks hear
+    /// `committed=false`.
+    fn finishPending(self: *Connection, items: []TxPending, committed: bool) void {
         defer self.allocator.free(items);
         for (items) |item| switch (item) {
             .write => |w| {
-                if (self.write_hook) |hook| hook(self.write_hook_ctx, .{ .table = w.table, .action = w.action, .row_id = w.row_id });
+                if (committed) if (self.write_hook) |hook| hook(self.write_hook_ctx, .{ .table = w.table, .action = w.action, .row_id = w.row_id });
                 self.allocator.free(w.table);
             },
-            .callback => |c| c.cb(c.ctx, c.token, true),
+            .callback => |c| c.cb(c.ctx, c.token, committed),
         };
     }
 
-    /// Drops held work from index `from` on (a rollback): writes are forgotten, callbacks hear `committed=false`.
-    fn discardPending(self: *Connection, from: usize) void {
-        if (from >= self.tx_pending.items.len) return;
-        var i = self.tx_pending.items.len;
-        while (i > from) {
-            i -= 1;
-            switch (self.tx_pending.items[i]) {
-                .write => |w| self.allocator.free(w.table),
-                .callback => |c| c.cb(c.ctx, c.token, false),
-            }
-        }
-        self.tx_pending.shrinkRetainingCapacity(from);
-    }
+    const Ended = struct { items: []TxPending = &.{}, committed: bool = true };
 
-    /// After a raw statement outside `begin()`: a raw COMMIT/END flushes held work, a raw ROLLBACK drops it.
-    fn afterRawStatement(self: *Connection, sql: []const u8) void {
-        if (self.tx_depth > 0 or self.tx_pending.items.len == 0 or self.inTransaction()) return;
+    /// After a raw statement outside `begin()`: a raw COMMIT/END releases held work, a raw ROLLBACK drops it.
+    fn afterRawStatementLocked(self: *Connection, sql: []const u8) Ended {
+        if (self.tx_depth > 0 or self.tx_pending.items.len == 0 or self.inTransactionLocked()) return .{};
         const t = std.mem.trimStart(u8, sql, " \t\r\n;");
-        if (t.len >= 8 and std.ascii.eqlIgnoreCase(t[0..8], "ROLLBACK")) {
-            self.discardPending(0);
-        } else {
-            self.flushPending();
-        }
+        const rolled_back = t.len >= 8 and std.ascii.eqlIgnoreCase(t[0..8], "ROLLBACK");
+        return .{ .items = self.takePendingLocked(0), .committed = !rolled_back };
     }
 
     pub fn setReadHook(self: *Connection, hook: ?ReadHookFn, ctx: ?*anyopaque) void {
@@ -381,6 +424,16 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     }
 
     pub fn exec(self: *Connection, sql: []const u8) !void {
+        try self.acquire();
+        const ended = self.execLocked(sql) catch |err| {
+            self.release();
+            return err;
+        };
+        self.release();
+        self.finishPending(ended.items, ended.committed);
+    }
+
+    fn execLocked(self: *Connection, sql: []const u8) !Ended {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         const db = self.handle orelse return error.NotConnected;
         const zsql = try allocZ(self.allocator, sql);
@@ -395,10 +448,35 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
             return error.SqlExecFailed;
         }
         self.recordQuery(sql, 0, null);
-        self.afterRawStatement(sql);
+        return self.afterRawStatementLocked(sql);
     }
 
+    /// Runs one statement and returns the number of rows it changed.
     pub fn execute(self: *Connection, sql: []const u8, args: []const Value) !i64 {
+        return (try self.run(sql, args)).changes;
+    }
+
+    /// Runs an INSERT and returns the id of its row. Unlike `execute` followed by `lastInsertId`, the id can't be
+    /// that of a row another request inserted in between.
+    pub fn insert(self: *Connection, sql: []const u8, args: []const Value) !i64 {
+        return (try self.run(sql, args)).row_id;
+    }
+
+    const RunResult = struct { changes: i64, row_id: i64 };
+
+    fn run(self: *Connection, sql: []const u8, args: []const Value) !RunResult {
+        var ended: Ended = .{};
+        try self.acquire();
+        const res = self.runLocked(sql, args, &ended) catch |err| {
+            self.release();
+            return err;
+        };
+        self.release();
+        self.finishPending(ended.items, ended.committed);
+        return res;
+    }
+
+    fn runLocked(self: *Connection, sql: []const u8, args: []const Value, ended: *Ended) !RunResult {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         const db = self.handle orelse return error.NotConnected;
         var stmt: ?*sqlite3_stmt = null;
@@ -406,20 +484,22 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
             self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
             return error.SqlPrepareFailed;
         }
-        defer _ = sqlite3_finalize(stmt.?);
-
-        try bindValues(stmt.?, args);
-        const rc = sqlite3_step(stmt.?);
-        if (rc != SQLITE_DONE and rc != SQLITE_ROW) {
-            self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
-            return error.SqlStepFailed;
+        {
+            defer _ = sqlite3_finalize(stmt.?);
+            try bindValues(stmt.?, args);
+            const rc = sqlite3_step(stmt.?);
+            if (rc != SQLITE_DONE and rc != SQLITE_ROW) {
+                self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
+                return error.SqlStepFailed;
+            }
         }
         self.recordQuery(sql, args.len, null);
-        const changes: i64 = @intCast(sqlite3_changes(db));
-        self.afterRawStatement(sql);
-        return changes;
+        const res: RunResult = .{ .changes = sqlite3_changes(db), .row_id = sqlite3_last_insert_rowid(db) };
+        ended.* = self.afterRawStatementLocked(sql);
+        return res;
     }
 
+    /// The id of the last row inserted through this connection, by any thread: see `insert`.
     pub fn lastInsertId(self: *const Connection) i64 {
         if (comptime !build_options.enable_sqlite) return 0;
         const db = self.handle orelse return 0;
@@ -428,6 +508,8 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
 
     pub fn query(self: *Connection, allocator: std.mem.Allocator, sql: []const u8, args: []const Value) !QueryResult {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
+        try self.acquire();
+        defer self.release();
         const db = self.handle orelse return error.NotConnected;
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
@@ -479,50 +561,56 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
     }
 
     pub fn begin(self: *Connection, immediate: bool) !void {
+        try self.acquire();
+        defer self.release();
         try self.tx_marks.append(self.allocator, self.tx_pending.items.len);
         errdefer _ = self.tx_marks.pop();
         if (self.tx_depth == 0) {
-            try self.exec(if (immediate and self.dialect == .sqlite) "BEGIN IMMEDIATE" else "BEGIN");
+            _ = try self.execLocked(if (immediate and self.dialect == .sqlite) "BEGIN IMMEDIATE" else "BEGIN");
         } else {
-            var buf: [48]u8 = undefined;
-            const sql = std.fmt.bufPrint(&buf, "SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
-            try self.exec(sql);
+            try self.savepointLocked("SAVEPOINT");
         }
         self.tx_depth += 1;
     }
 
+    fn savepointLocked(self: *Connection, comptime verb: []const u8) !void {
+        var buf: [64]u8 = undefined;
+        const sql = std.fmt.bufPrint(&buf, verb ++ " lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
+        _ = try self.execLocked(sql);
+    }
+
     pub fn commit(self: *Connection) !void {
+        var ended: Ended = .{};
+        // Runs last, when the lock is released, whether or not COMMIT worked
+        defer self.finishPending(ended.items, ended.committed);
+        try self.acquire();
+        defer self.release();
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
         _ = self.tx_marks.pop();
-        if (self.tx_depth == 0) {
-            self.exec("COMMIT") catch |err| {
-                // A failed COMMIT leaves SQLite to roll back; nothing held may be reported as committed
-                if (!self.inTransaction()) self.discardPending(0);
-                return err;
-            };
-            self.flushPending();
-        } else {
-            var buf: [48]u8 = undefined;
-            const sql = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
-            try self.exec(sql);
-        }
+        if (self.tx_depth > 0) return self.savepointLocked("RELEASE SAVEPOINT");
+        // `tx_depth` is 0 again, so execLocked itself hands back the held work of a COMMIT that went through
+        ended = self.execLocked("COMMIT") catch |err| {
+            // A failed COMMIT leaves SQLite to roll back; nothing held may be reported as committed
+            if (!self.inTransactionLocked()) ended = .{ .items = self.takePendingLocked(0), .committed = false };
+            return err;
+        };
     }
 
     pub fn rollback(self: *Connection) !void {
+        var ended: Ended = .{};
+        defer self.finishPending(ended.items, ended.committed);
+        try self.acquire();
+        defer self.release();
         if (self.tx_depth == 0) return;
         self.tx_depth -= 1;
-        const mark = self.tx_marks.pop() orelse 0;
-        self.discardPending(mark);
+        ended = .{ .items = self.takePendingLocked(self.tx_marks.pop() orelse 0), .committed = false };
         if (self.tx_depth == 0) {
-            try self.exec("ROLLBACK");
+            _ = try self.execLocked("ROLLBACK");
         } else {
-            var buf: [64]u8 = undefined;
-            const sql = std.fmt.bufPrint(&buf, "ROLLBACK TO SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
-            try self.exec(sql);
+            try self.savepointLocked("ROLLBACK TO SAVEPOINT");
             // ROLLBACK TO keeps the savepoint open; release it so the nesting matches tx_depth
-            const rel = std.fmt.bufPrint(&buf, "RELEASE SAVEPOINT lyn_sp_{d}", .{self.tx_depth}) catch unreachable;
-            try self.exec(rel);
+            try self.savepointLocked("RELEASE SAVEPOINT");
         }
     }
 
@@ -767,8 +855,7 @@ pub const QueryBuilder = struct {
         }
         try sql.append(self.allocator, ')');
 
-        _ = try self.conn.execute(sql.items, vals);
-        const row_id = self.conn.lastInsertId();
+        const row_id = try self.conn.insert(sql.items, vals);
         self.conn.notifyWrite(.{ .table = self.table_name, .action = "insert", .row_id = row_id });
         return row_id;
     }
@@ -1234,4 +1321,70 @@ test "identifiers are quoted safely, operators allow-listed, NUL refused (H-22)"
     var qb = conn.table("t");
     defer qb.deinit();
     try std.testing.expectError(error.InvalidOperator, qb.whereOp("id", "= 1 OR 1=1 --", .{ .int = 1 }));
+}
+
+fn hammerConnection(conn: *Connection, wrong_ids: *std.atomic.Value(u32), first: i64) void {
+    const allocator = std.heap.smp_allocator;
+    var n = first;
+    while (n < first + 500) : (n += 1) {
+        const id = conn.insert("INSERT INTO t (n) VALUES (?)", &.{.{ .int = n }}) catch 0;
+        var r = conn.query(allocator, "SELECT n FROM t WHERE id = ?", &.{.{ .int = id }}) catch {
+            _ = wrong_ids.fetchAdd(1, .monotonic);
+            continue;
+        };
+        defer r.deinit();
+        if (r.rows.items.len != 1 or r.rows.items[0].getInt("n") != n) _ = wrong_ids.fetchAdd(1, .monotonic);
+    }
+}
+
+test "one connection can be used by many request threads (H-47)" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    var conn = try Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+    var wrong_ids = std.atomic.Value(u32).init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, hammerConnection, .{ &conn, &wrong_ids, @as(i64, @intCast(i)) * 1000 });
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(u32, 0), wrong_ids.load(.monotonic));
+}
+
+fn rollingBack(conn: *Connection, started: *std.atomic.Value(bool), other_done: *std.atomic.Value(bool)) void {
+    conn.begin(false) catch return;
+    _ = conn.execute("INSERT INTO t (n) VALUES (1)", &.{}) catch {};
+    started.store(true, .release);
+    for (0..50) |_| {
+        if (other_done.load(.acquire)) break;
+        sync_mod.sleepMs(1);
+    }
+    conn.rollback() catch {};
+}
+
+test "a write from another thread doesn't join an open transaction (H-47)" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    var conn = try Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (n INTEGER)");
+    var started = std.atomic.Value(bool).init(false);
+    var done = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, rollingBack, .{ &conn, &started, &done });
+    while (!started.load(.acquire)) sync_mod.sleepMs(1);
+    try std.testing.expect(!conn.inTransaction());
+    _ = try conn.execute("INSERT INTO t (n) VALUES (2)", &.{});
+    done.store(true, .release);
+    thread.join();
+    var res = try conn.query(std.testing.allocator, "SELECT n FROM t", &.{});
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), res.rows.items.len);
+    try std.testing.expectEqual(@as(i64, 2), res.rows.items[0].getInt("n").?);
+
+    // A transaction that isn't ended doesn't hold the others for ever
+    conn.tx_wait_ms = 5;
+    const holder = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Connection) void {
+            c.begin(false) catch {};
+        }
+    }.run, .{&conn});
+    holder.join();
+    try std.testing.expectError(error.DatabaseBusy, conn.execute("INSERT INTO t (n) VALUES (3)", &.{}));
 }

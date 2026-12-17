@@ -5,6 +5,18 @@
 const std = @import("std");
 const compiler = @import("../compiler/compiler.zig");
 
+fn stringField(v: std.json.Value, name: []const u8) ?[]const u8 {
+    if (v != .object) return null;
+    const field = v.object.get(name) orelse return null;
+    return if (field == .string) field.string else null;
+}
+
+fn documentUri(message: std.json.ObjectMap) ?[]const u8 {
+    const params = message.get("params") orelse return null;
+    if (params != .object) return null;
+    return stringField(params.object.get("textDocument") orelse return null, "uri");
+}
+
 pub const LspServer = struct {
     allocator: std.mem.Allocator,
     documents: std.StringHashMapUnmanaged([]u8) = .empty,
@@ -50,28 +62,22 @@ pub const LspServer = struct {
             const params = obj.get("params") orelse return null;
             if (params != .object) return null;
             const td = params.object.get("textDocument") orelse return null;
-            const uri = td.object.get("uri").?.string;
+            const uri = stringField(td, "uri") orelse return null;
             var text: []const u8 = "";
-            if (td.object.get("text")) |t| {
-                text = t.string;
+            if (stringField(td, "text")) |t| {
+                text = t;
             } else if (params.object.get("contentChanges")) |cc| {
-                if (cc == .array and cc.array.items.len > 0) {
-                    if (cc.array.items[0].object.get("text")) |t| text = t.string;
-                }
+                if (cc == .array and cc.array.items.len > 0) text = stringField(cc.array.items[0], "text") orelse "";
             }
             try self.storeDoc(uri, text);
             return try self.publishDiagnosticsNotification(allocator, uri, text);
         }
 
         if (std.mem.eql(u8, method, "textDocument/didClose")) {
-            if (obj.get("params")) |params| {
-                if (params.object.get("textDocument")) |td| {
-                    const uri = td.object.get("uri").?.string;
-                    if (self.documents.fetchRemove(uri)) |old| {
-                        self.allocator.free(old.key);
-                        self.allocator.free(old.value);
-                    }
-                }
+            const uri = documentUri(obj) orelse return null;
+            if (self.documents.fetchRemove(uri)) |old| {
+                self.allocator.free(old.key);
+                self.allocator.free(old.value);
             }
             return null;
         }
@@ -89,8 +95,7 @@ pub const LspServer = struct {
         }
 
         if (std.mem.eql(u8, method, "textDocument/documentSymbol")) {
-            const params = obj.get("params") orelse return try self.buildResponse(allocator, id_val, "[]");
-            const uri = params.object.get("textDocument").?.object.get("uri").?.string;
+            const uri = documentUri(obj) orelse return try self.buildResponse(allocator, id_val, "[]");
             const text = self.documents.get(uri) orelse return try self.buildResponse(allocator, id_val, "[]");
             var compiled = try compiler.compileSource(allocator, text, uri);
             defer compiled.deinit();

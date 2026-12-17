@@ -19,9 +19,9 @@ pub fn computeSprintVelocity(sprint_id: i64) !i64 {
 }
 
 //lyn:route GET /
-//lyn:permission tasks.view label="View Kanban Board" group="Tasks"
-//lyn:permission tasks.create label="Create Tasks" group="Tasks"
-//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"
+//lyn:permission tasks.view label="View Kanban Board" group="Tasks" enforce=false
+//lyn:permission tasks.create label="Create Tasks" group="Tasks" enforce=false
+//lyn:permission tasks.delete label="Delete Tasks" group="Tasks" enforce=false
 pub fn Index() lyn.Node {
     var tasks = lyn.live(listTasks());
     var draft = lyn.state("");

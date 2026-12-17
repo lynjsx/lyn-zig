@@ -11,7 +11,7 @@ pub fn rosterRejectRequest(req_id: i64) ![]const u8 {
 }
 
 //lyn:route GET /requests
-//lyn:permission roster.approve label="Approve Shift Swaps" group="Roster"
+//lyn:permission roster.approve label="Approve Shift Swaps" group="Roster" enforce=false
 pub fn Requests() lyn.Node {
     var pending = lyn.state(2);
     var decision = lyn.state("2 requests awaiting manager review");

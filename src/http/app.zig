@@ -11,6 +11,8 @@ const middleware = @import("middleware.zig");
 const rpc_mod = @import("rpc.zig");
 const context_mod = @import("../core/context.zig");
 const security = @import("security.zig");
+const node_mod = @import("../core/node.zig");
+const sync_mod = @import("../core/sync.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -59,6 +61,8 @@ pub const App = struct {
     routes: router_mod.RouteTable,
     rpc: rpc_mod.ServerRegistry,
     pipeline: middleware.Pipeline,
+    /// Middlewares for single routes, by the names in `RouteEntry.middlewares`.
+    named: middleware.Pipeline,
     contexts: context_mod.ContextRegistry,
     rate_limiter: middleware.RateLimiter,
 
@@ -80,6 +84,7 @@ pub const App = struct {
             .routes = router_mod.RouteTable.init(allocator),
             .rpc = rpc_mod.ServerRegistry.init(allocator),
             .pipeline = middleware.Pipeline.init(allocator),
+            .named = middleware.Pipeline.init(allocator),
             .contexts = context_mod.ContextRegistry.init(allocator),
             .rate_limiter = middleware.RateLimiter.init(allocator),
         };
@@ -89,12 +94,19 @@ pub const App = struct {
         self.routes.deinit();
         self.rpc.deinit();
         self.pipeline.deinit();
+        self.named.deinit();
         self.contexts.deinit();
         self.rate_limiter.deinit();
     }
 
     pub fn use(self: *App, name: []const u8, func: middleware.MiddlewareFn, ctx: ?*anyopaque) !void {
         try self.pipeline.use(name, func, ctx);
+    }
+
+    /// Registers a middleware for the routes that name it in `RouteEntry.middlewares`.
+    pub fn defineMiddleware(self: *App, name: []const u8, func: middleware.MiddlewareFn, ctx: ?*anyopaque) !void {
+        try self.named.use(name, func, ctx);
+        try self.rpc.named.use(name, func, ctx);
     }
 
     pub fn mountStudio(self: *App, handler: router_mod.HandlerFn, ctx: ?*anyopaque) void {
@@ -154,8 +166,22 @@ pub const App = struct {
             }
         }
 
+        // `/admin/` and `/admin` are the same route, so middlewares see the same path (`target` keeps the original)
+        req.path = router_mod.normalizePath(req.path);
+
+        const outer_request = sync_mod.in_request;
+        sync_mod.in_request = true;
+        defer sync_mod.in_request = outer_request;
+
+        // Component nodes built while handling this request
+        var nodes = std.heap.ArenaAllocator.init(req.allocator);
+        defer nodes.deinit();
+        const outer_scope = node_mod.enterScope(nodes.allocator());
+        defer node_mod.leaveScope(outer_scope);
+
         var res = try self.handleInner(req, start_ns, &kind);
         errdefer res.deinit();
+        try defaultCacheControl(req, &res, kind);
         if (self.security_headers) |*sh| try sh.apply(req, &res);
         return res;
     }
@@ -172,6 +198,7 @@ pub const App = struct {
         // Studio is development tooling: never served in production (H-01/H-02)
         if (self.studio) |stu| {
             if (matchesPrefix(req.path, stu.prefix) and !self.production) {
+                kind.* = "studio";
                 const res = try stu.handler(stu.ctx, req);
                 self.recordProfile(req, res.status, "studio", start_ns);
                 return res;
@@ -182,6 +209,19 @@ pub const App = struct {
         const res = try self.pipeline.run(req, dispatchCore, &dispatch_ctx);
         self.recordProfile(req, res.status, kind.*, start_ns);
         return res;
+    }
+
+    /// H-39: a response for one user must not be kept by a shared cache. Without a `Cache-Control` a cache may store
+    /// a page on its own judgement, so answers that depend on who asks get one unless the handler set its own.
+    fn defaultCacheControl(req: *const Request, res: *Response, kind: []const u8) !void {
+        if (res.getHeader("Cache-Control") != null) return;
+        const value = if (std.mem.eql(u8, kind, "rpc") or std.mem.eql(u8, kind, "studio"))
+            "no-store"
+        else if (req.user_id != null or req.header("cookie") != null or req.header("authorization") != null or res.getHeader("Set-Cookie") != null)
+            "private, no-cache"
+        else
+            return;
+        try res.setHeader("Cache-Control", value);
     }
 
     fn recordProfile(self: *App, req: *const Request, status: u16, kind: []const u8, start_ns: i96) void {
@@ -278,7 +318,8 @@ pub const App = struct {
 
             // Route-level rate limiting
             if (route.rate_limit_max > 0) {
-                const rl_key = try std.fmt.allocPrint(req.allocator, "route:{s}:{s}:{s}", .{ route.method, route.pattern, req.remote_ip });
+                var ip_buf: [security.rate_key_len]u8 = undefined;
+                const rl_key = try std.fmt.allocPrint(req.allocator, "route:{s}:{s}:{s}", .{ route.method, route.pattern, security.rateLimitAddress(&ip_buf, req.remote_ip) });
                 defer req.allocator.free(rl_key);
                 const check = try self.rate_limiter.hit(rl_key, route.rate_limit_max, route.rate_limit_decay, self.currentEpochSec());
                 if (!check.allowed) {
@@ -314,7 +355,12 @@ pub const App = struct {
                 }
             }
 
-            return route.handler(route.ctx, req);
+            if (route.middlewares.len == 0) return route.handler(route.ctx, req);
+            return self.named.runNamed(route.middlewares, req, route.handler, route.ctx) catch |err| {
+                // Fails closed: the missing one may have been what protects the route
+                if (err == error.UnknownMiddleware and !@import("builtin").is_test) std.log.err("route {s} names a middleware that app.defineMiddleware() doesn't know", .{route.pattern});
+                return err;
+            };
         }
 
         // 7. Static files under public/ (GET/HEAD only, path-traversal hardened)
@@ -495,4 +541,137 @@ test "static paths refuse dotfiles and traversal (H-10)" {
     try std.testing.expect(!isSafeRelativePath("a//b"));
     try std.testing.expect(isSafeRelativePath(".well-known/security.txt"));
     try std.testing.expect(isSafeRelativePath("css/site.css"));
+}
+
+fn greetPage(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.text(req.allocator, 200, req.user_id orelse "guest");
+}
+
+fn publicPage(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var res = try Response.text(req.allocator, 200, "same for all");
+    try res.setHeader("Cache-Control", "public, max-age=60");
+    return res;
+}
+
+test "responses for one user are not left to shared caches (H-39)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.routes.addPage("/", "Index", greetPage, null);
+    try app.routes.addPage("/public", "Public", publicPage, null);
+    for ([_]struct { []const u8, []const u8, bool, ?[]const u8 }{
+        .{ "GET", "/", false, null },
+        .{ "GET", "/", true, "private, no-cache" },
+        .{ "GET", "/missing", true, "private, no-cache" },
+        .{ "GET", "/public", true, "public, max-age=60" },
+        .{ "POST", "/_lyn/rpc", false, "no-store" },
+    }) |c| {
+        var req = try Request.init(allocator, c[0], c[1]);
+        defer req.deinit();
+        if (c[2]) try req.addHeader("Cookie", "sid=1");
+        var res = try app.handle(&req);
+        defer res.deinit();
+        if (c[3]) |want| try std.testing.expectEqualStrings(want, res.getHeader("Cache-Control").?) else try std.testing.expect(res.getHeader("Cache-Control") == null);
+    }
+}
+
+fn pathGuard(_: ?*anyopaque, req: *Request, next: middleware.NextFn, next_ctx: ?*anyopaque) anyerror!Response {
+    if (std.mem.eql(u8, req.path, "/admin") or std.mem.startsWith(u8, req.path, "/admin/")) return Response.text(req.allocator, 403, "no");
+    return next(next_ctx, req);
+}
+
+fn denyAll(_: ?*anyopaque, req: *Request, _: middleware.NextFn, _: ?*anyopaque) anyerror!Response {
+    return Response.text(req.allocator, 403, "no");
+}
+
+fn plainHandler(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.text(req.allocator, 200, "secret");
+}
+
+test "a path that reaches a route is the one its middleware sees, and named middlewares run (H-13)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.use("guard", pathGuard, null);
+    try app.routes.addEndpoint("GET", "/admin", "admin", plainHandler, null);
+    try app.routes.addEndpoint("GET", "/admin/{id}", "adminItem", plainHandler, null);
+    for ([_][]const u8{ "/admin", "/admin/", "//admin", "/admin//", "///admin/5", "//admin/5", "/admin%20", "/admin%0A", "/%61dmin" }) |path| {
+        var req = try Request.init(allocator, "GET", path);
+        defer req.deinit();
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expect(res.status == 403 or res.status == 404);
+    }
+
+    try app.routes.add(.{ .method = "GET", .pattern = "/reports", .kind = .endpoint, .name = "reports", .handler = plainHandler, .middlewares = &.{"staffOnly"} });
+    var req = try Request.init(allocator, "GET", "/reports");
+    defer req.deinit();
+    try std.testing.expectError(error.UnknownMiddleware, app.handle(&req));
+    try app.defineMiddleware("staffOnly", denyAll, null);
+    var res = try app.handle(&req);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 403), res.status);
+
+    // Server functions too
+    try app.rpc.register(.{ .name = "wipe", .handler = plainFunction, .middlewares = &.{"staffOnly"} });
+    try app.rpc.register(.{ .name = "typo", .handler = plainFunction, .middlewares = &.{"stafOnly"} });
+    try app.rpc.register(.{ .name = "open", .handler = plainFunction });
+    var call = try Request.init(allocator, "POST", "/_lyn/rpc");
+    defer call.deinit();
+    try call.addHeader("X-Lyn-Rpc", "1");
+    call.body = "{\"fn\":\"typo\"}";
+    try std.testing.expectError(error.UnknownMiddleware, app.handle(&call));
+    for ([_][]const u8{ "{\"fn\":\"wipe\"}", "{\"fn\":\"open\"}" }, [_]u16{ 403, 200 }) |body, status| {
+        call.body = body;
+        var r = try app.handle(&call);
+        defer r.deinit();
+        try std.testing.expectEqual(status, r.status);
+    }
+}
+
+fn plainFunction(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
+    return .{ .ok_json = try allocator.dupe(u8, "1") };
+}
+
+const OverrideProbe = struct {
+    perms: @import("../auth/permissions.zig").Permissions,
+    app: App,
+
+    fn handler(raw: ?*anyopaque, req: *Request) anyerror!Response {
+        const self: *OverrideProbe = @ptrCast(@alignCast(raw.?));
+        if (std.mem.eql(u8, req.path, "/grant")) try self.perms.setGrantOverride(&.{"*"});
+        return Response.text(req.allocator, if (self.perms.allowed(req.user_id, "users.delete")) 200 else 403, "");
+    }
+
+    fn status(self: *OverrideProbe, path: []const u8) !u16 {
+        var req = try Request.init(std.testing.allocator, "GET", path);
+        defer req.deinit();
+        var res = try self.app.handle(&req);
+        defer res.deinit();
+        return res.status;
+    }
+
+    fn visitor(self: *OverrideProbe, out: *u16) void {
+        out.* = self.status("/x") catch 0;
+    }
+};
+
+test "permissions granted for a test or in a request don't reach other visitors (H-47)" {
+    const allocator = std.testing.allocator;
+    var p: OverrideProbe = .{ .perms = .init(allocator), .app = App.init(allocator) };
+    defer p.perms.deinit();
+    defer p.app.deinit();
+    for ([_][]const u8{ "/x", "/grant" }) |path| try p.app.routes.addEndpoint("GET", path, "probe", OverrideProbe.handler, &p);
+
+    try std.testing.expectError(error.GrantOverrideInRequest, p.status("/grant"));
+    try std.testing.expectEqual(@as(u16, 403), try p.status("/x"));
+    // Set by a test, it holds for the requests that this test makes, and not for another thread's
+    try p.perms.setGrantOverride(&.{"users.*"});
+    try std.testing.expectEqual(@as(u16, 200), try p.status("/x"));
+    var other: u16 = 0;
+    const t = try std.Thread.spawn(.{}, OverrideProbe.visitor, .{ &p, &other });
+    t.join();
+    try std.testing.expectEqual(@as(u16, 403), other);
+    try p.perms.setGrantOverride(null);
+    try std.testing.expectEqual(@as(u16, 403), try p.status("/x"));
 }

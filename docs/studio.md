@@ -50,7 +50,7 @@ Open `http://127.0.0.1:8080/_lyn/studio` in your browser.
 | **Live Hub Inspector** | `GET /_lyn/studio/api/live` | Lists active channel keys tracked in `LiveHub`. |
 | **Request Profiler** | `GET /_lyn/studio/api/profiler`, `POST .../clear` | Newest-first timeline of the last 200 requests showing method, path, HTTP status, duration in milliseconds, and route kind (`page`, `endpoint`, `rpc`, `runtime`, `static`, `admin`). |
 | **UI Component Catalog** | `GET /_lyn/studio/api/ui/catalog`, `POST /_lyn/studio/api/ui/add` | Browse the 5 built-in UI Kit components and install them into `ui/components/` with one click. |
-| **Compiler Diagnostics** | `GET /_lyn/studio/api/diagnostics` | Live scan of all `.lynz` files showing any `LYNZ001`–`LYNZ010` problems with file, line, and column. |
+| **Compiler Diagnostics** | `GET /_lyn/studio/api/diagnostics` | Live scan of all `.lynz` files showing any `LYNZ001`–`LYNZ011` problems with file, line, and column. |
 
 ---
 
@@ -128,7 +128,8 @@ return lyn.Response.htmlOwned(req.allocator, 500, err_html);
 - **CSRF Header on Mutations**: Every non-`GET`/`HEAD`/`OPTIONS` call under `/_lyn/studio/api/*` requires header `X-Lyn-Studio: 1` and passes `middleware.verifySameOrigin`.
 - **Automatic `.env` Redaction**: Any env key containing `SECRET`, `PASSWORD`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `DSN`, or `AUTH` displays as `••••••••` in `api/overview`.
 - **Hardened Headers**: Studio sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
-- **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed.
+- **Changes Need `POST`**: every action that changes something answers `405` to a `GET`, so a link or an image can't trigger it.
+- **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed. So are `PRAGMA`s that set a value (`PRAGMA foreign_keys = OFF`), also behind `EXPLAIN`.
 - **Bounded Paging**: `?page=` values are capped at 1,000,000, so a huge page number can't overflow and crash the server.
 
 ---

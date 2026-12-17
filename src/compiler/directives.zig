@@ -2,7 +2,7 @@
 //! Supports both `//lyn:...` and `/// @...` syntax:
 //!   - `//lyn:route [METHOD] /path/{param}`
 //!   - `//lyn:auth [ability] [redirect=/login]`
-//!   - `//lyn:permission <key> [label="..."] [group="..."] [description="..."]`
+//!   - `//lyn:permission <key> [label="..."] [group="..."] [description="..."] [enforce=false]`
 //!   - `//lyn:admin group=<Tab> type=<stats|table|chart|log|detail|form|import|action|custom> ...`
 //!   - `//lyn:ratelimit <max> <decay> [key=name]`
 //!   - `//lyn:middleware Name1,Name2`
@@ -63,6 +63,8 @@ pub const PermissionDirective = struct {
     label: ?[]const u8 = null,
     group: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    /// `enforce=false` only lists the key in the Admin Console; the function or page stays open.
+    enforce: bool = true,
 };
 
 pub const AdminDirective = struct {
@@ -101,6 +103,12 @@ pub const FunctionDirectives = struct {
         self.permissions.deinit(allocator);
         self.middlewares.deinit(allocator);
     }
+
+    /// The permission a visitor needs for this page or function.
+    pub fn requiredPermission(self: *const FunctionDirectives) ?[]const u8 {
+        for (self.permissions.items) |p| if (p.enforce) return p.key;
+        return null;
+    }
 };
 
 /// Parses consecutive comment lines immediately preceding a `pub fn` declaration.
@@ -124,6 +132,105 @@ pub fn parseCommentBlock(allocator: std.mem.Allocator, comment_lines: []const []
 
     return result;
 }
+
+/// A comment line that is, or looks like it was meant to be, a directive.
+pub const LooseDirective = struct { kind: []const u8, args: []const u8, exact: bool };
+
+pub fn looksLikeDirective(raw_line: []const u8) ?LooseDirective {
+    const line = std.mem.trim(u8, raw_line, " \t\r");
+    if (!std.mem.startsWith(u8, line, "//")) return null;
+    if (std.mem.startsWith(u8, line, "//lyn:")) return split(line[6..], true);
+    const inner = std.mem.trim(u8, std.mem.trimStart(u8, line, "/"), " \t");
+    if (std.mem.startsWith(u8, line, "///") and std.mem.startsWith(u8, inner, "@")) {
+        const d = split(inner[1..], true);
+        return if (isKnownKind(d.kind)) d else null; // `/// @param` is documentation
+    }
+    // `// lyn:auth`, `//Lyn:auth`, `/// lyn:auth`: not read as directives
+    if (inner.len > 4 and std.ascii.eqlIgnoreCase(inner[0..4], "lyn:")) {
+        const d = split(inner[4..], false);
+        return if (isKnownKind(d.kind)) d else null;
+    }
+    return null;
+}
+
+fn split(rest_raw: []const u8, exact: bool) LooseDirective {
+    const rest = std.mem.trim(u8, rest_raw, " \t");
+    const sp = std.mem.indexOfAny(u8, rest, " \t(") orelse rest.len;
+    return .{ .kind = rest[0..sp], .args = std.mem.trim(u8, rest[sp..], " \t()"), .exact = exact };
+}
+
+fn isKnownKind(kind: []const u8) bool {
+    for ([_][]const u8{ "route", "auth", "permission", "admin", "ratelimit", "middleware", "service" }) |k| {
+        if (std.ascii.eqlIgnoreCase(k, kind)) return true;
+    }
+    return false;
+}
+
+/// Why a directive would not do what it says (H-13), or null. A guard that is silently weaker than written leaves the
+/// page or function open.
+pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
+    if (!d.exact) return "this is not read as a directive: write it as //lyn:name, without spaces and in lower case";
+    if (!isKnownKind(d.kind)) return "unknown directive (known: route, auth, permission, admin, ratelimit, middleware, service)";
+    if (std.ascii.eqlIgnoreCase(d.kind, "auth")) {
+        var abilities: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (tok.val.len == 0) return "//lyn:auth has an empty value";
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "ability")) {
+                    abilities += 1;
+                } else if (!std.ascii.eqlIgnoreCase(k, "redirect")) return "//lyn:auth takes one ability and redirect=/path, nothing else";
+            } else abilities += 1;
+        }
+        if (abilities > 1) return "//lyn:auth takes one ability; the others would not be checked";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "permission")) {
+        var keys: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "enforce")) {
+                    if (!std.ascii.eqlIgnoreCase(tok.val, "true") and !std.ascii.eqlIgnoreCase(tok.val, "false")) return "enforce= is true or false";
+                } else if (!isOneOf(k, &.{ "key", "label", "group", "category", "description" })) return "unknown option for //lyn:permission (options: label, group, description, enforce)";
+            }
+            const is_key = if (tok.key) |k| std.ascii.eqlIgnoreCase(k, "key") else true;
+            if (is_key and tok.val.len > 0) keys += 1;
+        }
+        if (keys != 1) return "//lyn:permission takes one permission key";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "admin")) {
+        // A misspelled `ability=` would leave the panel to everyone in the console
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (!isOneOf(tok.key orelse "", &.{ "group", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" })) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
+        }
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) {
+        var numbers: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            if (tok.key) |k| {
+                if (std.ascii.eqlIgnoreCase(k, "key")) continue;
+                if (!std.ascii.eqlIgnoreCase(k, "max") and !std.ascii.eqlIgnoreCase(k, "decay") and !std.ascii.eqlIgnoreCase(k, "decaySeconds")) return ratelimit_usage;
+            }
+            if ((std.fmt.parseInt(u32, tok.val, 10) catch 0) == 0) return ratelimit_usage;
+            numbers += 1;
+        }
+        if (numbers > 2) return ratelimit_usage;
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "route")) {
+        var it = std.mem.tokenizeAny(u8, d.args, " \t");
+        const first = it.next() orelse return "//lyn:route needs a path";
+        const path = it.next() orelse first;
+        if (path[0] != '/' or it.next() != null) return "//lyn:route is written as: //lyn:route GET /path (guards go on lines of their own)";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "middleware")) {
+        if (d.args.len == 0) return "//lyn:middleware needs a name";
+    }
+    return null;
+}
+
+fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;
+    return false;
+}
+
+const ratelimit_usage = "//lyn:ratelimit is written as: //lyn:ratelimit <max> <seconds>, both at least 1";
 
 fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, rest: []const u8) !void {
     if (rest.len == 0) return;
@@ -156,6 +263,7 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         var label: ?[]const u8 = null;
         var group: ?[]const u8 = null;
         var desc: ?[]const u8 = null;
+        var enforce = true;
         var it = TokenKvIter.init(args_str);
         while (it.next()) |tok| {
             if (tok.key) |k| {
@@ -163,12 +271,13 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
                 if (std.ascii.eqlIgnoreCase(k, "label")) label = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "group") or std.ascii.eqlIgnoreCase(k, "category")) group = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "description")) desc = tok.val;
+                if (std.ascii.eqlIgnoreCase(k, "enforce") and std.ascii.eqlIgnoreCase(tok.val, "false")) enforce = false;
             } else if (key == null) {
                 key = tok.val;
             }
         }
         if (key) |k| {
-            try out.permissions.append(allocator, .{ .key = k, .label = label, .group = group, .description = desc });
+            try out.permissions.append(allocator, .{ .key = k, .label = label, .group = group, .description = desc, .enforce = enforce });
         }
     } else if (std.ascii.eqlIgnoreCase(kind, "admin")) {
         var adm: AdminDirective = out.admin orelse .{};

@@ -17,7 +17,7 @@ pub fn addToCart(sku: []const u8, qty: i64) !i64 {
 }
 
 //lyn:route GET /
-//lyn:permission shop.view label="Browse Tea Catalog" group="Shop"
+//lyn:permission shop.view label="Browse Tea Catalog" group="Shop" enforce=false
 pub fn ProductCard(sku: []const u8, name: []const u8) lyn.Node {
     var qty = lyn.state(1);
     var inCart = lyn.state(0);
