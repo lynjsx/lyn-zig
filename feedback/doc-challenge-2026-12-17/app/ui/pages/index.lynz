@@ -1,0 +1,19 @@
+const lyn = @import("lyn");
+
+pub fn greetServer(name: []const u8) ![]const u8 {
+    return name;
+}
+
+//lyn:route GET /
+pub fn Index() lyn.Node {
+    var count = lyn.state(0);
+    var name = lyn.state("Zig");
+    return (
+        <main>
+            <h1>Welcome to Lyn-Zig!</h1>
+            <p>Count: {count}</p>
+            <button onClick={() => count += 1}>Increment</button>
+            <button onClick={() => name = greetServer(name)}>Ping Server RPC</button>
+        </main>
+    );
+}

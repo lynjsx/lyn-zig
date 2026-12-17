@@ -1,0 +1,6 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /d4
+pub fn D4() lyn.Node {
+    return (<button permission="">x</button>);
+}

@@ -1,0 +1,17 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /hostile
+pub fn Hostile() lyn.Node {
+    var t = lyn.state("a");
+    var url = lyn.state("javascript:window.__pwn2=1");
+    var cls = lyn.state("x\" onmouseover=\"window.__pwn3=1");
+    return (
+        <main>
+            <p id="t">{t}</p>
+            <a id="lnk" href={url} class={cls}>link</a>
+            <img id="im" src={url} />
+            <input id="u" value={url} onInput={(e) => url = e.target.value} />
+            <input id="c" value={cls} onInput={(e) => cls = e.target.value} />
+        </main>
+    );
+}

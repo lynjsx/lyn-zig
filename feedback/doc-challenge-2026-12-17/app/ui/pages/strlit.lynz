@@ -1,0 +1,11 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /strlit
+pub fn StrLit() lyn.Node {
+    var t = lyn.state("</i><b>bold</b>");
+    return (
+        <main>
+            <p id="t">{t}</p>
+        </main>
+    );
+}

@@ -1,0 +1,7 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /api/health
+//lyn:admin group=System type=stats title="Service Health" order=1
+pub fn healthStats() ![]const u8 {
+    return "{\"ok\":true,\"engine\":\"lyn-zig\"}";
+}

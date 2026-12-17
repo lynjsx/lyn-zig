@@ -1,0 +1,7 @@
+const lyn = @import("lyn");
+
+//lyn:route POST /api/upload
+pub fn uploadAttachment(file: lyn.UploadedFile) ![]const u8 {
+    _ = file;
+    return "{\"uploaded\":true}";
+}

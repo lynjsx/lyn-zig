@@ -1,0 +1,8 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/items/first","settle":1200},
+{"click":"#inc"},{"click":"#add"},
+{"eval":"[document.querySelector('#qty').textContent, document.querySelector('#cc').textContent, document.querySelector('#badge').textContent, document.querySelector('#slug').textContent]"},
+{"click":"a[href='/items/second']","settle":1200},
+{"eval":"[location.pathname, document.querySelector('#slug') && document.querySelector('#slug').textContent, document.querySelector('#cc') && document.querySelector('#cc').textContent, document.querySelector('#badge').textContent]"},
+{"click":"#inc"},
+{"eval":"document.querySelector('#qty').textContent"}
+]}

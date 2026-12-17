@@ -1,0 +1,12 @@
+// ui/pages/not_found.lynz
+const lyn = @import("lyn");
+
+pub fn NotFound() lyn.Node {
+    return (
+        <section class="card">
+            <h1>404 — Page Not Found</h1>
+            <p>The page you requested does not exist.</p>
+            <p><a href="/">Return Home</a></p>
+        </section>
+    );
+}

@@ -1,0 +1,7 @@
+--B
+Content-Disposition: form-data; name="doc"; filename="a
+X-Evil: 1.txt"
+Content-Type: text/plain
+
+hello
+--B--

@@ -1,0 +1,23 @@
+const lyn = @import("lyn");
+
+//lyn:route GET /lists
+pub fn Lists() lyn.Node {
+    var todos = lyn.state([{ "id": 1, "title": "Write <b>", "tags": ["a", "b"] }, { "id": 2, "title": "Test", "tags": [] }]);
+    var n = lyn.state(0);
+    var draft = lyn.state("");
+    var err = lyn.state("");
+    return (
+        <main>
+            <p id="tern">{n > 0 ? "pos" : "nonpos"}</p>
+            <input id="draft" value={draft} onInput={(e) => draft = e.target.value} />
+            <button id="add" onClick={() => { if (draft.trim().length < 3) { err = "too short"; return; } err = ""; todos = [...todos, { id: todos.length + 1, title: draft.trim(), tags: draft.split("#").slice(1).map((x) => x.trim()) }]; draft = ""; }}>add</button>
+            <button id="rev" onClick={() => todos = [...todos].reverse()}>reverse</button>
+            <button id="del" onClick={() => todos = todos.filter((t) => t.id != 1)}>del1</button>
+            <button id="edit" onClick={() => todos = todos.map((t) => t.id == 2 ? { ...t, title: t.title + "!" } : t)}>edit2</button>
+            <button id="inc" onClick={() => n += 1}>inc</button>
+            <p id="err">{err}</p>
+            <p id="count">{todos.length}</p>
+            <p id="json">{JSON.stringify(todos)}</p>
+        </main>
+    );
+}

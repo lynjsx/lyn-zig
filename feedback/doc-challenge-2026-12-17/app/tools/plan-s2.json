@@ -1,0 +1,1 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/strlit2","settle":1200},{"eval":"document.querySelector(\"#t\").textContent"}]}

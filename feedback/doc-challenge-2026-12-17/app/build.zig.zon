@@ -1,0 +1,10 @@
+.{
+    .name = .lyn_challenge,
+    .version = "0.0.1",
+    .fingerprint = 0x596363468b4b4ebd,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lyn = .{ .path = "../lyn-zig-wt" // adjust to your lyn-zig checkout },
+    },
+    .paths = .{""},
+}

@@ -1,0 +1,15 @@
+const lyn = @import("lyn");
+
+pub fn ItemPage(slug: []const u8) lyn.Node {
+    var cartCount = lyn.context("cartCount", 0);
+    var qty = lyn.state(1);
+    return (
+        <article class="card">
+            <h1 id="slug">Item: {slug}</h1>
+            <p id="qty">{qty}</p>
+            <button id="inc" onClick={() => qty += 1}>+</button>
+            <button id="add" onClick={() => cartCount += qty}>Add to shared cart</button>
+            <p id="cc">In cart: {cartCount}</p>
+        </article>
+    );
+}

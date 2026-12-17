@@ -1,0 +1,13 @@
+const lyn = @import("lyn");
+
+//lyn:auht
+//lyn:route GET /d5
+pub fn D5() lyn.Node {
+    return (<p>x</p>);
+}
+
+//lyn:ratelimit LOGIN_LIMIT 60
+
+pub fn detached() !i64 {
+    return 1;
+}

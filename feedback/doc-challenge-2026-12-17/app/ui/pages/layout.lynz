@@ -1,0 +1,24 @@
+// ui/pages/layout.lynz
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    var cartCount = lyn.context("cartCount", 0);
+    return (
+        <div class="app-shell">
+            <header class="topbar">
+                <a href="/" class="brand"><strong>Challenge</strong></a>
+                <span id="badge">Cart ({cartCount})</span>
+                <nav>
+                    <a href="/">Home</a>
+                    <a href="/items/first">First</a>
+                    <a href="/items/second">Second</a>
+                    <a href="/about">About</a>
+                    <a href="/_lyn/studio" data-reload>Studio</a>
+                </nav>
+            </header>
+            <main class="content">
+                {children}
+            </main>
+        </div>
+    );
+}

@@ -1,0 +1,16 @@
+{"steps":[{"nav":"http://127.0.0.1:9260/notes","settle":1200},
+{"type":["main input","hello <b>&amp; world"]},
+{"eval":"document.querySelector('main strong').innerHTML"},
+{"click":"main button","settle":800},
+{"eval":"[...document.querySelectorAll('main p')].map(p=>p.textContent).join(' | ')"},
+{"nav":"http://127.0.0.1:9260/counter","settle":1200},
+{"type":["main input","5"]},
+{"click":"main .toolbar button:nth-of-type(2)"},{"click":"main .toolbar button:nth-of-type(2)"},
+{"click":"main .toolbar button:nth-of-type(1)"},
+{"eval":"document.querySelector('main strong').textContent"},
+{"type":["main input",""]},
+{"click":"main .toolbar button:nth-of-type(2)"},
+{"eval":"document.querySelector('main strong').textContent"},
+{"nav":"http://127.0.0.1:9260/shop","settle":1000},
+{"eval":"document.querySelector('lyn-slot').innerText"}
+]}

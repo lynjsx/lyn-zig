@@ -1,0 +1,29 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+//lyn:route GET /helpers
+pub fn Helpers() lyn.Node {
+    var s = lyn.state("  Hello, World  ");
+    var nums = lyn.state([3, 1, 2]);
+    var out = lyn.state("");
+    var n = lyn.state(0);
+    var ok = lyn.state(false);
+    return (
+        <main>
+            <button id="trim" onClick={() => out = std.mem.trim(u8, s, " ")}>trim</button>
+            <button id="eql" onClick={() => ok = std.mem.eql(u8, s, "x")}>eql</button>
+            <button id="starts" onClick={() => ok = std.mem.startsWith(u8, s, "  H")}>starts</button>
+            <button id="lower" onClick={() => out = std.ascii.lowerString(s)}>lower</button>
+            <button id="sum" onClick={() => n = lyn.sum(nums)}>sum</button>
+            <button id="filter" onClick={() => nums = lyn.filter(nums, (x) => x > 1)}>filter</button>
+            <button id="slug" onClick={() => out = lyn.slugify(s)}>slug</button>
+            <button id="fnum" onClick={() => out = formatNumber(1234567.891, 2)}>fnum</button>
+            <button id="z" onClick={() => n = zIndexNext("modal")}>z</button>
+            <button id="min" onClick={() => n = @min(5, n - 100)}>min</button>
+            <button id="perm" onClick={() => ok = isAllowed("x.y")}>perm</button>
+            <button id="pint" onClick={() => n = parseInt("12abc", 10)}>pint</button>
+            <button id="len" onClick={() => n = s.len}>len</button>
+            <p id="out">{out}</p><p id="n">{n}</p><p id="ok">{ok}</p><p id="nums">{nums}</p>
+        </main>
+    );
+}

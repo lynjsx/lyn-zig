@@ -1,0 +1,36 @@
+// ui/pages/shop.lynz
+const lyn = @import("lyn");
+
+pub fn addToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    return qty;
+}
+
+// Static component: ships 0 bytes of JavaScript
+pub fn ShippingBanner() lyn.Node {
+    return (
+        <aside class="banner">
+            <p>Free carbon-neutral shipping on orders over $40.</p>
+        </aside>
+    );
+}
+
+//lyn:route GET /shop
+pub fn ShopPage() lyn.Node {
+    var qty = lyn.state(1);
+    var inCart = lyn.state(0);
+
+    return (
+        <main class="page">
+            <ShippingBanner />
+            <section class="card">
+                <h1>Uji Ceremonial Matcha</h1>
+                <p>Selected quantity: {qty}</p>
+                <button onClick={() => qty = @max(1, qty - 1)}>-</button>
+                <button onClick={() => qty += 1}>+</button>
+                <button onClick={() => inCart = addToCart("uji-matcha", qty)}>Add to Cart</button>
+                <p>In cart: <strong>{inCart}</strong></p>
+            </section>
+        </main>
+    );
+}
