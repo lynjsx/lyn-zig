@@ -534,7 +534,7 @@ pub const ProjectScan = struct {
             \\const lyn = @import("lyn");
             \\
         );
-        for (gen.files, 0..) |gf, i| try head.print(a, "const f{d} = @import(\"gen/{s}\");\n", .{ i, gf.rel_zig });
+        for (gen.files, 0..) |gf, i| try head.print(a, "const file{d} = @import(\"gen/{s}\");\n", .{ i, gf.rel_zig });
         if (has_bootstrap) try head.appendSlice(a, "const bootstrap = @import(\"bootstrap\");\n");
 
         try spec.appendSlice(a, "pub const spec: lyn.lynz.serve.Spec = .{\n");
@@ -561,12 +561,12 @@ pub const ProjectScan = struct {
             const names = try paramNames(a, self.fnDecl(fi, r.symbol));
             n += 1;
             if (std.mem.eql(u8, r.kind, "page")) {
-                try body.print(a, "fn page{d}(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(f{d}.{s}, req, {s});\n}}\n", .{ n, fi, r.symbol, names });
+                try body.print(a, "fn page{d}(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.{s}, req, {s});\n}}\n", .{ n, fi, r.symbol, names });
                 try pages.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
                 try codegen.appendZigString(a, &pages, file_path);
                 try pages.print(a, ", .render = page{d} }},\n", .{n});
             } else {
-                try body.print(a, "fn endpoint{d}(req: *lyn.Request) anyerror!lyn.Response {{\n    return lyn.lynz.endpointResult(req, try lyn.lynz.callWithRequest(f{d}.{s}, req, {s}));\n}}\n", .{ n, fi, r.symbol, names });
+                try body.print(a, "fn endpoint{d}(req: *lyn.Request) anyerror!lyn.Response {{\n    return lyn.lynz.endpointResult(req, try lyn.lynz.callWithRequest(file{d}.{s}, req, {s}));\n}}\n", .{ n, fi, r.symbol, names });
                 try endpoints.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
                 try codegen.appendZigString(a, &endpoints, file_path);
                 try endpoints.print(a, ", .handler = endpoint{d} }},\n", .{n});
@@ -577,7 +577,7 @@ pub const ProjectScan = struct {
         try spec.appendSlice(a, "    .rpcs = &.{\n");
         for (gen.rpcs) |r| {
             n += 1;
-            try body.print(a, "fn rpc{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, args: std.json.Value) anyerror!lyn.rpc.RpcResult {{\n    return lyn.lynz.callRpc(f{d}.{s}, a, req, args);\n}}\n", .{ n, r.file, r.name });
+            try body.print(a, "fn rpc{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, args: std.json.Value) anyerror!lyn.rpc.RpcResult {{\n    return lyn.lynz.callRpc(file{d}.{s}, a, req, args);\n}}\n", .{ n, r.file, r.name });
             try spec.print(a, "        .{{ .name = \"{s}\", .handler = rpc{d} }},\n", .{ r.name, n });
         }
         try spec.appendSlice(a, "    },\n");
@@ -588,7 +588,7 @@ pub const ProjectScan = struct {
             if (ad.hidden or fnm.is_component) continue;
             n += 1;
             const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
-            try body.print(a, "fn admin{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, input: std.json.Value) anyerror![]u8 {{\n    return lyn.lynz.callAdmin(f{d}.{s}, a, req, input, {s});\n}}\n", .{ n, fi, fnm.name, try paramNames(a, self.fnDecl(fi, fnm.name)) });
+            try body.print(a, "fn admin{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, input: std.json.Value) anyerror![]u8 {{\n    return lyn.lynz.callAdmin(file{d}.{s}, a, req, input, {s});\n}}\n", .{ n, fi, fnm.name, try paramNames(a, self.fnDecl(fi, fnm.name)) });
             try spec.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{fnm.name});
             try codegen.appendZigString(a, &spec, file_path);
             try spec.print(a, ", .handler = admin{d} }},\n", .{n});
@@ -600,13 +600,13 @@ pub const ProjectScan = struct {
             if (std.mem.eql(u8, rel, "pages/layout.lynz")) if (self.fnDecl(fi, "Layout")) |d| {
                 try body.appendSlice(a, "fn layout(children: lyn.Node) lyn.Node {\n    return ");
                 if (d.returnsError()) {
-                    try body.print(a, "f{d}.Layout(children) catch |err| lyn.lynz.failed(\"Layout\", err)", .{fi});
-                } else try body.print(a, "f{d}.Layout(children)", .{fi});
+                    try body.print(a, "file{d}.Layout(children) catch |err| lyn.lynz.failed(\"Layout\", err)", .{fi});
+                } else try body.print(a, "file{d}.Layout(children)", .{fi});
                 try body.appendSlice(a, ";\n}\n");
                 try spec.appendSlice(a, "    .layout = layout,\n");
             };
             if (std.mem.eql(u8, rel, "pages/not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
-                try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(f{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
+                try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
                 try spec.appendSlice(a, "    .not_found = notFound,\n");
             };
         }
