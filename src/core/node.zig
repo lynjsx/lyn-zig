@@ -77,6 +77,12 @@ pub const IslandNode = struct {
     permission: ?[]const u8 = null,
 };
 
+/// Content shown only when `permission` is allowed: what `<Card permission="key" />` compiles to.
+pub const GatedNode = struct {
+    permission: []const u8,
+    children: []const Node,
+};
+
 pub const Node = union(enum) {
     empty: void,
     text: []const u8,
@@ -84,11 +90,53 @@ pub const Node = union(enum) {
     fragment: []const Node,
     element: ElementNode,
     island: IslandNode,
+    gated: GatedNode,
 
     pub fn isEmpty(self: Node) bool {
         return self == .empty;
     }
 };
+
+// A component is a function that returns a Node: `return lyn.node.el("li", &.{}, &.{lyn.node.text(name)})`. The slices
+// in such a call are temporaries in the component's own stack frame, gone by the time the page is rendered. So the
+// builders copy them, into the allocator of the request being handled (see `enterScope`).
+threadlocal var scope_allocator: ?std.mem.Allocator = null;
+threadlocal var unscoped_arena: ?std.heap.ArenaAllocator = null;
+
+/// Makes this thread build nodes in `allocator`, which must free everything at once (an arena). Returns what to pass
+/// to `leaveScope` before the arena goes away. `App.handle` does this for each request. Outside a scope nodes live until
+/// the thread ends: a job or a command that renders many pages should enter one.
+pub fn enterScope(allocator: std.mem.Allocator) ?std.mem.Allocator {
+    const previous = scope_allocator;
+    scope_allocator = allocator;
+    return previous;
+}
+
+pub fn leaveScope(previous: ?std.mem.Allocator) void {
+    scope_allocator = previous;
+}
+
+fn nodeAllocator() std.mem.Allocator {
+    if (scope_allocator) |a| return a;
+    if (unscoped_arena == null) unscoped_arena = .init(std.heap.page_allocator);
+    return unscoped_arena.?.allocator();
+}
+
+fn keep(comptime T: type, items: []const T) ?[]const T {
+    if (items.len == 0 or @inComptime()) return items;
+    return nodeAllocator().dupe(T, items) catch null;
+}
+
+fn keepAttrs(attrs: []const Attr) ?[]const Attr {
+    if (attrs.len == 0 or @inComptime()) return attrs;
+    const copy = nodeAllocator().dupe(Attr, attrs) catch return null;
+    for (copy) |*a| switch (a.value) {
+        .token_list => |l| a.value = .{ .token_list = keep(TokenEntry, l) orelse return null },
+        .style_map => |l| a.value = .{ .style_map = keep(StyleEntry, l) orelse return null },
+        else => {},
+    };
+    return copy;
+}
 
 pub fn empty() Node {
     return .{ .empty = {} };
@@ -105,14 +153,20 @@ pub fn rawHtml(s: []const u8) Node {
 }
 
 pub fn fragment(children: []const Node) Node {
-    return .{ .fragment = children };
+    return .{ .fragment = keep(Node, children) orelse return empty() };
 }
 
+/// `child`, shown only to users who have `permission`.
+pub fn gated(permission: []const u8, child: Node) Node {
+    return .{ .gated = .{ .permission = permission, .children = keep(Node, &.{child}) orelse return empty() } };
+}
+
+/// Out of memory gives an empty node, never an element without its attributes (`permission` is one of them).
 pub fn el(tag: []const u8, attrs: []const Attr, children: []const Node) Node {
     return .{ .element = .{
         .tag = tag,
-        .attrs = attrs,
-        .children = children,
+        .attrs = keepAttrs(attrs) orelse return empty(),
+        .children = keep(Node, children) orelse return empty(),
     } };
 }
 
@@ -315,6 +369,10 @@ fn renderInto(
             for (children) |child| {
                 try renderInto(allocator, out, child, perms);
             }
+        },
+        .gated => |g| {
+            if (!perms.isAllowed(g.permission)) return;
+            for (g.children) |child| try renderInto(allocator, out, child, perms);
         },
         .island => |isl| {
             if (isl.permission) |perm_key| {
@@ -544,4 +602,36 @@ test "attribute numbers, tag names, style keys and permissions from data (H-48)"
     const big = try render(a, el("progress", &.{Attr.float("value", -1.7976931348623157e308)}, &.{}));
     defer a.free(big);
     try std.testing.expect(big.len > 300);
+}
+
+fn testRow(name: []const u8, n: i64) Node {
+    return el("li", &.{ Attr.str("title", name), Attr.int("data-n", n), Attr.tokens("class", &.{.{ .name = name }}) }, &.{ text(name), text("!") });
+}
+
+fn testList(a: []const u8, b: []const u8) Node {
+    return el("ul", &.{}, &.{ testRow(a, 1), testRow(b, 2) });
+}
+
+test "nodes returned by components stay valid after the component returns" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const previous = enterScope(arena.allocator());
+    defer leaveScope(previous);
+    const one = try arena.allocator().dupe(u8, "ada");
+    const two = try arena.allocator().dupe(u8, "bob");
+    // Used to render whatever was on the stack by then, or crash
+    const html = try render(a, testList(one, two));
+    defer a.free(html);
+    try std.testing.expectEqualStrings("<ul><li title=\"ada\" data-n=\"1\" class=\"ada\">ada!</li><li title=\"bob\" data-n=\"2\" class=\"bob\">bob!</li></ul>", html);
+}
+
+test "gated content needs its permission" {
+    const a = std.testing.allocator;
+    const denied = try render(a, gated("billing.view", text("secret")));
+    defer a.free(denied);
+    try std.testing.expectEqualStrings("", denied);
+    const allowed = try renderWithPermissions(a, gated("tasks.view", text("shown")), .{ .check_fn = mockAllowTasks });
+    defer a.free(allowed);
+    try std.testing.expectEqualStrings("shown", allowed);
 }

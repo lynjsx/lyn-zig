@@ -11,6 +11,7 @@ const middleware = @import("middleware.zig");
 const rpc_mod = @import("rpc.zig");
 const context_mod = @import("../core/context.zig");
 const security = @import("security.zig");
+const node_mod = @import("../core/node.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -154,8 +155,15 @@ pub const App = struct {
             }
         }
 
+        // Component nodes built while handling this request
+        var nodes = std.heap.ArenaAllocator.init(req.allocator);
+        defer nodes.deinit();
+        const outer_scope = node_mod.enterScope(nodes.allocator());
+        defer node_mod.leaveScope(outer_scope);
+
         var res = try self.handleInner(req, start_ns, &kind);
         errdefer res.deinit();
+        try defaultCacheControl(req, &res, kind);
         if (self.security_headers) |*sh| try sh.apply(req, &res);
         return res;
     }
@@ -172,6 +180,7 @@ pub const App = struct {
         // Studio is development tooling: never served in production (H-01/H-02)
         if (self.studio) |stu| {
             if (matchesPrefix(req.path, stu.prefix) and !self.production) {
+                kind.* = "studio";
                 const res = try stu.handler(stu.ctx, req);
                 self.recordProfile(req, res.status, "studio", start_ns);
                 return res;
@@ -182,6 +191,19 @@ pub const App = struct {
         const res = try self.pipeline.run(req, dispatchCore, &dispatch_ctx);
         self.recordProfile(req, res.status, kind.*, start_ns);
         return res;
+    }
+
+    /// H-39: a response for one user must not be kept by a shared cache. Without a `Cache-Control` a cache may store
+    /// a page on its own judgement, so answers that depend on who asks get one unless the handler set its own.
+    fn defaultCacheControl(req: *const Request, res: *Response, kind: []const u8) !void {
+        if (res.getHeader("Cache-Control") != null) return;
+        const value = if (std.mem.eql(u8, kind, "rpc") or std.mem.eql(u8, kind, "studio"))
+            "no-store"
+        else if (req.user_id != null or req.header("cookie") != null or req.header("authorization") != null or res.getHeader("Set-Cookie") != null)
+            "private, no-cache"
+        else
+            return;
+        try res.setHeader("Cache-Control", value);
     }
 
     fn recordProfile(self: *App, req: *const Request, status: u16, kind: []const u8, start_ns: i96) void {
@@ -495,4 +517,36 @@ test "static paths refuse dotfiles and traversal (H-10)" {
     try std.testing.expect(!isSafeRelativePath("a//b"));
     try std.testing.expect(isSafeRelativePath(".well-known/security.txt"));
     try std.testing.expect(isSafeRelativePath("css/site.css"));
+}
+
+fn greetPage(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.text(req.allocator, 200, req.user_id orelse "guest");
+}
+
+fn publicPage(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var res = try Response.text(req.allocator, 200, "same for all");
+    try res.setHeader("Cache-Control", "public, max-age=60");
+    return res;
+}
+
+test "responses for one user are not left to shared caches (H-39)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.routes.addPage("/", "Index", greetPage, null);
+    try app.routes.addPage("/public", "Public", publicPage, null);
+    for ([_]struct { []const u8, []const u8, bool, ?[]const u8 }{
+        .{ "GET", "/", false, null },
+        .{ "GET", "/", true, "private, no-cache" },
+        .{ "GET", "/missing", true, "private, no-cache" },
+        .{ "GET", "/public", true, "public, max-age=60" },
+        .{ "POST", "/_lyn/rpc", false, "no-store" },
+    }) |c| {
+        var req = try Request.init(allocator, c[0], c[1]);
+        defer req.deinit();
+        if (c[2]) try req.addHeader("Cookie", "sid=1");
+        var res = try app.handle(&req);
+        defer res.deinit();
+        if (c[3]) |want| try std.testing.expectEqualStrings(want, res.getHeader("Cache-Control").?) else try std.testing.expect(res.getHeader("Cache-Control") == null);
+    }
 }

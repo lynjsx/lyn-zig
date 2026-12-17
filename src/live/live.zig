@@ -190,7 +190,7 @@ pub const LiveHub = struct {
 
         var res = try Response.jsonRaw(req.allocator, 200, json_bytes);
         try res.setHeader("ETag", etag_buf.items);
-        try res.setHeader("Cache-Control", "no-cache");
+        try res.setHeader("Cache-Control", "private, no-cache");
         return res;
     }
 };

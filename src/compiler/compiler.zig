@@ -579,6 +579,23 @@ fn emitZigNode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), elem: *con
     }
 
     if (elem.is_component) {
+        // <Card permission="key" />: the component's output is shown only to users who have the permission
+        const permission: ?jsx.JsxAttrValue = for (elem.attrs.items) |attr| {
+            if (std.mem.eql(u8, attr.name, "permission")) break attr.value;
+        } else null;
+        if (permission) |pv| {
+            try out.appendSlice(allocator, "lyn.node.gated(");
+            switch (pv) {
+                .string_lit => |s| {
+                    try out.append(allocator, '"');
+                    try appendZigEscaped(allocator, out, s);
+                    try out.append(allocator, '"');
+                },
+                .expr => |e| try out.appendSlice(allocator, e),
+                .bool_true => try out.appendSlice(allocator, "\"\""), // no key: never allowed
+            }
+            try out.appendSlice(allocator, ", ");
+        }
         // Component invocation with props struct
         try out.appendSlice(allocator, elem.tag);
         try out.appendSlice(allocator, "(.{");
@@ -601,6 +618,7 @@ fn emitZigNode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), elem: *con
             pcount += 1;
         }
         try out.appendSlice(allocator, "})");
+        if (permission != null) try out.append(allocator, ')');
         return;
     }
 
@@ -903,4 +921,12 @@ test "static component ships 0 bytes JS while interactive component compiles RPC
     try std.testing.expect(std.mem.indexOf(u8, dyn_res.js_code, "__pe.zig.max(") != null);
     try std.testing.expectEqual(@as(usize, 2), dyn_res.permissions.items.len);
     try std.testing.expectEqual(@as(usize, 1), dyn_res.server_rpcs.items.len);
+}
+
+test "permission on a component tag is compiled into a check (H-13)" {
+    const a = std.testing.allocator;
+    var c = try compileSource(a, "pub fn Page() lyn.Node {\n    return (<main><Billing permission=\"billing.view\" plan=\"pro\" /></main>);\n}\n", "p.lynz");
+    defer c.deinit();
+    // It used to be dropped without a word, and the component shown to everyone
+    try std.testing.expect(std.mem.indexOf(u8, c.zig_code, "lyn.node.gated(\"billing.view\", Billing(.{.plan = \"pro\"}))") != null);
 }

@@ -222,7 +222,7 @@ pub const Response = struct {
         var res = Response.init(allocator, 200);
         errdefer res.deinit();
         try res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-        try res.setHeader("Cache-Control", "no-cache");
+        try res.setHeader("Cache-Control", "private, no-cache");
         try res.setHeader("Connection", "keep-alive");
         res.setBodyOwned(try allocator.dupe(u8, events_payload));
         return res;
