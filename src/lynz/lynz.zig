@@ -1,0 +1,545 @@
+//! What the Zig that `lynz` generates from `.lynz` files calls (`lyn.lynz.*`): island state and markers, values
+//! shown in markup, lists, server function and endpoint wrappers, and page rendering. Not meant to be called by hand,
+//! but stable enough that `lynz compile` output can be read and built (see docs/standalone.md).
+const std = @import("std");
+const node = @import("../core/node.zig");
+const page_mod = @import("../core/page.zig");
+const rpc = @import("../http/rpc.zig");
+const security = @import("../http/security.zig");
+const req_mod = @import("../http/request.zig");
+const res_mod = @import("../http/response.zig");
+const runtime = @import("../runtime/embed.zig");
+
+pub const serve = @import("serve.zig");
+
+const Node = node.Node;
+const Attr = node.Attr;
+const Request = req_mod.Request;
+const Response = res_mod.Response;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// State
+
+/// The type a `lyn.state(v)` variable has: what `v` is, with literals made into runtime types (`0` is an `i64`,
+/// `1.5` an `f64`, `"x"` a `[]const u8`, `&[_]T{...}` a `[]const T`).
+pub fn State(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .comptime_int => i64,
+        .comptime_float => f64,
+        .pointer => |p| switch (@typeInfo(p.child)) {
+            .array => |a| []const a.child,
+            else => T,
+        },
+        .null => @compileError("lyn.state(null) has no type: write lyn.state(@as(?T, null))"),
+        .@"struct" => |s| if (s.is_tuple and s.fields.len == 0) []const u8 else T,
+        else => T,
+    };
+}
+
+/// `lyn.state(v)`, `lyn.context("key", v)`, `lyn.liveChannel("channel", v)`: on the server, the value the page
+/// starts with.
+pub fn state(v: anytype) State(@TypeOf(v)) {
+    const T = @TypeOf(v);
+    if (comptime @typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple and @typeInfo(T).@"struct".fields.len == 0) return "";
+    return v;
+}
+
+fn Payload(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .error_union => |e| State(e.payload),
+        else => State(T),
+    };
+}
+
+/// `lyn.live("channel", fetch(args))`: what `fetch` returned, or null when it failed (the page still renders; the
+/// browser asks again when the channel changes).
+pub fn orNull(v: anytype) ?Payload(@TypeOf(v)) {
+    if (comptime @typeInfo(@TypeOf(v)) == .error_union) {
+        const x = v catch |err| {
+            std.log.warn("lyn.live: the first value failed: {s}", .{@errorName(err)});
+            return null;
+        };
+        return x;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Values in markup
+
+/// `v` as text, as the browser runtime shows it after an update (so hydrating changes nothing): strings as they are,
+/// numbers as `{d}` writes them, nothing for a bool or null, a list's items one after another, an enum's name.
+pub fn show(v: anytype) []const u8 {
+    const T = @TypeOf(v);
+    const a = node.scratchAllocator();
+    switch (@typeInfo(T)) {
+        .comptime_int, .int, .comptime_float, .float => {
+            if (comptime @typeInfo(T) == .float) {
+                if (std.math.isNan(v)) return "nan";
+                if (std.math.isInf(v)) return if (v > 0) "inf" else "-inf";
+            }
+            return std.fmt.allocPrint(a, "{d}", .{v}) catch "";
+        },
+        .bool, .null, .void, .undefined => return "",
+        .optional => return if (v) |x| show(x) else "",
+        .@"enum", .enum_literal => return @tagName(v),
+        .pointer => |p| {
+            if (p.size == .slice and p.child == u8) return v;
+            if (p.size == .one) switch (@typeInfo(p.child)) {
+                .array => |arr| {
+                    if (arr.child == u8) return v;
+                    return showList(v[0..]);
+                },
+                else => return show(v.*),
+            };
+            if (p.size == .slice) return showList(v);
+            @compileError("lyn: can't show a " ++ @typeName(T) ++ " in markup");
+        },
+        .array => |arr| {
+            if (arr.child == u8) return a.dupe(u8, &v) catch "";
+            return showList(&v);
+        },
+        .error_union => @compileError("lyn: a value in markup can't be an error union: use try or catch first"),
+        else => @compileError("lyn: can't show a " ++ @typeName(T) ++ " in markup: format it as text first (std.fmt.allocPrint)"),
+    }
+}
+
+fn showList(items: anytype) []const u8 {
+    const a = node.scratchAllocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (items) |it| out.appendSlice(a, show(it)) catch return "";
+    return out.items;
+}
+
+/// A `{value}` in markup: a node as it is, anything else as text.
+pub fn child(v: anytype) Node {
+    if (@TypeOf(v) == Node) return v;
+    if (comptime @typeInfo(@TypeOf(v)) == .optional) {
+        if (@typeInfo(@TypeOf(v)).optional.child == Node) return v orelse node.empty();
+    }
+    return node.text(show(v));
+}
+
+/// `name={value}` on an element: a bool switches a boolean attribute, null leaves it out, numbers are written as
+/// `{d}`, enums by name, strings as they are.
+pub fn attr(name: []const u8, v: anytype) Attr {
+    const T = @TypeOf(v);
+    switch (@typeInfo(T)) {
+        .bool => return Attr.boolean(name, v),
+        .null => return .{ .name = name, .value = .{ .null_val = {} } },
+        .optional => return if (v) |x| attr(name, x) else .{ .name = name, .value = .{ .null_val = {} } },
+        .comptime_int, .int => return Attr.str(name, show(v)),
+        .comptime_float, .float => return Attr.str(name, show(v)),
+        .@"enum", .enum_literal => return Attr.str(name, @tagName(v)),
+        else => return Attr.str(name, show(v)),
+    }
+}
+
+/// A `{value}` the browser updates: `<!--pe:t:N-->value<!---->`.
+pub fn textSlot(comptime n: u32, v: anytype) Node {
+    const marker = std.fmt.comptimePrint("<!--pe:t:{d}-->", .{n});
+    return node.fragment(&.{ node.rawHtml(marker), child(v), node.rawHtml("<!---->") });
+}
+
+/// Markup the browser renders again when state changes (a list, an if/else): between `<!--pe:b:N-->` markers.
+pub fn block(comptime n: u32, inner: Node) Node {
+    const open = std.fmt.comptimePrint("<!--pe:b:{d}-->", .{n});
+    const close = std.fmt.comptimePrint("<!--/pe:b:{d}-->", .{n});
+    return node.fragment(&.{ node.rawHtml(open), inner, node.rawHtml(close) });
+}
+
+/// The rows of `lyn.map(...)` in markup.
+pub const List = struct {
+    items: std.ArrayList(Node) = .empty,
+
+    pub fn add(self: *List, n: Node) void {
+        self.items.append(node.scratchAllocator(), n) catch {};
+    }
+
+    pub fn done(self: *List) Node {
+        return node.fragment(self.items.items);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Islands
+
+/// No state or no props: sent as `{}`
+pub const Empty = struct {};
+pub const empty: Empty = .{};
+
+/// A component the browser makes interactive: its JavaScript, and what of the runtime it needs.
+pub const IslandDef = struct {
+    name: []const u8,
+    js: []const u8,
+    features: runtime.FeatureFlags = .{},
+    helpers: []const []const u8 = &.{},
+};
+
+/// What the islands rendered for one page need (see `renderPage`).
+pub const RenderCtx = struct {
+    allocator: std.mem.Allocator,
+    seq: u32 = 0,
+    defs: std.ArrayList(*const IslandDef) = .empty,
+};
+
+threadlocal var current: ?*RenderCtx = null;
+
+pub fn beginRender(ctx: *RenderCtx) ?*RenderCtx {
+    const prev = current;
+    current = ctx;
+    return prev;
+}
+
+pub fn endRender(prev: ?*RenderCtx) void {
+    current = prev;
+}
+
+/// The root element of an interactive component, marked as an island, followed by its state:
+/// `<root data-pe-id="isl-N" data-pe-comp="Name">` and `<script type="application/json" data-pe-state="isl-N">`.
+/// `data` is `.{ .state = .{...}, .props = .{...} }` (and `.live` for live values).
+pub fn island(def: *const IslandDef, data: anytype, root: Node) Node {
+    const a = node.scratchAllocator();
+    var id_buf: [32]u8 = undefined;
+    var seq: u32 = 0;
+    if (current) |ctx| {
+        seq = ctx.seq;
+        ctx.seq += 1;
+        var known = false;
+        for (ctx.defs.items) |d| if (d == def) {
+            known = true;
+        };
+        if (!known) ctx.defs.append(ctx.allocator, def) catch {};
+    }
+    const id = a.dupe(u8, std.fmt.bufPrint(&id_buf, "isl-{d}", .{seq}) catch "isl-0") catch return root;
+
+    var el = switch (root) {
+        .element => |e| e,
+        // The code generator only wraps elements; anything else stays as it is (and static)
+        else => return root,
+    };
+    var attrs = a.alloc(Attr, el.attrs.len + 2) catch return root;
+    @memcpy(attrs[0..el.attrs.len], el.attrs);
+    attrs[el.attrs.len] = Attr.str("data-pe-id", id);
+    attrs[el.attrs.len + 1] = Attr.str("data-pe-comp", def.name);
+    el.attrs = attrs;
+
+    const json = rpc.encodeValue(a, data) catch |err| blk: {
+        std.log.err("island {s}: its state can't be sent to the browser: {s}", .{ def.name, @errorName(err) });
+        break :blk "{}";
+    };
+    var script: std.ArrayList(u8) = .empty;
+    script.appendSlice(a, "<script type=\"application/json\" data-pe-state=\"") catch return root;
+    script.appendSlice(a, id) catch return root;
+    script.appendSlice(a, "\">") catch return root;
+    security.appendScriptJson(a, &script, json) catch return root;
+    script.appendSlice(a, "</script>") catch return root;
+    return node.fragment(&.{ .{ .element = el }, node.rawHtml(script.items) });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Requests
+
+pub const ParamError = error{ MissingParam, InvalidParam };
+
+/// A page's or endpoint's parameter `name`: the route's `{name}`, else the query string's `name`.
+pub fn param(comptime T: type, req: *Request, name: []const u8) !T {
+    const raw = req.param(name) orelse req.query(name);
+    if (@typeInfo(T) == .optional) {
+        const r = raw orelse return null;
+        return try parse(@typeInfo(T).optional.child, r);
+    }
+    return parse(T, raw orelse return error.MissingParam);
+}
+
+fn parse(comptime T: type, s: []const u8) ParamError!T {
+    return switch (@typeInfo(T)) {
+        .int => std.fmt.parseInt(T, s, 10) catch error.InvalidParam,
+        .float => std.fmt.parseFloat(T, s) catch error.InvalidParam,
+        .bool => if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) true else if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) false else error.InvalidParam,
+        .pointer => if (T == []const u8) s else @compileError("lyn: a route parameter can be a []const u8, an integer, a float or a bool"),
+        .@"enum" => std.meta.stringToEnum(T, s) orelse error.InvalidParam,
+        else => @compileError("lyn: a route parameter can be a []const u8, an integer, a float or a bool"),
+    };
+}
+
+/// The uploaded file of form field `name` (or the only one) of a multipart request.
+pub fn upload(req: *Request, name: []const u8) !req_mod.UploadedFile {
+    const mp = try req.allocator.create(req_mod.MultipartData);
+    mp.* = try req.parseMultipart(req.allocator);
+    if (mp.file(name)) |f| return f;
+    if (mp.files.items.len == 1) return mp.files.items[0];
+    return error.MissingUpload;
+}
+
+fn Unwrapped(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .error_union => |e| e.payload,
+        else => T,
+    };
+}
+
+/// What a server function returned, as its RPC result (a `[]const u8` is a string).
+pub fn rpcResult(allocator: std.mem.Allocator, result: anytype) !rpc.RpcResult {
+    const v: Unwrapped(@TypeOf(result)) = if (comptime @typeInfo(@TypeOf(result)) == .error_union) try result else result;
+    if (@TypeOf(v) == rpc.RpcResult) return v;
+    if (@TypeOf(v) == void) return .{ .ok_json = try allocator.dupe(u8, "null") };
+    return rpc.okValue(allocator, v);
+}
+
+pub fn badArgs() rpc.RpcResult {
+    return .{ .err = .{ .status = 400, .message = "Invalid arguments" } };
+}
+
+/// What an endpoint returned, as its response: a `[]const u8` is the JSON body as it is, a `lyn.Response` is sent,
+/// `void` is `204`, anything else is written as JSON.
+pub fn endpointResult(req: *Request, result: anytype) !Response {
+    const v: Unwrapped(@TypeOf(result)) = if (comptime @typeInfo(@TypeOf(result)) == .error_union) try result else result;
+    const T = @TypeOf(v);
+    if (T == Response) return v;
+    if (T == void) return Response.noContent(req.allocator);
+    if (comptime isString(T)) return Response.jsonRaw(req.allocator, 200, v);
+    return Response.jsonValue(req.allocator, 200, v);
+}
+
+fn isString(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| (p.size == .slice and p.child == u8) or (p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8),
+        else => false,
+    };
+}
+
+/// A component of another component that returned an error: logged, and nothing is shown in its place.
+pub fn failed(name: []const u8, err: anyerror) Node {
+    std.log.err("<{s}> failed: {s}", .{ name, @errorName(err) });
+    return node.empty();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Calling the project's functions
+
+fn isInjected(comptime T: type) bool {
+    return T == *Request or T == std.mem.Allocator;
+}
+
+fn fnInfo(comptime f: anytype) std.builtin.Type.Fn {
+    return @typeInfo(@TypeOf(f)).@"fn";
+}
+
+/// What `f` returns, without its error.
+pub fn Ret(comptime f: anytype) type {
+    return Unwrapped(fnInfo(f).return_type.?);
+}
+
+/// Calls page or endpoint function `f` for `req`: a `*lyn.Request` or `std.mem.Allocator` parameter gets the request
+/// or its allocator, a `lyn.UploadedFile` the file of the field of that name, any other the route parameter or query
+/// value of its name (`names`, the parameter names in order), parsed as its type.
+pub fn callWithRequest(comptime f: anytype, req: *Request, comptime names: []const []const u8) !Ret(f) {
+    const info = comptime fnInfo(f);
+    var args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    inline for (info.param_types, 0..) |pt, i| {
+        const T = pt orelse @compileError("lyn: a page or endpoint can't have generic parameters");
+        if (T == *Request) {
+            args[i] = req;
+        } else if (T == std.mem.Allocator) {
+            args[i] = req.allocator;
+        } else if (T == req_mod.UploadedFile) {
+            args[i] = try upload(req, names[i]);
+        } else {
+            args[i] = try param(T, req, names[i]);
+        }
+    }
+    const r = @call(.auto, f, args);
+    return if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r;
+}
+
+fn simpleArg(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool => true,
+        .optional => |o| simpleArg(o.child),
+        .pointer => T == []const u8,
+        else => T == std.json.Value,
+    };
+}
+
+fn decodeArg(comptime T: type, allocator: std.mem.Allocator, v: std.json.Value) !T {
+    if (comptime simpleArg(T)) return rpc.decodeOne(T, v);
+    return std.json.parseFromValueLeaky(T, allocator, v, .{ .ignore_unknown_fields = true }) catch error.InvalidArguments;
+}
+
+/// Calls server function `f` with the JSON arguments the browser sent (`args`, an array, one per parameter that
+/// isn't a `*lyn.Request` or an allocator). Arguments that don't fit the parameters are a 400, never a crash.
+pub fn callRpc(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, args: std.json.Value) !rpc.RpcResult {
+    const info = comptime fnInfo(f);
+    if (args != .array) return badArgs();
+    const items = args.array.items;
+    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    comptime var j: usize = 0;
+    inline for (info.param_types, 0..) |pt, i| {
+        const T = pt orelse @compileError("lyn: a server function can't have generic parameters");
+        if (T == *Request) {
+            call_args[i] = req;
+        } else if (T == std.mem.Allocator) {
+            call_args[i] = allocator;
+        } else {
+            if (j < items.len and items[j] != .null) {
+                call_args[i] = decodeArg(T, allocator, items[j]) catch return badArgs();
+            } else if (comptime @typeInfo(T) == .optional) {
+                call_args[i] = null;
+            } else return badArgs();
+            j += 1;
+        }
+    }
+    if (items.len > j) return badArgs();
+    return rpcResult(allocator, @call(.auto, f, call_args));
+}
+
+/// Calls the function of an Admin Console panel: parameters by name from the panel's input (an object), or in order
+/// (an array). What it returns is the panel's JSON (a `[]const u8` is JSON already).
+pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, input: std.json.Value, comptime names: []const []const u8) ![]u8 {
+    const info = comptime fnInfo(f);
+    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
+    comptime var j: usize = 0;
+    inline for (info.param_types, 0..) |pt, i| {
+        const T = pt orelse @compileError("lyn: an admin function can't have generic parameters");
+        if (T == *Request) {
+            call_args[i] = req;
+        } else if (T == std.mem.Allocator) {
+            call_args[i] = allocator;
+        } else {
+            const v: ?std.json.Value = switch (input) {
+                .object => |o| o.get(names[i]),
+                .array => |arr| if (j < arr.items.len) arr.items[j] else null,
+                else => null,
+            };
+            if (v != null and v.? != .null) {
+                call_args[i] = try decodeArg(T, allocator, v.?);
+            } else if (comptime @typeInfo(T) == .optional) {
+                call_args[i] = null;
+            } else return error.InvalidArguments;
+            j += 1;
+        }
+    }
+    const r = @call(.auto, f, call_args);
+    const v = if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r;
+    if (comptime isString(@TypeOf(v))) return allocator.dupe(u8, v);
+    if (@TypeOf(v) == void) return allocator.dupe(u8, "null");
+    return rpc.encodeValue(allocator, v);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pages
+
+pub const PageFn = *const fn (req: *Request) anyerror!Node;
+pub const LayoutFn = *const fn (children: Node) Node;
+
+/// How pages of an app are put together (see serve.zig, which fills it in from the project).
+pub const PageSetup = struct {
+    title_prefix: []const u8 = "",
+    stylesheet_href: ?[]const u8 = null,
+    spa: bool = true,
+    hot: bool = false,
+    layout: ?LayoutFn = null,
+    /// Set in development when the last build failed: pages show it (and the browser's overlay picks it up)
+    error_text: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator) ?[]const u8 = null,
+    error_ctx: ?*anyopaque = null,
+    permission_check: ?node.PermissionCheckFn = null,
+    permission_ctx_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?*anyopaque = null,
+    setup_ctx: ?*anyopaque = null,
+    csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
+};
+
+/// Renders page component `render` into a whole document, with its layout, its islands' JavaScript and what of the
+/// runtime they need.
+pub fn renderPage(setup: *const PageSetup, title: []const u8, status: u16, render: PageFn, req: *Request) !Response {
+    const a = req.allocator;
+    if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
+        return Response.htmlOwned(a, 500, try errorPage(a, text));
+    };
+
+    var ctx: RenderCtx = .{ .allocator = a };
+    defer ctx.defs.deinit(a);
+    const prev = beginRender(&ctx);
+    defer endRender(prev);
+
+    var body = try render(req);
+    // SPA navigation swaps what is inside the layout's slot
+    if (setup.layout) |layout| body = layout(node.el("lyn-slot", &.{Attr.str("data-pe-slot", "Layout")}, &.{body}));
+
+    var perms: node.PermissionContext = .{};
+    if (setup.permission_check) |check| perms = .{
+        .check_fn = check,
+        .ctx = if (setup.permission_ctx_for) |f| f(setup.setup_ctx, req) else null,
+    };
+    const html = node.renderWithPermissions(a, body, perms) catch |err| switch (err) {
+        error.RenderTooDeep => return Response.html(a, 500, "<!DOCTYPE html><title>Error</title><h1>500</h1><p>This page nests too deep to render.</p>"),
+        else => return err,
+    };
+    defer a.free(html);
+
+    var pg = page_mod.Page.init(a);
+    defer pg.deinit();
+    pg.setTitle(if (setup.title_prefix.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ setup.title_prefix, title }) else title);
+    pg.hot = setup.hot;
+    pg.spa = setup.spa;
+    pg.status = status;
+    if (setup.csp_nonce_for) |f| pg.csp_nonce = f(req);
+    if (setup.layout != null) pg.layout_name = "Layout";
+    if (setup.stylesheet_href) |href| {
+        const link = try std.fmt.allocPrint(a, "<link rel=\"stylesheet\" href=\"{s}\">", .{href});
+        try pg.addHead(link);
+    }
+    pg.has_islands = ctx.defs.items.len > 0;
+    for (ctx.defs.items) |d| {
+        try pg.addIslandScript(d.js);
+        inline for (@typeInfo(runtime.FeatureFlags).@"struct".field_names) |f| {
+            if (@field(d.features, f)) @field(pg.features, f) = true;
+        }
+        for (d.helpers) |h| try pg.useHelper(h);
+    }
+    const doc = try pg.renderDocument(a, html);
+    return Response.htmlOwned(a, status, doc);
+}
+
+/// The development error page: what failed, escaped.
+pub fn errorPage(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Lyn error</title><meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head><body style=\"font-family:ui-monospace,monospace;padding:24px\"><h1>Build failed</h1><pre>");
+    try node.escapeHtml(allocator, &out, text);
+    try out.appendSlice(allocator, "</pre><script src=\"/_lyn/lyn.js\"></script><script src=\"/_lyn/nav.js\"></script><script src=\"/_lyn/hmr.js\"></script></body></html>\n");
+    return out.toOwnedSlice(allocator);
+}
+
+test "values in markup are shown as the browser shows them (DC-16)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prev = node.enterScope(arena.allocator());
+    defer node.leaveScope(prev);
+    try std.testing.expectEqualStrings("312", show([_]i64{ 3, 1, 2 }));
+    try std.testing.expectEqualStrings("", show(false));
+    try std.testing.expectEqualStrings("", show(@as(?i64, null)));
+    try std.testing.expectEqualStrings("0.30000000000000004", show(@as(f64, 0.1) + @as(f64, 0.2)));
+    try std.testing.expectEqualStrings("-0", show(@as(f64, -0.0)));
+    try std.testing.expectEqualStrings("hi", show("hi"));
+    const s: State(@TypeOf(0)) = state(0);
+    try std.testing.expectEqual(@as(i64, 0), s);
+    const t: []const u8 = state("x");
+    try std.testing.expectEqualStrings("x", t);
+}
+
+test "an island is its root element marked, then its state, escaped for a script element" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const prev = node.enterScope(arena.allocator());
+    defer node.leaveScope(prev);
+    const def: IslandDef = .{ .name = "Counter", .js = "" };
+    var ctx: RenderCtx = .{ .allocator = arena.allocator() };
+    const prev_ctx = beginRender(&ctx);
+    defer endRender(prev_ctx);
+    const n = island(&def, .{ .state = .{ .msg = "</script><b>" }, .props = empty }, node.el("div", &.{}, &.{textSlot(0, "x")}));
+    const html = try node.render(arena.allocator(), n);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<div data-pe-id=\"isl-0\" data-pe-comp=\"Counter\"><!--pe:t:0-->x<!----></div>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "{\"state\":{\"msg\":\"\\u003c/script\\u003e\\u003cb\\u003e\"},\"props\":{}}") != null);
+    try std.testing.expectEqual(@as(usize, 1), ctx.defs.items.len);
+}

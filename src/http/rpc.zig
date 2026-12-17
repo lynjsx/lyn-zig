@@ -527,7 +527,7 @@ pub fn decodeArgs(comptime T: type, args: std.json.Value) DecodeError!T {
     return out;
 }
 
-fn decodeOne(comptime F: type, v: std.json.Value) DecodeError!F {
+pub fn decodeOne(comptime F: type, v: std.json.Value) DecodeError!F {
     switch (@typeInfo(F)) {
         .optional => |o| return try decodeOne(o.child, v),
         .int => return switch (v) {

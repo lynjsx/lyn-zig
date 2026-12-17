@@ -6,6 +6,8 @@ const build_options = @import("lyn_build_options");
 const compiler = @import("../compiler/compiler.zig");
 const jsx_parser = @import("../compiler/jsx_parser.zig");
 const project = @import("../compiler/project.zig");
+const codegen = @import("../compiler/codegen.zig");
+const serve_mod = @import("../lynz/serve.zig");
 const uikit = @import("../ui/uikit.zig");
 const lsp_mod = @import("../lsp/server.zig");
 const mesh_mod = @import("../service/mesh.zig");
@@ -25,7 +27,6 @@ const live_mod = @import("../live/live.zig");
 const queue_mod = @import("../queue/queue.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
-const demo_mod = @import("../demo/demo_runtime.zig");
 const security = @import("../http/security.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -54,9 +55,9 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.eql(u8, cmd, "new")) return cmdNew(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "check")) return cmdCheck(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "list")) return cmdList(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "compile") or std.mem.eql(u8, cmd, "cache")) return cmdCompile(allocator, io, rest, out);
+    if (std.mem.eql(u8, cmd, "compile") or std.mem.eql(u8, cmd, "cache")) return cmdCompile(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "clear")) return cmdClear(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "build")) return cmdBuild(allocator, io, rest, out);
+    if (std.mem.eql(u8, cmd, "build")) return cmdBuild(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "serve")) return cmdServe(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "split:plan")) return cmdSplitPlan(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "lsp")) return cmdLsp(allocator, io);
@@ -83,12 +84,15 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\
         \\Commands:
         \\  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Zig application
-        \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--split] [--replicas N] [--service name]
-        \\                                                 Start live dev server + Studio (/_lyn/studio) + Admin (/_lyn/admin)
+        \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot]
+        \\                                                 Build the project's app, run it, rebuild on changes:
+        \\                                                 Studio (/_lyn/studio) + Admin (/_lyn/admin)
         \\  check [target] [--format=text|github|json]     Static-check all .lynz files & routes
         \\  list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
-        \\  compile <file|dir> [--out-zig=...] [--out-js=...]  Compile .lynz files to Zig + JS
-        \\  build [target] [--out dist] [--static]         Compile .lynz cache and build standalone binary or static bundle
+        \\  compile <file|dir> [--out-zig=...] [--app-out=...]
+        \\                                                 Show the Zig a .lynz file becomes, or write the app of a project
+        \\  build [target] [--out dist] [--optimize ReleaseSafe]
+        \\                                                 Build the project's app into one program: <out>/app
         \\  test [target]                                  Run static checks and `zig build test`
         \\  migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
         \\  queue:work|status|failed|retry [target]        Inspect or process durable background job queue
@@ -99,7 +103,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  make <Folder/Name> [--island]                  Generate a .lynz component
         \\  make:model|migration|crud|job|mail <Name>      Generate backend models, migrations, CRUD pages, jobs, mailers
         \\  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
-        \\  cache [target] / clear [target]                Precompile or clean .lyn-cache/
+        \\  cache [target] / clear [target]                Write the app into .lyn-cache/app, or delete .lyn-cache/
         \\  version / help                                 Print version or help
         \\
     );
@@ -132,7 +136,8 @@ fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8
                 (std.mem.eql(u8, a, "--host") or std.mem.eql(u8, a, "--port") or
                 std.mem.eql(u8, a, "--replicas") or std.mem.eql(u8, a, "--service") or
                 std.mem.eql(u8, a, "--format") or std.mem.eql(u8, a, "--out") or
-                std.mem.eql(u8, a, "--out-zig") or std.mem.eql(u8, a, "--out-js") or
+                std.mem.eql(u8, a, "--out-zig") or std.mem.eql(u8, a, "--app-out") or std.mem.eql(u8, a, "--lyn-root") or
+                std.mem.eql(u8, a, "--optimize") or
                 std.mem.eql(u8, a, "--queue") or std.mem.eql(u8, a, "--steps")))
             {
                 skip_next = true;
@@ -169,7 +174,7 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
 
     try writeScaffoldFile(allocator, io, dir, "lyn.json",
         \\{
-        \\  "sources": { "ui": "app" },
+        \\  "sources": "ui",
         \\  "cache": ".lyn-cache",
         \\  "pages": "ui/pages",
         \\  "public": "public",
@@ -196,7 +201,7 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
         \\.env.*
         \\!.env.example
         \\.lyn-cache/
-        \\.lyn-demo.db*
+        \\dist/
         \\*.db
         \\*.sqlite*
         \\storage/
@@ -211,22 +216,25 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
     , force);
 
     try writeScaffoldFile(allocator, io, dir, "ui/pages/index.lynz",
+        \\const std = @import("std");
         \\const lyn = @import("lyn");
         \\
-        \\pub fn greetServer(name: []const u8) ![]const u8 {
-        \\    return name;
+        \\// A server function: called from the browser below, it runs here, on the server
+        \\pub fn greetServer(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+        \\    return std.fmt.allocPrint(allocator, "Hello from Zig, {s}!", .{name});
         \\}
         \\
         \\//lyn:route GET /
         \\pub fn Index() lyn.Node {
         \\    var count = lyn.state(0);
-        \\    var name = lyn.state("Zig");
+        \\    var greeting = lyn.state("Not called yet");
         \\    return (
         \\        <main>
         \\            <h1>Welcome to Lyn-Zig!</h1>
         \\            <p>Count: {count}</p>
         \\            <button onClick={() => count += 1}>Increment</button>
-        \\            <button onClick={() => name = greetServer(name)}>Ping Server RPC</button>
+        \\            <button onClick={() => greeting = greetServer("Zig")}>Ping Server RPC</button>
+        \\            <p>Server says: {greeting}</p>
         \\        </main>
         \\    );
         \\}
@@ -264,36 +272,8 @@ pub fn devErrorHtml(allocator: std.mem.Allocator, err_text: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// How `lynz serve` runs, decided from the process environment first, then the project's `.env` (H-02).
-pub const ServeMode = struct {
-    production: bool,
-    secret: ?[]const u8,
-    admin_password: ?[]const u8,
-    admin_password_hash: ?[]const u8,
-
-    pub fn resolve(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env) ServeMode {
-        const lookup = struct {
-            fn f(e: ?*const std.process.Environ.Map, file: *const env_mod.Env, key: []const u8) ?[]const u8 {
-                if (e) |m| if (m.get(key)) |v| return v;
-                return file.get(key);
-            }
-        }.f;
-        const production = security.isProductionValue(lookup(environ, env, "LYN_ENV")) or
-            security.isProductionValue(lookup(environ, env, "APP_ENV"));
-        return .{
-            .production = production,
-            .secret = lookup(environ, env, "APP_SECRET"),
-            .admin_password = lookup(environ, env, "ADMIN_PASSWORD"),
-            .admin_password_hash = lookup(environ, env, "ADMIN_PASSWORD_HASH"),
-        };
-    }
-
-    /// Production refuses to start without a strong APP_SECRET.
-    pub fn check(self: ServeMode) !void {
-        if (!self.production) return;
-        try security.requireSecret(self.secret orelse return error.WeakSecret);
-    }
-};
+/// How the app runs, decided from the process environment first, then the project's `.env` (H-02).
+pub const ServeMode = serve_mod.ServeMode;
 
 fn writeScaffoldFile(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8, data: []const u8, force: bool) !void {
     const full = try std.fs.path.join(allocator, &.{ dir, rel });
@@ -361,10 +341,11 @@ fn cmdList(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         try out.print("  {s:<6} {s:<28} [{s}] {s} ({s})\n", .{ r.method, r.path, r.kind, r.symbol, r.source_file });
     }
     try out.writeAll("\nServer RPCs & Permissions:\n");
+    // Server functions the browser calls (and only those are reachable over POST /_lyn/rpc)
+    if (scan.gen) |gen| for (gen.rpcs) |r| {
+        try out.print("  RPC        {s} ({s})\n", .{ r.name, scan.files.items[r.file].source_path });
+    };
     for (scan.files.items) |f| {
-        for (f.server_rpcs.items) |rpc_name| {
-            try out.print("  RPC        {s} ({s})\n", .{ rpc_name, f.source_path });
-        }
         for (f.permissions.items) |p| {
             try out.print("  PERMISSION {s} [{s}] ({s})\n", .{ p.key, p.source_kind, p.source_file });
         }
@@ -372,1024 +353,337 @@ fn cmdList(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     return 0;
 }
 
-fn cmdCompile(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+fn cmdCompile(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const target = firstPositional(args, ".");
     if (std.mem.endsWith(u8, target, ".lynz")) {
+        // One file on its own: the components and server functions of other files are unknown to it
         const src = try std.Io.Dir.cwd().readFileAlloc(io, target, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(src);
-        var res = try compiler.compileSource(allocator, src, target);
-        defer res.deinit();
-
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const res = try codegen.generate(arena.allocator(), &.{.{ .path = target, .rel = std.fs.path.basename(target), .src = src }});
+        const diags = try project.formatDiagnostics(allocator, res.diagnostics, .text);
+        defer allocator.free(diags);
         if (flagValue(args, "--out-zig")) |oz| {
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = oz, .data = res.zig_code });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = oz, .data = res.files[0].code });
         } else {
-            try out.print("=== Zig SSR ({s}) ===\n{s}\n", .{ target, res.zig_code });
+            try out.print("=== Zig ({s}) ===\n{s}\n", .{ target, res.files[0].code });
         }
-        if (flagValue(args, "--out-js")) |oj| {
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = oj, .data = res.js_code });
-        } else if (res.js_code.len > 0) {
-            try out.print("=== Browser JS ({d} bytes) ===\n{s}\n", .{ res.js_code.len, res.js_code });
+        if (res.files[0].islands == 0) {
+            try out.writeAll("=== Browser JS: 0 bytes (no islands) ===\n");
         } else {
-            try out.writeAll("=== Browser JS: 0 bytes (static component) ===\n");
+            try out.print("=== {d} island(s): their browser code is the `.js` of each `lyn.lynz.IslandDef` above ===\n", .{res.files[0].islands});
         }
+        try out.writeAll(diags);
         return if (res.hasErrors()) 1 else 0;
     }
 
     var scan = try project.ProjectScan.scan(allocator, io, target);
     defer scan.deinit();
-    const written = try scan.emitCache(io);
-    try out.print("Compiled {d} .lynz file(s) into {s}/{s}/gen/\n", .{ written, target, scan.config.cache_dir });
-    return if (scan.hasErrors()) 1 else 0;
+    const diags = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
+    defer allocator.free(diags);
+    try out.writeAll(diags);
+    if (scan.hasErrors()) return 1;
+    const lyn_root = if (flagValue(args, "--lyn-root")) |r| try allocator.dupe(u8, r) else (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
+    defer allocator.free(lyn_root);
+    const app_dir = try scan.emitApp(io, .{ .lyn_root = lyn_root, .sqlite = build_options.enable_sqlite, .out_dir = flagValue(args, "--app-out") });
+    defer allocator.free(app_dir);
+    try out.print("Compiled {d} .lynz file(s) into {s}/ (gen/ has the Zig of each file; `zig build` there builds the app)\n", .{ scan.files.items.len, app_dir });
+    return 0;
 }
 
 fn cmdClear(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const target = firstPositional(args, ".");
-    const cache_path = try std.fs.path.join(allocator, &.{ target, ".lyn-cache" });
+    var cfg = try project.ProjectConfig.loadOrDefault(allocator, io, target);
+    defer cfg.deinit(allocator);
+    const cache_path = try std.fs.path.join(allocator, &.{ target, cfg.cache_dir });
     defer allocator.free(cache_path);
     std.Io.Dir.cwd().deleteTree(io, cache_path) catch {};
     try out.print("Cleared {s}\n", .{cache_path});
     return 0;
 }
 
-fn cmdBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+/// `lynz build`: the project's app as one program (ReleaseSafe), copied to `<target>/<out>/app`.
+fn cmdBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const target = firstPositional(args, ".");
-    var scan = try project.ProjectScan.scan(allocator, io, target);
-    defer scan.deinit();
-    if (scan.hasErrors()) {
-        const msg = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
-        defer allocator.free(msg);
-        try out.writeAll(msg);
+    if (hasFlag(args, "--static")) {
+        try out.writeAll("lynz build --static is not supported: pages are rendered per request. Build the app and run it.\n");
         return 1;
     }
-    const written = try scan.emitCache(io);
-    const out_dir = flagValue(args, "--out") orelse "dist";
-    if (hasFlag(args, "--static")) {
-        const full_out = try std.fs.path.join(allocator, &.{ target, out_dir });
-        defer allocator.free(full_out);
-        try std.Io.Dir.cwd().createDirPath(io, full_out);
-        var pg = page_mod.Page.init(allocator);
-        defer pg.deinit();
-        pg.spa = false;
-        pg.setTitle("Lyn-Zig Static Build");
-        const html = try pg.renderDocument(allocator, "<main><h1>Lyn-Zig Static Export</h1></main>");
-        defer allocator.free(html);
-        const idx_path = try std.fs.path.join(allocator, &.{ full_out, "index.html" });
-        defer allocator.free(idx_path);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = idx_path, .data = html });
-        try out.print("Static bundle exported ({d} template(s)) -> {s}\n", .{ written, full_out });
-        return 0;
-    }
-    try out.print("Compiled {d} .lynz file(s) into {s}/{s}/gen/. Run `zig build -Doptimize=ReleaseSafe` for native binary.\n", .{ written, target, scan.config.cache_dir });
+    const lyn_root = (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
+    defer allocator.free(lyn_root);
+    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = flagValue(args, "--optimize") orelse "ReleaseSafe" };
+    var failure: std.ArrayList(u8) = .empty;
+    defer failure.deinit(allocator);
+    try out.print("Building {s} ({s})...\n", .{ target, builder.optimize });
+    try out.flush();
+    const app_dir = (try builder.build(&failure)) orelse {
+        try out.writeAll(failure.items);
+        return 1;
+    };
+    defer allocator.free(app_dir);
+    const exe = try std.fs.path.join(allocator, &.{ app_dir, "zig-out", "bin", "app" });
+    defer allocator.free(exe);
+    const out_dir = try std.fs.path.join(allocator, &.{ target, flagValue(args, "--out") orelse "dist" });
+    defer allocator.free(out_dir);
+    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    const dest = try std.fs.path.join(allocator, &.{ out_dir, "app" });
+    defer allocator.free(dest);
+    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), exe, std.Io.Dir.cwd(), dest, io, .{});
+    try out.print("Built {s}: run it in the project folder (it reads .env and serves public/): ./{s}/app --port 8080\n", .{ dest, flagValue(args, "--out") orelse "dist" });
     return 0;
 }
 
-pub const DevPageCtx = struct {
+/// The lyn-zig checkout the apps of `.lynz` projects build against: `LYN_ZIG_ROOT`, else the checkout this `lynz` was
+/// built in (`zig-out/bin/lynz` is two folders down from it).
+fn findLynRoot(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]u8 {
+    const cwd = std.Io.Dir.cwd();
+    if (environ) |e| if (e.get("LYN_ZIG_ROOT")) |r| {
+        const real = cwd.realPathFileAlloc(io, r, allocator) catch return null;
+        defer allocator.free(real);
+        return try allocator.dupe(u8, real);
+    };
+    const exe_dir = std.process.executableDirPathAlloc(io, allocator) catch return null;
+    defer allocator.free(exe_dir);
+    var dir: []const u8 = exe_dir;
+    var up: usize = 0;
+    while (up < 3) : (up += 1) {
+        const probe = try std.fs.path.join(allocator, &.{ dir, "src", "lynz", "serve.zig" });
+        defer allocator.free(probe);
+        if (cwd.access(io, probe, .{})) |_| return try allocator.dupe(u8, dir) else |_| {}
+        dir = std.fs.path.dirname(dir) orelse return null;
+    }
+    return null;
+}
+
+fn noLynRoot(out: *std.Io.Writer) !u8 {
+    try out.writeAll(
+        \\lynz builds each project into a Zig program that uses the lyn-zig sources, and could not find them.
+        \\Set LYN_ZIG_ROOT to your lyn-zig checkout (the folder with build.zig), or run the lynz that `zig build`
+        \\made in that checkout (zig-out/bin/lynz).
+        \\
+    );
+    return 1;
+}
+
+/// The app a `.lynz` project is: written to `<target>/<cache>/app` and built there with `zig build`.
+const AppBuild = struct {
+    allocator: std.mem.Allocator,
     io: std.Io,
-    project_name: []const u8,
-    route_path: []const u8,
-    symbol: []const u8,
-    source_file: []const u8,
-    layout_file: ?[]const u8 = null,
-    stylesheet_href: []const u8 = "/app.css",
-    hot: bool,
-    hmr_hub: ?*hmr_mod.HmrHub = null,
-    demo: ?*demo_mod.DemoRuntime = null,
-    status: u16 = 200,
-    /// Decides who sees elements with a `permission`. Without one they are always shown.
-    admin: ?*admin_mod.AdminPanel = null,
+    target: []const u8,
+    lyn_root: []const u8,
+    environ: ?*const std.process.Environ.Map,
+    optimize: []const u8 = "Debug",
 
-    fn showsGated(self: *const DevPageCtx, req: *const req_mod.Request) bool {
-        const adm = self.admin orelse return true;
-        return adm.accessOf(req) != .none;
+    /// The folder of the built app (the caller frees it); null when the project doesn't compile, with what went wrong
+    /// in `failure` (the generated files' paths turned back into the `.lynz` files' paths).
+    fn build(self: *const AppBuild, failure: *std.ArrayList(u8)) !?[]u8 {
+        const allocator = self.allocator;
+        var scan = try project.ProjectScan.scan(allocator, self.io, self.target);
+        defer scan.deinit();
+        if (scan.hasErrors()) {
+            const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
+            defer allocator.free(report);
+            try failure.appendSlice(allocator, report);
+            return null;
+        }
+        const app_dir = scan.emitApp(self.io, .{ .lyn_root = self.lyn_root, .sqlite = build_options.enable_sqlite }) catch |err| {
+            try failure.print(allocator, "could not write the app: {s}{s}\n", .{ @errorName(err), if (err == error.BootstrapNotFound) " (the \"bootstrap\" file of lyn.json)" else "" });
+            return null;
+        };
+        const zig_exe = if (self.environ) |e| e.get("ZIG") orelse "zig" else "zig";
+        const opt_arg = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{self.optimize});
+        defer allocator.free(opt_arg);
+        const res = std.process.run(allocator, self.io, .{
+            .argv = &.{ zig_exe, "build", opt_arg },
+            .cwd = .{ .path = app_dir },
+            .stderr_limit = .limited(4 * 1024 * 1024),
+            .stdout_limit = .limited(4 * 1024 * 1024),
+        }) catch |err| {
+            try failure.print(allocator, "could not run `{s} build` in {s}: {s} (set ZIG to the zig executable)\n", .{ zig_exe, app_dir, @errorName(err) });
+            allocator.free(app_dir);
+            return null;
+        };
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        if (res.term == .exited and res.term.exited == 0) return app_dir;
+        defer allocator.free(app_dir);
+        try appendMappedErrors(allocator, self.io, failure, &scan, app_dir, res.stderr);
+        return null;
     }
 };
 
-/// `lynz serve` has no user accounts: whoever may use the Admin Console passes `//lyn:auth` and `//lyn:permission`.
-/// That is the admin password in production, and any local request in development.
-fn serveGuard(raw: ?*anyopaque, req: *const req_mod.Request, _: []const u8, auth_required: bool, ability: ?[]const u8, permission: ?[]const u8) bool {
-    if (!auth_required and ability == null and permission == null) return true;
-    const adm: *admin_mod.AdminPanel = @ptrCast(@alignCast(raw.?));
-    return adm.accessOf(req) != .none;
-}
-
-/// Puts the `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` directives of the project on its routes and server
-/// functions (H-13).
-fn applyDirectives(app: *app_mod.App, scan: *const project.ProjectScan, adm: *admin_mod.AdminPanel) void {
-    app.rpc.setGuard(serveGuard, adm);
-    for (scan.files.items) |f| {
-        for (f.functions.items) |fnm| {
-            const d = &fnm.directives;
-            for (app.routes.routes.items) |*r| {
-                if (!std.mem.eql(u8, r.name, fnm.name) or !std.mem.eql(u8, r.source_file, f.source_path)) continue;
-                applyTo(r, d);
-                if (d.auth) |a| r.auth_redirect = a.redirect;
-                // `lynz serve` has no middlewares of the project: in production what names one is refused
-                if (app.production) r.middlewares = d.middlewares.items;
-            }
-            if (!fnm.is_component) if (app.rpc.entries.getPtr(fnm.name)) |e| {
-                applyTo(e, d);
-                if (app.production and d.middlewares.items.len > 0) e.middlewares = d.middlewares.items;
-            };
-        }
+/// The compiler's messages about `gen/pages/index.zig` are about `ui/pages/index.lynz`: a generated file keeps the
+/// lines of its `.lynz` file.
+fn appendMappedErrors(allocator: std.mem.Allocator, io: std.Io, out: *std.ArrayList(u8), scan: *const project.ProjectScan, app_dir: []const u8, text: []const u8) !void {
+    const gen = scan.gen orelse return out.appendSlice(allocator, text);
+    var mapped: []u8 = try allocator.dupe(u8, text);
+    defer allocator.free(mapped);
+    const real_app = std.Io.Dir.cwd().realPathFileAlloc(io, app_dir, allocator) catch null;
+    defer if (real_app) |r| allocator.free(r);
+    for ([_]?[]const u8{ real_app, app_dir }) |maybe| {
+        const p = maybe orelse continue;
+        const with_slash = try std.fmt.allocPrint(allocator, "{s}/", .{p});
+        defer allocator.free(with_slash);
+        const next = try std.mem.replaceOwned(u8, allocator, mapped, with_slash, "");
+        allocator.free(mapped);
+        mapped = next;
+    }
+    for (gen.files, 0..) |gf, i| {
+        const from = try std.fmt.allocPrint(allocator, "gen/{s}:", .{gf.rel_zig});
+        defer allocator.free(from);
+        const lynz_path = try std.fs.path.join(allocator, &.{ scan.root, scan.config.sources_dir, scan.rels.items[i] });
+        defer allocator.free(lynz_path);
+        const to = try std.fmt.allocPrint(allocator, "{s}:", .{lynz_path});
+        defer allocator.free(to);
+        const next = try std.mem.replaceOwned(u8, allocator, mapped, from, to);
+        allocator.free(mapped);
+        mapped = next;
+    }
+    // Without `zig build`'s own lines (its step tree, the command that failed, its summary)
+    var lines = std.mem.splitScalar(u8, mapped, '\n');
+    var in_summary = false;
+    while (lines.next()) |line| {
+        const t = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, line, "Build Summary:")) in_summary = true;
+        if (in_summary) continue;
+        if (std.mem.eql(u8, line, "install") or std.mem.startsWith(u8, t, "+- ") or std.mem.startsWith(u8, t, "|") or
+            std.mem.startsWith(u8, line, "failed command: ")) continue;
+        if (line.len == 0 and lines.peek() == null) break;
+        try out.appendSlice(allocator, line);
+        try out.append(allocator, '\n');
     }
 }
 
-fn applyTo(entry: anytype, d: *const directives_mod.FunctionDirectives) void {
-    if (d.auth) |a| {
-        entry.auth_required = true;
-        entry.auth_ability = a.ability;
-    }
-    if (d.requiredPermission()) |key| entry.permission_key = key;
-    if (d.rate_limit) |rl| {
-        entry.rate_limit_max = rl.max;
-        entry.rate_limit_decay = rl.decay_seconds;
-    }
-}
-
-/// The channels the project's components subscribe to, and no others.
-fn allowLiveChannels(hub: *live_mod.LiveHub, scan: *const project.ProjectScan) !void {
-    for (scan.files.items) |f| {
-        for (f.functions.items) |fnm| {
-            for (fnm.states.items) |st| {
-                if (st.kind == .live_channel) try hub.channel(st.channel_or_key orelse continue, null, null);
-            }
-        }
-    }
-}
-
-fn isGated(elem: *const jsx_parser.JsxElement) bool {
-    for (elem.attrs.items) |a| if (std.mem.eql(u8, a.name, "permission")) return true;
-    return false;
-}
-
-pub fn detectStylesheetHref(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) []const u8 {
-    const candidates = [_]struct { file: []const u8, href: []const u8 }{
-        .{ .file = "public/site.css", .href = "/site.css" },
-        .{ .file = "public/style.css", .href = "/style.css" },
-        .{ .file = "public/app.css", .href = "/app.css" },
-    };
-    for (candidates) |c| {
-        const full = std.fs.path.join(allocator, &.{ project_dir, c.file }) catch continue;
-        defer allocator.free(full);
-        if (std.Io.Dir.cwd().access(io, full, .{})) |_| return c.href else |_| {}
-    }
-    return "/app.css";
-}
-
-fn findOptionalPageFile(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, rel: []const u8) !?[]u8 {
-    const full = try std.fs.path.join(allocator, &.{ project_dir, rel });
-    if (std.Io.Dir.cwd().access(io, full, .{})) |_| {
-        return full;
-    } else |_| {
-        allocator.free(full);
-        return null;
-    }
-}
-
-fn streamHmrCallback(raw_ctx: ?*anyopaque, io: std.Io, http_req: *std.http.Server.Request) anyerror!void {
-    const hub: *hmr_mod.HmrHub = @ptrCast(@alignCast(raw_ctx.?));
-    return hub.streamSse(io, http_req);
-}
-
-fn elemHasInteractive(elem: *const jsx_parser.JsxElement) bool {
-    for (elem.attrs.items) |a| {
-        if (a.isEventHandler()) return true;
-        if (a.value == .expr and !std.mem.eql(u8, a.name, "permission") and !std.mem.eql(u8, a.name, "key")) return true;
-    }
-    for (elem.children.items) |ch| {
-        switch (ch) {
-            .expr => return true,
-            .element => |sub| if (elemHasInteractive(sub)) return true,
-            .text => {},
-        }
-    }
-    return false;
-}
-
-fn renderStaticLayoutElem(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    elem: *const jsx_parser.JsxElement,
-    slot_html: []const u8,
-    show_gated: bool,
-) std.mem.Allocator.Error!void {
-    if (!show_gated and isGated(elem)) return;
-    if (elem.is_fragment) {
-        for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
-        return;
-    }
-    try out.append(allocator, '<');
-    try out.appendSlice(allocator, elem.tag);
-    var html: ?[]const u8 = null;
-    for (elem.attrs.items) |attr| {
-        if (std.mem.eql(u8, attr.name, "permission") or std.mem.eql(u8, attr.name, "key") or attr.isEventHandler()) continue;
-        if (std.mem.eql(u8, attr.name, "html")) {
-            try out.appendSlice(allocator, " data-pe-html");
-            html = if (attr.value == .string_lit) attr.value.string_lit else "";
+/// What the app is made from: the `.lynz` files, lyn.json, .env and the bootstrap file. A change to any of them
+/// rebuilds it.
+fn projectFingerprint(allocator: std.mem.Allocator, io: std.Io, watcher: *hmr_mod.Watcher, target: []const u8, cfg: *const project.ProjectConfig) !u64 {
+    var h = std.hash.Wyhash.init(0);
+    var snap = try watcher.scan(io);
+    defer snap.deinit();
+    h.update(&snap.code);
+    const extra = [_]?[]const u8{ "lyn.json", ".env", cfg.bootstrap };
+    for (extra) |maybe| {
+        const rel = maybe orelse continue;
+        const p = try std.fs.path.join(allocator, &.{ target, rel });
+        defer allocator.free(p);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(8 * 1024 * 1024)) catch {
+            h.update("\x00missing");
             continue;
-        }
-        switch (attr.value) {
-            .string_lit => |s| {
-                try out.append(allocator, ' ');
-                try out.appendSlice(allocator, attr.name);
-                try out.appendSlice(allocator, "=\"");
-                try node_mod.escapeHtml(allocator, out, s);
-                try out.append(allocator, '"');
-            },
-            .bool_true => {
-                try out.append(allocator, ' ');
-                try out.appendSlice(allocator, attr.name);
-            },
-            .expr => {},
-        }
+        };
+        defer allocator.free(bytes);
+        h.update(rel);
+        h.update(bytes);
     }
-    try out.append(allocator, '>');
-    if (node_mod.isVoidElement(elem.tag)) return;
-    if (html) |h| try out.appendSlice(allocator, h) else for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
-    try out.appendSlice(allocator, "</");
-    try out.appendSlice(allocator, elem.tag);
-    try out.append(allocator, '>');
+    return h.final();
 }
 
-fn writeJsxStaticText(allocator: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) std.mem.Allocator.Error!void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const c = s[i];
-        if (c == '<') {
-            try out.appendSlice(allocator, "&lt;");
-            i += 1;
-        } else if (c == '>') {
-            try out.appendSlice(allocator, "&gt;");
-            i += 1;
-        } else if (c == '&') {
-            // Preserve valid JSX HTML entities like &amp;, &nbsp;, &#8212; without double-escaping
-            var j = i + 1;
-            if (j < s.len and s[j] == '#') j += 1;
-            const ent_start = j;
-            while (j < s.len and j - i < 12 and std.ascii.isAlphanumeric(s[j])) j += 1;
-            if (j > ent_start and j < s.len and s[j] == ';') {
-                try out.appendSlice(allocator, s[i .. j + 1]);
-                i = j + 1;
-            } else {
-                try out.appendSlice(allocator, "&amp;");
-                i += 1;
-            }
-        } else {
-            try out.append(allocator, c);
-            i += 1;
-        }
-    }
+fn writeStatus(io: std.Io, path: []const u8, data: []const u8) void {
+    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch {};
 }
 
-fn renderStaticLayoutChild(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    ch: jsx_parser.JsxChild,
-    slot_html: []const u8,
-    show_gated: bool,
-) std.mem.Allocator.Error!void {
-    switch (ch) {
-        .text => |t| try writeJsxStaticText(allocator, out, t),
-        .element => |sub| try renderStaticLayoutElem(allocator, out, sub, slot_html, show_gated),
-        .expr => |e| {
-            if (std.mem.eql(u8, std.mem.trim(u8, e, " \t\r\n"), "children")) {
-                try out.appendSlice(allocator, "<lyn-slot data-pe-slot=\"Layout\">");
-                try out.appendSlice(allocator, slot_html);
-                try out.appendSlice(allocator, "</lyn-slot>");
-            }
-        },
-    }
-}
-
-const DevRenderState = struct {
-    allocator: std.mem.Allocator,
-    state_names: []const []const u8,
-    state_inits: []const []const u8,
-    rpc_names: []const []const u8,
-    show_gated: bool,
-    active_select_val: ?[]const u8 = null,
-    el_idx: usize = 0,
-    text_idx: usize = 0,
-    events_js: std.ArrayList(u8) = .empty,
-    texts_js: std.ArrayList(u8) = .empty,
-    attrs_js: std.ArrayList(u8) = .empty,
-    event_count: usize = 0,
-    text_count: usize = 0,
-    attr_count: usize = 0,
-
-    fn deinit(self: *DevRenderState) void {
-        self.events_js.deinit(self.allocator);
-        self.texts_js.deinit(self.allocator);
-        self.attrs_js.deinit(self.allocator);
-    }
-
-    fn initValueFor(self: *const DevRenderState, name: []const u8) ?[]const u8 {
-        for (self.state_names, 0..) |sn, idx| {
-            if (std.mem.eql(u8, sn, name)) return self.state_inits[idx];
-        }
-        return null;
-    }
-
-    fn rewriteExprForJs(self: *const DevRenderState, expr: []const u8) ![]u8 {
-        var body = std.mem.trim(u8, expr, " \t\r\n");
-        if (std.mem.indexOf(u8, body, "=>")) |arrow| {
-            body = std.mem.trim(u8, body[arrow + 2 ..], " \t\r\n");
-        }
-        if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') {
-            body = std.mem.trim(u8, body[1 .. body.len - 1], " \t\r\n");
-        }
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.allocator);
-        var i: usize = 0;
-        while (i < body.len) {
-            if (body[i] == '"' or body[i] == '\'') {
-                const q = body[i];
-                try out.append(self.allocator, q);
-                i += 1;
-                while (i < body.len and body[i] != q) : (i += 1) {
-                    try out.append(self.allocator, body[i]);
-                }
-                if (i < body.len) {
-                    try out.append(self.allocator, body[i]);
-                    i += 1;
-                }
-                continue;
-            }
-            if (std.mem.startsWith(u8, body[i..], "@max(")) {
-                try out.appendSlice(self.allocator, "Math.max(");
-                i += 5;
-                continue;
-            }
-            if (std.mem.startsWith(u8, body[i..], "@min(")) {
-                try out.appendSlice(self.allocator, "Math.min(");
-                i += 5;
-                continue;
-            }
-            if (std.ascii.isAlphabetic(body[i]) or body[i] == '_') {
-                const prev_dot = i > 0 and body[i - 1] == '.';
-                const start = i;
-                while (i < body.len and (std.ascii.isAlphanumeric(body[i]) or body[i] == '_')) i += 1;
-                const ident = body[start..i];
-                if (!prev_dot and i < body.len and body[i] == '(' and isInSlice(self.rpc_names, ident)) {
-                    // Rewrite serverFn(a, b) -> (await __lyn.callServer("serverFn", [a, b]))
-                    var depth: usize = 1;
-                    const arg_start = i + 1;
-                    i += 1;
-                    while (i < body.len and depth > 0) : (i += 1) {
-                        if (body[i] == '(') depth += 1 else if (body[i] == ')') depth -= 1;
-                    }
-                    const raw_args = body[arg_start .. i - 1];
-                    const rewritten_args = try self.rewriteExprForJs(raw_args);
-                    defer self.allocator.free(rewritten_args);
-                    try out.appendSlice(self.allocator, "(await __lyn.callServer(\"");
-                    try out.appendSlice(self.allocator, ident);
-                    try out.appendSlice(self.allocator, "\",[");
-                    try out.appendSlice(self.allocator, rewritten_args);
-                    try out.appendSlice(self.allocator, "]))");
-                    continue;
-                }
-                if (!prev_dot and isInSlice(self.state_names, ident)) {
-                    try out.appendSlice(self.allocator, "s.");
-                }
-                try out.appendSlice(self.allocator, ident);
-                continue;
-            }
-            try out.append(self.allocator, body[i]);
-            i += 1;
-        }
-        return out.toOwnedSlice(self.allocator);
-    }
-
-    fn renderElem(self: *DevRenderState, out: *std.ArrayList(u8), elem: *const jsx_parser.JsxElement, is_root: bool, comp_name: []const u8) std.mem.Allocator.Error!void {
-        if (!self.show_gated and isGated(elem)) return;
-        if (elem.is_fragment) {
-            for (elem.children.items) |ch| try self.renderChild(out, ch);
-            return;
-        }
-
-        // Check if this element needs a data-pe-e index (has event handlers or dynamic attrs)
-        var needs_el_id = false;
-        for (elem.attrs.items) |a| {
-            if (a.isEventHandler() or (a.value == .expr and !std.mem.eql(u8, a.name, "permission") and !std.mem.eql(u8, a.name, "key"))) {
-                needs_el_id = true;
-                break;
-            }
-        }
-        var my_el_id: usize = 0;
-        if (needs_el_id) {
-            my_el_id = self.el_idx;
-            self.el_idx += 1;
-        }
-
-        const prev_select_val = self.active_select_val;
-        defer self.active_select_val = prev_select_val;
-
-        var option_matches_select = false;
-        if (std.mem.eql(u8, elem.tag, "option")) {
-            if (self.active_select_val) |sel_val| {
-                for (elem.attrs.items) |attr| {
-                    if (std.mem.eql(u8, attr.name, "value") and attr.value == .string_lit) {
-                        if (std.mem.eql(u8, attr.value.string_lit, sel_val)) {
-                            option_matches_select = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        try out.append(self.allocator, '<');
-        try out.appendSlice(self.allocator, elem.tag);
-        if (is_root) {
-            try out.appendSlice(self.allocator, " data-pe-id=\"isl-0\" data-pe-comp=\"");
-            try node_mod.escapeHtml(self.allocator, out, comp_name);
-            try out.append(self.allocator, '"');
-        }
-        if (needs_el_id) {
-            var nbuf: [32]u8 = undefined;
-            const ns = std.fmt.bufPrint(&nbuf, " data-pe-e=\"{d}\"", .{my_el_id}) catch unreachable;
-            try out.appendSlice(self.allocator, ns);
-        }
-
-        // html={...}: the element's content, marked so that the browser doesn't take what is in it for Lyn's
-        var html: std.ArrayList(u8) = .empty;
-        defer html.deinit(self.allocator);
-        for (elem.attrs.items) |attr| {
-            if (std.mem.eql(u8, attr.name, "permission") or std.mem.eql(u8, attr.name, "key")) continue;
-            const is_html = std.mem.eql(u8, attr.name, "html");
-            if (is_html) {
-                try out.appendSlice(self.allocator, " data-pe-html");
-                if (attr.value == .string_lit) {
-                    try html.appendSlice(self.allocator, attr.value.string_lit);
-                    continue;
-                }
-            }
-            if (attr.isEventHandler()) {
-                if (attr.value == .expr) {
-                    var ev_buf: [32]u8 = undefined;
-                    const raw_ev = attr.name[2..];
-                    const ev_len = @min(raw_ev.len, ev_buf.len);
-                    for (raw_ev[0..ev_len], 0..) |c, idx| ev_buf[idx] = std.ascii.toLower(c);
-                    const ev_name = ev_buf[0..ev_len];
-
-                    const lowered = try self.rewriteExprForJs(attr.value.expr);
-                    defer self.allocator.free(lowered);
-                    if (self.event_count > 0) try self.events_js.append(self.allocator, ',');
-                    var idb: [32]u8 = undefined;
-                    const ids = std.fmt.bufPrint(&idb, "{{el:{d},event:\"", .{my_el_id}) catch unreachable;
-                    try self.events_js.appendSlice(self.allocator, ids);
-                    try self.events_js.appendSlice(self.allocator, ev_name);
-                    try self.events_js.appendSlice(self.allocator, "\",fn:async(s,p,e)=>{");
-                    try self.events_js.appendSlice(self.allocator, lowered);
-                    try self.events_js.appendSlice(self.allocator, "}}");
-                    self.event_count += 1;
-                }
-                continue;
-            }
-            switch (attr.value) {
-                .string_lit => |s| {
-                    try out.append(self.allocator, ' ');
-                    try out.appendSlice(self.allocator, attr.name);
-                    try out.appendSlice(self.allocator, "=\"");
-                    try node_mod.escapeHtml(self.allocator, out, s);
-                    try out.append(self.allocator, '"');
-                },
-                .bool_true => {
-                    try out.append(self.allocator, ' ');
-                    try out.appendSlice(self.allocator, attr.name);
-                },
-                .expr => |e| {
-                    const init_v = self.initValueFor(std.mem.trim(u8, e, " \t")) orelse "";
-                    const clean_init = std.mem.trim(u8, init_v, "\"");
-                    if (std.mem.eql(u8, elem.tag, "select") and std.mem.eql(u8, attr.name, "value")) {
-                        self.active_select_val = clean_init;
-                    }
-                    if (is_html) {
-                        // A state's first value is JSON text
-                        if (std.json.parseFromSlice([]const u8, self.allocator, init_v, .{})) |parsed| {
-                            defer parsed.deinit();
-                            try html.appendSlice(self.allocator, parsed.value);
-                        } else |_| {}
-                    } else {
-                        try out.append(self.allocator, ' ');
-                        try out.appendSlice(self.allocator, attr.name);
-                        try out.appendSlice(self.allocator, "=\"");
-                        if (node_mod.isUrlAttr(attr.name)) {
-                            const url = try node_mod.safeUrlFor(self.allocator, clean_init, attr.name);
-                            defer self.allocator.free(url);
-                            try node_mod.escapeHtml(self.allocator, out, url);
-                        } else try node_mod.escapeHtml(self.allocator, out, clean_init);
-                        try out.append(self.allocator, '"');
-                    }
-
-                    const lowered = try self.rewriteExprForJs(e);
-                    defer self.allocator.free(lowered);
-                    if (self.attr_count > 0) try self.attrs_js.append(self.allocator, ',');
-                    var idb: [32]u8 = undefined;
-                    const ids = std.fmt.bufPrint(&idb, "{{el:{d},attr:\"", .{my_el_id}) catch unreachable;
-                    try self.attrs_js.appendSlice(self.allocator, ids);
-                    try self.attrs_js.appendSlice(self.allocator, attr.name);
-                    try self.attrs_js.appendSlice(self.allocator, "\",fn:(s,p)=>");
-                    try self.attrs_js.appendSlice(self.allocator, lowered);
-                    try self.attrs_js.append(self.allocator, '}');
-                    self.attr_count += 1;
-                },
-            }
-        }
-        if (option_matches_select) {
-            try out.appendSlice(self.allocator, " selected");
-        }
-
-        try out.append(self.allocator, '>');
-        if (node_mod.isVoidElement(elem.tag)) return;
-
-        try out.appendSlice(self.allocator, html.items);
-        for (elem.children.items) |ch| try self.renderChild(out, ch);
-
-        try out.appendSlice(self.allocator, "</");
-        try out.appendSlice(self.allocator, elem.tag);
-        try out.append(self.allocator, '>');
-    }
-
-    fn renderChild(self: *DevRenderState, out: *std.ArrayList(u8), ch: jsx_parser.JsxChild) std.mem.Allocator.Error!void {
-        switch (ch) {
-            .text => |t| try writeJsxStaticText(self.allocator, out, t),
-            .element => |el| try self.renderElem(out, el, false, ""),
-            .expr => |e| {
-                const tid = self.text_idx;
-                self.text_idx += 1;
-                var tb: [32]u8 = undefined;
-                const marker = std.fmt.bufPrint(&tb, "<!--pe:t:{d}-->", .{tid}) catch unreachable;
-                try out.appendSlice(self.allocator, marker);
-
-                const trimmed = std.mem.trim(u8, e, " \t\r\n");
-                const init_v = self.initValueFor(trimmed) orelse "";
-                const clean_init = std.mem.trim(u8, init_v, "\"");
-                try node_mod.escapeHtml(self.allocator, out, clean_init);
-                // Split following static text into a separate DOM Text node so updateTexts() only replaces this slot
-                try out.appendSlice(self.allocator, "<!---->");
-
-                const lowered = try self.rewriteExprForJs(trimmed);
-                defer self.allocator.free(lowered);
-                if (self.text_count > 0) try self.texts_js.append(self.allocator, ',');
-                var kb: [24]u8 = undefined;
-                const ks = std.fmt.bufPrint(&kb, "\"{d}\":(s,p)=>", .{tid}) catch unreachable;
-                try self.texts_js.appendSlice(self.allocator, ks);
-                try self.texts_js.appendSlice(self.allocator, lowered);
-                self.text_count += 1;
-            },
-        }
-    }
-};
-
-fn isInSlice(slice: []const []const u8, needle: []const u8) bool {
-    for (slice) |item| if (std.mem.eql(u8, item, needle)) return true;
-    return false;
-}
-
-pub fn renderDevPage(raw_ctx: ?*anyopaque, req: *req_mod.Request) anyerror!res_mod.Response {
-    const ctx: *const DevPageCtx = @ptrCast(@alignCast(raw_ctx.?));
-    if (ctx.hmr_hub) |hub| {
-        if (try hub.currentErrorCopy(req.allocator)) |err_text| {
-            defer req.allocator.free(err_text);
-            const html_err = try devErrorHtml(req.allocator, err_text);
-            return res_mod.Response.htmlOwned(req.allocator, 500, html_err);
-        }
-    }
-
-    const show_gated = ctx.showsGated(req);
-    var pg = page_mod.Page.init(req.allocator);
-    defer pg.deinit();
-    pg.setTitle(ctx.symbol);
-    pg.hot = ctx.hot;
-    pg.spa = true;
-    const css_link = try std.fmt.allocPrint(req.allocator, "<link rel=\"stylesheet\" href=\"{s}\">", .{ctx.stylesheet_href});
-    defer req.allocator.free(css_link);
-    try pg.addHead(css_link);
-
-    // Dynamically read & render the `.lynz` file live on every request (instant HMR reload!)
-    const source = std.Io.Dir.cwd().readFileAlloc(ctx.io, ctx.source_file, req.allocator, .limited(2 * 1024 * 1024)) catch {
-        const doc = try pg.renderDocument(req.allocator, "<main><h1>Lyn-Zig</h1></main>");
-        return res_mod.Response.htmlOwned(req.allocator, ctx.status, doc);
-    };
-    defer req.allocator.free(source);
-
-    var compiled = try compiler.compileSource(req.allocator, source, ctx.source_file);
-    defer compiled.deinit();
-
-    var state_names: std.ArrayList([]const u8) = .empty;
-    defer state_names.deinit(req.allocator);
-    var state_inits: std.ArrayList([]const u8) = .empty;
-    defer state_inits.deinit(req.allocator);
-    var owned_inits: std.ArrayList([]u8) = .empty;
-    defer {
-        for (owned_inits.items) |s| req.allocator.free(s);
-        owned_inits.deinit(req.allocator);
-    }
-
-    for (compiled.functions.items) |f| {
-        if (std.mem.eql(u8, f.name, ctx.symbol)) {
-            for (f.states.items) |st| {
-                try state_names.append(req.allocator, st.name);
-                var val: []const u8 = switch (st.kind) {
-                    .state => st.init_expr,
-                    .live => "\"1 live task (Compile .lynz to native Zig)\"",
-                    .call => "\"Ready (0%)\"",
-                    else => "\"\"",
-                };
-                if (ctx.demo) |demo| {
-                    if (try demo.hydrateStateJson(req.allocator, ctx.project_name, ctx.symbol, st.name)) |live_val| {
-                        try owned_inits.append(req.allocator, live_val);
-                        val = live_val;
-                    }
-                }
-                try state_inits.append(req.allocator, val);
-            }
-        }
-    }
-
-    var page_buf: std.ArrayList(u8) = .empty;
-    defer page_buf.deinit(req.allocator);
-
-    // Locate first JSX root in source and render hydrated HTML + island definition (or 0-JS static HTML)
-    var rendered_jsx = false;
-    var i: usize = 0;
-    while (i < source.len) : (i += 1) {
-        if (source[i] == '<' and jsx_parser.looksLikeJsxStart(source, i)) {
-            var p = jsx_parser.JsxParser.init(req.allocator, source, i, ctx.source_file);
-            if (p.parseElement()) |elem| {
-                defer {
-                    elem.deinit(req.allocator);
-                    req.allocator.destroy(elem);
-                }
-                const is_interactive = state_names.items.len > 0 or elemHasInteractive(elem);
-                var rstate = DevRenderState{
-                    .allocator = req.allocator,
-                    .state_names = state_names.items,
-                    .state_inits = state_inits.items,
-                    .rpc_names = compiled.server_rpcs.items,
-                    .show_gated = show_gated,
-                };
-                defer rstate.deinit();
-                try rstate.renderElem(&page_buf, elem, is_interactive, ctx.symbol);
-
-                if (is_interactive) {
-                    // State values can hold database text: escape them for a <script> element (H-27)
-                    var state_json: std.ArrayList(u8) = .empty;
-                    defer state_json.deinit(req.allocator);
-                    try state_json.appendSlice(req.allocator, "{\"state\":{");
-                    for (state_names.items, 0..) |sn, idx| {
-                        if (idx > 0) try state_json.append(req.allocator, ',');
-                        var key_w: std.Io.Writer.Allocating = .init(req.allocator);
-                        defer key_w.deinit();
-                        try std.json.Stringify.value(sn, .{}, &key_w.writer);
-                        try state_json.appendSlice(req.allocator, key_w.written());
-                        try state_json.append(req.allocator, ':');
-                        try state_json.appendSlice(req.allocator, state_inits.items[idx]);
-                    }
-                    try state_json.appendSlice(req.allocator, "},\"props\":{}}");
-                    try page_buf.appendSlice(req.allocator, "\n<script type=\"application/json\" data-pe-state=\"isl-0\">");
-                    try security.appendScriptJson(req.allocator, &page_buf, state_json.items);
-                    try page_buf.appendSlice(req.allocator, "</script>\n");
-
-                    pg.features.server = compiled.server_rpcs.items.len > 0;
-                    const island_js = try std.fmt.allocPrint(
-                        req.allocator,
-                        "__lyn.register(\"{s}\",{{events:[{s}],texts:{{{s}}},attrs:[{s}]}});",
-                        .{ ctx.symbol, rstate.events_js.items, rstate.texts_js.items, rstate.attrs_js.items },
-                    );
-                    defer req.allocator.free(island_js);
-                    try pg.addIslandScript(island_js);
-                }
-                rendered_jsx = true;
-                break;
-            } else |_| {}
-        }
-    }
-
-    if (!rendered_jsx) {
-        try page_buf.appendSlice(req.allocator, "<main><h1>Lyn-Zig Dev Server</h1></main>");
-    }
-
-    // Wrap page inside project's ui/pages/layout.lynz if present (with <lyn-slot data-pe-slot="Layout">),
-    // otherwise fall back to built-in Lyn-Zig topbar header.
-    var body_buf: std.ArrayList(u8) = .empty;
-    defer body_buf.deinit(req.allocator);
-    var wrapped_in_layout = false;
-    if (ctx.layout_file) |lf| {
-        if (std.Io.Dir.cwd().readFileAlloc(ctx.io, lf, req.allocator, .limited(1024 * 1024))) |lsrc| {
-            defer req.allocator.free(lsrc);
-            var li: usize = 0;
-            while (li < lsrc.len) : (li += 1) {
-                if (lsrc[li] == '<' and jsx_parser.looksLikeJsxStart(lsrc, li)) {
-                    var lp = jsx_parser.JsxParser.init(req.allocator, lsrc, li, lf);
-                    if (lp.parseElement()) |lelem| {
-                        defer {
-                            lelem.deinit(req.allocator);
-                            req.allocator.destroy(lelem);
-                        }
-                        try renderStaticLayoutElem(req.allocator, &body_buf, lelem, page_buf.items, show_gated);
-                        pg.layout_name = "Layout";
-                        wrapped_in_layout = true;
-                        break;
-                    } else |_| {}
-                }
-            }
-        } else |_| {}
-    }
-
-    if (!wrapped_in_layout) {
-        try body_buf.appendSlice(
-            req.allocator,
-            "<header class=\"topbar\"><div><strong>Lyn-Zig</strong> <span class=\"badge\">.lynz + HMR</span></div>" ++
-                "<div><a href=\"/\">App</a><a href=\"/_lyn/studio\" data-reload>Lyn Studio</a><a href=\"/_lyn/admin\" data-reload>Lyn Admin</a></div></header>\n",
-        );
-        try body_buf.appendSlice(req.allocator, page_buf.items);
-    }
-
-    const doc = try pg.renderDocument(req.allocator, body_buf.items);
-    return res_mod.Response.htmlOwned(req.allocator, ctx.status, doc);
-}
-
-fn devAdminStats(_: ?*anyopaque, allocator: std.mem.Allocator, _: *req_mod.Request, _: std.json.Value) anyerror![]u8 {
-    return allocator.dupe(u8, "{\"engine\":\"lyn-zig\",\"healthy\":true,\"zeroNodeRuntime\":true}");
-}
-
+/// `lynz serve`: builds the project's app, runs it, and in development rebuilds and restarts it when a `.lynz` file
+/// (or lyn.json, .env, the bootstrap file) changes. While a change doesn't compile, the running app shows the errors
+/// on its pages (with HMR) and keeps serving the last build.
 fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const target = firstPositional(args, ".");
     const host = flagValue(args, "--host") orelse "127.0.0.1";
-    const port_str = flagValue(args, "--port") orelse "8080";
-    const port = std.fmt.parseInt(u16, port_str, 10) catch 8080;
-    const poll_mode = hasFlag(args, "--poll");
-
-    var scan = try project.ProjectScan.scan(allocator, io, target);
-    defer scan.deinit();
-    _ = scan.emitCache(io) catch {};
+    const port_arg = flagValue(args, "--port");
+    if (port_arg) |p| _ = std.fmt.parseInt(u16, p, 10) catch {
+        try out.print("not a port: {s}\n", .{p});
+        return 1;
+    };
 
     var env = env_mod.Env.init(allocator);
     defer env.deinit();
     const env_path = try std.fs.path.join(allocator, &.{ target, ".env" });
     defer allocator.free(env_path);
     try env.loadFile(io, env_path);
-
-    // Production (LYN_ENV/APP_ENV=production): no Studio, no HMR, no debug output, admin fails closed (H-02)
     const mode = ServeMode.resolve(environ, &env);
     mode.check() catch {
         try out.writeAll("APP_SECRET must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n");
-        try out.flush();
         return 1;
     };
-    const production = mode.production;
-    if (scan.hasErrors()) {
-        const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
-        defer allocator.free(report);
-        try out.writeAll(report);
-        // A guard that isn't in force would leave the page or function open
-        if (production and scan.hasDirectiveErrors()) {
-            try out.writeAll("Not starting in production: fix the directives above first.\n");
+    const hot = !mode.production and !hasFlag(args, "--no-hot");
+
+    const lyn_root = (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
+    defer allocator.free(lyn_root);
+
+    var cfg = try project.ProjectConfig.loadOrDefault(allocator, io, target);
+    defer cfg.deinit(allocator);
+    const abs_target = std.Io.Dir.cwd().realPathFileAlloc(io, target, allocator) catch {
+        try out.print("no such folder: {s}\n", .{target});
+        return 1;
+    };
+    defer allocator.free(abs_target);
+    const status_path = try std.fs.path.join(allocator, &.{ abs_target, cfg.cache_dir, "app", "status", "build.txt" });
+    defer allocator.free(status_path);
+
+    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = if (mode.production) "ReleaseSafe" else "Debug" };
+
+    var watcher = try hmr_mod.Watcher.init(allocator, target);
+    defer watcher.deinit();
+    const sources = try std.fs.path.join(allocator, &.{ target, cfg.sources_dir });
+    defer allocator.free(sources);
+    try watcher.addCodeDir(sources);
+    watcher.code_exts = &.{".lynz"};
+
+    var child: ?std.process.Child = null;
+    defer if (child) |*c| c.kill(io);
+    var last: ?u64 = null;
+    var built_once = false;
+    while (true) {
+        const fp = try projectFingerprint(allocator, io, &watcher, target, &cfg);
+        if (last == null or last.? != fp) {
+            last = fp;
+            try out.print("[lynz] building {s}{s}\n", .{ target, if (built_once) "" else " (the first build compiles lyn-zig too: it takes a while)" });
             try out.flush();
-            return 1;
-        }
-    }
-    const hot = !production and !hasFlag(args, "--no-hot");
-    if (!production and !security.isLoopbackHost(host)) {
-        try out.print("warning: the dev server is bound to {s}; Studio, HMR and the admin dev login only answer loopback requests\n", .{host});
-    }
-
-    const db_path = try std.fs.path.join(allocator, &.{ target, ".lyn-demo.db" });
-    defer allocator.free(db_path);
-    var demo = try demo_mod.DemoRuntime.init(allocator, db_path);
-    defer demo.deinit();
-
-    const stylesheet_href = detectStylesheetHref(allocator, io, target);
-    const layout_file = try findOptionalPageFile(allocator, io, target, "ui/pages/layout.lynz");
-    defer if (layout_file) |lf| allocator.free(lf);
-    const not_found_file = try findOptionalPageFile(allocator, io, target, "ui/pages/not_found.lynz");
-    defer if (not_found_file) |nf| allocator.free(nf);
-
-    var app = app_mod.App.init(allocator);
-    defer app.deinit();
-    app.io = io;
-    app.base_dir = target;
-    app.hot = hot;
-    app.debug = !production;
-    app.production = production;
-
-    var profiler = studio_mod.Profiler.init(allocator);
-    defer profiler.deinit();
-    app.on_request = studio_mod.Profiler.recordHook;
-    app.on_request_ctx = &profiler;
-
-    var live_hub = live_mod.LiveHub.init(allocator);
-    defer live_hub.deinit();
-    try allowLiveChannels(&live_hub, &scan);
-    app.mountLive(live_mod.LiveHub.handleHttp, &live_hub);
-
-    var hmr_hub = hmr_mod.HmrHub.init(allocator, io);
-    defer hmr_hub.deinit();
-    hmr_hub.poll_only = poll_mode;
-    if (hot) {
-        try hmr_hub.watchProject(io, target, scan.config.sources_dir, scan.config.public_dir);
-        app.mountHmr(hmr_mod.HmrHub.handleHttp, &hmr_hub);
-        if (!poll_mode) {
-            app.mountHmrStream(streamHmrCallback, &hmr_hub);
-            try hmr_hub.startWatcher();
-        }
-    }
-
-    var perms = perms_mod.Permissions.init(allocator);
-    defer perms.deinit();
-    for (scan.files.items) |f| {
-        for (f.permissions.items) |p| {
-            try perms.defineWithSource(p.key, p.label orelse p.key, p.group orelse "", p.description orelse "", p.source_kind);
-        }
-    }
-    try demo_mod.seedDemoRbac(&perms, target);
-
-    const has_admin_pw = (mode.admin_password != null and mode.admin_password.?.len > 0) or
-        (mode.admin_password_hash != null and mode.admin_password_hash.?.len > 0);
-    var adm = admin_mod.AdminPanel.init(allocator, .{
-        .title = "Lyn-Zig Admin",
-        .production = production,
-        .allow_loopback_dev = !production and !has_admin_pw,
-        .admin_password = mode.admin_password,
-        .admin_password_hash = mode.admin_password_hash,
-        .studio_url = if (production) null else "/_lyn/studio",
-    });
-    defer adm.deinit();
-    adm.io = io;
-    adm.permissions = &perms;
-
-    var endpoint_ctxs: std.ArrayList(demo_mod.EndpointDispatchCtx) = .empty;
-    defer endpoint_ctxs.deinit(allocator);
-    var total_endpoints: usize = scan.routes.items.len + 1;
-    for (scan.files.items) |f| total_endpoints += f.functions.items.len;
-    try endpoint_ctxs.ensureTotalCapacity(allocator, total_endpoints);
-
-    var discovered_admin_panels: usize = 0;
-    var comp_count: usize = 0;
-    var inter_count: usize = 0;
-    var svc_list: std.ArrayList([]const u8) = .empty;
-    defer svc_list.deinit(allocator);
-
-    for (scan.files.items) |f| {
-        for (f.functions.items) |fnm| {
-            if (fnm.is_component) {
-                comp_count += 1;
-                if (fnm.is_interactive) inter_count += 1;
-            }
-            if (fnm.directives.service) |sv| {
-                var dup = false;
-                for (svc_list.items) |ex| if (std.mem.eql(u8, ex, sv)) {
-                    dup = true;
-                    break;
+            var failure: std.ArrayList(u8) = .empty;
+            defer failure.deinit(allocator);
+            if (try builder.build(&failure)) |app_dir| {
+                defer allocator.free(app_dir);
+                if (child) |*c| {
+                    c.kill(io);
+                    child = null;
+                }
+                const ok = try std.fmt.allocPrint(allocator, "ok {x}\n", .{fp});
+                defer allocator.free(ok);
+                writeStatus(io, status_path, ok);
+                const exe = try std.fs.path.join(allocator, &.{ abs_target, cfg.cache_dir, "app", "zig-out", "bin", "app" });
+                defer allocator.free(exe);
+                var argv: std.ArrayList([]const u8) = .empty;
+                defer argv.deinit(allocator);
+                try argv.appendSlice(allocator, &.{ exe, "--host", host, "--status", status_path, "--supervised" });
+                if (port_arg) |p| try argv.appendSlice(allocator, &.{ "--port", p });
+                if (!hot) try argv.append(allocator, "--no-hot");
+                if (hasFlag(args, "--poll")) try argv.append(allocator, "--poll");
+                child = std.process.spawn(io, .{ .argv = argv.items, .cwd = .{ .path = target }, .stdin = .pipe }) catch |err| {
+                    try out.print("[lynz] could not start {s}: {s}\n", .{ exe, @errorName(err) });
+                    return 1;
                 };
-                if (!dup) try svc_list.append(allocator, sv);
+                built_once = true;
+            } else {
+                const st = try std.fmt.allocPrint(allocator, "error\n{s}", .{failure.items});
+                defer allocator.free(st);
+                writeStatus(io, status_path, st);
+                try out.writeAll(failure.items);
+                if (child != null) {
+                    try out.writeAll("[lynz] not rebuilt: the app keeps running the last build, and its pages show these errors until they are fixed\n");
+                } else if (hot) {
+                    try out.writeAll("[lynz] nothing to serve until the errors above are fixed (lynz serve rebuilds when a file changes)\n");
+                }
             }
-            if (fnm.directives.admin) |ad| {
-                if (ad.hidden) continue;
-                endpoint_ctxs.appendAssumeCapacity(.{ .demo = &demo, .symbol = fnm.name });
-                const eptr = &endpoint_ctxs.items[endpoint_ctxs.items.len - 1];
-                const ptype = ad.panel_type orelse .table;
-                const auto_load = ad.auto_load orelse (ptype != .action and ptype != .import_csv);
-                const has_route = fnm.directives.route != null;
-                try adm.register(.{
-                    .id = fnm.name,
-                    .group = ad.group,
-                    .panel_type = ptype,
-                    .title = ad.title orelse fnm.name,
-                    .description = ad.description orelse "",
-                    .icon = ad.icon orelse "",
-                    .order = ad.order,
-                    .columns_csv = ad.columns,
-                    .confirm = ad.confirm,
-                    .danger = ad.danger,
-                    .ability = ad.ability,
-                    .submit_label = ad.submit_label orelse "",
-                    .auto_load = auto_load,
-                    .kind = if (has_route) "endpoint" else "admin_rpc",
-                    .method = if (fnm.directives.route) |rt| rt.method else "POST",
-                    .path = if (fnm.directives.route) |rt| rt.path else null,
-                    .fn_name = fnm.name,
-                    .source = f.source_path,
-                    .discovery = "directive",
-                    .handler = demo_mod.handleDemoAdminPanel,
-                    .ctx = eptr,
-                });
-                discovered_admin_panels += 1;
-            }
+            try out.flush();
         }
-    }
-    if (discovered_admin_panels == 0) {
-        try adm.register(.{
-            .id = "sys_health",
-            .group = "System",
-            .panel_type = .stats,
-            .title = "Runtime Status",
-            .description = "Live Lyn-Zig server health",
-            .handler = devAdminStats,
-        });
-    }
-    app.mountAdmin("/_lyn/admin", admin_mod.AdminPanel.handleHttp, &adm);
-
-    var q = queue_mod.Queue.init(allocator);
-    defer q.deinit();
-
-    var stu = studio_mod.Studio.init(allocator, &app, &profiler);
-    defer stu.deinit();
-    stu.env = &env;
-    stu.db = if (demo.conn != null) &demo.conn.? else null;
-    stu.db_mu = &demo.mu;
-    stu.live = &live_hub;
-    stu.queue = &q;
-    stu.project_dir = target;
-    stu.io = io;
-    stu.files_count = scan.files.items.len;
-    stu.components_count = comp_count;
-    stu.interactive_count = inter_count;
-    stu.services = svc_list.items;
-    if (!production) app.mountStudio(studio_mod.Studio.handleHttp, &stu);
-
-    var page_ctxs: std.ArrayList(DevPageCtx) = .empty;
-    defer page_ctxs.deinit(allocator);
-    try page_ctxs.ensureTotalCapacity(allocator, scan.routes.items.len + 2);
-
-    try demo.registerRpcs(&app.rpc);
-
-    for (scan.routes.items) |r| {
-        const is_page = std.mem.eql(u8, r.kind, "page");
-        if (is_page) {
-            page_ctxs.appendAssumeCapacity(.{
-                .io = io,
-                .project_name = target,
-                .route_path = r.path,
-                .symbol = r.symbol,
-                .source_file = r.source_file,
-                .layout_file = layout_file,
-                .stylesheet_href = stylesheet_href,
-                .hot = hot,
-                .hmr_hub = if (hot) &hmr_hub else null,
-                .demo = &demo,
-                .admin = &adm,
-            });
-            const ptr = &page_ctxs.items[page_ctxs.items.len - 1];
-            try app.routes.add(.{
-                .method = r.method,
-                .pattern = r.path,
-                .kind = .page,
-                .name = r.symbol,
-                .source_file = r.source_file,
-                .handler = renderDevPage,
-                .ctx = ptr,
-            });
-        } else {
-            endpoint_ctxs.appendAssumeCapacity(.{ .demo = &demo, .symbol = r.symbol });
-            const eptr = &endpoint_ctxs.items[endpoint_ctxs.items.len - 1];
-            try app.routes.add(.{
-                .method = r.method,
-                .pattern = r.path,
-                .kind = .endpoint,
-                .name = r.symbol,
-                .source_file = r.source_file,
-                .handler = demo_mod.handleDemoEndpoint,
-                .ctx = eptr,
-            });
+        if (!hot) {
+            var c = child orelse return 1;
+            child = null;
+            _ = c.wait(io) catch {};
+            return 0;
         }
+        io.sleep(.fromMilliseconds(300), .awake) catch {};
     }
-
-    applyDirectives(&app, &scan, &adm);
-
-    if (not_found_file) |nf| {
-        page_ctxs.appendAssumeCapacity(.{
-            .io = io,
-            .project_name = target,
-            .route_path = "/404",
-            .symbol = "NotFound",
-            .source_file = nf,
-            .layout_file = layout_file,
-            .stylesheet_href = stylesheet_href,
-            .hot = hot,
-            .hmr_hub = if (hot) &hmr_hub else null,
-            .demo = &demo,
-            .admin = &adm,
-            .status = 404,
-        });
-        const nf_ptr = &page_ctxs.items[page_ctxs.items.len - 1];
-        app.routes.setNotFound(renderDevPage, nf_ptr);
-    }
-
-    const hmr_mode_str = if (!hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
-    if (production) try out.print(
-        "Lyn-Zig server listening on http://{s}:{d} (production: Studio and HMR off)\n  App:    http://{s}:{d}/\n  Admin:  http://{s}:{d}/_lyn/admin\n",
-        .{ host, port, host, port, host, port },
-    ) else try out.print(
-        "Lyn-Zig dev server listening on http://{s}:{d} (HMR: {s})\n  App:    http://{s}:{d}/\n  Studio: http://{s}:{d}/_lyn/studio\n  Admin:  http://{s}:{d}/_lyn/admin\n",
-        .{ host, port, hmr_mode_str, host, port, host, port, host, port },
-    );
-    try out.flush();
-
-    var srv = server_mod.HttpServer.init(allocator, io, &app, .{ .host = host, .port = port });
-    try srv.listenAndServe();
-    return 0;
 }
 
 fn cmdSplitPlan(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -1416,6 +710,7 @@ fn cmdSplitPlan(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     const plan = try mesh_mod.Mesh.generateSplitPlan(allocator, svcs.keys(), base_port, replicas);
     defer allocator.free(plan);
     try out.writeAll(plan);
+    try out.writeAll("\nnote: the app lynz serve and lynz build make doesn't split yet: it runs every //lyn:service function itself and\nhas no --service flag (docs/microservices.md). This plan is for wiring lyn.service.Mesh in your own setup.\n");
     return 0;
 }
 
@@ -1644,50 +939,11 @@ test "cli version, help, ui:list, and check commands" {
     try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "ui:list" }, &w.writer));
     try std.testing.expect(std.mem.indexOf(u8, w.written(), "DataTable") != null);
 
-    // Verify renderDevPage emits valid non-corrupted island hydration JS, layout slot & text slots
-    const ctx = DevPageCtx{
-        .io = std.testing.io,
-        .project_name = "examples/site",
-        .route_path = "/",
-        .symbol = "Index",
-        .source_file = "examples/site/ui/pages/index.lynz",
-        .layout_file = "examples/site/ui/pages/layout.lynz",
-        .stylesheet_href = "/site.css",
-        .hot = true,
-    };
-    var req = try req_mod.Request.init(allocator, "GET", "/");
-    defer req.deinit();
-    var res = try renderDevPage(@constCast(&ctx), &req);
-    defer res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), res.status);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "href=\"/site.css\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "<lyn-slot data-pe-slot=\"Layout\">") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "Kumo Tea &amp; Craft") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "__lyn.register(\"Index\",{events:[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "s.qty = Math.max(1, s.qty - 1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "siteAddToCart") != null);
-
-    // Verify static About page emits zero island registrations
-    const about_ctx = DevPageCtx{
-        .io = std.testing.io,
-        .project_name = "examples/site",
-        .route_path = "/about",
-        .symbol = "About",
-        .source_file = "examples/site/ui/pages/about.lynz",
-        .layout_file = "examples/site/ui/pages/layout.lynz",
-        .stylesheet_href = "/site.css",
-        .hot = true,
-    };
-    var about_req = try req_mod.Request.init(allocator, "GET", "/about");
-    defer about_req.deinit();
-    var about_res = try renderDevPage(@constCast(&about_ctx), &about_req);
-    defer about_res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), about_res.status);
-    try std.testing.expect(std.mem.indexOf(u8, about_res.body, "__lyn.register") == null);
-    try std.testing.expect(std.mem.indexOf(u8, about_res.body, "data-pe-id=") == null);
+    w.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "check", "examples/site" }, &w.writer));
 }
 
-test "serve mode: production from env or .env, strong secret required; dev error page and island state are escaped (H-02/H-27)" {
+test "serve mode: production from env or .env, strong secret required; the dev error page is escaped (H-02/H-27)" {
     const allocator = std.testing.allocator;
     var env = env_mod.Env.init(allocator);
     defer env.deinit();
@@ -1710,37 +966,6 @@ test "serve mode: production from env or .env, strong secret required; dev error
     defer allocator.free(html);
     try std.testing.expect(std.mem.indexOf(u8, html, "<img") == null);
     try std.testing.expect(std.mem.indexOf(u8, html, "&lt;img") != null);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "x.lynz", .data =
-        \\pub fn Index() lyn.Node {
-        \\    var msg = lyn.state("</script><img src=x onerror=alert(1)>");
-        \\    return (<div><p>{msg}</p><button onClick={msg = ""}>x</button></div>);
-        \\}
-        \\
-    });
-    const src_path = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/x.lynz", .{tmp.sub_path});
-    defer allocator.free(src_path);
-    const ctx = DevPageCtx{
-        .io = std.testing.io,
-        .project_name = "x",
-        .route_path = "/",
-        .symbol = "Index",
-        .source_file = src_path,
-        .layout_file = null,
-        .stylesheet_href = "/app.css",
-        .hot = false,
-    };
-    var req = try req_mod.Request.init(allocator, "GET", "/");
-    defer req.deinit();
-    var res = try renderDevPage(@constCast(&ctx), &req);
-    defer res.deinit();
-    const state_at = std.mem.indexOf(u8, res.body, "data-pe-state=\"isl-0\">").?;
-    const close = std.mem.indexOfPos(u8, res.body, state_at, "</script>").?;
-    // The state JSON ends at the real closing tag: the value's "</script>" did not end it early
-    try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "\\u003c/script") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body[state_at..close], "<img") == null);
 }
 
 fn reachedHandler(_: ?*anyopaque, req: *req_mod.Request) anyerror!res_mod.Response {
@@ -1811,7 +1036,8 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
     });
     try app.rpc.register(.{ .name = "wipe", .handler = reachedFunction });
     try app.rpc.register(.{ .name = "audited", .handler = reachedFunction });
-    applyDirectives(&app, &scan, &adm);
+    app.rpc.setGuard(serve_mod.adminGuard, &adm);
+    serve_mod.applyDirectives(&app, &scan);
 
     const call = struct {
         fn run(a: *app_mod.App, method: []const u8, path: []const u8, cookie: ?[]const u8, body: []const u8) !u16 {
@@ -1848,30 +1074,34 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
     try std.testing.expectEqual(@as(u16, 200), try call(&app, "POST", "/api/import", cookie, "{}"));
     try std.testing.expectEqual(@as(u16, 200), try call(&app, "POST", "/_lyn/rpc", cookie, rpc_body));
 
-    // A gated element is left out of the page with its handler, and a state value can't become a script URL
-    const page_file = try std.fmt.allocPrint(allocator, "{s}/ui/pages/index.lynz", .{root});
-    defer allocator.free(page_file);
-    var ctx: DevPageCtx = .{ .io = io, .project_name = root, .route_path = "/", .symbol = "Index", .source_file = page_file, .hot = false, .admin = &adm };
-    inline for (.{ null, cookie }, .{ false, true }) |c, shown| {
-        var req = try req_mod.Request.init(allocator, "GET", "/");
-        defer req.deinit();
-        req.remote_ip = "203.0.113.5";
-        if (@as(?[]const u8, c)) |v| try req.addHeader("Cookie", v);
-        var res = try renderDevPage(&ctx, &req);
-        defer res.deinit();
-        try std.testing.expectEqual(shown, std.mem.indexOf(u8, res.body, ">Wipe</button>") != null);
-        try std.testing.expectEqual(shown, std.mem.indexOf(u8, res.body, "event:\"click\"") != null);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, "href=\"javascript:") == null);
-    }
-
     // Only the channels the project uses can be followed
     var hub = live_mod.LiveHub.init(allocator);
     defer hub.deinit();
-    try allowLiveChannels(&hub, &scan);
+    try serve_mod.allowLiveChannels(&hub, &scan);
     var lreq = try req_mod.Request.init(allocator, "GET", "/_lyn/live");
     defer lreq.deinit();
     try std.testing.expect(hub.authorize(&lreq, "job:42"));
     try std.testing.expect(!hub.authorize(&lreq, "users"));
+}
+
+test "the project lynz new writes passes lynz check, and the UI kit's components too (DC-07)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/app", .{tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, io, &.{ "lynz", "new", dir }, &w.writer));
+    for (uikit.BUILTINS) |c| {
+        const rel = try std.fmt.allocPrint(std.testing.allocator, "app/ui/components/{s}", .{c.filename});
+        defer std.testing.allocator.free(rel);
+        try tmp.dir.writeFile(io, .{ .sub_path = rel, .data = c.source });
+    }
+    w.clearRetainingCapacity();
+    const code = try run(std.testing.allocator, io, &.{ "lynz", "check", dir }, &w.writer);
+    errdefer std.debug.print("{s}\n", .{w.written()});
+    try std.testing.expectEqual(@as(u8, 0), code);
 }
 
 test "lynz new writes a .env only its owner can read (H-03)" {
@@ -1886,35 +1116,4 @@ test "lynz new writes a .env only its owner can read (H-03)" {
     try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, io, &.{ "lynz", "new", dir, "--minimal" }, &w.writer));
     const st = try tmp.dir.statFile(io, "app/.env", .{});
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
-}
-
-test "lynz serve renders html={...} as marked content, in pages and layouts" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "layout.lynz", .data =
-        \\pub fn Layout(children: lyn.Node) lyn.Node { return (<main><footer html="<b>(c)</b>"></footer>{children}</main>); }
-        \\
-    });
-    try tmp.dir.writeFile(io, .{ .sub_path = "index.lynz", .data =
-        \\pub fn Index() lyn.Node {
-        \\    var bio = lyn.state("<i title=\"a\" data-pe-e=\"0\">hi</i>");
-        \\    return (<div><section html={bio}></section><button onClick={() => bio = ""}>x</button></div>);
-        \\}
-        \\
-    });
-    const page_file = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/index.lynz", .{tmp.sub_path});
-    defer allocator.free(page_file);
-    const layout_file = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/layout.lynz", .{tmp.sub_path});
-    defer allocator.free(layout_file);
-    var ctx: DevPageCtx = .{ .io = io, .project_name = "x", .route_path = "/", .symbol = "Index", .source_file = page_file, .layout_file = layout_file, .hot = false };
-    var req = try req_mod.Request.init(allocator, "GET", "/");
-    defer req.deinit();
-    var res = try renderDevPage(&ctx, &req);
-    defer res.deinit();
-    errdefer std.debug.print("{s}\n", .{res.body});
-    try std.testing.expect(std.mem.indexOf(u8, res.body, "<footer data-pe-html><b>(c)</b></footer>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, " data-pe-html><i title=\"a\" data-pe-e=\"0\">hi</i></section>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, res.body, " html=\"") == null);
 }
