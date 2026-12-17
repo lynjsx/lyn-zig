@@ -82,13 +82,24 @@ pub const AdminOptions = struct {
     ability: ?[]const u8 = null,
     guard: ?AdminGuardFn = null,
     guard_ctx: ?*anyopaque = null,
+    /// What a signed-in user admitted by `guard` or `ability` also needs to change roles, groups and permissions
+    /// (H-45). They can then only hand out permissions they hold themselves. null leaves out the first check.
+    /// The admin password, local dev mode, and a guard that admits a request without a user are not limited.
+    rbac_ability: ?[]const u8 = "admin.rbac",
+    /// Password attempts per minute from all addresses together, next to the 10 per address. 0 turns it off.
+    login_attempts_per_minute: u32 = 60,
     allowed_hosts: []const []const u8 = &.{},
     studio_url: ?[]const u8 = "/_lyn/studio",
 };
 
 pub const AdminPanel = struct {
     allocator: std.mem.Allocator,
+    /// Guards `sessions` only; never held while a handler runs or a password is checked.
     mu: sync_mod.Mutex = .{},
+    /// Item handlers run one at a time.
+    handler_mu: sync_mod.Mutex = .{},
+    /// One access-control change at a time, so that what was checked is what gets changed.
+    rbac_mu: sync_mod.Mutex = .{},
     opts: AdminOptions,
     auth: ?*auth_mod.AuthManager = null,
     permissions: ?*perms_mod.Permissions = null,
@@ -157,9 +168,8 @@ pub const AdminPanel = struct {
 
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *AdminPanel = @ptrCast(@alignCast(raw_ctx.?));
-        self.mu.lock();
-        defer self.mu.unlock();
         var res = try self.dispatch(req);
+        errdefer res.deinit();
         // Hard security headers on every Admin Console response (strip CORS, prevent framing)
         res.removeHeader("Access-Control-Allow-Origin");
         res.removeHeader("Access-Control-Allow-Credentials");
@@ -179,8 +189,7 @@ pub const AdminPanel = struct {
 
         // Host allowlist check
         if (self.opts.allowed_hosts.len > 0) {
-            const h = req.host();
-            const host_only = if (std.mem.indexOfScalar(u8, h, ':')) |c| h[0..c] else h;
+            const host_only = security.hostWithoutPort(req.host());
             var ok = false;
             for (self.opts.allowed_hosts) |allowed| {
                 if (std.ascii.eqlIgnoreCase(host_only, allowed)) {
@@ -213,6 +222,8 @@ pub const AdminPanel = struct {
             }
             // Logout ends the session on the server, not only in the browser (H-11)
             if (req.cookie("_lyn_admin")) |tok| {
+                self.mu.lock();
+                defer self.mu.unlock();
                 if (self.sessions.fetchRemove(tok)) |kv| {
                     self.allocator.free(kv.key);
                     self.allocator.free(kv.value.identity);
@@ -244,7 +255,8 @@ pub const AdminPanel = struct {
             if (!middleware.verifySameOrigin(req, &.{})) {
                 return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Cross-origin admin API request blocked\"}");
             }
-            if (!self.isAuthorized(req)) {
+            const access = self.accessOf(req);
+            if (access == .none) {
                 return Response.jsonRaw(req.allocator, 401, "{\"error\":\"Admin authentication required\"}");
             }
 
@@ -252,9 +264,9 @@ pub const AdminPanel = struct {
             if (std.mem.eql(u8, api_path, "schema")) return self.apiSchema(req);
             if (std.mem.eql(u8, api_path, "invoke")) return self.apiInvoke(req);
             if (std.mem.eql(u8, api_path, "rbac")) return self.apiRbacState(req);
-            if (std.mem.eql(u8, api_path, "rbac/permissions")) return self.apiRbacPermissions(req);
-            if (std.mem.eql(u8, api_path, "rbac/roles")) return self.apiRbacRoles(req);
-            if (std.mem.eql(u8, api_path, "rbac/groups")) return self.apiRbacGroups(req);
+            if (std.mem.eql(u8, api_path, "rbac/permissions")) return self.apiRbacPermissions(req, access);
+            if (std.mem.eql(u8, api_path, "rbac/roles")) return self.apiRbacRoles(req, access);
+            if (std.mem.eql(u8, api_path, "rbac/groups")) return self.apiRbacGroups(req, access);
             if (std.mem.eql(u8, api_path, "rbac/inspect")) return self.apiRbacInspect(req);
             if (std.mem.eql(u8, api_path, "csv-preview")) return self.apiCsvPreview(req);
         }
@@ -262,31 +274,105 @@ pub const AdminPanel = struct {
         return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Admin endpoint not found\"}");
     }
 
-    fn isAuthorized(self: *const AdminPanel, req: *const Request) bool {
-        if (self.opts.guard) |g| return g(self.opts.guard_ctx, req);
-        if (self.opts.ability) |ab| {
-            if (self.auth) |mgr| {
-                if (mgr.can(req.user_id, ab)) return true;
-            }
+    pub const Access = enum {
+        none,
+        /// A signed-in user let in by `guard` or `ability`: bound by their own permissions.
+        user,
+        /// The admin password, local dev mode, or a guard that identified no user.
+        full,
+    };
+
+    /// Who is asking. Also what `lynz serve` uses to protect `//lyn:auth` routes and functions.
+    pub fn accessOf(self: *AdminPanel, req: *const Request) Access {
+        if (self.opts.guard) |g| {
+            if (!g(self.opts.guard_ctx, req)) return .none;
+            return if (req.user_id == null) .full else .user;
         }
         if (req.cookie("_lyn_admin")) |tok| {
+            self.mu.lock();
+            defer self.mu.unlock();
             if (self.sessions.get(tok)) |sess| {
-                if (self.nowSec() < sess.expires_at_sec) return true;
+                if (self.nowSec() < sess.expires_at_sec) return .full;
             }
         }
-        if (self.devModeActive() and security.isDevRequestAllowed(req)) {
-            return true;
+        if (self.opts.ability) |ab| {
+            if (self.auth) |mgr| {
+                if (mgr.can(req.user_id, ab)) return .user;
+            }
         }
-        return false;
+        if (self.devModeActive() and security.isDevRequestAllowed(req)) return .full;
+        return .none;
+    }
+
+    fn rbacRefusal(allocator: std.mem.Allocator, message: []const u8) !Response {
+        return Response.jsonValue(allocator, 403, .{ .ok = false, .@"error" = message });
+    }
+
+    /// The change is refused outright for users without `rbac_ability`.
+    fn mayEditRbac(self: *const AdminPanel, req: *const Request, access: Access) bool {
+        if (access == .full) return true;
+        if (access == .none) return false;
+        const ab = self.opts.rbac_ability orelse return true;
+        if (self.auth) |mgr| return mgr.can(req.user_id, ab);
+        return if (self.permissions) |p| p.allowed(req.user_id, ab) else false;
+    }
+
+    /// A limited admin can hand out, change or take away only what they hold themselves.
+    fn holdsKeys(self: *const AdminPanel, req: *const Request, access: Access, keys: []const []const u8) bool {
+        if (access == .full) return true;
+        const p = self.permissions orelse return false;
+        for (keys) |k| if (!p.holds(req.user_id, k)) return false;
+        return true;
+    }
+
+    /// Holds every permission of the role. A role that doesn't exist has none.
+    fn holdsRole(self: *const AdminPanel, req: *const Request, access: Access, slug: []const u8) !bool {
+        if (access == .full) return true;
+        const p = self.permissions orelse return false;
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        var keys: std.ArrayList([]const u8) = .empty;
+        {
+            p.lock();
+            defer p.unlock();
+            if (p.roles.get(slug)) |r| {
+                for (r.permissions.items) |k| try keys.append(arena.allocator(), try arena.allocator().dupe(u8, k));
+            }
+        }
+        return self.holdsKeys(req, access, keys.items);
+    }
+
+    /// Holds every role the group gives its members.
+    fn holdsGroup(self: *const AdminPanel, req: *const Request, access: Access, slug: []const u8) !bool {
+        if (access == .full) return true;
+        const p = self.permissions orelse return false;
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        var roles: std.ArrayList([]const u8) = .empty;
+        {
+            p.lock();
+            defer p.unlock();
+            if (p.groups.get(slug)) |g| {
+                for (g.role_ids.items) |r| try roles.append(arena.allocator(), try arena.allocator().dupe(u8, r));
+            }
+        }
+        for (roles.items) |r| if (!try self.holdsRole(req, access, r)) return false;
+        return true;
     }
 
     fn handleLogin(self: *AdminPanel, req: *Request) !Response {
-        const client_ip = req.header("x-forwarded-for") orelse req.remote_ip;
-        const rl_key = try std.fmt.allocPrint(req.allocator, "admin-login:{s}", .{client_ip});
+        if (!middleware.verifySameOrigin(req, &.{})) {
+            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Cross-origin admin request blocked\"}");
+        }
+        // `remote_ip` is the peer, or what a trusted proxy reported (H-12). The header itself is the client's to choose.
+        var ip_buf: [security.rate_key_len]u8 = undefined;
+        const rl_key = try std.fmt.allocPrint(req.allocator, "admin-login:{s}", .{security.rateLimitAddress(&ip_buf, req.remote_ip)});
         defer req.allocator.free(rl_key);
         // Real clock, so a locked-out client is let in again after the window (H-14)
-        const chk = try self.login_limiter.hit(rl_key, 10, 60, self.nowSec());
-        if (!chk.allowed) {
+        const now = self.nowSec();
+        const by_address = try self.login_limiter.hit(rl_key, 10, 60, now);
+        // One password, so the account's own limit is one bucket. Refused addresses don't count towards it.
+        if (!by_address.allowed or !(try self.login_limiter.hit("admin-login", self.opts.login_attempts_per_minute, 60, now)).allowed) {
             return Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too many admin login attempts\"}");
         }
 
@@ -317,19 +403,24 @@ pub const AdminPanel = struct {
     fn issueAdminSession(self: *AdminPanel, req: *Request, identity: []const u8) !Response {
         const io = self.io orelse return error.AdminPanelIoRequired;
         const now = self.nowSec();
-        self.pruneExpiredSessions(now);
 
         var raw: [32]u8 = undefined;
         try io.randomSecure(&raw);
         const hex = std.fmt.bytesToHex(raw, .lower);
-        const tok_copy = try self.allocator.dupe(u8, &hex);
-        errdefer self.allocator.free(tok_copy);
-        const id_copy = try self.allocator.dupe(u8, identity);
-        errdefer self.allocator.free(id_copy);
-        try self.sessions.put(self.allocator, tok_copy, .{ .identity = id_copy, .expires_at_sec = now + admin_session_ttl_sec });
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.pruneExpiredSessions(now);
+            const tok_copy = try self.allocator.dupe(u8, &hex);
+            errdefer self.allocator.free(tok_copy);
+            const id_copy = try self.allocator.dupe(u8, identity);
+            errdefer self.allocator.free(id_copy);
+            try self.sessions.put(self.allocator, tok_copy, .{ .identity = id_copy, .expires_at_sec = now + admin_session_ttl_sec });
+        }
 
         var res = try Response.jsonValue(req.allocator, 200, .{ .ok = true, .identity = identity });
-        try res.setCookie("_lyn_admin", tok_copy, .{
+        errdefer res.deinit();
+        try res.setCookie("_lyn_admin", &hex, .{
             .http_only = true,
             .same_site = "Strict",
             .max_age = admin_session_ttl_sec,
@@ -338,17 +429,20 @@ pub const AdminPanel = struct {
         return res;
     }
 
+    /// With `mu` held. One pass: `removeByPtr` keeps the iterator valid.
     fn pruneExpiredSessions(self: *AdminPanel, now: i64) void {
-        while (true) {
-            var it = self.sessions.iterator();
-            const victim: ?[]const u8 = while (it.next()) |e| {
-                if (now >= e.value_ptr.expires_at_sec) break e.key_ptr.*;
-            } else null;
-            const k = victim orelse return;
-            const kv = self.sessions.fetchRemove(k).?;
-            self.allocator.free(kv.key);
-            self.allocator.free(kv.value.identity);
+        var removed = false;
+        var it = self.sessions.iterator();
+        while (it.next()) |e| {
+            if (now < e.value_ptr.expires_at_sec) continue;
+            const key = e.key_ptr.*;
+            const identity = e.value_ptr.identity;
+            self.sessions.removeByPtr(e.key_ptr);
+            self.allocator.free(key);
+            self.allocator.free(identity);
+            removed = true;
         }
+        if (removed) self.sessions.rehash(std.hash_map.StringContext{});
     }
 
     fn apiSchema(self: *const AdminPanel, req: *Request) !Response {
@@ -412,9 +506,16 @@ pub const AdminPanel = struct {
             }
         }
 
-        const perm_cnt: usize = if (self.permissions) |p| p.defs.count() else 0;
-        const role_cnt: usize = if (self.permissions) |p| p.roles.count() else 0;
-        const ugrp_cnt: usize = if (self.permissions) |p| p.groups.count() else 0;
+        var perm_cnt: usize = 0;
+        var role_cnt: usize = 0;
+        var ugrp_cnt: usize = 0;
+        if (self.permissions) |p| {
+            p.lock();
+            defer p.unlock();
+            perm_cnt = p.defs.count();
+            role_cnt = p.roles.count();
+            ugrp_cnt = p.groups.count();
+        }
 
         var out: std.Io.Writer.Allocating = .init(req.allocator);
         defer out.deinit();
@@ -647,7 +748,11 @@ pub const AdminPanel = struct {
                         return Response.jsonRaw(req.allocator, 403, "{\"ok\":false,\"error\":\"Missing required ability for admin item\"}");
                     }
                 }
-                const result_json = try item.handler(item.ctx, req.allocator, req, params_val);
+                const result_json = blk: {
+                    self.handler_mu.lock();
+                    defer self.handler_mu.unlock();
+                    break :blk try item.handler(item.ctx, req.allocator, req, params_val);
+                };
                 defer req.allocator.free(result_json);
                 // Include both `result` (Lyn PHP AdminPanel UI) and `data` (backwards-compat)
                 const envelope = try std.fmt.allocPrint(
@@ -676,6 +781,9 @@ pub const AdminPanel = struct {
         try jw.write(true);
         try jw.objectField("dbAvailable");
         try jw.write(true);
+
+        p.lock();
+        defer p.unlock();
 
         // Permissions catalog
         try jw.objectField("permissions");
@@ -814,8 +922,11 @@ pub const AdminPanel = struct {
         return jsonOwned(req.allocator, 200, try out.toOwnedSlice());
     }
 
-    fn apiRbacPermissions(self: *AdminPanel, req: *Request) !Response {
+    fn apiRbacPermissions(self: *AdminPanel, req: *Request, access: Access) !Response {
         const p = self.permissions orelse return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Permissions engine not attached\"}");
+        self.rbac_mu.lock();
+        defer self.rbac_mu.unlock();
+        if (!self.mayEditRbac(req, access)) return rbacRefusal(req.allocator, "You can't change permissions");
         if (std.ascii.eqlIgnoreCase(req.method, "POST")) {
             var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
             defer parsed.deinit();
@@ -840,156 +951,140 @@ pub const AdminPanel = struct {
                     if (po.value == .object) key_str = getJsonStr(po.value.object, "key") orelse "";
                 }
             }
-            const deleted = if (key_str.len > 0) blk: {
-                if (p.defs.fetchSwapRemove(key_str)) |kv| {
-                    p.allocator.free(kv.value.key);
-                    p.allocator.free(kv.value.label);
-                    p.allocator.free(kv.value.category);
-                    p.allocator.free(kv.value.description);
-                    p.allocator.free(kv.value.source);
-                    break :blk true;
-                }
-                break :blk false;
-            } else false;
+            if (!self.holdsKeys(req, access, &.{key_str})) return rbacRefusal(req.allocator, "You can't remove a permission you don't have");
+            const deleted = key_str.len > 0 and try p.undefine(key_str);
             return Response.jsonValue(req.allocator, 200, .{ .ok = true, .deleted = deleted });
         }
         return Response.jsonRaw(req.allocator, 405, "{\"ok\":false,\"error\":\"Method Not Allowed\"}");
     }
 
-    fn apiRbacRoles(self: *AdminPanel, req: *Request) !Response {
-        const p = self.permissions orelse return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Permissions engine not attached\"}");
-        if (std.ascii.eqlIgnoreCase(req.method, "DELETE")) {
-            var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("id")) |iv| {
-                    const role_vals = p.roles.values();
-                    if (iv == .integer and iv.integer >= 1 and @as(usize, @intCast(iv.integer)) <= role_vals.len) {
-                        const slug_copy = try req.allocator.dupe(u8, role_vals[@intCast(iv.integer - 1)].id);
-                        defer req.allocator.free(slug_copy);
-                        try p.deleteRole(slug_copy);
-                        return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"deleted\":true}");
-                    } else if (iv == .string) {
-                        try p.deleteRole(iv.string);
-                        return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"deleted\":true}");
-                    }
-                }
-            }
-            return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Role id is required\"}");
+    /// An existing item by its 1-based number from `apiRbacState` or by its id. Copied: the map can change.
+    fn existingId(allocator: std.mem.Allocator, p: *const perms_mod.Permissions, map: anytype, iv: std.json.Value) !?[]u8 {
+        p.lock();
+        defer p.unlock();
+        switch (iv) {
+            .integer => |n| {
+                const keys = map.keys();
+                if (n < 1 or n > keys.len) return null;
+                return try allocator.dupe(u8, keys[@intCast(n - 1)]);
+            },
+            .string => |str| return if (map.contains(str)) try allocator.dupe(u8, str) else null,
+            else => return null,
         }
-
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        if (parsed.value != .object) return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"JSON object required\"}");
-        const obj = parsed.value.object;
-        const name = getJsonStr(obj, "name") orelse getJsonStr(obj, "id") orelse return Response.jsonRaw(req.allocator, 422, "{\"ok\":false,\"error\":\"Role name is required\"}");
-        const desc = getJsonStr(obj, "description") orelse "";
-
-        // Determine slug: existing role by numeric id, explicit slug, explicit string id, or slugified name
-        var slug_owned: ?[]u8 = null;
-        defer if (slug_owned) |so| req.allocator.free(so);
-        const role_slug: []const u8 = blk: {
-            if (obj.get("id")) |iv| {
-                const role_vals = p.roles.values();
-                if (iv == .integer and iv.integer >= 1 and @as(usize, @intCast(iv.integer)) <= role_vals.len) {
-                    slug_owned = try req.allocator.dupe(u8, role_vals[@intCast(iv.integer - 1)].id);
-                    break :blk slug_owned.?;
-                }
-                if (iv == .string and iv.string.len > 0) break :blk iv.string;
-            }
-            if (getJsonStr(obj, "slug")) |sl| {
-                if (sl.len > 0) break :blk sl;
-            }
-            slug_owned = try slugify(req.allocator, name);
-            break :blk slug_owned.?;
-        };
-
-        try p.createRole(role_slug, name, desc);
-        if (obj.get("permissions")) |pv| {
-            if (pv == .array) {
-                var list: std.ArrayList([]const u8) = .empty;
-                defer list.deinit(req.allocator);
-                for (pv.array.items) |it| if (it == .string) try list.append(req.allocator, it.string);
-                try p.setRolePermissions(role_slug, list.items);
-            }
-        }
-        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .role = .{ .slug = role_slug, .name = name } });
     }
 
-    fn apiRbacGroups(self: *AdminPanel, req: *Request) !Response {
-        const p = self.permissions orelse return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Permissions engine not attached\"}");
-        if (std.ascii.eqlIgnoreCase(req.method, "DELETE")) {
-            var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
-            defer parsed.deinit();
-            if (parsed.value == .object) {
-                if (parsed.value.object.get("id")) |iv| {
-                    const grp_vals = p.groups.values();
-                    if (iv == .integer and iv.integer >= 1 and @as(usize, @intCast(iv.integer)) <= grp_vals.len) {
-                        const slug = grp_vals[@intCast(iv.integer - 1)].id;
-                        if (p.groups.fetchSwapRemove(slug)) |kv| {
-                            var gv = kv.value;
-                            gv.deinit(p.allocator);
-                        }
-                        return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"deleted\":true}");
-                    }
-                }
-            }
-            return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Group id is required\"}");
+    /// The id a create-or-update request means: an existing item's, or a new one from `id`, `slug` or the name.
+    /// A number that matches nothing is an error, not a new item.
+    fn targetId(allocator: std.mem.Allocator, p: *const perms_mod.Permissions, map: anytype, obj: std.json.ObjectMap, name: []const u8) !?[]u8 {
+        if (obj.get("id")) |iv| {
+            if (try existingId(allocator, p, map, iv)) |id| return id;
+            if (iv == .integer) return null;
+            if (iv == .string and iv.string.len > 0) return try allocator.dupe(u8, iv.string);
         }
+        if (getJsonStr(obj, "slug")) |sl| {
+            if (sl.len > 0) return try allocator.dupe(u8, sl);
+        }
+        return try slugify(allocator, name);
+    }
 
+    fn apiRbacRoles(self: *AdminPanel, req: *Request, access: Access) !Response {
+        const p = self.permissions orelse return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Permissions engine not attached\"}");
         var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
         defer parsed.deinit();
         if (parsed.value != .object) return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"JSON object required\"}");
         const obj = parsed.value.object;
+
+        self.rbac_mu.lock();
+        defer self.rbac_mu.unlock();
+        if (!self.mayEditRbac(req, access)) return rbacRefusal(req.allocator, "You can't change roles");
+
+        if (std.ascii.eqlIgnoreCase(req.method, "DELETE")) {
+            const slug = (try existingId(req.allocator, p, &p.roles, obj.get("id") orelse .null)) orelse
+                return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Role id is required\"}");
+            defer req.allocator.free(slug);
+            if (std.mem.eql(u8, slug, "admin")) return rbacRefusal(req.allocator, "The admin role can't be deleted");
+            if (!try self.holdsRole(req, access, slug)) return rbacRefusal(req.allocator, "This role has permissions you don't have");
+            try p.deleteRole(slug);
+            return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"deleted\":true}");
+        }
+
+        const name = getJsonStr(obj, "name") orelse getJsonStr(obj, "id") orelse return Response.jsonRaw(req.allocator, 422, "{\"ok\":false,\"error\":\"Role name is required\"}");
+        const desc = getJsonStr(obj, "description") orelse "";
+        const role_slug = (try targetId(req.allocator, p, &p.roles, obj, name)) orelse
+            return Response.jsonRaw(req.allocator, 404, "{\"ok\":false,\"error\":\"Role not found\"}");
+        defer req.allocator.free(role_slug);
+
+        var keys: std.ArrayList([]const u8) = .empty;
+        defer keys.deinit(req.allocator);
+        const perms_given = if (obj.get("permissions")) |pv| pv == .array else false;
+        if (perms_given) {
+            for (obj.get("permissions").?.array.items) |it| if (it == .string) try keys.append(req.allocator, it.string);
+        }
+        // Both what the role has now and what it would get
+        if (!try self.holdsRole(req, access, role_slug)) return rbacRefusal(req.allocator, "This role has permissions you don't have");
+        if (!self.holdsKeys(req, access, keys.items)) return rbacRefusal(req.allocator, "You can't grant permissions you don't have");
+
+        try p.createRole(role_slug, name, desc);
+        if (perms_given) try p.setRolePermissions(role_slug, keys.items);
+        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .role = .{ .slug = @as([]const u8, role_slug), .name = name } });
+    }
+
+    fn apiRbacGroups(self: *AdminPanel, req: *Request, access: Access) !Response {
+        const p = self.permissions orelse return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Permissions engine not attached\"}");
+        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
+        defer parsed.deinit();
+        if (parsed.value != .object) return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"JSON object required\"}");
+        const obj = parsed.value.object;
+
+        self.rbac_mu.lock();
+        defer self.rbac_mu.unlock();
+        if (!self.mayEditRbac(req, access)) return rbacRefusal(req.allocator, "You can't change user groups");
+
+        if (std.ascii.eqlIgnoreCase(req.method, "DELETE")) {
+            const slug = (try existingId(req.allocator, p, &p.groups, obj.get("id") orelse .null)) orelse
+                return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Group id is required\"}");
+            defer req.allocator.free(slug);
+            if (!try self.holdsGroup(req, access, slug)) return rbacRefusal(req.allocator, "This group has roles with permissions you don't have");
+            _ = try p.deleteUserGroup(slug);
+            return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"deleted\":true}");
+        }
+
         const name = getJsonStr(obj, "name") orelse getJsonStr(obj, "id") orelse return Response.jsonRaw(req.allocator, 422, "{\"ok\":false,\"error\":\"Group name is required\"}");
         const desc = getJsonStr(obj, "description") orelse "";
+        const grp_slug = (try targetId(req.allocator, p, &p.groups, obj, name)) orelse
+            return Response.jsonRaw(req.allocator, 404, "{\"ok\":false,\"error\":\"Group not found\"}");
+        defer req.allocator.free(grp_slug);
+        if (!try self.holdsGroup(req, access, grp_slug)) return rbacRefusal(req.allocator, "This group has roles with permissions you don't have");
 
-        var slug_owned: ?[]u8 = null;
-        defer if (slug_owned) |so| req.allocator.free(so);
-        const grp_slug: []const u8 = blk: {
-            if (obj.get("id")) |iv| {
-                const grp_vals = p.groups.values();
-                if (iv == .integer and iv.integer >= 1 and @as(usize, @intCast(iv.integer)) <= grp_vals.len) {
-                    slug_owned = try req.allocator.dupe(u8, grp_vals[@intCast(iv.integer - 1)].id);
-                    break :blk slug_owned.?;
-                }
-                if (iv == .string and iv.string.len > 0) break :blk iv.string;
-            }
-            if (getJsonStr(obj, "slug")) |sl| {
-                if (sl.len > 0) break :blk sl;
-            }
-            slug_owned = try slugify(req.allocator, name);
-            break :blk slug_owned.?;
-        };
-
-        try p.createUserGroup(grp_slug, name, desc);
-        // Replace assigned roles/members cleanly if provided
-        if (p.groups.getPtr(grp_slug)) |gptr| {
-            if (obj.get("roleIds") orelse obj.get("roles")) |rv| {
-                if (rv == .array) {
-                    for (gptr.role_ids.items) |old| p.allocator.free(old);
-                    gptr.role_ids.clearRetainingCapacity();
-                    const role_vals = p.roles.values();
-                    for (rv.array.items) |it| {
-                        if (it == .integer and it.integer >= 1 and @as(usize, @intCast(it.integer)) <= role_vals.len) {
-                            try p.assignRoleToGroup(grp_slug, role_vals[@intCast(it.integer - 1)].id);
-                        } else if (it == .string) {
-                            try p.assignRoleToGroup(grp_slug, it.string);
-                        }
-                    }
-                }
-            }
-            if (obj.get("memberIds") orelse obj.get("members")) |mv| {
-                if (mv == .array) {
-                    for (gptr.member_ids.items) |old| p.allocator.free(old);
-                    gptr.member_ids.clearRetainingCapacity();
-                    for (mv.array.items) |it| {
-                        if (it == .string and it.string.len > 0) try p.addUserToGroup(grp_slug, it.string);
-                    }
-                }
+        // Everything is checked before anything changes
+        var roles: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (roles.items) |r| req.allocator.free(r);
+            roles.deinit(req.allocator);
+        }
+        const roles_value: std.json.Value = obj.get("roleIds") orelse obj.get("roles") orelse .null;
+        if (roles_value == .array) {
+            for (roles_value.array.items) |it| {
+                const slug = (try existingId(req.allocator, p, &p.roles, it)) orelse
+                    return Response.jsonRaw(req.allocator, 422, "{\"ok\":false,\"error\":\"Unknown role\"}");
+                roles.append(req.allocator, slug) catch |err| {
+                    req.allocator.free(slug);
+                    return err;
+                };
+                if (!try self.holdsRole(req, access, slug)) return rbacRefusal(req.allocator, "You can't give out a role with permissions you don't have");
             }
         }
-        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .group = .{ .slug = grp_slug, .name = name } });
+        var members: std.ArrayList([]const u8) = .empty;
+        defer members.deinit(req.allocator);
+        const members_value: std.json.Value = obj.get("memberIds") orelse obj.get("members") orelse .null;
+        if (members_value == .array) {
+            for (members_value.array.items) |it| if (it == .string and it.string.len > 0) try members.append(req.allocator, it.string);
+        }
+
+        try p.createUserGroup(grp_slug, name, desc);
+        if (roles_value == .array) try p.setGroupRoles(grp_slug, roles.items);
+        if (members_value == .array) try p.setGroupMembers(grp_slug, members.items);
+        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .group = .{ .slug = @as([]const u8, grp_slug), .name = name } });
     }
 
     fn apiRbacInspect(self: *const AdminPanel, req: *Request) !Response {
@@ -998,6 +1093,7 @@ pub const AdminPanel = struct {
         const check_key = req.query("check") orelse "";
         const eff_json = try p.effectivePermissionsJson(req.allocator, uid);
         defer req.allocator.free(eff_json);
+        const check_allowed = check_key.len > 0 and p.allowed(uid, check_key);
 
         var out: std.Io.Writer.Allocating = .init(req.allocator);
         defer out.deinit();
@@ -1007,36 +1103,40 @@ pub const AdminPanel = struct {
         try jw.write(true);
         try jw.objectField("user");
         try jw.write(.{ .id = uid, .name = uid, .email = uid });
-        try jw.objectField("groups");
-        try jw.beginArray();
-        for (p.groups.values(), 0..) |g, gi| {
-            for (g.member_ids.items) |m| {
-                if (std.mem.eql(u8, m, uid)) {
-                    try jw.write(.{ .id = gi + 1, .slug = g.id, .name = g.name });
-                    break;
+        {
+            p.lock();
+            defer p.unlock();
+            try jw.objectField("groups");
+            try jw.beginArray();
+            for (p.groups.values(), 0..) |g, gi| {
+                for (g.member_ids.items) |m| {
+                    if (std.mem.eql(u8, m, uid)) {
+                        try jw.write(.{ .id = gi + 1, .slug = g.id, .name = g.name });
+                        break;
+                    }
                 }
             }
-        }
-        try jw.endArray();
-        try jw.objectField("roles");
-        try jw.beginArray();
-        if (p.user_roles.get(uid)) |ur| {
-            for (ur.items) |rslug| {
-                if (p.roles.get(rslug)) |rv| {
-                    try jw.write(.{
-                        .id = (roleIndexBySlug(p.roles.values(), rslug) orelse 0) + 1,
-                        .slug = rv.id,
-                        .name = rv.name,
-                        .sources = &[_][]const u8{"direct assignment"},
-                        .permissions = rv.permissions.items,
-                    });
+            try jw.endArray();
+            try jw.objectField("roles");
+            try jw.beginArray();
+            if (p.user_roles.get(uid)) |ur| {
+                for (ur.items) |rslug| {
+                    if (p.roles.get(rslug)) |rv| {
+                        try jw.write(.{
+                            .id = (roleIndexBySlug(p.roles.values(), rslug) orelse 0) + 1,
+                            .slug = rv.id,
+                            .name = rv.name,
+                            .sources = &[_][]const u8{"direct assignment"},
+                            .permissions = rv.permissions.items,
+                        });
+                    }
                 }
             }
+            try jw.endArray();
         }
-        try jw.endArray();
         if (check_key.len > 0) {
             try jw.objectField("check");
-            try jw.write(.{ .key = check_key, .allowed = p.allowed(uid, check_key) });
+            try jw.write(.{ .key = check_key, .allowed = check_allowed });
         }
         try jw.endObject();
 
@@ -1053,7 +1153,10 @@ pub const AdminPanel = struct {
 
     fn apiCsvPreview(self: *const AdminPanel, req: *Request) !Response {
         _ = self;
-        var rows = try parseCsv(req.allocator, req.body);
+        var rows = parseCsv(req.allocator, req.body) catch |err| switch (err) {
+            error.CsvTooLarge => return Response.jsonRaw(req.allocator, 413, "{\"error\":\"The CSV has too many rows or cells\"}"),
+            else => return err,
+        };
         defer {
             for (rows.items) |*r| {
                 for (r.items) |cell| req.allocator.free(cell);
@@ -1156,6 +1259,10 @@ fn renderLoginHtml(allocator: std.mem.Allocator, title: []const u8, prefix: []co
     return replaceAllAlloc(allocator, s4, "__DEV_PICKER__", "");
 }
 
+/// Limits of `parseCsv` (H-44): a small file of commas becomes many allocations.
+pub const max_csv_rows: usize = 100_000;
+pub const max_csv_cells: usize = 1_000_000;
+
 /// RFC-4180 CSV parser supporting quoted fields and escaped `""` quotes (used by Admin CSV Import).
 pub fn parseCsv(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(std.ArrayList([]u8)) {
     var rows: std.ArrayList(std.ArrayList([]u8)) = .empty;
@@ -1168,13 +1275,17 @@ pub fn parseCsv(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(
     }
 
     var pos: usize = 0;
+    var cells: usize = 0;
     while (pos < input.len) {
+        if (rows.items.len == max_csv_rows) return error.CsvTooLarge;
         var row: std.ArrayList([]u8) = .empty;
         errdefer {
             for (row.items) |c| allocator.free(c);
             row.deinit(allocator);
         }
         while (pos < input.len) {
+            cells += 1;
+            if (cells > max_csv_cells) return error.CsvTooLarge;
             var cell: std.ArrayList(u8) = .empty;
             defer cell.deinit(allocator);
 
@@ -1409,4 +1520,116 @@ test "admin sessions: random tokens, server-side logout, expiry, dev gate, fail-
     var agres = try AdminPanel.handleHttp(&adm, &again);
     defer agres.deinit();
     try std.testing.expectEqual(@as(u16, 401), agres.status);
+}
+
+fn adminCall(adm: *AdminPanel, method: []const u8, path: []const u8, user: ?[]const u8, body: []const u8) !u16 {
+    const allocator = std.testing.allocator;
+    var req = try Request.init(allocator, method, path);
+    defer req.deinit();
+    try req.addHeader("X-Lyn-Admin", "1");
+    req.remote_ip = "203.0.113.50";
+    req.user_id = user;
+    req.body = body;
+    var res = try AdminPanel.handleHttp(adm, &req);
+    defer res.deinit();
+    return res.status;
+}
+
+test "a limited admin can't grant, change or hand out more than they hold (H-45)" {
+    const allocator = std.testing.allocator;
+    var perms = perms_mod.Permissions.init(allocator);
+    defer perms.deinit();
+    try perms.createRole("admin", "Admin", "");
+    try perms.setRolePermissions("admin", &.{"*"});
+    try perms.createRole("viewer", "Viewer", "");
+    try perms.setRolePermissions("viewer", &.{"reports.view"});
+    try perms.assignRoleToUser("vera", "viewer");
+    try perms.createRole("manager", "Manager", "");
+    try perms.setRolePermissions("manager", &.{ "reports.view", "admin.rbac", "tasks.*" });
+    try perms.assignRoleToUser("max", "manager");
+    try perms.createUserGroup("bosses", "Bosses", "");
+    try perms.assignRoleToGroup("bosses", "admin");
+    try perms.assignRoleToUser("root", "admin");
+    var mgr = try auth_mod.AuthManager.init(allocator, "0123456789abcdef0123456789abcdef");
+    defer mgr.deinit();
+    mgr.attachPermissions(&perms);
+
+    var adm = AdminPanel.init(allocator, .{ .production = true, .ability = "reports.view" });
+    defer adm.deinit();
+    adm.attachAuth(&mgr, &perms);
+
+    const roles = "/_lyn/admin/api/rbac/roles";
+    const groups = "/_lyn/admin/api/rbac/groups";
+    // Getting into the console isn't enough to change roles
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "GET", "/_lyn/admin/api/schema", "vera", ""));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", roles, "vera", "{\"id\":\"viewer\",\"name\":\"Viewer\",\"permissions\":[\"*\"]}"));
+    // Someone who can't enter at all still can't
+    try std.testing.expectEqual(@as(u16, 401), try adminCall(&adm, "POST", roles, "mallory", "{\"name\":\"x\"}"));
+    // `admin.rbac`: not their own role to "*", not the admin role, not by name, number or group
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", roles, "max", "{\"id\":\"manager\",\"name\":\"Manager\",\"permissions\":[\"*\"]}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", roles, "max", "{\"id\":1,\"name\":\"Admin\",\"permissions\":[]}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", groups, "max", "{\"name\":\"mine\",\"roleIds\":[1],\"memberIds\":[\"max\"]}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", groups, "max", "{\"id\":\"bosses\",\"name\":\"Bosses\",\"memberIds\":[\"max\"]}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "DELETE", groups, "max", "{\"id\":\"bosses\"}"));
+    try std.testing.expect(!perms.allowed("max", "users.delete"));
+    try std.testing.expect(perms.allowed("root", "users.delete"));
+    // What they hold, they can hand out
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "POST", roles, "max", "{\"name\":\"Helper\",\"permissions\":[\"tasks.edit\"]}"));
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "POST", groups, "max", "{\"name\":\"Helpers\",\"roleIds\":[\"helper\"],\"memberIds\":[\"vera\"]}"));
+    try std.testing.expect(perms.allowed("vera", "tasks.edit"));
+    // A role that doesn't exist (yet) can't be put on a group
+    try std.testing.expectEqual(@as(u16, 422), try adminCall(&adm, "POST", groups, "max", "{\"name\":\"Later\",\"roleIds\":[\"future\"]}"));
+    // An administrator is not limited, but the admin role stays
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "POST", roles, "root", "{\"name\":\"All\",\"permissions\":[\"*\"]}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "DELETE", roles, "root", "{\"id\":\"admin\"}"));
+
+    // With only a password configured, being signed in to the app opens nothing
+    var pw = AdminPanel.init(allocator, .{ .production = true, .admin_password = "correct horse battery staple" });
+    defer pw.deinit();
+    pw.attachAuth(&mgr, &perms);
+    try std.testing.expectEqual(@as(u16, 401), try adminCall(&pw, "GET", "/_lyn/admin/api/schema", "vera", ""));
+}
+
+test "admin logins are limited by the real address, by IPv6 network and for the account (H-45)" {
+    const allocator = std.testing.allocator;
+    var adm = AdminPanel.init(allocator, .{ .production = true, .admin_password = "correct horse battery staple" });
+    defer adm.deinit();
+    adm.io = std.testing.io;
+    adm.now_sec_override = 1000;
+
+    const attempt = struct {
+        fn run(a: *AdminPanel, ip: []const u8, forwarded: ?[]const u8) !u16 {
+            var req = try Request.init(std.testing.allocator, "POST", "/_lyn/admin/api/login");
+            defer req.deinit();
+            req.remote_ip = ip;
+            if (forwarded) |f| try req.addHeader("X-Forwarded-For", f);
+            req.body = "{\"password\":\"nope\"}";
+            var res = try AdminPanel.handleHttp(a, &req);
+            defer res.deinit();
+            return res.status;
+        }
+    }.run;
+
+    var buf: [64]u8 = undefined;
+    // A new X-Forwarded-For for each attempt is still the same client
+    for (0..10) |i| _ = try attempt(&adm, "203.0.113.9", try std.fmt.bufPrint(&buf, "198.51.100.{d}", .{i}));
+    try std.testing.expectEqual(@as(u16, 429), try attempt(&adm, "203.0.113.9", "198.51.100.99"));
+    // So is another address of the same /64
+    for (0..10) |i| _ = try attempt(&adm, try std.fmt.bufPrint(&buf, "2001:db8:1:2::{x}", .{i + 1}), null);
+    try std.testing.expectEqual(@as(u16, 429), try attempt(&adm, "2001:db8:1:2:ffff::1", null));
+    // Many addresses share the account's limit
+    for (0..40) |i| try std.testing.expectEqual(@as(u16, 401), try attempt(&adm, try std.fmt.bufPrint(&buf, "192.0.2.{d}", .{i}), null));
+    try std.testing.expectEqual(@as(u16, 429), try attempt(&adm, "192.0.2.200", null));
+    adm.now_sec_override = 1100;
+    try std.testing.expectEqual(@as(u16, 401), try attempt(&adm, "192.0.2.200", null));
+}
+
+test "CSV input is bounded (H-44)" {
+    const allocator = std.testing.allocator;
+    const commas = try allocator.alloc(u8, max_csv_cells + 10);
+    defer allocator.free(commas);
+    @memset(commas, ',');
+    try std.testing.expectError(error.CsvTooLarge, parseCsv(std.heap.smp_allocator, commas));
+    @memset(commas, '\n');
+    try std.testing.expectError(error.CsvTooLarge, parseCsv(std.heap.smp_allocator, commas));
 }

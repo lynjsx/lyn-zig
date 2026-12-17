@@ -198,6 +198,25 @@ pub fn clientIpFromForwarded(peer: []const u8, xff: ?[]const u8, trusted_proxies
     return peer;
 }
 
+/// Room for what `rateLimitAddress` returns.
+pub const rate_key_len: usize = 64;
+
+/// The part of a client address to count attempts by: an IPv4 address as it is, an IPv6 address by its /64 (one
+/// customer has the whole /64, and could use a new address for each attempt), an IPv4-mapped one as IPv4 (H-45).
+pub fn rateLimitAddress(buf: *[rate_key_len]u8, ip: []const u8) []const u8 {
+    const no_zone = if (std.mem.indexOfScalar(u8, ip, '%')) |z| ip[0..z] else ip;
+    if (std.mem.indexOfScalar(u8, no_zone, ':') == null) return ip;
+    const addr = std.Io.net.Ip6Address.parse(no_zone, 0) catch return ip;
+    const b = addr.bytes;
+    if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ b[12], b[13], b[14], b[15] }) catch ip;
+    }
+    return std.fmt.bufPrint(buf, "{x:0>4}:{x:0>4}:{x:0>4}:{x:0>4}::/64", .{
+        std.mem.readInt(u16, b[0..2], .big), std.mem.readInt(u16, b[2..4], .big),
+        std.mem.readInt(u16, b[4..6], .big), std.mem.readInt(u16, b[6..8], .big),
+    }) catch ip;
+}
+
 fn isTrustedProxy(ip: []const u8, trusted: []const []const u8) bool {
     for (trusted) |t| {
         if (std.mem.eql(u8, t, ip)) return true;
@@ -235,6 +254,13 @@ test "security helpers: production, hosts, redirects, script JSON, secrets, prox
 
     try std.testing.expectEqualStrings("203.0.113.9", clientIpFromForwarded("127.0.0.1", "203.0.113.9, 10.0.0.2", &.{ "127.0.0.1", "10.0." }));
     try std.testing.expectEqualStrings("198.51.100.1", clientIpFromForwarded("198.51.100.1", "203.0.113.9", &.{"127.0.0.1"}));
+
+    var kb: [rate_key_len]u8 = undefined;
+    try std.testing.expectEqualStrings("203.0.113.9", rateLimitAddress(&kb, "203.0.113.9"));
+    try std.testing.expectEqualStrings("203.0.113.9", rateLimitAddress(&kb, "::ffff:203.0.113.9"));
+    try std.testing.expectEqualStrings("2001:0db8:0001:0002::/64", rateLimitAddress(&kb, "2001:db8:1:2:aaaa::1"));
+    try std.testing.expectEqualStrings("2001:0db8:0001:0002::/64", rateLimitAddress(&kb, "2001:db8:1:2:bbbb::2"));
+    try std.testing.expectEqualStrings("not an address", rateLimitAddress(&kb, "not an address"));
 
     const fixed = try sanitizeUtf8Alloc(a, "a\xffb");
     defer a.free(fixed);
