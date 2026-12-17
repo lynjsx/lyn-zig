@@ -111,11 +111,11 @@ if (!outcome.ok()) {
 | `int` / `integer` | Parses as base-10 `i64`; switches `min`/`max`/`between` to numeric comparison. |
 | `numeric` | Plain finite decimal (`-12`, `3.5`, `1e3`); `nan`, `inf`, hex and `_` are refused. Switches `min`/`max`/`between` to numeric comparison. |
 | `bool` / `boolean` | Accepts `true`, `false`, `1`, `0` (case-insensitive). |
-| `email` | Validates local-part, single `@`, and domain with dot. |
+| `email` | At most 254 bytes, valid UTF-8. Local part 1-64 bytes with no spaces, control characters (NUL, CR, LF, tab), `"(),:;<>@[\]`, or leading, trailing or double dots; then one `@` and a domain of at least two labels, each 1-63 letters, digits or hyphens (not at either end; non-ASCII letters allowed). |
 | `url` | Requires `http://` or `https://` prefix. |
 | `alpha` / `alpha_num` | ASCII letters only, or ASCII letters and digits only. |
 | `uuid` | Validates 36-character canonical hex UUID (`8-4-4-4-12`). |
-| `date` | Validates ISO `YYYY-MM-DD` format (`year >= 1900`, month `1..12`, day `1..31`). |
+| `date` | ISO `YYYY-MM-DD` that exists on the calendar: `year >= 1900`, month `1..12`, and a day that month has (`2025-02-30` and `2025-02-29` are refused, `2024-02-29` passes). |
 | `min:N` / `max:N` | Minimum or maximum numeric value (for `int`/`numeric`) or character length (for strings). |
 | `between:lo,hi` | Numeric value or string length must lie within `[lo, hi]`. |
 | `in:a,b,c` / `not_in:a,b` | Whitelist or blacklist of exact comma-separated values. |
@@ -266,6 +266,63 @@ var cors = lyn.middleware.Cors{
 try app.use("Cors", lyn.middleware.Cors.handle, &cors);
 ```
 
+A middleware is a plain function, `lyn.middleware.MiddlewareFn`:
+
+```zig
+fn (ctx: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, next_ctx: ?*anyopaque) anyerror!lyn.Response
+```
+
+`ctx` is the pointer you gave `app.use` (keep what it points to alive as long as the app). Call `next(next_ctx, req)` to go on to the next middleware and then the route, or return a response of your own to stop there. Middleware runs on every request, in the order you added it, before routing.
+
+#### A session middleware that sets `req.user_id`
+
+`.auth_required` routes, `//lyn:auth`, and RPC guards check `req.user_id`. Nothing sets it for you: a middleware reads your session cookie and sets it. This example is compiled and tested in `src/http/docs_examples.zig` (a request without the cookie gets `401`, `POST /login` sets it, and then `/secret` answers `secret for ada`):
+
+```zig
+/// What the session middleware needs: the AuthManager that made the cookies, and the Io for the clock.
+const Sessions = struct {
+    mgr: *lyn.auth.AuthManager,
+    io: std.Io,
+};
+
+/// A middleware: `fn (ctx, req, next, next_ctx) anyerror!lyn.Response` (`lyn.middleware.MiddlewareFn`).
+/// Call `next(next_ctx, req)` to go on to the route, or return a response of your own to stop there.
+/// This one reads the session cookie and sets `req.user_id`, which `.auth_required`, `//lyn:auth` and guards check.
+fn sessionMiddleware(ctx: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, next_ctx: ?*anyopaque) anyerror!lyn.Response {
+    const s: *Sessions = @ptrCast(@alignCast(ctx.?));
+    if (req.cookie("session")) |cookie| {
+        const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(s.io).nanoseconds, std.time.ns_per_s));
+        // A copy in the request's arena: it lives as long as the request
+        req.user_id = try s.mgr.sessionUserId(req.allocator, cookie, now);
+    }
+    return next(next_ctx, req);
+}
+
+fn login(ctx: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response {
+    const s: *Sessions = @ptrCast(@alignCast(ctx.?));
+    // ... check the password first (lyn.auth.verifyPassword) ...
+    const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(s.io).nanoseconds, std.time.ns_per_s));
+    const cookie = try s.mgr.createSession(s.io, "ada", 8 * 3600, now);
+    defer s.mgr.allocator.free(cookie);
+    var res = try lyn.Response.redirect(req.allocator, "/secret", 303);
+    try res.setCookie("session", cookie, .{ .max_age = 8 * 3600 }); // HttpOnly, SameSite=Lax; add .secure = true on HTTPS
+    return res;
+}
+
+fn secret(_: ?*anyopaque, req: *lyn.Request) anyerror!lyn.Response {
+    const body = try std.fmt.allocPrint(req.allocator, "secret for {s}", .{req.user_id.?});
+    return lyn.Response.text(req.allocator, 200, body);
+}
+
+fn wireSessions(app: *lyn.App, sessions: *Sessions) !void {
+    try app.use("Sessions", sessionMiddleware, sessions); // every request, before routing
+    try app.routes.addEndpoint("POST", "/login", "login", login, sessions);
+    try app.routes.add(.{ .method = "GET", .pattern = "/secret", .kind = .page, .name = "secret", .handler = secret, .auth_required = true });
+}
+```
+
+`sessionUserId` returns `null` for a missing, tampered, expired or revoked cookie, so `req.user_id` stays `null` and protected routes answer `401`.
+
 The answer names the caller's own origin when it is on the list, and always carries `Vary: Origin`, so a shared cache can't give one site's answer to another.
 
 With `.allow_credentials = true`, a `"*"` entry in `allowed_origins` never matches: list your real origins. (Otherwise every website could make logged-in requests and read the answers.)
@@ -315,8 +372,9 @@ fn rbacGuard(
     return true;
 }
 
-// In main, after AuthManager and Permissions are ready:
-app.rpc.setGuard(rbacGuard, &auth_mgr);
+// In the project's setup (projects.md#the-apps-setup-bootstrap), or in a hand-written app's main,
+// after AuthManager and Permissions are ready:
+s.app.rpc.setGuard(rbacGuard, &auth_mgr);
 ```
 
 ### CSRF: Only a Real Bearer Token Skips the Check

@@ -1,0 +1,16 @@
+const lyn = @import("lyn");
+
+// Strings are data, not markup (DC-14), and any string can be state (DC-11)
+//lyn:route GET /hostile
+pub fn Hostile() lyn.Node {
+    var t = lyn.state("</i><b>bold</b>");
+    var s = lyn.state("</script><script>window.__pwn1=1</script>\u{2028}");
+    var cls = lyn.state("x\" onmouseover=\"alert(1)");
+    return (
+        <main id="hostile">
+            <p id="t" class={cls}>{t}</p>
+            <p id="s">{s}</p>
+            <button id="clr" onClick={() => t = ""}>x</button>
+        </main>
+    );
+}

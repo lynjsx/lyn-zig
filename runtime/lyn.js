@@ -109,7 +109,9 @@
       // Each candidate is "URL [descriptor]"; one unsafe URL blanks the whole list
       const ok = url.split(',').every((c) => {
         const u = c.trim().split(/[\t\n\f\r ]+/)[0] || '';
-        return safeUrl(u, 'src') === u;
+        // The whole candidate without its whitespace too: java<TAB>script: is refused here as in href and src
+        const whole = c.replace(/[\t\n\f\r ]+/g, '');
+        return safeUrl(u, 'src') === u && safeUrl(whole, 'src') === whole;
       });
       return ok ? url : 'about:blank';
     }
@@ -404,12 +406,29 @@
     return r[NEXT] !== undefined && r[NEXT] > next ? r[NEXT] : next;
   }
 
-  /** v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. */
+  // A UTF-16 surrogate without its pair: JSON.stringify writes it as \ud800, which is no character, and a server's
+  // JSON parser (std.json, json_decode) refuses the whole text for it
+  const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+  /** s with each lone surrogate replaced by U+FFFD, as TextEncoder does: what the server gets is always UTF-8. */
+  function wellFormed(s) {
+    return typeof s.toWellFormed === 'function' ? s.toWellFormed() : s.replace(LONE_SURROGATE, '\ufffd');
+  }
+
+  /**
+   * v as JSON, objects' keys in their PHP order (see ORDER). replacer as JSON.stringify's, applied first. Strings, keys
+   * included, are made well-formed (a lone surrogate becomes U+FFFD), so the text is always valid JSON for the server.
+   */
   function toJson(v, space, replacer) {
     return JSON.stringify(v, function (k, x) {
       if (replacer) x = replacer.call(this, k, x);
+      if (typeof x === 'string') return wellFormed(x);
       if (x === null || typeof x !== 'object' || Array.isArray(x)) return x;
       const r = raw(x);
+      const keys = r[ORDER] ? ownKeys(r) : Object.keys(x);
+      if (keys.some((key) => wellFormed(key) !== key)) {
+        const copy = orderedObject(keys.map((key) => [wellFormed(key), r[key]]));
+        return copy[ORDER] ? new Proxy(copy, { ownKeys: () => ownKeys(copy) }) : copy;
+      }
       // JSON.stringify lists a proxy's keys from its ownKeys trap
       return r[ORDER] ? new Proxy(r, { ownKeys: () => ownKeys(r) }) : x;
     }, space);
@@ -570,20 +589,22 @@
   }
 
   function formatFloat(v) {
-    if (Number.isNaN(v)) return 'NAN';
-    if (v === Infinity) return 'INF';
-    if (v === -Infinity) return '-INF';
-    // A whole number is written as an int: JSON gives the browser the same number for PHP's 2 and 2.0. One no int
-    // can be (-0, or past PHP_INT_MAX) is a float, written as PHP writes one.
-    if (Number.isInteger(v) && Math.abs(v) < 9223372036854775808 && !Object.is(v, -0)) return String(v);
+    // As Zig's {d} writes an f64 (what the server shows, see lyn.lynz.show): the shortest digits that read back as
+    // the same number, never with an exponent (1e21 is "1000000000000000000000", 1.5e-7 is "0.00000015")
+    if (Number.isNaN(v)) return 'nan';
+    if (v === Infinity) return 'inf';
+    if (v === -Infinity) return '-inf';
     if (Object.is(v, -0)) return '-0';
-    // Other numbers as PHP writes a float (its precision setting, 14): 14 significant digits, so 0.1 + 0.2 is
-    // "0.3", in exponent form below 0.0001 and from 1e14 on ("1.5E-7")
-    const [mant, e] = v.toExponential(13).split('e');
+    const [mant, e] = v.toExponential().split('e');
     const exp = Number(e);
-    if (exp >= -4 && exp < 14) return String(Number(mant + 'e' + exp));
-    const digits = mant.replace(/\.?0+$/, '');
-    return (digits.includes('.') ? digits : digits + '.0') + 'E' + (exp < 0 ? '-' : '+') + Math.abs(exp);
+    const neg = mant[0] === '-';
+    const digits = mant.replace(/^-/, '').replace('.', '');
+    const point = 1 + exp;
+    let out;
+    if (point <= 0) out = '0.' + '0'.repeat(-point) + digits;
+    else if (point >= digits.length) out = digits + '0'.repeat(point - digits.length);
+    else out = digits.slice(0, point) + '.' + digits.slice(point);
+    return (neg ? '-' : '') + out;
   }
 
   function utf8Length(s) {

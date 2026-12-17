@@ -31,6 +31,8 @@ Browser --(POST /_lyn/rpc)--> Primary Gateway (port 8080)
 
 In development (without `--split`), `billing` runs directly inside the same Zig process with zero network overhead. In production (with `LYN_SPLIT_SERVICES`), the primary gateway transparently forwards `billing` RPC calls over the internal mesh — your `.lynz` frontend does not change by a single character!
 
+> **Not wired into `lynz serve` yet.** The app that `lynz serve` and `lynz build` make runs every `//lyn:service` function in its own process: it doesn't read `LYN_SPLIT_SERVICES` and has no `--service` flag, so the commands `split:plan` prints don't split anything today. The directive, `split:plan`, `Mesh` and `ServiceAuth` work as described here; to forward calls now, wire `Mesh` yourself (Step 3) in a hand-written app ([Standalone](standalone.md)) or in the project's setup ([Projects](projects.md#the-apps-setup-bootstrap)).
+
 ---
 
 ## Step 1: Annotate Functions with `//lyn:service`

@@ -5,6 +5,14 @@ const jsx = @import("jsx_parser.zig");
 const compiler = @import("compiler.zig");
 const directives = @import("directives.zig");
 const router = @import("../http/router.zig");
+const codegen = @import("codegen.zig");
+
+/// A `.lynz` file as it is: its path in the sources folder ("pages/index.lynz") and its contents
+pub const Embedded = struct { rel: []const u8, content: []const u8 };
+
+fn isSpecial(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "Layout") or std.ascii.eqlIgnoreCase(name, "NotFound");
+}
 
 pub const ProjectConfig = struct {
     sources_dir: []u8,
@@ -24,6 +32,15 @@ pub const ProjectConfig = struct {
     }
 
     pub fn loadOrDefault(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectConfig {
+        const cfg_path = try std.fs.path.join(allocator, &.{ project_root, "lyn.json" });
+        defer allocator.free(cfg_path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch null;
+        defer if (bytes) |b| allocator.free(b);
+        return parse(allocator, bytes);
+    }
+
+    /// The settings of a lyn.json file's contents (null: no lyn.json): the defaults where it says nothing.
+    pub fn parse(allocator: std.mem.Allocator, bytes: ?[]const u8) !ProjectConfig {
         var cfg = ProjectConfig{
             .sources_dir = try allocator.dupe(u8, "ui"),
             .cache_dir = try allocator.dupe(u8, ".lyn-cache"),
@@ -34,13 +51,7 @@ pub const ProjectConfig = struct {
         };
         errdefer cfg.deinit(allocator);
 
-        const cfg_path = try std.fs.path.join(allocator, &.{ project_root, "lyn.json" });
-        defer allocator.free(cfg_path);
-
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch return cfg;
-        defer allocator.free(bytes);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return cfg;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes orelse return cfg, .{}) catch return cfg;
         defer parsed.deinit();
 
         if (parsed.value != .object) return cfg;
@@ -80,6 +91,34 @@ pub const ProjectConfig = struct {
     }
 };
 
+test "lyn.json sources: a string is the folder, in an object the key is (DC-29)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_][2][]const u8{
+        .{ "{\"sources\": \"app\"}", "app" },
+        .{ "{\"sources\": {\"ui\": \"app\"}}", "ui" },
+        .{ "{\"sources\": {\"web\": \"does-not-exist\"}}", "web" },
+        .{ "{}", "ui" },
+    }) |c| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "lyn.json", .data = c[0] });
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        defer a.free(root);
+        var cfg = try ProjectConfig.loadOrDefault(a, io, root);
+        defer cfg.deinit(a);
+        try std.testing.expectEqualStrings(c[1], cfg.sources_dir);
+    }
+}
+
+pub const AppOptions = struct {
+    /// The lyn-zig checkout the app builds against (the `.path` of its build.zig.zon dependency)
+    lyn_root: []const u8,
+    sqlite: bool = true,
+    /// Where to write the app (default: `<project>/<cache>/app`)
+    out_dir: ?[]const u8 = null,
+};
+
 pub const DiscoveredRoute = struct {
     method: []u8,
     path: []u8,
@@ -99,8 +138,19 @@ pub const ProjectScan = struct {
     paths_owned: std.ArrayList([]u8) = .empty,
     routes: std.ArrayList(DiscoveredRoute) = .empty,
     diagnostics: std.ArrayList(jsx.Diagnostic) = .empty,
+    /// Each file's path in the sources folder ("pages/index.lynz")
+    rels: std.ArrayList([]u8) = .empty,
+    /// The generated Zig and JavaScript (`scan` only)
+    gen: ?codegen.Result = null,
+    gen_arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn deinit(self: *ProjectScan) void {
+        for (self.rels.items) |r| self.allocator.free(r);
+        self.rels.deinit(self.allocator);
+        if (self.gen_arena) |ar| {
+            ar.deinit();
+            self.allocator.destroy(ar);
+        }
         for (self.files.items) |*f| f.deinit();
         self.files.deinit(self.allocator);
         for (self.sources_owned.items) |s| self.allocator.free(s);
@@ -138,21 +188,65 @@ pub const ProjectScan = struct {
 
     pub fn scan(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectScan {
         const cfg = try ProjectConfig.loadOrDefault(allocator, io, project_root);
+        const src_root = std.fs.path.join(allocator, &.{ project_root, cfg.sources_dir }) catch |err| {
+            var c = cfg;
+            c.deinit(allocator);
+            return err;
+        };
+        defer allocator.free(src_root);
+
+        var files: std.ArrayList(Embedded) = .empty;
+        defer {
+            for (files.items) |f| {
+                allocator.free(f.rel);
+                allocator.free(f.content);
+            }
+            files.deinit(allocator);
+        }
+        if (std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true })) |dir_handle| {
+            var dh = dir_handle;
+            defer dh.close(io);
+            var walker = try dh.walk(allocator);
+            defer walker.deinit();
+            while (try walker.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.path, ".lynz")) continue;
+                const full_path = try std.fs.path.join(allocator, &.{ src_root, entry.path });
+                defer allocator.free(full_path);
+                const content = try std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(8 * 1024 * 1024));
+                errdefer allocator.free(content);
+                const rel = try allocator.dupe(u8, entry.path);
+                // '/' on every system: it is part of the route and of the generated imports
+                std.mem.replaceScalar(u8, rel, '\\', '/');
+                try files.append(allocator, .{ .rel = rel, .content = content });
+            }
+        } else |_| {}
+        // The same order everywhere (the walk's order depends on the file system)
+        std.mem.sort(Embedded, files.items, {}, struct {
+            fn lt(_: void, x: Embedded, y: Embedded) bool {
+                return std.mem.lessThan(u8, x.rel, y.rel);
+            }
+        }.lt);
+        return scanFiles(allocator, project_root, cfg, files.items, true);
+    }
+
+    /// The scan of files given as they are (an app's own sources, embedded in it): `cfg` is the project's settings,
+    /// owned by the result. The paths are the root, the sources folder and `rel` joined.
+    pub fn fromSources(allocator: std.mem.Allocator, project_root: []const u8, cfg: ProjectConfig, files: []const Embedded) !ProjectScan {
+        return scanFiles(allocator, project_root, cfg, files, false);
+    }
+
+    fn scanFiles(allocator: std.mem.Allocator, project_root: []const u8, cfg: ProjectConfig, files: []const Embedded, generate: bool) !ProjectScan {
         var result = ProjectScan{
             .allocator = allocator,
-            .root = try allocator.dupe(u8, project_root),
+            .root = allocator.dupe(u8, project_root) catch |err| {
+                var c = cfg;
+                c.deinit(allocator);
+                return err;
+            },
             .config = cfg,
         };
         errdefer result.deinit();
-
-        const src_root = try std.fs.path.join(allocator, &.{ project_root, result.config.sources_dir });
-        defer allocator.free(src_root);
-
-        var dir_handle = std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true }) catch return result;
-        defer dir_handle.close(io);
-
-        var walker = try dir_handle.walk(allocator);
-        defer walker.deinit();
 
         var route_seen: std.StringHashMapUnmanaged([]const u8) = .empty;
         defer {
@@ -161,14 +255,11 @@ pub const ProjectScan = struct {
             route_seen.deinit(allocator);
         }
 
-        while (try walker.next(io)) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.path, ".lynz")) continue;
-
-            const full_path = try std.fs.path.join(allocator, &.{ src_root, entry.path });
+        for (files) |file| {
+            const full_path = try std.fs.path.join(allocator, &.{ project_root, result.config.sources_dir, file.rel });
             try result.paths_owned.append(allocator, full_path);
-
-            const content = try std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(8 * 1024 * 1024));
+            try result.rels.append(allocator, try allocator.dupe(u8, file.rel));
+            const content = try allocator.dupe(u8, file.content);
             try result.sources_owned.append(allocator, content);
 
             const compiled = try compiler.compileSource(allocator, content, full_path);
@@ -179,70 +270,79 @@ pub const ProjectScan = struct {
                 try result.diagnostics.append(allocator, d);
             }
 
-            // Discover routes from file-based pages/ and explicit //lyn:route directives
-            const is_in_pages = std.mem.startsWith(u8, entry.path, "pages/") or std.mem.startsWith(u8, entry.path, "Pages/");
+            // Routes: //lyn:route, and the page of each file in pages/
+            const is_in_pages = std.mem.startsWith(u8, file.rel, "pages/") or std.mem.startsWith(u8, file.rel, "Pages/");
+            const is_special = is_in_pages and (std.mem.eql(u8, file.rel[6..], "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
+            // The page of a page file: the one component with //lyn:route marks the file's pages itself; else its
+            // one pub component (DC-08: a helper component never takes the page's route)
+            var routed = false;
+            var candidates: usize = 0;
             for (compiled_ref.functions.items) |f| {
+                if (f.directives.route != null) routed = true;
+                if (f.is_component and f.is_pub and !isSpecial(f.name)) candidates += 1;
+            }
+            const infer = is_in_pages and !is_special and !routed and candidates == 1;
+            if (is_in_pages and !is_special and !routed and candidates > 1) {
+                const first = for (compiled_ref.functions.items) |f| {
+                    if (f.is_component and f.is_pub) break f.line;
+                } else 1;
+                try result.diagnostics.append(allocator, .{
+                    .file = full_path,
+                    .line = first,
+                    .col = 1,
+                    .severity = .err,
+                    .code = "LYNZ010",
+                    .message = "this page file has several pub components and none has //lyn:route, so which one is the page is not clear: put //lyn:route GET /path on the page, or make the others not pub (or move them to ui/components/)",
+                });
+            }
+            for (compiled_ref.functions.items) |f| {
+                var method: []const u8 = undefined;
+                var path_owned: []u8 = undefined;
                 if (f.directives.route) |rd| {
-                    const kind = if (f.is_component) "page" else "endpoint";
-                    try result.routes.append(allocator, .{
-                        .method = try allocator.dupe(u8, rd.method),
-                        .path = try allocator.dupe(u8, rd.path),
-                        .kind = kind,
-                        .symbol = try allocator.dupe(u8, f.name),
-                        .source_file = try allocator.dupe(u8, full_path),
-                        .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
-                        .service = if (f.directives.service) |s| try allocator.dupe(u8, s) else null,
-                    });
-                    const rk = try std.fmt.allocPrint(allocator, "{s} {s}", .{ rd.method, rd.path });
-                    if (route_seen.contains(rk)) {
-                        allocator.free(rk);
-                        try result.diagnostics.append(allocator, .{
-                            .file = full_path,
-                            .line = f.line,
-                            .col = 1,
-                            .severity = .err,
-                            .code = "LYNZ010",
-                            .message = "Duplicate route definition detected",
-                        });
-                    } else {
-                        try route_seen.put(allocator, rk, full_path);
-                    }
-                } else if (is_in_pages and f.is_component and
-                    !std.ascii.eqlIgnoreCase(f.name, "Layout") and
-                    !std.ascii.eqlIgnoreCase(f.name, "NotFound"))
-                {
-                    const rel_page = entry.path[6..]; // strip "pages/"
-                    const inferred = try router.RouteTable.filePathToRoute(allocator, rel_page);
-                    // Only the first component of a page file is the page
-                    if (guarded(&f.directives)) for (result.routes.items) |r| {
-                        if (!std.mem.eql(u8, r.path, inferred) or !std.mem.eql(u8, r.method, "GET")) continue;
+                    method = rd.method;
+                    path_owned = try allocator.dupe(u8, rd.path);
+                } else if (infer and f.is_component and f.is_pub and !isSpecial(f.name)) {
+                    method = "GET";
+                    path_owned = try router.RouteTable.filePathToRoute(allocator, file.rel[6..]);
+                } else {
+                    if (f.is_component and guarded(&f.directives)) {
                         try result.diagnostics.append(allocator, .{
                             .file = full_path,
                             .line = f.line,
                             .col = 1,
                             .severity = .err,
                             .code = compiler.directive_code,
-                            .message = "this component is not the page (another one has its path already), so its //lyn: guards would not run: put them on the page",
+                            .message = "//lyn:auth, //lyn:permission, //lyn:ratelimit and //lyn:middleware do not run for a component without a route: put them on the page, or permission=\"key\" on the element (enforce=false only lists a key)",
                         });
-                        break;
-                    };
+                    }
+                    continue;
+                }
+                {
+                    errdefer allocator.free(path_owned);
+                    const kind = if (f.is_component) "page" else "endpoint";
                     try result.routes.append(allocator, .{
-                        .method = try allocator.dupe(u8, "GET"),
-                        .path = inferred,
-                        .kind = "page",
+                        .method = try allocator.dupe(u8, method),
+                        .path = path_owned,
+                        .kind = kind,
                         .symbol = try allocator.dupe(u8, f.name),
                         .source_file = try allocator.dupe(u8, full_path),
                         .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
+                        .service = if (f.directives.service) |sv| try allocator.dupe(u8, sv) else null,
                     });
-                } else if (f.is_component and guarded(&f.directives)) {
+                }
+                const rk = try std.fmt.allocPrint(allocator, "{s} {s}", .{ method, path_owned });
+                if (route_seen.get(rk)) |other| {
+                    allocator.free(rk);
                     try result.diagnostics.append(allocator, .{
                         .file = full_path,
                         .line = f.line,
                         .col = 1,
                         .severity = .err,
-                        .code = compiler.directive_code,
-                        .message = "//lyn:auth, //lyn:permission, //lyn:ratelimit and //lyn:middleware do not run for a component without a route: put them on the page, or permission=\"key\" on the element (enforce=false only lists a key)",
+                        .code = "LYNZ010",
+                        .message = try std.fmt.allocPrint(result.genArena(), "Duplicate route definition detected: {s} {s} is {s} already", .{ method, path_owned, other }),
                     });
+                } else {
+                    try route_seen.put(allocator, rk, full_path);
                 }
             }
         }
@@ -261,7 +361,29 @@ pub const ProjectScan = struct {
             });
         };
 
+        // The Zig and JavaScript of the whole project, and what can't be made of it
+        if (generate) {
+            var sources: std.ArrayList(codegen.Source) = .empty;
+            const ga = result.genArena();
+            for (result.files.items, 0..) |f, idx| {
+                try sources.append(ga, .{ .path = f.source_path, .rel = result.rels.items[idx], .src = result.sources_owned.items[idx] });
+            }
+            const gen = try codegen.generate(ga, sources.items);
+            for (gen.diagnostics) |d| try result.diagnostics.append(allocator, d);
+            result.gen = gen;
+        }
+
         return result;
+    }
+
+    /// Memory that lives as long as the scan (generated code, messages).
+    fn genArena(self: *ProjectScan) std.mem.Allocator {
+        if (self.gen_arena == null) {
+            const ar = self.allocator.create(std.heap.ArenaAllocator) catch @panic("out of memory");
+            ar.* = .init(self.allocator);
+            self.gen_arena = ar;
+        }
+        return self.gen_arena.?.allocator();
     }
 
     fn calledFromBrowser(self: *const ProjectScan, name: []const u8) bool {
@@ -275,28 +397,222 @@ pub const ProjectScan = struct {
         return false;
     }
 
-    /// Emits compiled Zig + JS outputs into `<project>/<cache>/gen/`.
-    pub fn emitCache(self: *const ProjectScan, io: std.Io) !usize {
-        const gen_dir = try std.fs.path.join(self.allocator, &.{ self.root, self.config.cache_dir, "gen" });
-        defer self.allocator.free(gen_dir);
-        try std.Io.Dir.cwd().createDirPath(io, gen_dir);
+    /// Writes the app the project is into `<project>/<cache>/app/` (see `emitApp`); returns how many `.lynz` files
+    /// it has.
+    pub fn emitCache(self: *ProjectScan, io: std.Io, opts: AppOptions) !usize {
+        const dir = try self.emitApp(io, opts);
+        self.allocator.free(dir);
+        return self.files.items.len;
+    }
 
-        var written: usize = 0;
-        for (self.files.items, 0..) |f, idx| {
-            const base = std.fs.path.basename(f.source_path);
-            const stem = if (std.mem.endsWith(u8, base, ".lynz")) base[0 .. base.len - 5] else base;
-            const out_zig = try std.fmt.allocPrint(self.allocator, "{s}/{d}_{s}.zig", .{ gen_dir, idx, stem });
-            defer self.allocator.free(out_zig);
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_zig, .data = f.zig_code });
-            written += 1;
+    /// Writes the app the project is: `<cache>/app/` with `build.zig`, `build.zig.zon`, `main.zig`, `gen/` (the Zig
+    /// each `.lynz` file becomes) and `src/` (the `.lynz` files and lyn.json, which the app embeds). `zig build` in
+    /// that folder makes `zig-out/bin/app`. Returns the folder (the caller frees it).
+    pub fn emitApp(self: *ProjectScan, io: std.Io, opts: AppOptions) ![]u8 {
+        const gen = self.gen orelse return error.NotGenerated;
+        const a = self.genArena();
+        const cwd = std.Io.Dir.cwd();
+        const app_dir = if (opts.out_dir) |d| try self.allocator.dupe(u8, d) else try std.fs.path.join(self.allocator, &.{ self.root, self.config.cache_dir, "app" });
+        errdefer self.allocator.free(app_dir);
 
-            if (f.js_code.len > 0) {
-                const out_js = try std.fmt.allocPrint(self.allocator, "{s}/{d}_{s}.js", .{ gen_dir, idx, stem });
-                defer self.allocator.free(out_js);
-                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_js, .data = f.js_code });
+        // gen/ and src/ from scratch: a file that is gone must not stay
+        const gen_dir = try std.fs.path.join(a, &.{ app_dir, "gen" });
+        const src_dir = try std.fs.path.join(a, &.{ app_dir, "src" });
+        cwd.deleteTree(io, gen_dir) catch {};
+        cwd.deleteTree(io, src_dir) catch {};
+        try cwd.createDirPath(io, gen_dir);
+        try cwd.createDirPath(io, src_dir);
+        try cwd.createDirPath(io, try std.fs.path.join(a, &.{ app_dir, "status" }));
+        for (gen.files, 0..) |gf, i| {
+            const zig_path = try std.fs.path.join(a, &.{ gen_dir, gf.rel_zig });
+            if (std.fs.path.dirname(zig_path)) |d| try cwd.createDirPath(io, d);
+            try cwd.writeFile(io, .{ .sub_path = zig_path, .data = gf.code });
+            const copy = try std.fs.path.join(a, &.{ src_dir, self.rels.items[i] });
+            if (std.fs.path.dirname(copy)) |d| try cwd.createDirPath(io, d);
+            try cwd.writeFile(io, .{ .sub_path = copy, .data = self.sources_owned.items[i] });
+        }
+        const lyn_json_path = try std.fs.path.join(a, &.{ self.root, "lyn.json" });
+        const lyn_json = cwd.readFileAlloc(io, lyn_json_path, a, .limited(1024 * 1024)) catch null;
+        if (lyn_json) |bytes| try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ src_dir, "lyn.json" }), .data = bytes });
+
+        var bootstrap_abs: ?[]const u8 = null;
+        if (self.config.bootstrap) |b| {
+            const p = try std.fs.path.join(a, &.{ self.root, b });
+            bootstrap_abs = cwd.realPathFileAlloc(io, p, a) catch return error.BootstrapNotFound;
+        }
+
+        const main_zig = try self.appMain(a, lyn_json != null, bootstrap_abs != null);
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "main.zig" }), .data = main_zig });
+
+        var build: std.ArrayList(u8) = .empty;
+        try build.appendSlice(a,
+            \\// Generated by lynz: builds the app of this project (zig build, then zig-out/bin/app).
+            \\const std = @import("std");
+            \\
+            \\pub fn build(b: *std.Build) void {
+            \\    const target = b.standardTargetOptions(.{});
+            \\    const optimize = b.standardOptimizeOption(.{});
+            \\
+        );
+        try build.print(a, "    const lyn_dep = b.dependency(\"lyn\", .{{ .target = target, .optimize = optimize, .sqlite = {} }});\n", .{opts.sqlite});
+        try build.appendSlice(a,
+            \\    const lyn = lyn_dep.module("lyn");
+            \\    const root = b.createModule(.{
+            \\        .root_source_file = b.path("main.zig"),
+            \\        .target = target,
+            \\        .optimize = optimize,
+            \\        .imports = &.{.{ .name = "lyn", .module = lyn }},
+            \\    });
+            \\
+        );
+        if (bootstrap_abs) |bp| {
+            try build.appendSlice(a, "    const bootstrap = b.createModule(.{ .root_source_file = .{ .cwd_relative = ");
+            try codegen.appendZigString(a, &build, bp);
+            try build.appendSlice(a, " }, .target = target, .optimize = optimize, .imports = &.{.{ .name = \"lyn\", .module = lyn }} });\n");
+            try build.appendSlice(a, "    root.addImport(\"bootstrap\", bootstrap);\n");
+        }
+        try build.appendSlice(a,
+            \\    const exe = b.addExecutable(.{ .name = "app", .root_module = root });
+            \\    b.installArtifact(exe);
+            \\}
+            \\
+        );
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig" }), .data = build.items });
+
+        // The fingerprint belongs to the package name (.lyn_app): its upper half is the name's CRC-32
+        const fingerprint = (@as(u64, std.hash.Crc32.hash("lyn_app")) << 32) | 0x4c796e5a;
+        var zon: std.ArrayList(u8) = .empty;
+        try zon.print(a, ".{{\n    .name = .lyn_app,\n    .version = \"0.0.0\",\n    .fingerprint = 0x{x},\n    .minimum_zig_version = \"0.17.1\",\n    .dependencies = .{{\n        .lyn = .{{ .path = ", .{fingerprint});
+        // A dependency's path is relative to the app's folder
+        const real_app = try cwd.realPathFileAlloc(io, app_dir, a);
+        const real_lyn = cwd.realPathFileAlloc(io, opts.lyn_root, a) catch return error.LynRootNotFound;
+        const rel_lyn = try std.fs.path.relativeAlloc(a, real_app, null, real_app, real_lyn);
+        try codegen.appendZigString(a, &zon, if (rel_lyn.len == 0) "." else rel_lyn);
+        try zon.appendSlice(a, " },\n    },\n    .paths = .{\"\"},\n}\n");
+        try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig.zon" }), .data = zon.items });
+        return app_dir;
+    }
+
+    fn fnDecl(self: *const ProjectScan, file: usize, name: []const u8) ?codegen.FnDecl {
+        const gen = self.gen orelse return null;
+        for (gen.files[file].fns) |f| if (std.mem.eql(u8, f.name, name)) return f;
+        return null;
+    }
+
+    fn paramNames(a: std.mem.Allocator, decl: ?codegen.FnDecl) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "&.{");
+        if (decl) |d| for (d.params, 0..) |prm, i| {
+            if (i > 0) try out.appendSlice(a, ", ");
+            try codegen.appendZigString(a, &out, prm.name);
+        };
+        try out.appendSlice(a, "}");
+        return out.items;
+    }
+
+    fn fileIndex(self: *const ProjectScan, source_file: []const u8) ?usize {
+        for (self.files.items, 0..) |f, i| if (std.mem.eql(u8, f.source_path, source_file)) return i;
+        return null;
+    }
+
+    /// main.zig of the app: the project's functions, wrapped for the server, and lyn.lynz.serve.main.
+    fn appMain(self: *const ProjectScan, a: std.mem.Allocator, has_lyn_json: bool, has_bootstrap: bool) ![]const u8 {
+        const gen = self.gen.?;
+        var head: std.ArrayList(u8) = .empty;
+        var body: std.ArrayList(u8) = .empty;
+        var spec: std.ArrayList(u8) = .empty;
+        try head.appendSlice(a,
+            \\// Generated by lynz: the app of this project. Edit the .lynz files, not this one.
+            \\const std = @import("std");
+            \\const lyn = @import("lyn");
+            \\
+        );
+        for (gen.files, 0..) |gf, i| try head.print(a, "const f{d} = @import(\"gen/{s}\");\n", .{ i, gf.rel_zig });
+        if (has_bootstrap) try head.appendSlice(a, "const bootstrap = @import(\"bootstrap\");\n");
+
+        try spec.appendSlice(a, "pub const spec: lyn.lynz.serve.Spec = .{\n");
+        if (has_lyn_json) try spec.appendSlice(a, "    .lyn_json = @embedFile(\"src/lyn.json\"),\n");
+        try spec.appendSlice(a, "    .sources = &.{\n");
+        for (self.rels.items) |rel| {
+            const path = try std.fs.path.join(a, &.{ self.config.sources_dir, rel });
+            try spec.appendSlice(a, "        .{ .path = ");
+            try codegen.appendZigString(a, &spec, path);
+            try spec.appendSlice(a, ", .rel = ");
+            try codegen.appendZigString(a, &spec, rel);
+            try spec.appendSlice(a, ", .content = @embedFile(");
+            try codegen.appendZigString(a, &spec, try std.fmt.allocPrint(a, "src/{s}", .{rel}));
+            try spec.appendSlice(a, ") },\n");
+        }
+        try spec.appendSlice(a, "    },\n");
+
+        var pages: std.ArrayList(u8) = .empty;
+        var endpoints: std.ArrayList(u8) = .empty;
+        var n: usize = 0;
+        for (self.routes.items) |r| {
+            const fi = self.fileIndex(r.source_file) orelse continue;
+            const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
+            const names = try paramNames(a, self.fnDecl(fi, r.symbol));
+            n += 1;
+            if (std.mem.eql(u8, r.kind, "page")) {
+                try body.print(a, "fn page{d}(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(f{d}.{s}, req, {s});\n}}\n", .{ n, fi, r.symbol, names });
+                try pages.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
+                try codegen.appendZigString(a, &pages, file_path);
+                try pages.print(a, ", .render = page{d} }},\n", .{n});
+            } else {
+                try body.print(a, "fn endpoint{d}(req: *lyn.Request) anyerror!lyn.Response {{\n    return lyn.lynz.endpointResult(req, try lyn.lynz.callWithRequest(f{d}.{s}, req, {s}));\n}}\n", .{ n, fi, r.symbol, names });
+                try endpoints.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
+                try codegen.appendZigString(a, &endpoints, file_path);
+                try endpoints.print(a, ", .handler = endpoint{d} }},\n", .{n});
             }
         }
-        return written;
+        try spec.print(a, "    .pages = &.{{\n{s}    }},\n    .endpoints = &.{{\n{s}    }},\n", .{ pages.items, endpoints.items });
+
+        try spec.appendSlice(a, "    .rpcs = &.{\n");
+        for (gen.rpcs) |r| {
+            n += 1;
+            try body.print(a, "fn rpc{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, args: std.json.Value) anyerror!lyn.rpc.RpcResult {{\n    return lyn.lynz.callRpc(f{d}.{s}, a, req, args);\n}}\n", .{ n, r.file, r.name });
+            try spec.print(a, "        .{{ .name = \"{s}\", .handler = rpc{d} }},\n", .{ r.name, n });
+        }
+        try spec.appendSlice(a, "    },\n");
+
+        try spec.appendSlice(a, "    .admin = &.{\n");
+        for (self.files.items, 0..) |f, fi| for (f.functions.items) |fnm| {
+            const ad = fnm.directives.admin orelse continue;
+            if (ad.hidden or fnm.is_component) continue;
+            n += 1;
+            const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
+            try body.print(a, "fn admin{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, input: std.json.Value) anyerror![]u8 {{\n    return lyn.lynz.callAdmin(f{d}.{s}, a, req, input, {s});\n}}\n", .{ n, fi, fnm.name, try paramNames(a, self.fnDecl(fi, fnm.name)) });
+            try spec.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{fnm.name});
+            try codegen.appendZigString(a, &spec, file_path);
+            try spec.print(a, ", .handler = admin{d} }},\n", .{n});
+        };
+        try spec.appendSlice(a, "    },\n");
+
+        // Layout and NotFound of the pages folder
+        for (self.rels.items, 0..) |rel, fi| {
+            if (std.mem.eql(u8, rel, "pages/layout.lynz")) if (self.fnDecl(fi, "Layout")) |d| {
+                try body.appendSlice(a, "fn layout(children: lyn.Node) lyn.Node {\n    return ");
+                if (d.returnsError()) {
+                    try body.print(a, "f{d}.Layout(children) catch |err| lyn.lynz.failed(\"Layout\", err)", .{fi});
+                } else try body.print(a, "f{d}.Layout(children)", .{fi});
+                try body.appendSlice(a, ";\n}\n");
+                try spec.appendSlice(a, "    .layout = layout,\n");
+            };
+            if (std.mem.eql(u8, rel, "pages/not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
+                try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(f{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
+                try spec.appendSlice(a, "    .not_found = notFound,\n");
+            };
+        }
+        if (has_bootstrap) try spec.appendSlice(a, "    .setup = bootstrap.setup,\n");
+        try spec.appendSlice(a, "};\n\npub fn main(init: std.process.Init) !void {\n    return lyn.lynz.serve.main(init, &spec);\n}\n");
+
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, head.items);
+        try out.append(a, '\n');
+        try out.appendSlice(a, body.items);
+        try out.append(a, '\n');
+        try out.appendSlice(a, spec.items);
+        return out.items;
     }
 };
 
@@ -448,6 +764,33 @@ test "a guard on something that never runs it is an error (H-13)" {
     try expectDirectiveErrors(io, &tmp.sub_path, true);
 }
 
+test "a page file's routes: its one pub component, several are LYNZ010, as are two routes alike (DC-08)" {
+    const allocator = std.testing.allocator;
+    const cfg = try ProjectConfig.parse(allocator, null);
+    var scan = try ProjectScan.fromSources(allocator, "", cfg, &.{
+        // docs/snippets.md recipe 1 as it was: two pub components, no route
+        .{ .rel = "pages/shop.lynz", .content = "const lyn = @import(\"lyn\");\npub fn ShippingBanner() lyn.Node { return (<aside>x</aside>); }\npub fn ShopPage() lyn.Node { return (<main><ShippingBanner /></main>); }\n" },
+        // a helper that isn't pub is not a page
+        .{ .rel = "pages/about.lynz", .content = "const lyn = @import(\"lyn\");\nfn Note() lyn.Node { return (<p>x</p>); }\npub fn About() lyn.Node { return (<main><Note /></main>); }\n" },
+        // a route of its own that another file has too
+        .{ .rel = "pages/other.lynz", .content = "const lyn = @import(\"lyn\");\n//lyn:route GET /about\npub fn Other() lyn.Node { return (<main>x</main>); }\n" },
+    });
+    defer scan.deinit();
+    var several = false;
+    var duplicate = false;
+    for (scan.diagnostics.items) |d| {
+        if (!std.mem.eql(u8, d.code, "LYNZ010")) continue;
+        if (std.mem.indexOf(u8, d.message, "several pub components") != null) several = true;
+        if (std.mem.indexOf(u8, d.message, "Duplicate route definition detected") != null) duplicate = true;
+    }
+    try std.testing.expect(several);
+    try std.testing.expect(duplicate);
+    for (scan.routes.items) |r| {
+        try std.testing.expect(!std.mem.eql(u8, r.symbol, "ShippingBanner"));
+        try std.testing.expect(!std.mem.eql(u8, r.symbol, "Note"));
+    }
+}
+
 test "a guard on a function that only the app itself calls is reported (H-13)" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -463,7 +806,7 @@ test "a guard on a function that only the app itself calls is reported (H-13)" {
         \\pub fn orders() ![]const u8 { return "[]"; }
         \\pub fn Index() lyn.Node {
         \\    var n = lyn.state(helper());
-        \\    var list = lyn.live(orders());
+        \\    var list = lyn.live("orders", orders());
         \\    return (<button onClick={() => n = save()}>{n}</button>);
         \\}
         \\

@@ -461,3 +461,7 @@ test "sweeping and evicting rate-limit buckets is one pass (H-36)" {
     const ms = @divTrunc(std.Io.Clock.awake.now(io).nanoseconds - start, std.time.ns_per_ms);
     try std.testing.expect(ms < 1000);
 }
+
+test {
+    _ = @import("docs_examples.zig");
+}

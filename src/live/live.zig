@@ -191,17 +191,53 @@ pub const LiveHub = struct {
             }
         }
 
+        // What the browser runtime (live.js) reads: `cursor`, and an event per channel that changed after `since`
+        // (`{"id":version,"channel":name,"payload":last payload}`); `versions` has each channel's version
+        const since: u64 = std.fmt.parseInt(u64, req.query("since") orelse "0", 10) catch 0;
         var w: std.Io.Writer.Allocating = .init(req.allocator);
         defer w.deinit();
         var jw: std.json.Stringify = .{ .writer = &w.writer };
         try jw.beginObject();
         try jw.objectField("versions");
         try jw.beginObject();
+        var cursor: u64 = since;
         for (ch_list.items) |ch| {
+            const v = self.versionOf(ch);
+            if (v > cursor) cursor = v;
             try jw.objectField(ch);
-            try jw.write(self.versionOf(ch));
+            try jw.write(v);
         }
         try jw.endObject();
+        try jw.objectField("cursor");
+        try jw.write(cursor);
+        try jw.objectField("events");
+        try jw.beginArray();
+        for (ch_list.items) |ch| {
+            const v = self.versionOf(ch);
+            if (v <= since) continue;
+            try jw.beginObject();
+            try jw.objectField("id");
+            try jw.write(v);
+            try jw.objectField("channel");
+            try jw.write(ch);
+            try jw.objectField("payload");
+            const payload = blk: {
+                self.mu.lock();
+                defer self.mu.unlock();
+                const p = self.last_payloads.get(ch) orelse break :blk null;
+                break :blk try req.allocator.dupe(u8, p);
+            };
+            defer if (payload) |p| req.allocator.free(p);
+            if (payload) |p| {
+                if (std.json.validate(req.allocator, p) catch false) {
+                    try jw.beginWriteRaw();
+                    try jw.writer.writeAll(p);
+                    jw.endWriteRaw();
+                } else try jw.write(null);
+            } else try jw.write(null);
+            try jw.endObject();
+        }
+        try jw.endArray();
         try jw.endObject();
         const json_bytes = try w.toOwnedSlice();
         defer req.allocator.free(json_bytes);
@@ -274,6 +310,38 @@ test "LiveHub deny-by-default auth, DB auto-watch, ETag 304, and SSE push" {
     var res_sse = try LiveHub.handleHttp(&hub, &req_sse);
     defer res_sse.deinit();
     try std.testing.expect(std.mem.startsWith(u8, res_sse.getHeader("Content-Type").?, "text/event-stream"));
+}
+
+test "a live poll answers what the browser runtime reads: cursor and the channels changed since it" {
+    const allocator = std.testing.allocator;
+    var hub = LiveHub.init(allocator);
+    defer hub.deinit();
+    try hub.channel("orders", null, null);
+    try hub.channel("stock", null, null);
+    try hub.notify("orders", "{\"n\":1}");
+    const v = hub.versionOf("orders");
+
+    var req = try Request.init(allocator, "GET", "/_lyn/live?channels=orders,stock&since=0");
+    defer req.deinit();
+    var res = try LiveHub.handleHttp(&hub, &req);
+    defer res.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqual(@as(i64, @intCast(v)), obj.get("cursor").?.integer);
+    const events = obj.get("events").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), events.len);
+    try std.testing.expectEqualStrings("orders", events[0].object.get("channel").?.string);
+    try std.testing.expectEqual(@as(i64, 1), events[0].object.get("payload").?.object.get("n").?.integer);
+
+    // Nothing changed since that cursor
+    const url = try std.fmt.allocPrint(allocator, "/_lyn/live?channels=orders,stock&since={d}", .{v});
+    defer allocator.free(url);
+    var req2 = try Request.init(allocator, "GET", url);
+    defer req2.deinit();
+    var res2 = try LiveHub.handleHttp(&hub, &req2);
+    defer res2.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, res2.body, "\"events\":[]") != null);
 }
 
 test "the live hub forgets the channels that changed longest ago (H-36)" {

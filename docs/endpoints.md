@@ -20,6 +20,8 @@ In this guide you will learn:
 | **Server Function (RPC)** | `POST /_lyn/rpc` | Private UI actions triggered directly by a `.lynz` button or form handler. |
 | **HTTP Endpoint** (`//lyn:route METHOD /api/...`) | Explicit REST URL (`/api/v1/tasks/{id}`) | Mobile apps, external webhooks, file uploads, curl/API integrations, and `//lyn:admin` panels. |
 
+`POST /_lyn/rpc` also takes several calls at once: `{"batch": [{"fn": "a", "args": []}, {"fn": "b", "args": [1]}]}` (1 to 100 calls) answers `{"ok": true, "results": [...]}`, one entry per call in order. Each entry is that call's own answer; a failed call is `{"ok": false, "error": "...", "status": 403}` and doesn't stop the others. Each call is checked (auth, permission, validation, rate limit) as if it came alone.
+
 ---
 
 ## Step 1: Declaring Endpoints in `.lynz` Files
@@ -179,7 +181,8 @@ try app.routes.add(.{
 | `req.is_https` | `bool` | `true` when a trusted proxy sent `X-Forwarded-Proto: https`. |
 | `req.user_id`, `req.user_email`, `req.user_role`, `req.session_id`, `req.impersonated_by` | `?[]const u8` | Populated by authentication middleware / `AppTester.actingAs`. |
 | `req.param("id")` | `?[]const u8` | Matched URL path segment from `/api/tasks/{id}`. |
-| `req.query("q")` | `?[]const u8` | URL-decoded query string parameter (`+` and `%XX` decoded). |
+| `req.query("q")` | `?[]const u8` | URL-decoded query string parameter (`+` and `%XX` decoded; a `%` not followed by two hex digits is kept as it is). When a key repeats (`?tag=a&tag=b`), `query` gives the **last** value. |
+| `req.queryAll(allocator, "tag")` | `![]const []const u8` | Every value of a repeated key, in URL order (`?tag=a&tag=b` gives `a`, `b`; none gives an empty slice). Free the outer slice; the strings belong to the request. `tag[]` is a different key from `tag`: ask for `"tag[]"` if the form sends that. |
 | `req.queryInt("page", 1)` | `i64` | Parsed integer query parameter with safe fallback default. |
 | `req.queryBool("dry")` | `bool` | Returns `true` for `"1"`, `"true"`, or `"yes"` (case-insensitive). |
 | `req.header("Authorization")` | `?[]const u8` | Case-insensitive HTTP header lookup. |
@@ -188,7 +191,7 @@ try app.routes.add(.{
 | `req.isJsonRequest()` | `bool` | Checks `Content-Type` or `Accept` for `application/json`. |
 | `req.isSafeMethod()` | `bool` | `true` for `GET`, `HEAD`, `OPTIONS`. |
 | `req.isLoopback()` | `bool` | `true` when the peer address is loopback: `127.x.x.x`, `::1` or `::ffff:127.x.x.x`. |
-| `req.parseJsonBody(allocator)` | `!std.json.Parsed(std.json.Value)` | Parses `req.body` as JSON (empty body becomes `{}`). Always `defer parsed.deinit();`. |
+| `req.parseJsonBody(allocator)` | `!std.json.Parsed(std.json.Value)` | Parses `req.body` as JSON (empty body becomes `{}`). Always `defer parsed.deinit();`. A body that isn't JSON returns `error.InvalidJson`; one nested deeper than 128 levels, `error.JsonTooDeep`; an object with more than 10,000 keys, `error.JsonTooManyKeys`. If your handler just does `try req.parseJsonBody(...)`, `App` answers those with `400 {"error":"Invalid JSON body"}` (or `"JSON body nested too deeply"`, `"JSON body has too many keys"`), never a `500`. |
 | `req.parseMultipart(allocator)` | `!MultipartData` | Parses `multipart/form-data` text fields and `UploadedFile` entries (at most 100 files and 1000 fields, else `error.TooManyParts`). Always `defer mp.deinit();`. |
 
 ### `lyn.Response` (`src/http/response.zig`)
@@ -199,7 +202,7 @@ try app.routes.add(.{
 | `Response.htmlOwned(allocator, status, owned)` | `text/html; charset=utf-8` | Takes ownership of `owned` without copying. |
 | `Response.text(allocator, status, slice)` | `text/plain; charset=utf-8` | Copies plain text body. |
 | `Response.jsonRaw(allocator, status, raw_json)` | `application/json; charset=utf-8` | Sends a pre-formatted JSON string. |
-| `Response.jsonValue(allocator, status, value)` | `application/json; charset=utf-8` | Serializes any Zig struct, tuple, slice, or primitive using `std.json.Stringify`. |
+| `Response.jsonValue(allocator, status, value)` | `application/json; charset=utf-8` | Serializes any Zig struct, tuple, slice, map, `std.json.Value` or primitive with `lyn.rpc.encodeValue`: always valid JSON. NaN and ±inf become `null`, bytes that aren't UTF-8 become U+FFFD, numbers keep `std.json`'s shortest round-trip form. Nesting deeper than 256 returns `error.JsonTooDeep`. |
 | `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects to a path **on your own site** (`/dashboard?tab=2`). Anything else (`https://…`, `//evil.example`, `/\evil.example`) returns `error.UnsafeRedirect`, so a `?next=` value from a URL can't send users to another site. |
 | `Response.redirectExternal(allocator, location, status)` | `302` (if `0`) + `Location` | Deliberate off-site redirect (OAuth provider, payment page). Still refuses CR/LF. Never feed it user input. |
 | `Response.noContent(allocator)` | `204 No Content` | Empty body response (great for `DELETE` or `OPTIONS`). |
@@ -228,7 +231,7 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 | `//lyn:route` + `RouteTable.match` | Native Zig Server | Matches method + static-first path + `{param}` segments. |
 | `App.dispatchCore` CSRF / Size / RateLimit / Auth | Native Zig Server | Protects every endpoint before your handler executes. |
 | `req.parseJsonBody` / `req.parseMultipart` / `validator.validate` | Native Zig Server | Parses and validates untrusted client input. |
-| Calling endpoints from browser UI | Browser (`lyn.call` or `fetch`) | External or upload endpoints called from the client (see [File Uploads](uploads-and-storage.md)). |
+| Calling endpoints from browser UI | Browser (a `<form>`, or `fetch` in a hand-written script) | External or upload endpoints called from the client (see [File Uploads](uploads-and-storage.md)). |
 
 ### What Reaches the Browser (Security)
 
@@ -263,7 +266,11 @@ defer parsed.deinit();
 
 ### 4. Returning `404` HTML instead of JSON for unknown API routes
 
-`App` checks `req.isJsonRequest()` when formatting a `404`. Send `Accept: application/json` (or `Content-Type: application/json`) from API clients so `404` responses return `{"error":"Not Found"}`.
+`App` checks `req.isJsonRequest()` when formatting a `404`. Send `Accept: application/json` (or `Content-Type: application/json`) from API clients so `404` responses return `{"error":"Not Found"}`. This holds even when the app has its own `NotFound` page (`app.not_found`): an API client always gets the JSON 404, and browsers get your page.
+
+### 6. Writing JSON by hand for an RPC or an endpoint
+
+Use `lyn.rpc.encodeValue(allocator, value)` (or `Response.jsonValue`) instead of `std.json.Stringify` directly. Raw `std.json` writes NaN as `"nan"` and infinity as a bare `inf` (not JSON), writes a `[]const u8` that isn't UTF-8 as an array of numbers, and panics past 256 levels of nesting. For a hand-written server function, return `lyn.rpc.okValue(allocator, value)`: it is `.{ .ok_json = try lyn.rpc.encodeValue(allocator, value) }`. See [limits](limits.md#7-numbers-and-maps-crossing-into-the-browser).
 
 ### 5. Unknown validation rule causes a `500` error (`error.UnknownValidationRule`)
 

@@ -355,11 +355,11 @@ pub const App = struct {
                 }
             }
 
-            if (route.middlewares.len == 0) return route.handler(route.ctx, req);
+            if (route.middlewares.len == 0) return route.handler(route.ctx, req) catch |err| badInput(req, err);
             return self.named.runNamed(route.middlewares, req, route.handler, route.ctx) catch |err| {
                 // Fails closed: the missing one may have been what protects the route
                 if (err == error.UnknownMiddleware and !@import("builtin").is_test) std.log.err("route {s} names a middleware that app.defineMiddleware() doesn't know", .{route.pattern});
-                return err;
+                return badInput(req, err);
             };
         }
 
@@ -378,14 +378,14 @@ pub const App = struct {
             return Response.noContent(req.allocator);
         }
 
-        // 8. Custom NotFound page or default 404
+        // 8. 404: JSON for API clients (whatever page the app has for browsers), then the custom NotFound page
+        if (req.isJsonRequest()) {
+            return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Not Found\"}");
+        }
         if (self.routes.not_found_handler) |nf| {
             var res = try nf(self.routes.not_found_ctx, req);
             res.status = 404;
             return res;
-        }
-        if (req.isJsonRequest()) {
-            return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Not Found\"}");
         }
         return Response.html(req.allocator, 404, "<!DOCTYPE html><html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>");
     }
@@ -411,6 +411,18 @@ pub const App = struct {
         return res;
     }
 };
+
+/// A request body that isn't JSON, or is too deep or too big for `parseJsonBody`, is the client's mistake: `400` with
+/// `{"error": ...}` when the handler returns the error (`try req.parseJsonBody(...)`), never a `500`. Other errors go on.
+pub fn badInput(req: *Request, err: anyerror) anyerror!Response {
+    const message = switch (err) {
+        error.InvalidJson => "{\"error\":\"Invalid JSON body\"}",
+        error.JsonTooDeep => "{\"error\":\"JSON body nested too deeply\"}",
+        error.JsonTooManyKeys => "{\"error\":\"JSON body has too many keys\"}",
+        else => return err,
+    };
+    return Response.jsonRaw(req.allocator, 400, message);
+}
 
 pub fn matchesPrefix(path: []const u8, prefix: []const u8) bool {
     if (std.mem.eql(u8, path, prefix)) return true;
@@ -674,4 +686,64 @@ test "permissions granted for a test or in a request don't reach other visitors 
     try std.testing.expectEqual(@as(u16, 403), other);
     try p.perms.setGrantOverride(null);
     try std.testing.expectEqual(@as(u16, 403), try p.status("/x"));
+}
+
+fn jsonEcho(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var parsed = try req.parseJsonBody(req.allocator);
+    defer parsed.deinit();
+    return Response.jsonValue(req.allocator, 200, parsed.value);
+}
+
+fn customNotFound(_: ?*anyopaque, req: *Request) anyerror!Response {
+    return Response.html(req.allocator, 404, "<!DOCTYPE html><h1>Lost?</h1>");
+}
+
+test "a body that isn't JSON is a 400 with {\"error\"} on every path, never a 500" {
+    const a = std.testing.allocator;
+    var app = App.init(a);
+    defer app.deinit();
+    try app.routes.addEndpoint("POST", "/api/echo", "echo", jsonEcho, null);
+    try app.rpc.register(.{ .name = "open", .handler = plainFunction });
+    const deep = "[" ++ @as([300]u8, @splat('[')) ++ "1" ++ @as([300]u8, @splat(']')) ++ "]";
+    for ([_][]const u8{ "/api/echo", "/_lyn/rpc" }) |path| {
+        for ([_][]const u8{ "{\"a\":", "{\"a\":1,\"a\":2}", "[\"\\ud800\"]", "nope", deep }) |body| {
+            var req = try Request.init(a, "POST", path);
+            defer req.deinit();
+            try req.addHeader("X-Lyn-Rpc", "1");
+            try req.addHeader("Content-Type", "application/json");
+            req.body = body;
+            // `try req.parseJsonBody(...)` in an endpoint used to give 500 Internal Server Error
+            var res = try app.handle(&req);
+            defer res.deinit();
+            try std.testing.expectEqual(@as(u16, 400), res.status);
+            try std.testing.expect(std.mem.startsWith(u8, res.body, "{\"error\":\""));
+        }
+    }
+    var ok = try Request.init(a, "POST", "/api/echo");
+    defer ok.deinit();
+    ok.body = "{\"n\":2.5,\"s\":\"\\u00e9\"}";
+    var res = try app.handle(&ok);
+    defer res.deinit();
+    try std.testing.expectEqualStrings("{\"n\":2.5,\"s\":\"\u{e9}\"}", res.body);
+}
+
+test "API clients get the JSON 404 even when the app has its own NotFound page (DC-22)" {
+    const a = std.testing.allocator;
+    var app = App.init(a);
+    defer app.deinit();
+    app.routes.setNotFound(customNotFound, null);
+    var api = try Request.init(a, "GET", "/api/nope");
+    defer api.deinit();
+    try api.addHeader("Accept", "application/json");
+    var res = try app.handle(&api);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 404), res.status);
+    try std.testing.expectEqualStrings("{\"error\":\"Not Found\"}", res.body);
+    var page = try Request.init(a, "GET", "/nope");
+    defer page.deinit();
+    try page.addHeader("Accept", "text/html");
+    var pres = try app.handle(&page);
+    defer pres.deinit();
+    try std.testing.expectEqual(@as(u16, 404), pres.status);
+    try std.testing.expect(std.mem.indexOf(u8, pres.body, "Lost?") != null);
 }

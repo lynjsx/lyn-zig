@@ -24,6 +24,9 @@ pub const jsx_parser = @import("compiler/jsx_parser.zig");
 pub const directives = @import("compiler/directives.zig");
 pub const compiler = @import("compiler/compiler.zig");
 pub const project = @import("compiler/project.zig");
+pub const zexpr = @import("compiler/zexpr.zig");
+pub const codegen = @import("compiler/codegen.zig");
+pub const lynz = @import("lynz/lynz.zig");
 
 pub const env = @import("config/env.zig");
 pub const validator = @import("validation/validator.zig");

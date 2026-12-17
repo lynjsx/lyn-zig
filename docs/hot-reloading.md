@@ -11,7 +11,7 @@ In this guide you will learn:
 1. How `HmrHub` computes independent SHA-256 content fingerprints for **code** (`.lynz`, `.zig`) and **CSS** (`.css`).
 2. Why **CSS-only edits** hot-swap stylesheets without resetting scroll position or form state, while **`.lynz` edits** recompile and swap DOM in place while preserving island state.
 3. How push **Server-Sent Events (SSE)** works by default and when to use the `--poll` fallback or `--no-hot`.
-4. How the live **compile error overlay** reports `LYNZ001`–`LYNZ011` errors in the browser and clears automatically the moment you save a fix.
+4. How the **`Build failed` page** shows check and Zig errors in the browser and clears after the rebuild that fixes them.
 
 ### Plain-English Mental Model: Two Separate Fingerprints (`code` vs. `css`)
 
@@ -20,9 +20,9 @@ Most simple live-reload tools do a blunt `window.location.reload()` on every fil
 Lyn-Zig's `HmrHub` tracks two independent 16-hex-character SHA-256 hashes:
 
 - **`css` fingerprint**: Hashes every `.css` file inside `public/`.
-- **`code` fingerprint**: Hashes every `.lynz` and `.zig` file inside `sources` (`ui/`).
+- **`code` fingerprint**: Hashes the app's build status (`.lyn-cache/app/status/build.txt`), which `lynz serve` rewrites after every rebuild.
 
-When you save `public/app.css`, **only** `css` changes — `hmr.js` updates `<link rel="stylesheet">` with a `?lyn-hmr=<timestamp>` cache buster and never touches the DOM or your `lyn.state()` variables. When you save `ui/pages/index.lynz`, `code` changes — `HmrHub` recompiles `.lynz` into `.lyn-cache/gen/` and pushes the event so `hmr.js` fetches the updated HTML and swaps the page in place while preserving island state, shared context, and scroll position!
+When you save `public/app.css`, **only** `css` changes — `hmr.js` updates `<link rel="stylesheet">` with a `?lyn-hmr=<timestamp>` cache buster and never touches the DOM or your `lyn.state()` variables. When you save `ui/pages/index.lynz`, `lynz serve` notices within 300 ms, rebuilds the app with `zig build` (a few seconds for a Debug build) and restarts it; the new status changes `code`, so `hmr.js` fetches the updated HTML and swaps the page in place while preserving island state, shared context, and scroll position. If the change doesn't compile, the old app keeps running and every page answers with a `Build failed` page (HTTP 500) listing Zig's errors at your `.lynz` lines, until you fix it.
 
 ---
 
@@ -42,6 +42,7 @@ When you save `public/app.css`, **only** `css` changes — `hmr.js` updates `<li
 Expected startup output in default SSE mode:
 
 ```text
+[lynz] building . (the first build compiles lyn-zig too: it takes a while)
 Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr))
   App:    http://127.0.0.1:8080/
   Studio: http://127.0.0.1:8080/_lyn/studio
@@ -57,11 +58,12 @@ Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr)
    - `<script src="/_lyn/lyn.js" data-lyn-runtime></script>`
    - `<script src="/_lyn/nav.js" data-lyn-runtime></script>` (`hmr.js` depends on `nav.js` for state-preserving DOM swaps)
    - `<script src="/_lyn/hmr.js" data-lyn-runtime></script>`
-2. **Background Watcher Thread (`src/dev/hmr.zig`)**:
-   - Scans `code_dirs` (`.lynz`, `.zig`) and `css_dirs` (`.css`) every **`80 ms`** (`scan_interval_ms`), capping at `MAX_FILES = 5000` and skipping `node_modules`, `vendor`, `.git`, `storage`, `.lyn-cache`, `.zig-cache`, and `zig-out`.
+2. **Rebuilds (`lynz serve`, `src/cli/cli.zig`)**: every 300 ms `lynz serve` fingerprints the `.lynz` files in `sources`, `lyn.json`, `.env` and the setup file. On a change it rebuilds and restarts the app (new and deleted files included, so new routes need no restart) and writes `ok …` or `error …` into the status file.
+3. **Background Watcher Thread (`src/dev/hmr.zig`, in the app)**:
+   - Scans `code_dirs` (the status file) and `css_dirs` (`.css`) every **`80 ms`** (`scan_interval_ms`), capping at `MAX_FILES = 5000` and skipping `node_modules`, `vendor`, `.git`, `storage`, `.lyn-cache`, `.zig-cache`, and `zig-out`.
    - Uses a **`25 ms` settle window** (`settle_ms`) so editors that perform atomic write-and-rename saves trigger a single clean push instead of two.
    - Re-hashes files modified within the last `3 seconds` (`RECENT_NS`) so rapid back-to-back saves within the same filesystem timestamp tick are never missed.
-3. **Push SSE Stream (`GET /_lyn/hmr` with `Accept: text/event-stream`)**:
+4. **Push SSE Stream (`GET /_lyn/hmr` with `Accept: text/event-stream`)**:
    - `HttpServer` hands SSE connections directly to `HmrHub.streamSse`, sending headers `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-store`, and `X-Accel-Buffering: no`.
    - Emits `retry: 1000` plus the initial fingerprint immediately, sends `: ping` keep-alive heartbeats every **`15 s`** (`heartbeat_ms`), and pushes:
 
@@ -124,11 +126,11 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 
 ### 1. Editing a CSS file outside `public/`
 
-`HmrHub.watchProject` watches `public/` (or the `public` path configured in `lyn.json`) for `.css` files and `ui/` (`sources`) for `.lynz` / `.zig` files. Place stylesheets inside `public/` so CSS hot swap detects them.
+The app watches `public/` (or the `public` path configured in `lyn.json`) for `.css` files, and `lynz serve` watches `sources` for `.lynz` files. Place stylesheets inside `public/` so CSS hot swap detects them.
 
-### 2. Adding a brand-new page file (`ui/pages/new_page.lynz`)
+### 2. A `.zig` file your setup imports doesn't reload
 
-Editing existing `.lynz` and `.css` files hot-reloads immediately. When you create a brand-new route file under `ui/pages/` or `ui/api/`, stop (`Ctrl+C`) and restart `lynz serve` so `RouteTable` registers the new URL pattern.
+`lynz serve` watches `.lynz` files, `lyn.json`, `.env` and the setup file itself, not other Zig files the setup imports. Save the setup file (or restart `lynz serve`) after changing one. New and deleted `.lynz` files need nothing: they rebuild the app like any edit.
 
 ### 3. HMR does not connect through a reverse proxy, tunnel or LAN IP
 
@@ -140,10 +142,10 @@ HMR refuses any request that carries proxy headers (`X-Forwarded-For`, `Forwarde
 
 1. Start `./bin/lynz serve examples/site --port 8080` and open `http://127.0.0.1:8080/`.
 2. Increment the quantity to `5` on the home page, then change a color in `examples/site/public/site.css` and save — watch the styling update instantly while quantity stays at `5`!
-3. Temporarily introduce a `LYNZ002` error (`<div html={x}><span>oops</span></div>`) in `index.lynz`, save to see the live red error overlay, then undo and save to watch it disappear automatically.
+3. Temporarily introduce a `LYNZ002` error (`<div html={x}><span>oops</span></div>`) in `index.lynz`, save to see the `Build failed` page, then undo and save to watch it disappear after the rebuild.
 
 ## Next Steps
 
 - [Lyn Studio & Dev Error Page](studio.md) — inspect requests, routes, and diagnostics alongside HMR.
-- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ011` diagnostics right inside your editor before you even hit Save.
+- [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — get the same `LYNZ001`–`LYNZ013` diagnostics right inside your editor before you even hit Save.
 - [CLI & Scaffolding (`lynz`)](cli.md) — review all `lynz serve` flags.

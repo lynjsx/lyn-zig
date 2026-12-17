@@ -153,76 +153,25 @@ test "all standard demo apps compile cleanly with zero diagnostics" {
     }
 }
 
-test "all 4 standard demo apps render layouts, SPA slots, clean entities, hydration JS, and 0-JS static pages" {
+test "the example apps translate without a diagnostic, each with its stylesheet (zig build examples compiles them)" {
     const allocator = std.testing.allocator;
-    var demo = try lyn.demo.DemoRuntime.init(allocator, ":memory:");
-    defer demo.deinit();
-
-    const PageCase = struct {
-        project_dir: []const u8,
-        symbol: []const u8,
-        source_file: []const u8,
-        layout_file: []const u8,
-        css_href: []const u8,
-        interactive: bool,
-        expect_text: []const u8,
+    const apps = [_]struct { dir: []const u8, css: []const u8, islands: usize }{
+        .{ .dir = "examples/site", .css = "/site.css", .islands = 3 },
+        .{ .dir = "examples/taskboard", .css = "/style.css", .islands = 1 },
+        .{ .dir = "examples/roster", .css = "/style.css", .islands = 2 },
+        .{ .dir = "examples/coop", .css = "/style.css", .islands = 5 },
+        .{ .dir = "examples/kanban", .css = "/app.css", .islands = 1 },
     };
-
-    const cases = [_]PageCase{
-        // 1. Kumo Tea & Craft (site)
-        .{ .project_dir = "examples/site", .symbol = "Index", .source_file = "examples/site/ui/pages/index.lynz", .layout_file = "examples/site/ui/pages/layout.lynz", .css_href = "/site.css", .interactive = true, .expect_text = "Kumo Tea &amp; Craft" },
-        .{ .project_dir = "examples/site", .symbol = "Products", .source_file = "examples/site/ui/pages/products.lynz", .layout_file = "examples/site/ui/pages/layout.lynz", .css_href = "/site.css", .interactive = true, .expect_text = "Tea &amp; Ceramics Catalog" },
-        .{ .project_dir = "examples/site", .symbol = "ProductDetail", .source_file = "examples/site/ui/pages/product_detail.lynz", .layout_file = "examples/site/ui/pages/layout.lynz", .css_href = "/site.css", .interactive = true, .expect_text = "Single-Origin Selection" },
-        .{ .project_dir = "examples/site", .symbol = "About", .source_file = "examples/site/ui/pages/about.lynz", .layout_file = "examples/site/ui/pages/layout.lynz", .css_href = "/site.css", .interactive = false, .expect_text = "Our Craft Story (0 Bytes JS)" },
-        // 2. Zig TaskBoard (taskboard)
-        .{ .project_dir = "examples/taskboard", .symbol = "Index", .source_file = "examples/taskboard/ui/pages/index.lynz", .layout_file = "examples/taskboard/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "value=\"medium\" selected" },
-        .{ .project_dir = "examples/taskboard", .symbol = "About", .source_file = "examples/taskboard/ui/pages/about.lynz", .layout_file = "examples/taskboard/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = false, .expect_text = "About Zig TaskBoard (0 Bytes JS)" },
-        // 3. ShiftGrid Hospital Roster (roster)
-        .{ .project_dir = "examples/roster", .symbol = "Index", .source_file = "examples/roster/ui/pages/index.lynz", .layout_file = "examples/roster/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "ShiftGrid Weekly Roster" },
-        .{ .project_dir = "examples/roster", .symbol = "Requests", .source_file = "examples/roster/ui/pages/requests.lynz", .layout_file = "examples/roster/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "Swaps &amp; Approvals" },
-        .{ .project_dir = "examples/roster", .symbol = "Staff", .source_file = "examples/roster/ui/pages/staff.lynz", .layout_file = "examples/roster/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = false, .expect_text = "Clinical Staff Directory (0 Bytes JS)" },
-        // 4. BayaniCoop Member Portal (coop)
-        .{ .project_dir = "examples/coop", .symbol = "Index", .source_file = "examples/coop/ui/pages/index.lynz", .layout_file = "examples/coop/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "Maria Santos" },
-        .{ .project_dir = "examples/coop", .symbol = "Savings", .source_file = "examples/coop/ui/pages/savings.lynz", .layout_file = "examples/coop/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "28500" },
-        .{ .project_dir = "examples/coop", .symbol = "Loans", .source_file = "examples/coop/ui/pages/loans.lynz", .layout_file = "examples/coop/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "coopApplyLoan" },
-        .{ .project_dir = "examples/coop", .symbol = "Approvals", .source_file = "examples/coop/ui/pages/approvals.lynz", .layout_file = "examples/coop/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "Credit Committee Approvals" },
-        .{ .project_dir = "examples/coop", .symbol = "Login", .source_file = "examples/coop/ui/pages/login.lynz", .layout_file = "examples/coop/ui/pages/layout.lynz", .css_href = "/style.css", .interactive = true, .expect_text = "Member Sign In" },
-    };
-
-    for (cases) |c| {
-        const detected_css = lyn.cli.detectStylesheetHref(allocator, std.testing.io, c.project_dir);
-        try std.testing.expectEqualStrings(c.css_href, detected_css);
-
-        const ctx = lyn.cli.DevPageCtx{
-            .io = std.testing.io,
-            .project_name = c.project_dir,
-            .route_path = "/",
-            .symbol = c.symbol,
-            .source_file = c.source_file,
-            .layout_file = c.layout_file,
-            .stylesheet_href = detected_css,
-            .hot = true,
-            .demo = &demo,
-        };
-        var req = try lyn.Request.init(allocator, "GET", "/");
-        defer req.deinit();
-        var res = try lyn.cli.renderDevPage(@constCast(&ctx), &req);
-        defer res.deinit();
-
-        try std.testing.expectEqual(@as(u16, 200), res.status);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, "<meta name=\"lyn-navigation\" content=\"spa\">") != null);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, "<meta name=\"lyn-layouts\" content=\"Layout\">") != null);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, "<lyn-slot data-pe-slot=\"Layout\">") != null);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, "&amp;amp;") == null);
-        try std.testing.expect(std.mem.indexOf(u8, res.body, c.expect_text) != null);
-        if (c.interactive) {
-            try std.testing.expect(std.mem.indexOf(u8, res.body, "<script data-lyn-components>") != null);
-            try std.testing.expect(std.mem.indexOf(u8, res.body, "__lyn.register(\"") != null);
-            try std.testing.expect(std.mem.indexOf(u8, res.body, "data-pe-state=\"isl-0\"") != null);
-        } else {
-            try std.testing.expect(std.mem.indexOf(u8, res.body, "__lyn.register") == null);
-            try std.testing.expect(std.mem.indexOf(u8, res.body, "data-pe-id=") == null);
-        }
+    for (apps) |e| {
+        var scan = try lyn.project.ProjectScan.scan(allocator, std.testing.io, e.dir);
+        defer scan.deinit();
+        try std.testing.expect(!scan.hasErrors());
+        var islands: usize = 0;
+        for (scan.gen.?.files) |f| islands += f.islands;
+        try std.testing.expect(islands >= e.islands);
+        const css = lyn.lynz.serve.detectStylesheetHref(allocator, std.testing.io, e.dir, scan.config.public_dir).?;
+        defer allocator.free(css);
+        try std.testing.expectEqualStrings(e.css, css);
     }
 }
 

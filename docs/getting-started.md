@@ -17,8 +17,8 @@ In traditional web stacks, you maintain two separate worlds: a backend language 
 Lyn-Zig unifies both worlds inside `.lynz` files:
 
 - **Server-Side Rendering (SSR)** runs as compiled native Zig returning a `lyn.Node` tree. Every visitor receives finished HTML on the very first HTTP response.
-- **Selective Hydration (Islands)** means static markup stays pure HTML with **0 bytes of JavaScript**. Only components that hold reactive state (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`) or attach event handlers (`onClick`, `onInput`) emit minimal browser JavaScript.
-- **Single-Binary Runtime** means the tiny minified browser runtime (`runtime/dist/*.js`) is compiled straight into your Zig executable via `@embedFile`. You never need Node.js installed on your server.
+- **Selective Hydration (Islands)** means static markup stays pure HTML with **0 bytes of JavaScript**. Only components that hold reactive state (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`) or attach event handlers (`onClick`, `onInput`) emit minimal browser JavaScript.
+- **Single-Binary Runtime** means your project becomes one Zig program: `lynz` turns each `.lynz` file into a `.zig` file, and `zig build` compiles them with the framework. The tiny minified browser runtime (`runtime/dist/*.js`) is compiled straight into that executable via `@embedFile`. You never need Node.js installed on your server.
 
 ---
 
@@ -28,6 +28,7 @@ Lyn-Zig unifies both worlds inside `.lynz` files:
 | --- | --- |
 | Zig Compiler | **Zig 0.17.1+** (uses Zig 0.17 `std.Io`, unmanaged `std.ArrayList`, and `std.process.Init`). Check with `zig version`. |
 | System SQLite3 | `libsqlite3` (preinstalled on macOS and standard Linux). Pass `-Dsqlite=false` for pure-Zig freestanding builds without C linking. |
+| The lyn-zig checkout | `lynz serve` and `lynz build` compile your project against the lyn-zig sources, so keep the clone. They find it from the `lynz` you run (`zig-out/bin/lynz` of the checkout), or from `LYN_ZIG_ROOT`. `ZIG` picks the `zig` they run (default: `zig` on your `PATH`). |
 | Node.js / npm | **Not required** to build, test, develop, or deploy Lyn-Zig apps. |
 
 Check your Zig version before starting:
@@ -64,7 +65,7 @@ lynz v0.2.0 (Zig 0.17.1)
 What just happened?
 
 - `zig build` compiled `src/main.zig` and the `lyn` module (`src/root.zig`), embedded `runtime/dist/*` via `@embedFile`, linked system `sqlite3`, and placed the executable at `zig-out/bin/lynz`.
-- `zig build test` ran every unit test in `src/` and every integration test in `tests/e2e_test.zig` under `std.testing.allocator`, verifying **zero memory leaks** across the compiler, HTTP server, SQLite engine, RBAC, Admin Console, Studio, and HMR watcher.
+- `zig build test` ran every unit test in `src/` and the integration tests in `tests/` under `std.testing.allocator`, verifying **zero memory leaks** across the compiler, HTTP server, SQLite engine, RBAC, Admin Console, Studio, and HMR watcher. It also compiles the apps of `examples/` the way `lynz` builds them, and runs a test app's pages and browser code in Node (skipped without `node`).
 - `./bin/lynz` is a small wrapper script that builds `zig-out/bin/lynz` if missing and forwards all arguments to it.
 
 ---
@@ -99,7 +100,7 @@ Inspect the generated directory tree:
 my-app/
 ├── lyn.json                  # Project config: sources, pages, public, cache, navigation mode
 ├── .env                      # Local environment variables (APP_NAME, APP_ENV, APP_PORT, DB_PATH, and a random APP_SECRET)
-├── .gitignore                # Keeps .env, databases, storage/ and .lyn-cache/ out of Git
+├── .gitignore                # Keeps .env, databases, storage/, dist/ and .lyn-cache/ out of Git
 ├── migrations/               # Numbered SQL migration files (tracked in _lyn_migrations)
 ├── public/
 │   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)
@@ -136,8 +137,8 @@ Expected output from `lynz list`:
 Lyn-Zig Project (.): 2 .lynz file(s)
 
 Routes:
-  GET    /                            [page] Index (./ui/pages/index.lynz)
   GET    /api/health                  [endpoint] healthStats (./ui/api/health.lynz)
+  GET    /                            [page] Index (./ui/pages/index.lynz)
 
 Server RPCs & Permissions:
   RPC        greetServer (./ui/pages/index.lynz)
@@ -146,11 +147,14 @@ Server RPCs & Permissions:
 Expected output from `lynz serve --port 8080`:
 
 ```text
+[lynz] building . (the first build compiles lyn-zig too: it takes a while)
 Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr))
   App:    http://127.0.0.1:8080/
   Studio: http://127.0.0.1:8080/_lyn/studio
   Admin:  http://127.0.0.1:8080/_lyn/admin
 ```
+
+What `lynz serve` does: it checks the project, writes it as a Zig program into `.lyn-cache/app/` (`gen/` holds the `.zig` file each `.lynz` file becomes, with the same line numbers), runs `zig build` there, and starts the program it built. The first build compiles the framework too, so it can take a minute; later builds are faster.
 
 Open those three URLs in your browser:
 
@@ -158,7 +162,7 @@ Open those three URLs in your browser:
 - **Lyn Studio (`http://127.0.0.1:8080/_lyn/studio`)**: Developer dashboard showing masked `.env` variables, discovered routes, RPCs, SQLite tables, live channels, and every profiled HTTP request.
 - **Lyn Admin (`http://127.0.0.1:8080/_lyn/admin`)**: Application Admin Console displaying the `Service Health` KPI card discovered from `//lyn:admin` in `ui/api/health.lynz`.
 
-Keep the server running — Hot Module Reloading (HMR) over SSE watches your files and updates the browser automatically whenever you save.
+Keep the server running. `lynz serve` watches your `.lynz` files, `lyn.json` and `.env`: when one changes, it builds the app again and restarts it, and Hot Module Reloading (HMR) over SSE reloads the browser. CSS in `public/` is swapped in without a rebuild.
 
 Studio, HMR and the Admin quick-login are development tools, so they only answer requests from your own computer. Open them as `http://127.0.0.1:8080` or `http://localhost:8080`. From your phone, through your LAN IP, or through a tunnel they answer `403`: that is a safety feature, not a bug.
 
@@ -186,13 +190,13 @@ pub fn About() lyn.Node {
 }
 ```
 
-Restart `../bin/lynz serve --port 8080` so the new route is registered (editing existing files hot-reloads without restarting), then open `http://127.0.0.1:8080/about`.
+Save it. `lynz serve` sees the new file, rebuilds and restarts the app (no need to stop it), so after a few seconds `http://127.0.0.1:8080/about` shows the page.
 
 ### Gentle Zig Breakdown
 
 - `const lyn = @import("lyn");` imports the Lyn-Zig framework module.
 - `pub fn About() lyn.Node` declares a public function that returns a `lyn.Node` tree. Returning `lyn.Node` tells the `.lynz` compiler that `About` is a **Component**.
-- `//lyn:route GET /about` is a doc-comment directive binding this component to `GET /about`. (Files inside `ui/pages/` also get automatic file-based routes even without `//lyn:route` — see [Pages, Layouts & SPA Navigation](pages.md).)
+- `//lyn:route GET /about` is a doc-comment directive binding this component to `GET /about`. (A file inside `ui/pages/` with one `pub` component also gets a file-based route without `//lyn:route` — see [Pages, Layouts & SPA Navigation](pages.md).)
 - Because `About` has no `lyn.state()` and no `onClick`/`onInput` handlers, the compiler generates **0 bytes** of island JavaScript.
 
 ---
@@ -238,7 +242,9 @@ pub fn Index() lyn.Node {
 }
 ```
 
-Save the file. Because HMR is active, your open browser tab updates automatically!
+Save the file. `lynz serve` rebuilds the app and your open browser tab reloads.
+
+If you make a mistake, the build fails: the terminal shows the error at its line in `index.lynz`, the app keeps running the last good build, and its pages show the error until you fix it.
 
 Let's unpack the Zig types in `saveNote`:
 
@@ -256,35 +262,38 @@ Understanding execution boundaries is the single most important skill in Lyn-Zig
 | `pub fn saveNote(note: []const u8) ![]const u8` | **Native Zig Server (RPC)** | Non-component `pub fn` called from an event handler; runs only on the server via `POST /_lyn/rpc`. |
 | `var draft = lyn.state("");` | **SSR initial value, then Browser JS** | Initialized on the server for first paint, serialized into `data-pe-state`, then mutated live in the browser. |
 | `onInput={(e) => draft = e.target.value}` | **Compiled Browser JS** | Runs locally in the browser on every keystroke with zero network latency. |
-| `saved = saveNote(draft);` inside `onClick` | **Browser JS calls Typed Server RPC** | Compiler lowers `saveNote(draft)` to `(await __lyn.rpc("saveNote", [draft]))` automatically. |
+| `saved = saveNote(draft);` inside `onClick` | **Browser JS calls Typed Server RPC** | The compiler translates the handler to JavaScript, and `saveNote(draft)` to `(await __lyn.callServer("saveNote", [__s.draft]))`. |
 | `<h1>Quick Notes</h1>` | **Native Zig SSR** | Rendered directly to HTML on the server and sent in the initial HTTP response. |
 
 ### What Reaches the Browser (Security)
 
 - The body of `saveNote` **never** leaves the server. Database queries, API keys, file paths, and business logic stay inside your compiled Zig binary.
-- Only the **function name** (`"saveNote"`), the **event handler expressions**, and the **initial JSON values** of your `lyn.state()` variables are sent to the browser.
+- Only the **function name** (`"saveNote"`), the **event handlers translated to JavaScript**, and the **initial JSON values** of your `lyn.state()` variables are sent to the browser. A server function is reachable over `POST /_lyn/rpc` only when browser code calls it (or `lyn.live` uses it): `pub` alone doesn't expose it.
 - All `{expr}` text interpolations are automatically HTML-escaped (`&`, `<`, `>`, `"`, `'`), blocking Cross-Site Scripting (XSS).
 - `POST /_lyn/rpc` enforces `X-Lyn-Rpc: 1` and same-origin verification so third-party websites cannot trigger your server functions via CSRF.
 - The RPC body is checked before any function runs: `args` must be a JSON array (otherwise `400`), and a number that doesn't fit an integer (such as `1e300`) can no longer crash the server. In hand-written Zig RPC handlers, `lyn.rpc.decodeArgs` does this checking for you (see [Components](components.md)).
 
 ---
 
-## Step 6: Explore the 4 Standard Showcase Apps
+## Step 6: Explore the Showcase Apps
 
-From the `lyn-zig` repository root, you can run any of the four complete showcase applications immediately. Each includes real SQLite3 persistence, SPA `<lyn-slot>` layouts, a 0-JS static page, push SSE HMR, Lyn Studio, and an Admin Console with RBAC:
+From the `lyn-zig` repository root, you can run any of the five showcase applications. Each has SPA `<lyn-slot>` layouts, interactive islands calling server functions, an Admin Console with RBAC, Lyn Studio and HMR. Their server functions keep data in memory or return fixed data (no database), so they are for reading and clicking through, not a reference for persistence (see [Database](database.md) for that):
 
 ```bash
-# 1. Kumo Tea & Craft — editorial storefront, catalog, 0-JS About, SQLite cart RPC, Admin Catalog
+# 1. Kumo Tea & Craft — storefront, catalog, product page, 0-JS About, cart RPC, Admin catalog panels
 ./bin/lynz serve examples/site --port 8080
 
-# 2. Zig TaskBoard — HTML5 Drag-and-Drop Kanban, SQLite CRUD RPCs, //lyn:service, CSV Import Admin
+# 2. Zig TaskBoard — drag-and-drop board, task RPCs, //lyn:service, Admin task panels
 ./bin/lynz serve examples/taskboard --port 8080
 
 # 3. ShiftGrid Hospital Roster — shift claiming, swap approvals, 0-JS Staff Directory, forecast API
 ./bin/lynz serve examples/roster --port 8080
 
-# 4. BayaniCoop Member Portal — persona switcher, savings/CBU, loans, Credit Committee approvals
+# 4. BayaniCoop Member Portal — savings, loans, Credit Committee approvals
 ./bin/lynz serve examples/coop --port 8080
+
+# 5. SprintFlow Kanban — lyn.live board counter, permission-gated buttons
+./bin/lynz serve examples/kanban --port 8080
 ```
 
 Read their `.lynz` files under `examples/*/ui/` to see realistic patterns in action.
@@ -319,7 +328,7 @@ pub fn Broken(show: bool) lyn.Node {
 }
 ```
 
-**Fix:** Always declare `lyn.state()`, `lyn.context()`, `lyn.live()`, and `lyn.call()` at the top level of the component function body.
+**Fix:** Always declare `lyn.state()`, `lyn.context()`, `lyn.live()`, and `lyn.liveChannel()` at the top level of the component function body.
 
 ### 4. Unused function parameter compiler error in Zig
 
@@ -336,6 +345,14 @@ pub fn addToCart(sku: []const u8, qty: i64) !i64 {
 
 If two `.lynz` files declare `//lyn:route GET /about`, `lynz check` reports diagnostic `LYNZ010: Duplicate route definition detected`. Run `./bin/lynz list` to see every registered route and which file defined it.
 
+### 6. "Build failed" in the browser, or `LYNZ012` in the terminal
+
+`lynz serve` shows a failed build on every page until you fix it (the error is also in the terminal, at its `.lynz` line). `LYNZ012` means an event handler or a value shown in markup uses Zig that the browser can't run, such as `std.fs` or a function that isn't in [Zig in the Browser](zig-in-the-browser.md). Other errors are the Zig compiler's own, about your server code.
+
+### 7. `lynz builds each project into a Zig program ... could not find them`
+
+`lynz serve` and `lynz build` need the lyn-zig sources. Run the `lynz` that `zig build` made in your clone (`./bin/lynz` or `zig-out/bin/lynz`), or set `LYN_ZIG_ROOT=/path/to/lyn-zig`.
+
 ---
 
 ## Try It Yourself
@@ -348,6 +365,6 @@ If two `.lynz` files declare `//lyn:route GET /about`, `lynz check` reports diag
 ## Next Steps
 
 - [Common Snippets & Cookbook](snippets.md) — ready-to-paste recipes for everyday tasks.
-- [Components, State & Server Functions](components.md) — deep dive into `.lynz` syntax, reactivity, and `LYNZ001`–`LYNZ011`.
-- [Pages, Layouts & SPA Navigation](pages.md) — nested layouts, dynamic `[slug].lynz` URLs, and `lyn.Page`.
+- [Components, State & Server Functions](components.md) — deep dive into `.lynz` syntax, reactivity, and `LYNZ001`–`LYNZ013`.
+- [Pages, Layouts & SPA Navigation](pages.md) — the layout, dynamic `[slug].lynz` URLs and page parameters, and `lyn.Page`.
 - [CLI & Scaffolding (`lynz`)](cli.md) — learn every `lynz` command and CI flag.

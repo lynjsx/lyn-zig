@@ -1,10 +1,5 @@
 const lyn = @import("lyn");
 
-pub fn siteAddToCart(sku: []const u8, qty: i64) !i64 {
-    _ = sku;
-    return qty;
-}
-
 //lyn:route GET /products
 pub fn Products() lyn.Node {
     var cartCount = lyn.state(0);

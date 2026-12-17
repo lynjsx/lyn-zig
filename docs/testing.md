@@ -12,7 +12,7 @@ Lyn-Zig builds directly on `zig build test` with two testing tools in `src/testi
 
 ### Plain-English Mental Model: Fast In-Process Tests + Real Browser E2E
 
-- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), duplicate routes (`LYNZ010`), and guards that would not run (`LYNZ011`).
+- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), duplicate routes (`LYNZ010`), guards that would not run (`LYNZ011`), browser code the compiler can't translate (`LYNZ012`) and unsupported combinations such as `lyn.call` (`LYNZ013`). `lynz build` (or `lynz serve`) then has Zig compile the app, which catches type errors in your Zig.
 - **Layer 2 (Unit & Feature tests via `AppTester`)**: Sends real `lyn.Request` objects straight through `app.handle(&req)` — exercising your middleware pipeline, CSRF guards, rate limiters, SQLite queries, RBAC permissions, RPCs, LiveHub, and Admin Console in microseconds.
 - **Layer 3 (Headless Chrome E2E via `BrowserSession`)**: Navigates a real browser over Chrome DevTools Protocol (CDP) to verify client-side hydration, clicks, and zero JavaScript console errors.
 
@@ -30,10 +30,13 @@ From the repository root:
 zig build test
 ```
 
-`build.zig` runs three test suites on `zig build test`:
+`build.zig` runs these on `zig build test`:
 1. `src/root.zig` (all module tests via `std.testing.refAllDecls(@This())`).
 2. `src/main.zig` (executable tests).
-3. `tests/e2e_test.zig` (full-stack SSR RBAC + RPC + SQLite + LiveHub + Admin + Studio + multi-threaded concurrency tests + all 5 example apps).
+3. `tests/e2e_test.zig` (full-stack SSR RBAC + RPC + SQLite + LiveHub + Admin + Studio + multi-threaded concurrency tests).
+4. The apps of all 5 `examples/` projects, compiled the way `lynz` builds them (`zig build examples` runs only this).
+5. `tests/lynz_test.zig`, `tests/runtime_test.zig` and `tests/parity_test.zig`: a test `.lynz` app's pages and browser code, the browser runtime on pages Zig rendered, and server/browser parity, run in Node (skipped without `node`).
+6. `tests/fuzz_test.zig` (the parsers on random input).
 
 ---
 

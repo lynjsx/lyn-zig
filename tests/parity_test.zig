@@ -322,7 +322,7 @@ const cases = [_]Case{
             return obj(a, &.{ .{ "two", flt(2.0) }, .{ "big", flt(1e21) }, .{ "comptime_float", flt(3.0) } }); // (std.json reads them back as integers too)
         }
     }.f },
-    .{ .name = "@max/@min, lowered by the compiler", .js = "[@max(1, 2.5), @min(-3, 2) + @max(4, 9)]", .lowered = true, .server = struct {
+    .{ .name = "@max/@min, lowered by the compiler", .js = ".{ @max(1, 2.5), @min(-3, 2) + @max(4, 9) }", .lowered = true, .server = struct {
         fn f(a: Allocator, _: Value) !Value {
             return list(a, &.{ flt(@max(1, 2.5)), int(@min(-3, 2) + @max(4, 9)) });
         }
@@ -342,6 +342,16 @@ const cases = [_]Case{
             std.mem.doNotOptimizeAway(&xs);
             var out: [4]Value = undefined;
             for (xs, 0..) |x, i| out[i] = try print(a, "{d}", .{x});
+            return list(a, &out);
+        }
+    }.f },
+    .{ .name = "numbers in markup: the browser's text is the server's {d} text (DC-16)", .js = "[__pe.php.strval(0.1 + 0.2), __pe.php.strval(1e21), __pe.php.strval(1.5e-7), __pe.php.strval(-0), __pe.php.strval(2), __pe.php.strval(123456789.125)]", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            var xs = [_]f64{ 0.1, 0.2, 1e21, 1.5e-7, -0.0, 2.0, 123456789.125 };
+            std.mem.doNotOptimizeAway(&xs);
+            const shown = [_]f64{ xs[0] + xs[1], xs[2], xs[3], xs[4], xs[5], xs[6] };
+            var out: [shown.len]Value = undefined;
+            for (shown, 0..) |x, i| out[i] = try print(a, "{d}", .{x});
             return list(a, &out);
         }
     }.f },
@@ -457,6 +467,46 @@ const cases = [_]Case{
             return list(a, &.{ int(1), int(2), int(3) });
         }
     }.f },
+
+    // DC-23: what std does with the same text
+    .{ .name = "parseFloat: hexadecimal and underscores, as std.fmt.parseFloat", .js = "[Z.parseFloat('0x10'), Z.parseFloat('0x1.8p1'), Z.parseFloat('0x.8'), Z.parseFloat('-0x1p-2'), Z.parseFloat('0x'), Z.parseFloat('1__0'), Z.parseFloat('0xG'), Z.parseFloat('1e3'), Z.parseFloat('0x1_0')]", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            const ins = [_][]const u8{ "0x10", "0x1.8p1", "0x.8", "-0x1p-2", "0x", "1__0", "0xG", "1e3", "0x1_0" };
+            var out: [ins.len]Value = undefined;
+            for (ins, 0..) |in, i| {
+                const x = std.fmt.parseFloat(f64, in) catch 0;
+                out[i] = if (x == @trunc(x)) int(@intFromFloat(x)) else flt(x);
+            }
+            return list(a, &out);
+        }
+    }.f },
+    .{ .name = "jsonStringify: -0 as std.json writes it, NaN and inf as null", .js = "Z.jsonStringify([-0, 0, 1.5, { a: -0 }, NaN, -Infinity])", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            const text = try lyn.rpc.encodeValue(a, .{ -0.0, @as(i64, 0), 1.5, .{ .a = -0.0 }, std.math.nan(f64), -std.math.inf(f64) });
+            return str(text);
+        }
+    }.f },
+    .{ .name = "urlDecode: + and valid %XX, the rest kept, as the server reads a query", .js = "[Z.urlDecode('%E2%82%AC%zz'), Z.urlDecode('a+b%2'), Z.urlDecode('%41%4'), Z.urlDecode('%e2%82%ac')]", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            var out: [4]Value = undefined;
+            for ([_][]const u8{ "%E2%82%AC%zz", "a+b%2", "%41%4", "%e2%82%ac" }, 0..) |in, i| out[i] = str(try lyn.request.urlDecode(a, in));
+            return list(a, &out);
+        }
+    }.f },
+    // DC-24: a string cut in the middle of an emoji is still something the server can read
+    .{ .name = "an RPC body with lone surrogates: U+FFFD, valid JSON", .back = true, .js = "J({ fn: 'inspect', args: ['a\\ud800b', '\\udc00', 'ok\\ud83d\\ude00', { ['k\\udbff']: 1 }] })", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            return obj(a, &.{ .{ "fn", str("inspect") }, .{ "args", try list(a, &.{ str("a\u{FFFD}b"), str("\u{FFFD}"), str("ok\u{1F600}"), try obj(a, &.{.{ "k\u{FFFD}", int(1) }}) }) } });
+        }
+    }.f },
+    // DC-19: srcset candidates checked as the server checks them
+    .{ .name = "srcset: a candidate split by whitespace is checked whole too", .js = "(() => { let A; __lyn.extend('srcsetCase', (c) => { A = c.applyAttr; return {}; }); return ['java\\tscript:alert(1)', '/a.png 1x, java\\nscript:x 2x', '/a.png 1x, https://cdn.example/b.png 2x'].map((v) => { const el = { attrs: {}, setAttribute(n, x) { this.attrs[n] = x; }, removeAttribute() {} }; A(el, 'srcset', v); return el.attrs.srcset; }); })()", .server = struct {
+        fn f(a: Allocator, _: Value) !Value {
+            var out: [3]Value = undefined;
+            for ([_][]const u8{ "java\tscript:alert(1)", "/a.png 1x, java\nscript:x 2x", "/a.png 1x, https://cdn.example/b.png 2x" }, 0..) |in, i| out[i] = str(try lyn.node.safeUrlFor(a, in, "srcset"));
+            return list(a, &out);
+        }
+    }.f },
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -565,7 +615,6 @@ test "server and browser agree on maps, key order, JSON, numbers and strings" {
     const helpers = try lyn.runtime.bundleZigHelpers(a, @ptrCast(names));
 
     var texts: [cases.len]?[]const u8 = undefined;
-    const no_server_fns: std.StringHashMapUnmanaged(void) = .empty;
     var script: std.Io.Writer.Allocating = .init(a);
     const w = &script.writer;
     try w.writeAll(driver_head);
@@ -575,7 +624,7 @@ test "server and browser agree on maps, key order, JSON, numbers and strings" {
     try w.writeAll("const CASES = [\n");
     for (cases, 0..) |c, i| {
         texts[i] = if (c.sends) |send| try send(a) else null;
-        const js = if (c.lowered) try lyn.compiler.lowerZigExprToJs(a, c.js, &no_server_fns) else c.js;
+        const js = if (c.lowered) try lyn.codegen.exprToJs(a, c.js) else c.js;
         try w.print("  (T, D) => ({s}),\n", .{js});
     }
     try w.writeAll("];\nconst TEXTS = ");

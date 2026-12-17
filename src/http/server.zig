@@ -304,7 +304,7 @@ pub const HttpServer = struct {
             else
                 self.app.handle(&req) catch |err| blk: {
                     // Error names only in development (H-02); production gets a generic body and the error is logged.
-                    std.log.err("{s} {s}: {s}", .{ req.method, security.logSafe(arena, req.path), @errorName(err) });
+                    if (!@import("builtin").is_test) std.log.err("{s} {s}: {s}", .{ req.method, security.logSafe(arena, req.path), @errorName(err) });
                     const msg = if (self.app.showErrorDetails())
                         std.fmt.allocPrint(arena, "Internal Server Error: {s}", .{@errorName(err)}) catch "Internal Server Error"
                     else
@@ -554,4 +554,29 @@ test "stalled connections are closed and free their slot (H-37)" {
     waited = 0;
     while (ts.srv.active_connections.load(.acquire) > 0 and waited < 300) : (waited += 1) io.sleep(.fromMilliseconds(10), .awake) catch {};
     try std.testing.expectEqual(@as(u32, 0), ts.srv.active_connections.load(.acquire));
+}
+
+fn deepPage(_: ?*anyopaque, req: *Request) !Response {
+    const node = @import("../core/node.zig");
+    var n = node.text("leaf");
+    for (0..7000) |_| n = node.el("div", &.{}, &.{n});
+    const html = try node.render(req.allocator, n);
+    return Response.htmlOwned(req.allocator, 200, html);
+}
+
+test "a page that nests too deep fails with 500 and the server keeps serving (DC-17)" {
+    const io = std.testing.io;
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/deep", .kind = .page, .name = "deep", .handler = deepPage });
+    try app.routes.add(.{ .method = "GET", .pattern = "/", .kind = .page, .name = "home", .handler = echoPage });
+    var ts: TestServer = undefined;
+    const port = try ts.start(&app, .{ .port = 0 });
+    defer ts.stop();
+    var buf: [4096]u8 = undefined;
+    // Used to overflow the connection thread's stack: the whole process stopped (Bus error)
+    const deep = try testRoundTrip(io, port, "GET /deep HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, deep, "HTTP/1.1 500"));
+    const ok = try testRoundTrip(io, port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200"));
 }

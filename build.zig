@@ -137,7 +137,44 @@ pub fn build(b: *std.Build) void {
     }
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
 
+    // `.lynz` projects as `lynz` turns them into apps: the examples must compile, and tests/lynz/app is rendered and
+    // run (in Node) by tests/lynz_test.zig
+    const examples_step = b.step("examples", "Compile the apps of examples/* as lynz builds them");
+    for ([_][]const u8{ "site", "taskboard", "roster", "coop", "kanban" }) |name| {
+        const app_main = lynzApp(b, exe, b.fmt("examples/{s}", .{name}));
+        const app_exe = b.addExecutable(.{ .name = b.fmt("example-{s}", .{name}), .root_module = b.createModule(.{
+            .root_source_file = app_main,
+            .target = target,
+            .optimize = optimize,
+            .link_libc = enable_sqlite,
+            .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+        }) });
+        if (enable_sqlite) app_exe.root_module.linkSystemLibrary("sqlite3", .{});
+        examples_step.dependOn(&app_exe.step);
+    }
+    const lynz_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/lynz_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = enable_sqlite,
+            .imports = &.{
+                .{ .name = "lyn", .module = lyn_mod },
+                .{ .name = "lynz_app", .module = b.createModule(.{
+                    .root_source_file = lynzApp(b, exe, "tests/lynz/app"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+                }) },
+            },
+        }),
+    });
+    if (enable_sqlite) lynz_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    const run_lynz_tests = b.addRunArtifact(lynz_tests);
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
+    test_step.dependOn(examples_step);
+    test_step.dependOn(&run_lynz_tests.step);
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
@@ -150,4 +187,18 @@ pub fn build(b: *std.Build) void {
 
     const parity_step = b.step("parity", "Run only the server/browser parity test (needs node)");
     parity_step.dependOn(&run_parity_tests.step);
+}
+
+/// The `main.zig` of the app `lynz compile <project> --app-out` writes for a `.lynz` project.
+fn lynzApp(b: *std.Build, lynz: *std.Build.Step.Compile, project: []const u8) std.Build.LazyPath {
+    const run = b.addRunArtifact(lynz);
+    run.addArg("compile");
+    run.addDirectoryArg(b.path(project));
+    run.addArg("--lyn-root");
+    run.addDirectoryArg(b.path("."));
+    run.addArg("--app-out");
+    const out = run.addOutputDirectoryArg("app");
+    // (a folder argument isn't hashed by its files: run it every time, it takes well under a second)
+    run.has_side_effects = true;
+    return out.path(b, "main.zig");
 }

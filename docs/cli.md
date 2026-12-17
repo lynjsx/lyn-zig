@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-The `lynz` command-line tool is a single native Zig executable that compiles `.lynz` templates, checks your project for errors, runs the hot-reloading development server, manages SQLite migrations, inspects background queues and cron schedules, scaffolds components and backend modules, manages the UI Component Kit, plans microservice deployments, and runs the built-in LSP 3.17 language server.
+The `lynz` command-line tool is a single native Zig executable that compiles `.lynz` templates, checks your project for errors, builds each project into its own Zig program and runs it with hot reloading, manages SQLite migrations, inspects background queues and cron schedules, scaffolds components and backend modules, manages the UI Component Kit, plans microservice deployments, and runs the built-in LSP 3.17 language server.
 
 In this guide you will learn:
 
@@ -48,6 +48,8 @@ zig build -Doptimize=ReleaseSafe
 cp zig-out/bin/lynz /usr/local/bin/lynz
 ```
 
+`lynz serve`, `lynz build` and `lynz cache` build your project into a Zig program that uses the lyn-zig sources, so `lynz` must find the checkout: it looks up to three folders above its own executable (`zig-out/bin/lynz` finds it), else set `LYN_ZIG_ROOT` to the checkout's path. `ZIG` names the `zig` to run (default: `zig` on `PATH`).
+
 ---
 
 ## Step-by-Step CLI Walkthrough
@@ -75,8 +77,8 @@ cd study-tracker
 # Step 6: Run SQLite migrations against app.db
 ../bin/lynz migrate
 
-# Step 7: Precompile .lynz files into .lyn-cache/gen/
-../bin/lynz compile
+# Step 7: Write the app into .lyn-cache/app/ (serve and build do it too)
+../bin/lynz cache
 
 # Step 8: Start the live dev server + Lyn Studio + Lyn Admin
 ../bin/lynz serve --port 8080
@@ -109,13 +111,13 @@ Applied 1 migration(s) to ./app.db
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
 | `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `ui/components/`, and `migrations/`. |
-| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--split`, `--replicas N`, `--service name` | Starts the native multi-threaded dev server with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`), Lyn Admin (`/_lyn/admin`), and live SQLite demo runtime. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced: whoever is signed in to Lyn Admin (or works on the same machine in development) passes, everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
-| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ011`) with exact `file:line:col`. Exits `1` if any error exists. |
+| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or the setup file changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced: whoever is signed in to Lyn Admin (or works on the same machine in development) passes, everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
+| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ013`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
-| `lynz compile <file or dir>` | `--out-zig=<path>`, `--out-js=<path>` | Compiles one `.lynz` file (printing or writing Zig SSR + browser JS) or precompiles an entire project into `.lyn-cache/gen/`. |
-| `lynz cache [target]` | none | Alias for `lynz compile [target]`; warms `.lyn-cache/gen/`. |
-| `lynz clear [target]` | none | Deletes `<target>/.lyn-cache`. |
-| `lynz build [target]` | `--out <dir>`, `--static` | Runs `check`, emits `.lyn-cache/gen/`, and with `--static` exports a static HTML bundle into `<target>/<out>/index.html`. |
+| `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
+| `lynz cache [target]` | none | Alias for `lynz compile [target]`: writes `<cache>/app/`. |
+| `lynz clear [target]` | none | Deletes `<target>/<cache>` (`.lyn-cache` by default). |
+| `lynz build [target]` | `--out dist`, `--optimize ReleaseSafe` | Checks the project, builds its app and copies it to `<target>/<out>/app`: one program that serves the project (run it in the project folder: it reads `.env` and serves `public/`). `--static` is not supported and exits with an error. |
 | `lynz test [target]` | `--format=text`, `--format=github`, `--format=json` | Runs static `.lynz` checks and reminds you to run `zig build test` for Zig unit/integration suites. |
 
 ### Database, Queue, Schedule & Microservices Commands
@@ -164,10 +166,10 @@ One of the best ways for students to understand how Lyn-Zig works is to compile 
 For a static component like `about.lynz`, you will see:
 
 ```text
-=== Zig SSR (examples/site/ui/pages/about.lynz) ===
-// Auto-generated by lynz compiler from examples/site/ui/pages/about.lynz
+=== Zig (examples/site/ui/pages/about.lynz) ===
+const lyn = @import("lyn");
 ...
-=== Browser JS: 0 bytes (static component) ===
+=== Browser JS: 0 bytes (no islands) ===
 ```
 
 Now run the same command on an interactive page:
@@ -176,7 +178,7 @@ Now run the same command on an interactive page:
 ./bin/lynz compile examples/site/ui/pages/index.lynz
 ```
 
-You will see both the generated `lyn.node.el(...)` Zig SSR tree **and** the minimal `__lyn.register("Index", ...)` JavaScript emitted for its handlers and RPC calls.
+You will see the generated `lyn.node.el(...)` tree, and for the island a `lyn.lynz.IslandDef` whose `.js` is the JavaScript of its handlers and server calls; then the line `=== 1 island(s): their browser code is the .js of each lyn.lynz.IslandDef above ===`. The file has the same lines as the `.lynz` file, so a Zig error in it points at your line. A file compiled on its own doesn't know the components and server functions of other files: `examples/site/ui/pages/index.lynz` calls `siteAddToCart` from another file, so this command also prints a `LYNZ012` for it. `lynz check` on the project is the real check.
 
 ---
 
@@ -211,12 +213,13 @@ Use `lynz check --format=json` in editor plugins or custom build scripts, and `l
 | --- | --- | --- | --- |
 | `new`, `make*`, `ui:*`, `lsp` | Yes | No | No |
 | `check`, `list`, `test`, `compile` | Yes | Yes | Build step only |
-| `serve` (dev mode) | Yes (with Studio & HMR) | E2E tests | Use a `ReleaseSafe` binary with `LYN_ENV=production` |
+| `serve` (dev mode) | Yes (with Studio & HMR) | E2E tests | Use `lynz build` (`dist/app`) with `LYN_ENV=production` |
+| `build` | Yes | Yes | Its output (`dist/app`) runs there |
 | `migrate`, `queue:work`, `schedule:*`, `split:plan` | Yes | Migration checks | Yes |
 
 ### What Reaches the Browser (Security)
 
-- `lynz compile` writes `.zig` and `.js` artifacts to `.lyn-cache/gen/`. Keep `.lyn-cache/` in `.gitignore` and never expose `.lyn-cache/` inside `public/`.
+- `lynz serve`, `build` and `cache` write the app's source and build into `.lyn-cache/app/`. Keep `.lyn-cache/` and `dist/` in `.gitignore` and never put them inside `public/`.
 - `lynz serve` binds to `127.0.0.1` by default so Lyn Studio (`/_lyn/studio`) and dev-mode Admin (`/_lyn/admin`) are unreachable from external networks. Even with `--host 0.0.0.0` (the server prints a warning), Studio, HMR and the admin dev login only answer requests from the machine itself, with a loopback `Host` and no proxy headers.
 - `lynz new` writes a random `APP_SECRET` into `.env` (readable only by you) and a `.gitignore` that keeps `.env` out of Git. Don't copy one project's `.env` into another: each app should have its own secret.
 
@@ -250,7 +253,7 @@ By design, `lynz ui:add DataTable` refuses to overwrite a customized `ui/compone
 
 ### 5. `lynz check` exits with status `1`
 
-Read the `LYNZ001`–`LYNZ011` code and `file:line:col` printed by `lynz check`. For example:
+Read the `LYNZ001`–`LYNZ013` code and `file:line:col` printed by `lynz check`. For example:
 
 ```text
 ui/pages/index.lynz:14:9: error[LYNZ002]: Element with html={...} cannot also have children
@@ -259,16 +262,24 @@ ui/pages/index.lynz:14:9: error[LYNZ002]: Element with html={...} cannot also ha
 
 Fix the reported line and re-run `lynz check` until it prints `OK: 0 diagnostics found.`.
 
+### 6. `lynz serve` says it `could not find` the lyn-zig sources
+
+`lynz` builds each project into a Zig program and needs the lyn-zig checkout for it. Run the `lynz` that `zig build` made in the checkout (`zig-out/bin/lynz`, or `./bin/lynz`), or set `LYN_ZIG_ROOT` to the checkout's path.
+
+### 7. A change shows `Build failed` instead of the page
+
+`lynz check` passed but Zig didn't compile the app (a type error in your Zig, say). The page and the terminal show Zig's errors with your `.lynz` file and line; fix it and save, and `lynz serve` rebuilds.
+
 ---
 
 ## Try It Yourself
 
-1. Run `./bin/lynz compile examples/taskboard/ui/pages/about.lynz` and verify it outputs `Browser JS: 0 bytes (static component)`.
+1. Run `./bin/lynz compile examples/taskboard/ui/pages/about.lynz` and verify it prints `Browser JS: 0 bytes (no islands)`.
 2. Run `./bin/lynz list examples/taskboard --json` and inspect the JSON route list.
-3. Run `./bin/lynz split:plan examples/taskboard --replicas=2 --port=8080` to see the generated microservice worker commands for `//lyn:service analytics`.
+3. Run `./bin/lynz split:plan examples/taskboard --replicas=2 --port=8080` to see the worker commands it plans for `//lyn:service analytics` (`lynz serve` doesn't run them split yet: see [Microservices](microservices.md)).
 
 ## Next Steps
 
-- [Projects & `lyn.json`](projects.md) — customize `sources`, `cache`, `pages`, `public`, and `navigation`.
-- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — understand how `lynz serve` pushes edits over SSE.
+- [Projects & `lyn.json`](projects.md) — customize `sources`, `cache`, `public`, `navigation`, and the app's setup.
+- [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — understand how `lynz serve` rebuilds and pushes edits over SSE.
 - [Standalone Native Zig Binaries](standalone.md) — package your app into a single `ReleaseSafe` executable.

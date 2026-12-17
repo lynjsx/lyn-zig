@@ -1,0 +1,18 @@
+const lyn = @import("lyn");
+
+// Not pub: a helper of this page, not a page (DC-08)
+fn ShippingBanner() lyn.Node {
+    return (<aside class="banner"><p>Free shipping on orders over $40.</p></aside>);
+}
+
+// Components of other files, the UI Kit's too (DC-07)
+//lyn:route GET /shop
+pub fn ShopPage() lyn.Node {
+    return (
+        <section id="shop">
+            <ShippingBanner />
+            <Badge label="New" />
+            <DataTable title="Rows" rows_count={3} />
+        </section>
+    );
+}

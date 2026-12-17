@@ -103,6 +103,8 @@ pub const Watcher = struct {
     code_dirs: std.ArrayList([]u8) = .empty,
     css_dirs: std.ArrayList([]u8) = .empty,
     hashes: std.StringHashMapUnmanaged(CachedHash) = .empty,
+    /// The files of the code folders that count
+    code_exts: []const []const u8 = &.{ ".lynz", ".zig" },
 
     pub fn init(allocator: std.mem.Allocator, base_dir: []const u8) !Watcher {
         return .{
@@ -156,7 +158,7 @@ pub const Watcher = struct {
         var newest_ns: i96 = 0;
 
         for (self.code_dirs.items) |dir_path| {
-            try self.scanDir(io, dir_path, &.{ ".lynz", ".zig" }, now_ns, &files, &code_entries, &newest_ns);
+            try self.scanDir(io, dir_path, self.code_exts, now_ns, &files, &code_entries, &newest_ns);
         }
         for (self.css_dirs.items) |dir_path| {
             try self.scanDir(io, dir_path, &.{".css"}, now_ns, &files, &css_entries, &newest_ns);
@@ -430,7 +432,7 @@ pub const HmrHub = struct {
             return;
         }
 
-        _ = scan_res.emitCache(io) catch {};
+
         self.clearError();
     }
 

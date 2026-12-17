@@ -184,11 +184,19 @@ pub const Page = struct {
                 if (ext_js.len > 0) {
                     try out.appendSlice(allocator, ext_js);
                 }
-                for (self.island_scripts.items) |scr| {
-                    try out.appendSlice(allocator, scr);
-                    try out.append(allocator, '\n');
-                }
                 try out.appendSlice(allocator, "</script>\n");
+                // Each component in a script of its own: one that fails to load can't stop the others
+                for (self.island_scripts.items) |scr| {
+                    try out.appendSlice(allocator, "<script data-lyn-components");
+                    if (self.csp_nonce) |n| {
+                        try out.appendSlice(allocator, " nonce=\"");
+                        try node_mod.escapeHtml(allocator, &out, n);
+                        try out.append(allocator, '"');
+                    }
+                    try out.appendSlice(allocator, ">\n");
+                    try out.appendSlice(allocator, scr);
+                    try out.appendSlice(allocator, "\n</script>\n");
+                }
             }
         }
 

@@ -184,31 +184,45 @@ pub fn manageTasks(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !void
 
 ## 5. Realtime `lyn.live()` with Automatic SQLite Table Watch
 
-Connect `LiveHub` to your SQLite connection once during app bootstrap. Whenever any `QueryBuilder` inserts, updates, or deletes a row in a watched table, `LiveHub` bumps the table and row version automatically:
+Connect the app's `LiveHub` to your SQLite connection once, in the project's setup ([Projects](projects.md#the-apps-setup-bootstrap)). Whenever any `QueryBuilder` inserts, updates, or deletes a row in a watched table, `LiveHub` bumps the table and row version automatically:
 
-```zig
-// In Zig bootstrap:
-var hub = lyn.live.LiveHub.init(allocator);
-defer hub.deinit();
-try hub.channel("orders", null, null);
-try hub.watch("orders");
-hub.bindDb(&conn);
-app.mountLive(lyn.live.LiveHub.handleHttp, &hub);
+```json
+{
+  "sources": "ui",
+  "bootstrap": "app/setup.zig"
+}
 ```
 
-In your `.lynz` component:
+```zig
+// app/setup.zig
+const lyn = @import("lyn");
+
+/// The app's database: .lynz files reach it with @import("bootstrap").db
+pub var db: *lyn.db.Connection = undefined;
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    db = try s.allocator.create(lyn.db.Connection);
+    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
+    try s.live.watch("orders");
+    s.live.bindDb(db);
+}
+```
+
+`lynz serve` has already created the hub, mounted it at `/_lyn/live` and allowed the `orders` channel, because a component names it. In your `.lynz` component:
 
 ```zig
 // ui/pages/orders.lynz
 const lyn = @import("lyn");
+const app = @import("bootstrap");
 
 pub fn listOrders() ![]const u8 {
+    _ = app.db; // query the orders table here
     return "[]";
 }
 
 //lyn:route GET /orders
 pub fn OrderFeed() lyn.Node {
-    var orders = lyn.live(listOrders());
+    var orders = lyn.live("orders", listOrders());
     return (
         <section class="card">
             <h1>Live Orders</h1>
@@ -401,20 +415,22 @@ pub fn BillingPage() lyn.Node {
 }
 ```
 
-Wire the permissions registry in Zig bootstrap:
+`lynz serve` has already defined `invoices.refund` from the directive. Store roles and grant them in the project's setup (`s.permissions` is the app's registry):
 
 ```zig
-var perms = lyn.permissions.Permissions.init(allocator);
-defer perms.deinit();
-try perms.attachDb(&conn);
-try perms.define("invoices.refund", "Issue Refunds", "Billing", "Allows refunding paid invoices");
-try perms.createRole("finance", "Finance Lead", "Billing operations");
-try perms.setRolePermissions("finance", &.{"invoices.*"});
-try perms.assignRoleToUser("user-7", "finance");
+// app/setup.zig ("bootstrap" in lyn.json)
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    db = try s.allocator.create(lyn.db.Connection);
+    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
+    try s.permissions.attachDb(db);
+    try s.permissions.createRole("finance", "Finance Lead", "Billing operations");
+    try s.permissions.setRolePermissions("finance", &.{"invoices.*"});
+    try s.permissions.assignRoleToUser("user-7", "finance");
 
-// Required: without a guard, //lyn:permission routes and RPCs are always denied (fail closed).
-// rbacGuard is the guard function from the Auth & Middleware guide (Step 5).
-app.rpc.setGuard(rbacGuard, &auth_mgr);
+    // Until you set your own guard, only people who may use Lyn Admin pass //lyn:permission.
+    // rbacGuard and auth_mgr are from the Auth & Middleware guide (Step 5).
+    s.app.rpc.setGuard(rbacGuard, &auth_mgr);
+}
 ```
 
 ---
@@ -437,6 +453,8 @@ Generate the exact worker commands and `LYN_SPLIT_SERVICES` string:
 ```bash
 ./bin/lynz split:plan --replicas=2 --port=8080
 ```
+
+The app `lynz serve` runs doesn't forward these functions yet: it runs them in its own process (see [Microservices](microservices.md)).
 
 ---
 
@@ -473,7 +491,7 @@ const tooltip_z = lyn.ZIndex.value(.tooltip, 0); // 800
 ## Common Mistakes & Troubleshooting
 
 - **Memory leaks in tests (`error: memory leak detected`)**: Every `init(...)` struct (`Page`, `QueryBuilder`, `QueryResult`, `ValidationOutcome`, `MultipartData`, `Mailer`, `Queue`, `Permissions`, `AdminPanel`) owns heap memory. Always pair creation with `defer x.deinit();` and allocated strings with `defer allocator.free(s);`.
-- **Every `//lyn:permission` call returns `403`**: you haven't registered a guard. Call `app.rpc.setGuard(...)` in bootstrap (Recipe 10).
+- **Every `//lyn:permission` call returns `403` for your users**: the default guard only lets in people who may use Lyn Admin. Call `s.app.rpc.setGuard(...)` in the project's setup (Recipe 10).
 - **`error.WeakSecret`**: `AuthManager`, `Mesh`, `ServiceAuth` and `LocalDisk` signed URLs need a secret of at least 32 bytes. Generate one with `openssl rand -hex 32`.
 - **Forgetting `errdefer` on transactions**: Always put `errdefer conn.rollback() catch {};` immediately after `try conn.begin(true);` so an early error does not leave a SQLite transaction open.
 - **Combining `html={...}` with child nodes (`LYNZ002`)**: Write `<div html={trusted}></div>`, never `<div html={trusted}><p>child</p></div>`.

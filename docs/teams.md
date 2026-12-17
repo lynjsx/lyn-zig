@@ -40,7 +40,7 @@ my-org-app/
 ├── src/
 │   ├── billing/               # Billing domain Zig logic & tests
 │   ├── inventory/             # Inventory domain Zig logic & tests
-│   └── main.zig               # App bootstrap wiring all domains
+│   └── setup.zig              # The app's setup ("bootstrap" in lyn.json): imports the domains, db, guard
 └── ui/
     ├── components/            # Shared Design System & UI Kit (.lynz)
     ├── pages/
@@ -82,7 +82,7 @@ Run `lynz list` (or `lynz list --json`) during code reviews and CI:
 
 ### Team Security Review Checklist for Every PR
 
-1. **RPC Authorization**: Does every mutating RPC function carry `//lyn:auth` or `//lyn:permission` (and `rpc.setGuard` wired in bootstrap)? Without a guard, abilities and permissions are denied for everyone, so a missing guard shows up as `403`s in tests rather than as an open hole.
+1. **RPC Authorization**: Does every mutating RPC function carry `//lyn:auth` or `//lyn:permission` (and `s.app.rpc.setGuard` wired in the project's setup)? Without your own guard, only people who may use Lyn Admin pass, so a missing guard shows up as `401`/`403`s for your users rather than as an open hole.
 2. **Rate Limiting**: Do login, password-reset, export, and billing functions specify `//lyn:ratelimit <max> <decay>`?
 3. **Permission Naming Convention**: Enforce consistent `<domain>.<verb>` keys (such as `billing.refund`, `inventory.adjust`, `users.import`) so `/_lyn/admin#rbac` groups them cleanly by category (`inferCategory` splits on `.` or `:`).
 4. **No Secret Leakage**: Verify `lyn.state()` and `ContextRegistry` `.allow` entries contain zero PII of other users, zero password hashes, and zero API keys (`ContextRegistry.strict_mode = true`).
@@ -170,7 +170,7 @@ Mixed naming creates messy categories in `/_lyn/admin#rbac`. Standardize on lowe
 
 ## Next Steps
 
-- [Projects & `lyn.json`](projects.md) — understand cross-file scanning and `.lyn-cache/gen/`.
+- [Projects & `lyn.json`](projects.md) — understand cross-file scanning, `.lyn-cache/app/` and the app's setup.
 - [Microservices & `--split` Mode](microservices.md) — scale team services independently.
 - [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — manage org-wide Roles and User Groups cleanly.
 - [Contributing](contributing.md) — contribute improvements back to Lyn-Zig.
