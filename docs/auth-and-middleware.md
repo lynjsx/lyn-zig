@@ -372,8 +372,9 @@ fn rbacGuard(
     return true;
 }
 
-// In main, after AuthManager and Permissions are ready:
-app.rpc.setGuard(rbacGuard, &auth_mgr);
+// In the project's setup (projects.md#the-apps-setup-bootstrap), or in a hand-written app's main,
+// after AuthManager and Permissions are ready:
+s.app.rpc.setGuard(rbacGuard, &auth_mgr);
 ```
 
 ### CSRF: Only a Real Bearer Token Skips the Check

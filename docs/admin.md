@@ -102,7 +102,7 @@ If you omit `type=`, `directives.inferAdminType` automatically selects the best 
 
 ## Step 3: Mounting `AdminPanel` & Production Fail-Closed Security
 
-Mount `AdminPanel` onto `lyn.App` in your Zig server bootstrap:
+`lynz serve` and `lynz build` apps already mount Lyn Admin at `/_lyn/admin` with the project's `//lyn:admin` panels (the setup gets it as `s.admin`). In a hand-written app, mount `AdminPanel` onto `lyn.App` yourself:
 
 ```zig
 const std = @import("std");

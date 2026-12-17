@@ -185,6 +185,6 @@ Make sure `vim.filetype.add({ extension = { lynz = "lynz" } })` runs before open
 
 ## Next Steps
 
-- [Components, State & Server Functions](components.md) — full list of `LYNZ001`–`LYNZ011` diagnostics.
+- [Components, State & Server Functions](components.md) — full list of `LYNZ001`–`LYNZ013` diagnostics.
 - [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — pair live editor diagnostics with instant browser reloads.
 - [Testing & Headless Browser E2E](testing.md) — run automated HTTP, RPC, and browser tests.

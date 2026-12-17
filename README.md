@@ -2,11 +2,11 @@
 
 **Systems-grade speed meets full-stack JSX ergonomics.** A zero-dependency full-stack **Zig 0.17+** framework for interactive web apps — no JavaScript framework, no bundler, and **no Node.js required** at runtime.
 
-Write reactive UI components as typed Zig functions with JSX-style markup (`.lynz`), zero `async`/`await` (server RPCs auto-await and `lyn.call()` tracks external requests & file upload `$progress`), realtime `lyn.live()` database subscriptions (SQLite write hooks, ETag `304`, native SSE `?stream=1`, Redis RESP2, Mercure), durable background job queues with live progress tracking, multipart uploads & pure-Zig AWS SigV4 S3/R2 storage, Mailer (`.lynz` HTML emails, SMTP, Resend/Postmark/Mailgun), 5-field Cron Scheduler, OAuth 2.0 PKCE S256, `--split` microservices mesh, native SQLite3 + multi-dialect Query Builder / Migrator / ORM, a built-in LSP 3.17 server (`lynz lsp`), HTTP & headless Chrome CDP E2E testing (`AppTester` & `BrowserSession`), an Application Admin Console (`/_lyn/admin`) with RFC-4180 CSV Import & Granular RBAC Permission Objects, and **Lyn Studio (`/_lyn/studio`)** — compiled into a **single native Zig binary** with the browser runtime embedded via `@embedFile`.
+Write reactive UI components as typed Zig functions with JSX-style markup (`.lynz`), zero `async`/`await` (server RPCs auto-await), realtime `lyn.live()` database subscriptions (SQLite write hooks, ETag `304`, native SSE `?stream=1`, Redis RESP2, Mercure), durable background job queues with live progress tracking, multipart uploads & pure-Zig AWS SigV4 S3/R2 storage, Mailer (`.lynz` HTML emails, SMTP, Resend/Postmark/Mailgun), 5-field Cron Scheduler, OAuth 2.0 PKCE S256, a microservices mesh (`Mesh`, `ServiceAuth`), native SQLite3 + multi-dialect Query Builder / Migrator / ORM, a built-in LSP 3.17 server (`lynz lsp`), HTTP & headless Chrome CDP E2E testing (`AppTester` & `BrowserSession`), an Application Admin Console (`/_lyn/admin`) with RFC-4180 CSV Import & Granular RBAC Permission Objects, and **Lyn Studio (`/_lyn/studio`)** — compiled into a **single native Zig binary** with the browser runtime embedded via `@embedFile`. `lynz serve` turns your project into that program (one generated `.zig` file per `.lynz` file, built with `zig build`) and rebuilds it as you edit; `lynz build` writes it to `dist/app`.
 
 - **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Rails, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn Zig**)
 - **Docs**: [`docs/README.md`](docs/README.md) · [`docs/snippets.md`](docs/snippets.md) · [`llms.txt`](llms.txt)
-- **Requirements**: **Zig 0.17.1+** (zero external Zig package dependencies; optional `-Dsqlite=false` for pure-Zig freestanding builds; Node.js not required)
+- **Requirements**: **Zig 0.17.1+** and a lyn-zig checkout, which `lynz` builds your app against (zero external Zig package dependencies; optional `-Dsqlite=false` for pure-Zig freestanding builds; Node.js not required)
 
 ```zig
 const lyn = @import("lyn");
@@ -16,15 +16,15 @@ pub fn addToCart(sku: []const u8, qty: i64) !i64 {
     return qty;
 }
 
-//lyn:route GET /
+//lyn:route GET /products/{sku}
 //lyn:permission shop.view label="Browse Tea Catalog" group="Shop" enforce=false
-pub fn ProductCard(sku: []const u8, name: []const u8) lyn.Node {
+pub fn ProductCard(sku: []const u8) lyn.Node {
     var qty = lyn.state(1);
     var inCart = lyn.state(0);
 
     return (
         <article class="card" permission="shop.view">
-            <h2>{name}</h2>
+            <h2>Tea {sku}</h2>
             <p>Qty: {qty}</p>
             <button onClick={() => qty = @max(1, qty - 1)}>-</button>
             <button onClick={() => qty += 1}>+</button>
@@ -37,9 +37,10 @@ pub fn ProductCard(sku: []const u8, name: []const u8) lyn.Node {
 
 That's the whole model:
 
-- **Finished HTML on first paint.** `ProductCard` renders on the server in compiled native Zig with zero interpreter overhead.
+- **Finished HTML on first paint.** `ProductCard` renders on the server in compiled native Zig with zero interpreter overhead; `/products/sencha` passes `sku = "sencha"`.
 - **Zero JS on static pages.** Static `.lynz` components ship **0 bytes** of JavaScript. Interactive islands load an embedded minified core runtime (`/_lyn/lyn.js`) and tree-shake only the `__pe.zig.*` helpers they actually call.
-- **Direct Server Functions (RPC).** Calling a Zig server function from an event handler automatically emits `await __lyn.rpc("addToCart", [...])` over `POST /_lyn/rpc` with `X-Lyn-Rpc: 1`, same-origin CSRF checks, `//lyn:auth`, `//lyn:permission`, `//lyn:ratelimit`, and transparent `//lyn:service` microservice offload.
+- **Direct Server Functions (RPC).** Calling a Zig server function from an event handler automatically emits `(await __lyn.callServer("addToCart", [...]))` over `POST /_lyn/rpc` with `X-Lyn-Rpc: 1`, same-origin CSRF checks, `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit`. Only functions that browser code calls are exposed.
+- **Checked before it runs.** Browser code is translated from Zig by the compiler; what it can't translate is a `lynz check` error (`LYNZ012`), not broken JavaScript. See [Known Limits](docs/limits.md) for what `lynz` projects don't do yet (`lyn.call`, nested layouts, `//lyn:service` forwarding).
 
 ---
 
@@ -57,17 +58,22 @@ cd my-app
 ../bin/lynz check
 ../bin/lynz list
 
-# Start the live dev server + Lyn Studio (/_lyn/studio) + Lyn Admin (/_lyn/admin)
+# Build the app and run it, with hot reloading + Lyn Studio (/_lyn/studio) + Lyn Admin (/_lyn/admin)
+# (the first build compiles lyn-zig too, so it takes a while)
 ../bin/lynz serve --port 8080
+
+# One production program: dist/app
+../bin/lynz build
 ```
 
-Or run any of the 4 standard full-stack showcase apps immediately (all backed by live SQLite3, push SSE HMR, SPA `<lyn-slot>` layouts, Lyn Studio, and Admin Console):
+Or run any of the showcase apps (push SSE HMR, SPA `<lyn-slot>` layouts, Lyn Studio, and Admin Console; their data lives in memory or is fixed, and resets on restart):
 
 ```bash
 ./bin/lynz serve examples/site --port 8080       # Kumo Tea & Craft storefront
-./bin/lynz serve examples/taskboard --port 8080  # Zig TaskBoard (DnD + CSV Import + --split)
+./bin/lynz serve examples/taskboard --port 8080  # Zig TaskBoard (DnD + CSV Import)
 ./bin/lynz serve examples/roster --port 8080     # ShiftGrid Hospital Roster
 ./bin/lynz serve examples/coop --port 8080       # BayaniCoop Member Portal
+./bin/lynz serve examples/kanban --port 8080     # compact Kanban board
 ```
 
 ---
@@ -76,8 +82,7 @@ Or run any of the 4 standard full-stack showcase apps immediately (all backed by
 
 ### Frontend & Reactivity
 - **Reactive `.lynz` Components & Zero `async`/`await`**: `lyn.state()`, shared `lyn.context()` across islands (with `server_only`/`allow`/`guard`/`strict` policies), HTML5 Drag-and-Drop events, `onMount`, trusted `html={...}`, and 60+ tree-shaken Zig stdlib helpers (`__pe.zig.*`).
-- **Reactive `lyn.call()` Wrapper**: wraps external REST APIs, browser Promises, and multipart `File`/`Blob` uploads with live 0–100% `$progress`, race protection, and abort-on-unmount.
-- **File-Based Pages & SPA Navigation**: `ui/pages/products/[slug].lynz` -> `/products/{slug}`, `//lyn:route`, nested `Layout` + `<lyn-slot>`, `NotFound`, reactive `Page`, shallow URL history updates (`lyn:popstate`), and seamless SPA swaps.
+- **File-Based Pages & SPA Navigation**: `ui/pages/products/[slug].lynz` -> `/products/{slug}`, `//lyn:route`, a `Layout` + `<lyn-slot>`, `NotFound`, reactive `Page`, shallow URL history updates (`lyn:popstate`), and seamless SPA swaps.
 - **Semantic Z-Index Layer Manager**: `ZIndex` (`base: 0` through `tooltip: 800`, `next`, `current`, `release`) with exact SSR + browser parity (`src/ui/zindex.zig` & `runtime/zig.js`).
 - **Shareable UI Component Kit**: built-in `DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal` (`lynz ui:list|ui:add|ui:export|ui:install` with `.lyn-ui.json` bundles).
 - **Hot Reloading & Built-in LSP 3.17 (`lynz lsp`)**: SSE hot reloading (`/_lyn/hmr`) plus zero-dep stdio LSP 3.17 (diagnostics, hover, completions, document symbols) for VS Code, Neovim, Zed, and Helix.
@@ -86,7 +91,7 @@ Or run any of the 4 standard full-stack showcase apps immediately (all backed by
 - **Scale-Out Realtime `lyn.live()` Subscriptions**: `LiveHub` with deny-by-default `channel(pattern, guard)`, automatic SQLite write hooks (`watch(table)`), multiplexed ETag `304`, native SSE (`/_lyn/live?stream=1`), deny-by-default `BroadcastHub` (`/_lyn/events`), `EventBus`, and Redis RESP2 / Mercure transports.
 - **Durable Job Queue & Live UI Progress**: `Queue` (SQLite `_lyn_jobs` + Memory) with priority queues, delayed jobs, `unique_key` deduplication, crash-safe leases, exponential backoff retries, dead-letter recovery, live `job_ctx.progress()` -> `jobProgress()`, and `lynz queue:work|status|failed|retry`.
 - **Scheduled Cron Runner**: 5-field `CronExpression` evaluator, fluent `Scheduler` (`everyMinute`, `hourly`, `daily`, `weekdays`), `noOverlap()` locks, and `lynz schedule:list|run|work`.
-- **Microservices `--split` Mode**: annotate functions with `//lyn:service billing`, run `lynz split:plan --replicas=2 --port=8080`, HMAC-SHA256 `ServiceAuth` tokens bound to method/path/body with a replay cache, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin load balancing.
+- **Microservices**: annotate functions with `//lyn:service billing`, plan workers with `lynz split:plan --replicas=2 --port=8080` (the app `lynz serve` runs doesn't forward them yet),  HMAC-SHA256 `ServiceAuth` tokens bound to method/path/body with a replay cache, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin load balancing.
 
 ### Full-Stack Backend, Admin Console & Testing (Zero Dependencies)
 - **Database, Migrations & ORM**: native SQLite3 C-ABI driver (WAL mode, prepared statements, busy timeout), multi-dialect SQL (`sqlite`, `postgres`, `mysql`, `sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT` transactions, `lockForUpdate()`, `upsert()`, `Schema` & `TableBuilder`, `Migrator`, `ModelRepo` (`fillable`, `hidden`, `soft_deletes`, batched eager loaders), and SQL query profiler.
@@ -102,10 +107,10 @@ Or run any of the 4 standard full-stack showcase apps immediately (all backed by
 
 ## Full-Stack Showcase Apps
 
-All 4 standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn-java`, `lyn-rails`, `lyn-perl`) are included under `examples/` with real SQLite3 persistence, SPA `<lyn-slot>` layouts, 0-JS static pages, push SSE HMR, Lyn Studio (`/_lyn/studio`), and Admin Console (`/_lyn/admin`) + RBAC:
+The standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn-java`, `lyn-rails`, `lyn-perl`) are included under `examples/` with in-memory or fixed data (no database: it resets when the app restarts), SPA `<lyn-slot>` layouts, 0-JS static pages, push SSE HMR, Lyn Studio (`/_lyn/studio`), and Admin Console (`/_lyn/admin`) + RBAC:
 
-- **`examples/site` (Kumo Tea & Craft)**: Editorial storefront with `/`, `/products`, `/products/{slug}`, 0-JS `/about`, custom 404, SQLite cart RPC (`siteAddToCart`), and Store Admin KPIs/Catalog/Cache Flush panels.
-- **`examples/taskboard` (Zig TaskBoard)**: Full-stack sprint Kanban with HTML5 Drag-and-Drop, live priority filtering, SQLite task CRUD RPCs, `//lyn:service analytics` velocity calculation, RFC-4180 CSV Import Admin panel, `/api/health`, `/api/upload`, and 0-JS `/about` (plus compact `examples/kanban` board).
+- **`examples/site` (Kumo Tea & Craft)**: Editorial storefront with `/`, `/products`, `/products/{slug}`, 0-JS `/about`, custom 404, cart RPC (`siteAddToCart`), and Store Admin KPIs/Catalog/Cache Flush panels.
+- **`examples/taskboard` (Zig TaskBoard)**: Full-stack sprint Kanban with HTML5 Drag-and-Drop, live priority filtering, task CRUD RPCs, a `//lyn:service analytics` velocity calculation, RFC-4180 CSV Import Admin panel, `/api/health`, `/api/upload`, and 0-JS `/about` (plus compact `examples/kanban` board).
 - **`examples/roster` (ShiftGrid Hospital Roster)**: Healthcare shift scheduler with ER/ICU/PEDS/SURG unit filters, open-shift claiming, shift publishing, swap/PTO approvals (`/requests`), 0-JS clinical staff directory (`/staff`), coverage forecast endpoint (`/api/roster/forecast`), and Admin Shifts panel.
 - **`examples/coop` (BayaniCoop Member Portal)**: Credit & savings cooperative portal with persona switching, Share Capital (CBU) & liquid savings deposit/withdraw RPCs (`/savings`), loan calculator & applications (`/loans`), Credit Committee approvals (`/approvals`), sign-in (`/login`), `/api/v1/summary`, `/api/v1/members`, and Admin Loans panel.
 
@@ -113,7 +118,7 @@ All 4 standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `l
 
 ## Security & Production Mode
 
-- `lynz serve` is a development server by default. Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_SECRET` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode: Studio, HMR and debug output are off, and Admin needs `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
+- `lynz serve` runs your app in development mode by default. Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_SECRET` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode (a `ReleaseSafe` build, as `lynz build` makes): Studio, HMR and debug output are off, and Admin needs `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
 - `lynz new` writes a random `APP_SECRET` and a `.gitignore` that keeps `.env` out of Git.
 - Studio, HMR and the admin dev login only answer local, unproxied requests; guards, broadcast channels and admin abilities fail closed; bodies over the limit get `413`.
 - Upgrading an existing app? Read [Upgrading an Existing App (Security Hardening)](docs/standalone.md#upgrading-an-existing-app-security-hardening).

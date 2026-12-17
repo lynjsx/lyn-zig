@@ -7,7 +7,7 @@ In this guide you will learn how Lyn-Zig maps `.lynz` files to URLs, wraps pages
 You will cover:
 
 1. File-based routing rules under `ui/pages/` (`RouteTable.filePathToRoute`).
-2. Explicit `//lyn:route` overrides and URL path parameters (`{slug}`).
+2. Explicit `//lyn:route` overrides, URL path parameters (`{slug}`) and query values as parameters of the page component.
 3. Shared layouts (`ui/pages/layout.lynz` with `<lyn-slot>`) and custom 404 pages (`ui/pages/not_found.lynz`).
 4. The reactive `lyn.Page` API (`src/core/page.zig`) for titles, `<meta>` tags, CSP nonces, redirects, and status codes.
 5. Full SPA navigation, shallow History API updates (`lyn:popstate`), and full reloads.
@@ -24,7 +24,11 @@ When a visitor types `https://yourapp.com/products/uji-matcha` into their browse
 
 ## Step 1: File-Based Routing (`ui/pages/`)
 
-`ProjectScan` (`src/compiler/project.zig`) automatically scans every `.lynz` file inside `ui/pages/` and converts its relative path into a `GET` route using `RouteTable.filePathToRoute` (`src/http/router.zig`):
+`ProjectScan` (`src/compiler/project.zig`) automatically scans every `.lynz` file inside `ui/pages/` and converts its relative path into a `GET` route using `RouteTable.filePathToRoute` (`src/http/router.zig`). That route goes to the file's one `pub` component:
+
+- A file with exactly one `pub` component and no `//lyn:route` gets the file's route.
+- A file where some function has `//lyn:route` gets only the routes it declares: helper components next to the page don't take the URL.
+- A file with several `pub` components and no `//lyn:route` is an error (`LYNZ010`), because which one is the page isn't clear. Give the page `//lyn:route`, make the helpers not `pub`, or move them to `ui/components/`.
 
 | File Path Under `ui/pages/` | Generated URL Pattern | Special Behavior |
 | --- | --- | --- |
@@ -32,8 +36,8 @@ When a visitor types `https://yourapp.com/products/uji-matcha` into their browse
 | `ui/pages/about.lynz` | `/about` | Lowercased path segment. |
 | `ui/pages/products/index.lynz` | `/products` | Nested index page. |
 | `ui/pages/products/[slug].lynz` | `/products/{slug}` | Bracketed `[param]` becomes `{param}`. |
-| `ui/pages/layout.lynz` | Layout wrapper (no route) | Wraps pages via `<lyn-slot data-pe-slot="Layout">`. |
-| `ui/pages/not_found.lynz` | Custom HTTP `404` page | Registered on `app.routes.setNotFound(...)`. |
+| `ui/pages/layout.lynz` | Layout wrapper (no route) | Its `Layout` wraps every page via `<lyn-slot data-pe-slot="Layout">`. One layout for the app: other `layout.lynz` files are not layouts. |
+| `ui/pages/not_found.lynz` | Custom HTTP `404` page | Its `NotFound` is registered on `app.routes.setNotFound(...)`. |
 
 Example folder tree from `examples/site/`:
 
@@ -44,7 +48,7 @@ examples/site/
 │   └── site.css
 └── ui/
     ├── api/
-    │   └── admin.lynz
+    │   └── shop.lynz            # Admin panels and the cart server function
     └── pages/
         ├── layout.lynz          # Shared navbar + footer wrapping every page
         ├── index.lynz           # GET /
@@ -65,12 +69,12 @@ Attach `//lyn:route` (or `/// @route`) to any component function to declare an e
 const lyn = @import("lyn");
 
 //lyn:route GET /products/{slug}
-pub fn ProductDetail() lyn.Node {
+pub fn ProductDetail(slug: []const u8) lyn.Node {
     var qty = lyn.state(1);
 
     return (
         <article class="card">
-            <h1>Single-Origin Selection</h1>
+            <h1>Single-Origin Selection: {slug}</h1>
             <p>Quantity: {qty}</p>
             <button onClick={() => qty = @max(1, qty - 1)}>-</button>
             <button onClick={() => qty += 1}>+</button>
@@ -79,6 +83,27 @@ pub fn ProductDetail() lyn.Node {
     );
 }
 ```
+
+### Parameters of a Page Component
+
+A parameter of a page component gets the route parameter of its name, else the query value of its name, parsed as its type: `[]const u8`, an integer, a float, a `bool` (`true`/`false`/`1`/`0`) or an enum. A missing value, or one that doesn't parse, answers `400`; make the parameter optional (`?i64`) to get `null` instead. A `*lyn.Request` or `std.mem.Allocator` parameter gets the request or its allocator.
+
+```zig
+// ui/pages/search.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /search
+pub fn Search(q: ?[]const u8, page: ?i64) lyn.Node {
+    return (
+        <main>
+            <h1>Results for "{q orelse ""}"</h1>
+            <p>Page {page orelse 1}</p>
+        </main>
+    );
+}
+```
+
+`/search?q=tea&page=2` shows page 2 of the results for "tea". The values are rendered by the server; an island's browser code can read them too (they are sent with the island), but not change them.
 
 ### Route Matching Precedence (`src/http/router.zig`)
 
@@ -132,7 +157,7 @@ pub fn Layout(children: lyn.Node) lyn.Node {
 }
 ```
 
-When rendered, `{children}` is wrapped inside `<lyn-slot data-pe-slot="Layout">...</lyn-slot>` and `<meta name="lyn-layouts" content="Layout">` is emitted in `<head>`, enabling SPA slot swaps without re-rendering the header or footer.
+When rendered, the page given as `children` is wrapped inside `<lyn-slot data-pe-slot="Layout">...</lyn-slot>` and `<meta name="lyn-layouts" content="Layout">` is emitted in `<head>`, enabling SPA slot swaps without re-rendering the header or footer. The layout may have state of its own, or a `lyn.context` it shares with the pages (a cart badge, see [Shared Context](context.md)).
 
 Create `ui/pages/not_found.lynz` to serve a friendly, branded HTTP `404` page:
 
@@ -247,7 +272,7 @@ On standard HTML links, add `data-reload` (`<a href="/logout" data-reload>`) whe
 
 ### 1. Duplicate route error (`LYNZ010`)
 
-If `ui/pages/about.lynz` exists and another file also declares `//lyn:route GET /about`, `lynz check` fails with `LYNZ010: Duplicate route definition detected`. Keep one canonical owner per URL.
+If `ui/pages/about.lynz` exists and another file also declares `//lyn:route GET /about`, `lynz check` fails with `LYNZ010: Duplicate route definition detected`. Keep one canonical owner per URL. The same code reports a page file with several `pub` components and no `//lyn:route`.
 
 ### 2. Clicking Studio or Admin links inside an SPA layout
 
@@ -271,7 +296,7 @@ Static components emit **0 bytes of island registration JS**, while `spa = true`
 ## Try It Yourself
 
 1. Add `ui/pages/layout.lynz` and `ui/pages/not_found.lynz` to your starter project.
-2. Add a dynamic route `ui/pages/notes/[id].lynz` and verify with `./bin/lynz list` that it maps to `GET /notes/{id}`.
+2. Add a dynamic route `ui/pages/notes/[id].lynz` with `pub fn Note(id: i64) lyn.Node`, verify with `./bin/lynz list` that it maps to `GET /notes/{id}`, and open `/notes/7` and `/notes/x` (a `400`).
 3. Visit an unknown URL like `http://127.0.0.1:8080/missing` and confirm your custom `NotFound` page renders with HTTP status `404`.
 
 ## Next Steps

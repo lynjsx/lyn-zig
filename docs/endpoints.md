@@ -231,7 +231,7 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 | `//lyn:route` + `RouteTable.match` | Native Zig Server | Matches method + static-first path + `{param}` segments. |
 | `App.dispatchCore` CSRF / Size / RateLimit / Auth | Native Zig Server | Protects every endpoint before your handler executes. |
 | `req.parseJsonBody` / `req.parseMultipart` / `validator.validate` | Native Zig Server | Parses and validates untrusted client input. |
-| Calling endpoints from browser UI | Browser (`lyn.call` or `fetch`) | External or upload endpoints called from the client (see [File Uploads](uploads-and-storage.md)). |
+| Calling endpoints from browser UI | Browser (a `<form>`, or `fetch` in a hand-written script) | External or upload endpoints called from the client (see [File Uploads](uploads-and-storage.md)). |
 
 ### What Reaches the Browser (Security)
 

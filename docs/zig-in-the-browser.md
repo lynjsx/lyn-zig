@@ -9,19 +9,20 @@ In this guide you will learn:
 1. How the `.lynz` compiler splits one file into **Native Zig SSR** and **minimal browser JavaScript**.
 2. How the embedded browser runtime (`runtime/assets.zig` via `@embedFile`) works with zero Node.js.
 3. How per-page **tree-shaking** (`bundleZigHelpers` + `runtime/dist/zig.json`) ensures a page downloads **only** the helpers it actually calls.
-4. The complete catalog of all **60+ `__pe.zig.*` helpers** verified directly from `runtime/zig.js`.
+4. Exactly which Zig runs in the browser, and the catalog of the **60+ `__pe.zig.*` helpers** in `runtime/zig.js`.
 
 ### Plain-English Mental Model: Dual-Target Compilation
 
-When `./bin/lynz compile` reads a `.lynz` file, it produces two outputs:
+When `lynz` reads a `.lynz` file (`lynz compile ui/pages/index.lynz` prints the result), it writes one `.zig` file:
 
-1. **Zig SSR Output (`zig_code`)**: Standard Zig source where `<article class="card">...</article>` is lowered to `lyn.node.el("article", &.{ lyn.Attr.str("class", "card") }, &.{ ... })`. This compiles with `zig build` into native CPU instructions.
-2. **Browser Island JS (`js_code`)**: Emitted **only** for components that declare reactive hooks or event handlers. Inside an event handler or dynamic expression:
-   - `@max(a, b)` lowers to `__pe.zig.max(a, b)` (and `Math.max(a, b)` in dev mode).
-   - `@min(a, b)` lowers to `__pe.zig.min(a, b)` (and `Math.min(a, b)` in dev mode).
-   - `isAllowed("perm")` / `is_allowed("perm")` lowers to `__pe.zig.isAllowed("perm")`.
-   - Local server functions like `saveNote(draft)` lower to `(await __lyn.rpc("saveNote", [draft]))`.
-   - Expressions calling stdlib helpers (`std.mem.trim`, `std.mem.eql`, `std.fmt.*`, `formatNumber`, `zIndexNext`, `lyn.filter`, `lyn.map`, `lyn.sum`, `lyn.slugify`, etc.) record the helper name in `compiled.used_helpers`.
+1. **Zig SSR**: Standard Zig source where `<article class="card">...</article>` becomes `lyn.node.el("article", &.{ lyn.Attr.str("class", "card") }, &.{ ... })`, on the same line. `zig build` compiles it into native CPU instructions, with the rest of the file (server functions, constants, types) as you wrote it.
+2. **Browser island JS**: only for components that declare reactive hooks or event handlers, stored in the same file as the `.js` of a `lyn.lynz.IslandDef` and sent with the pages that render the island. The compiler translates from Zig:
+   - every event handler (`onClick={() => ...}`), and
+   - every `{...}` in the markup that reads state (texts, attributes, `lyn.map` lists, `if` blocks), which the browser renders again when the state changes.
+
+   State becomes `__s.name`, a server value the browser needs (a parameter, a constant) is sent along as `__p.name`, `@max(a, b)` becomes `__pe.zig.max(a, b)`, `std.mem.trim(u8, s, " ")` becomes `__pe.zig.trim(s, " ")`, and a call of a server function `saveNote(draft)` becomes `(await __lyn.callServer("saveNote", [__s.draft]))`.
+
+What the compiler can't translate is an error (`LYNZ012`) at its `file:line:col`, from `lynz check`, `lynz compile` and `lynz serve`: a page never gets JavaScript that would fail in the browser.
 
 ---
 
@@ -51,11 +52,11 @@ Optional runtime modules are injected inline **only** when a page actually uses 
 
 | `FeatureFlags` Field | Embedded Asset | Enabled Automatically When |
 | --- | --- | --- |
-| `blocks` | `blocks.js` | Markup uses `lyn.map(...)` or conditional ternary ` ? ` blocks. |
-| `components` | `components.js` | Component renders child components (`<Badge />`). |
+| `blocks` | `blocks.js` | An island's markup has a `lyn.map(...)` list or an `if (...) <a/> else <b/>` that reads state. |
+| `components` | `components.js` | Hand-written pages only: `.lynz` component tags are rendered by the server. |
 | `context` | `context.js` | Component calls `lyn.context("key", init)`. |
-| `server` | `server.js` | Event handler invokes a Server RPC or `lyn.live()`. |
-| `call` | `call.js` | Component calls `lyn.call(...)`. |
+| `server` | `server.js` | Event handler calls a server function, or the component uses `lyn.live(...)`. |
+| `call` | `call.js` | Hand-written pages only (`lynz` doesn't support `lyn.call`). |
 | `live` | `live.js` | Component calls `lyn.live(...)` or `lyn.liveChannel(...)`. |
 | `nav` | `nav.js` | `Page.spa = true` or `Page.hot = true`. |
 | `hmr` | `hmr.js` | `Page.hot = true` (development mode only). |
@@ -86,25 +87,46 @@ pub fn inspectBundle(allocator: std.mem.Allocator) !void {
 
 ---
 
-## Step 3: Compiler Pattern Recognition Map
+## Step 3: What Browser Code Can Be
 
-When scanning `.lynz` expressions (`scanExprForHelpersAndRpcs` in `src/compiler/compiler.zig`), the compiler automatically maps Zig standard library and Lyn idioms to their tree-shaken browser helper:
+Browser code is Zig, translated by `src/compiler/zexpr.zig`:
 
-| Zig / `.lynz` Expression | Tree-Shaken Helper Included |
+| Zig | In the browser |
 | --- | --- |
-| `std.fmt.*` | `fmt` |
-| `std.mem.eql(...)` | `eql` |
-| `std.mem.trim(...)` | `trim` |
-| `std.mem.startsWith(...)` | `startsWith` |
-| `std.mem.endsWith(...)` | `endsWith` |
-| `std.ascii.lowerString(...)` | `toLower` |
-| `@min(...)` / `@max(...)` | `min` / `max` |
-| `lyn.filter(...)`, `lyn.map(...)`, `lyn.sum(...)`, `lyn.count(...)`, `lyn.slugify(...)` | `filter`, `map`, `sum`, `count`, `slugify` |
-| `formatNumber(...)` | `formatNumber` |
-| `zIndex(...)`, `zIndexNext(...)`, `zIndexCurrent(...)`, `zIndexRelease(...)` | `zIndex`, `zIndexNext`, `zIndexCurrent`, `zIndexRelease` |
-| `isAllowed(...)` / `is_allowed(...)` | `isAllowed` |
+| `var n: i64 = 0;` / `const x = ...;` (types are checked by nothing and dropped) | `let` / `const` |
+| `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=` | the same |
+| `a, b = .{ b, a };` and `const x, const y = .{ 1, 2 };` | swap and multiple assignment |
+| `if (c) {...} else {...}`, `if (opt) |v| {...}`, `while (c) : (i += 1) {...}`, `for (items) |it| {...}`, `for (items, 0..) |it, i| {...}`, `for (0..n) |i| {...}`, labels, `break`, `continue`, `return` | the same control flow |
+| `and`, `or`, `!`, `==`, `!=`, `<`, `+`, `-`, `*`, `/`, `%`, `<<`, `&`, `|`, `^`, `++` (concatenation), `orelse` | the same (`==` is `===`) |
+| `if (c) x else y` | `c ? x : y` |
+| `f() catch 0`, `f() catch |err| ...`, `try f()` | `try`/`catch` around the call |
+| `x.field`, `x[i]`, `s[a..b]`, `s.len` | field, index, slice (`__pe.zig.slice`), length (`__pe.zig.len`, bytes of a string) |
+| `.{ .id = 1 }`, `.{ a, b }`, `[_]i64{ 1, 2 }`, `Todo{ .id = 1 }`, `.red` (an enum literal, not `Color.red`) | object, array, array, object, the string `"red"` |
+| `"text"`, `'c'`, multiline `\\` strings, `null`, `true` | the same values |
+| `@min`, `@max`, `@abs`, `@floor`, `@ceil`, `@trunc`, `@sqrt`, `@round`, `@as`, `@intCast`, `@floatCast`, `@floatFromInt`, `@intFromFloat`, `@truncate`, `@intFromBool`, `@divTrunc`, `@divFloor`, `@divExact`, `@rem`, `@mod`, `@tagName` | the same arithmetic (`@round` halves away from zero) |
+| `(x) => ...` (a lambda, as in `lyn.filter(items, (t) => t.done)`) | an arrow function |
+| `e.target.value`, `e.preventDefault()` on the handler's event parameter | the DOM event |
 
----
+Calls, from the handler or the markup:
+
+| Zig call | Becomes |
+| --- | --- |
+| a server function of the project (`saveNote(draft)`) | `(await __lyn.callServer("saveNote", [...]))`, in event handlers only |
+| `std.mem.eql(u8, a, b)`, `std.mem.trim`/`trimLeft`/`trimStart`/`trimRight`/`trimEnd`, `std.mem.startsWith`, `std.mem.endsWith`, `std.mem.indexOf`, `std.mem.containsAtLeast`, `std.mem.concat(alloc, u8, .{ a, b })` | `eql`, `trim`, `trimLeft`, `trimRight`, `startsWith`, `endsWith`, `indexOf`, `contains`, `concatAll` |
+| `std.ascii.eqlIgnoreCase`, `std.ascii.lowerString`/`upperString`/`allocLowerString`/`allocUpperString` | `eqlIgnoreCase`, `toLower`, `toUpper` |
+| `std.fmt.parseInt(i64, s, 10)`, `std.fmt.parseFloat(f64, s)` | `parseIntStrict`, `parseFloatStrict`: they fail where Zig does, so write `catch 0` |
+| `std.fmt.allocPrint(alloc, "{d} items", .{n})`, `std.fmt.bufPrint`, `std.fmt.comptimePrint` | `fmt("{d} items", n)` |
+| `std.math.clamp`, `std.math.sqrt`, `std.math.pow(f64, a, b)` | `clamp`, `sqrt`, `pow` |
+| `lyn.<helper>(...)` for any helper below (`lyn.len`, `lyn.filter`, `lyn.sum`, `lyn.slugify`, `lyn.parseInt`, `lyn.zIndexNext`, `lyn.isAllowed`, ...) | `__pe.zig.<helper>(...)` |
+| `formatNumber`, `parseInt`, `parseFloat`, `zIndex`, `zIndexNext`, `zIndexCurrent`, `zIndexRelease`, `isAllowed`, `is_allowed` without `lyn.` | the same helpers |
+
+Anything else is a `LYNZ012` error, for example: other `std` functions (`std.fs`, `std.crypto`, ...), a function of the file that isn't a `pub` server function, a type or its declarations used as a value (`Color.red`), labeled block expressions (`blk: { ... break :blk x; }`), `switch`, wrapping or saturating arithmetic (`+%`, `+|`), hexadecimal float literals, or calling a server function in markup or inside a lambda (keep its result in a state and show that). JavaScript's own functions are never called by name: `parseInt(...)` is the Lyn helper, never JavaScript's `parseInt` (which reads `"12abc"` as `12` and `""` as `NaN`).
+
+Names that are JavaScript keywords or names the runtime uses (`default`, `new`, `e`, `s`, ...) get a `$` added in the browser, so a parameter named `e` or a local named `new` works.
+
+### Browser Helpers in Markup
+
+Markup is rendered by the server first, where the `.lynz` file is ordinary Zig. So in `{...}` in markup, use Zig that exists on the server (operators, `if`, `lyn.map`, `.len`, `@max`, `std.mem.eql`, ...). Browser-only helpers such as `formatNumber(...)` or `lyn.sum(...)` have no Zig function on the server: use them in event handlers, and keep their result in a state.
 
 ## Complete Browser Helper Reference (`runtime/zig.js`)
 
@@ -118,7 +140,8 @@ The helpers do what the server's Zig does with the same data. `tests/parity_test
 - **Map keys are strings**, as in Zig: `keys` of `{"b": 1, "10": 2}` gives `["b", "10"]`, never the number `10`.
 - **Strings are UTF-8 bytes**, as `[]const u8` is: `len`, `indexOf`, `slice`, `substr`, padding, and `fmt` widths count bytes. A slice that cuts a multi-byte character reads as U+FFFD in the browser, where Zig keeps the raw bytes.
 - **ASCII, as `std.ascii`**: `toLower`/`toUpper`/`capitalize` change only `A`-`Z`/`a`-`z`. `trim` with no characters strips `std.ascii.whitespace` (not U+00A0 or U+3000).
-- **Numbers print and round as `std.fmt` and `@round` do** (see `fmt` and `round` below). Known differences are listed in [Known Limits](limits.md#7-numbers-and-maps-crossing-into-the-browser).
+- **Numbers print and round as `std.fmt` and `@round` do** (see `fmt` and `round` below). Text in markup shows a number as Zig's `{d}` does (`0.30000000000000004`, `-0`, `nan`, `inf`), on the server and in the browser. Numbers are JavaScript numbers in the browser: an integer past 2^53 (9,007,199,254,740,992) loses its last digits there, but it stays an integer, and a float stays a float. Known differences are listed in [Known Limits](limits.md#7-numbers-and-maps-crossing-into-the-browser).
+- **`std.fmt.parseFloat` in the browser accepts what Zig accepts**: hex floats (`0x10` is 16, `0x1.8p1` is 3), `inf`, `nan` and `_` between digits. `std.json` writes `-0.0` as `-0`, as on the server. Decoding a URL keeps a `%` that isn't followed by two hex digits, and reads `+` as a space, as `req.query` does.
 
 ### Core, Slice & Collection Helpers
 
@@ -158,7 +181,9 @@ The helpers do what the server's Zig does with the same data. `tests/parity_test
 | --- | --- | --- |
 | `fmt` | `fmt(template, ...args)` | As `std.fmt`: `{s}`, `{d}`, `{x}`, `{X}`, `{b}`, `{o}`, `{any}`, then `:[fill][<^>][width][.precision]` (`{d:.2}`, `{d:0>4}`, `{s:<10}`), and `{{`/`}}` for braces. `{d}` writes floats in full decimal (`0.0000001`, not `1e-7`; `2.5`, not `2`). `{d:.N}` rounds the shortest digits half away from zero (`2.675` gives `2.68`), `{x}` of `-255` is `-ff`, and widths count bytes. One difference: Zig writes a `+` before a signed integer given a width (`{d:4}` of an `i64` 42 is `" +42"`), but the browser can't tell signed from unsigned and writes `"  42"`. |
 | `formatNumber` | `formatNumber(val, decimals)` | Formats numbers with thousands commas and fixed decimal places (e.g. `12,345.67`). |
-| `parseInt` / `parseFloat` | `parseInt(s, radix)` / `parseFloat(s)` | `std.fmt.parseInt(i64, s, radix) catch 0` and `std.fmt.parseFloat(f64, s) catch 0` on the trimmed string: the whole string must be a number (`"12abc"` gives `0`). `_` between digits is accepted, and an `i64` overflow gives `0`. |
+| `parseInt` / `parseFloat` | `parseInt(s, radix)` / `parseFloat(s)` | `std.fmt.parseInt(i64, s, radix) catch 0` and `std.fmt.parseFloat(f64, s) catch 0` on the trimmed string: the whole string must be a number (`"12abc"` and `""` give `0`). `_` between digits is accepted, and an `i64` overflow gives `0`. |
+| `parseIntStrict` / `parseFloatStrict` | `parseIntStrict(s, radix)` / `parseFloatStrict(s)` | What `std.fmt.parseInt` / `std.fmt.parseFloat` become: they throw `InvalidCharacter` or `Overflow` where Zig returns that error (no trimming; radix `0` reads a `0x`/`0o`/`0b` prefix). |
+| `eqlIgnoreCase` / `concatAll` | `eqlIgnoreCase(a, b)` / `concatAll([a, b])` | `std.ascii.eqlIgnoreCase` and `std.mem.concat`. |
 | `str` / `int` / `float` / `bool` | type casts | Explicit scalar conversions (`str` writes numbers as `{d}`, `bool` is JavaScript truthiness). |
 | `min` / `max` / `abs` / `floor` / `ceil` / `round` / `sqrt` / `pow` / `clamp` | math ops | Numeric math helpers mirroring `std.math` and `@min`/`@max`. `round` is `@round`: halves round away from zero (`-2.5` gives `-3`). |
 
@@ -192,7 +217,7 @@ The helpers do what the server's Zig does with the same data. `tests/parity_test
 
 ### 1. Trying to call `std.fs`, `std.crypto`, or `lyn.db` inside `onClick`
 
-Browser handlers run in JavaScript, not native OS threads. You cannot open files or query SQLite directly inside `onClick={() => ...}`.
+Browser handlers run in JavaScript, not native OS threads. You cannot open files or query SQLite directly inside `onClick={() => ...}`: `lynz check` reports `LYNZ012: std.fs.cwd is not available in browser code` at the line.
 
 **Fix:** Put the database or filesystem work inside a top-level `pub fn` in your `.lynz` file and call that function from `onClick`. Lyn-Zig automatically runs it on the server over `POST /_lyn/rpc`.
 
@@ -206,11 +231,15 @@ If you contribute a new helper to `runtime/zig.js`, your Zig binary embeds `runt
 
 `bundleZigHelpers` intentionally omits unused helpers. If you dynamically invoke a helper from custom Zig SSR code, call `try pg.useHelper("formatNumber");` so `Page.renderDocument` includes it.
 
+### 4. `use of undeclared identifier 'formatNumber'` from `zig build`
+
+A browser helper was used in markup, which the server renders too (see [Browser Helpers in Markup](#browser-helpers-in-markup)). Compute the value in a handler instead.
+
 ---
 
 ## Try It Yourself
 
-1. Run `./bin/lynz compile examples/taskboard/ui/pages/index.lynz` and examine how `@max(0, openCount - 1)` and `createTask(draft, priority)` compile in the `=== Browser JS ===` output.
+1. Run `./bin/lynz compile examples/taskboard/ui/pages/index.lynz` and find, in the `.js` of the `lyn.lynz.IslandDef` at the end, how its handlers and `createTask(...)` call compile.
 2. Add a quick test calling `lyn.runtime.listZigHelpers(allocator)` to print every tree-shakeable helper name compiled into your binary.
 
 ## Next Steps

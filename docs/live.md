@@ -6,7 +6,7 @@ Building live dashboards, collaborative Kanban boards, and real-time order feeds
 
 In this guide you will learn:
 
-1. How `lyn.live(listOrders())` and `lyn.liveChannel("job:42", init)` subscribe components to live updates in `.lynz`.
+1. How `lyn.live("orders", openOrderCount())` and `lyn.liveChannel("job:42", init)` subscribe components to live updates in `.lynz`.
 2. How `LiveHub` enforces **deny-by-default channel authorization** (`channel(pattern, guard, ctx)`).
 3. How `LiveHub.watch(table)` + `LiveHub.bindDb(&conn)` automatically notify browsers whenever SQLite rows change — at both table (`orders`) and row (`orders:42`) granularity.
 4. How `GET /_lyn/live` saves bandwidth with deterministic **ETag `304 Not Modified`** and supports native **Server-Sent Events (`&stream=1`)**.
@@ -28,31 +28,44 @@ Declare `lyn.live(...)` or `lyn.liveChannel(...)` at the top level of a componen
 
 ```zig
 // ui/pages/orders.lynz
+const std = @import("std");
 const lyn = @import("lyn");
 
-pub fn listOrders() ![]const u8 {
-    return "[]";
+var open_orders: std.atomic.Value(i64) = .init(0);
+
+pub fn openOrderCount() !i64 {
+    return open_orders.load(.monotonic);
+}
+
+pub fn placeOrder() !i64 {
+    const n = open_orders.fetchAdd(1, .monotonic) + 1;
+    if (lyn.lynz.serve.live()) |hub| hub.notify("orders", "{}") catch {};
+    return n;
 }
 
 //lyn:route GET /orders
 pub fn OrderMonitor() lyn.Node {
-    // 1. Auto-refreshes whenever watched DB tables used by listOrders() mutate
-    var orders = lyn.live(listOrders());
-
-    // 2. Subscribes directly to an explicit channel (e.g., background job progress)
+    var open = lyn.live("orders", openOrderCount());
     var exportStatus = lyn.liveChannel("job:daily-export", "Idle");
+    var placed = lyn.state(0);
 
     return (
         <main class="card">
             <h1>Live Order Queue</h1>
+            <p>Open orders: <strong>{open}</strong></p>
             <p>Export job status: <strong>{exportStatus}</strong></p>
-            <pre>{orders}</pre>
+            <button onClick={() => placed = placeOrder()}>Place an order</button>
+            <p>You placed order #{placed}</p>
         </main>
     );
 }
 ```
 
-When the compiler sees `lyn.live(...)` or `lyn.liveChannel(...)`, it automatically enables both `features.live = true` (`runtime/dist/live.js`) and `features.server = true` (`runtime/dist/server.js`).
+- `lyn.live("orders", openOrderCount())` gives the value of server function `openOrderCount` (rendered by the server first). Whenever channel `"orders"` changes, the browser calls `openOrderCount` again over `POST /_lyn/rpc` and shows the new value: open the page in two tabs and place an order in one. The channel comes first; `lyn.live(&.{ "orders", "stock" }, load())` follows several. The arguments of the call are computed by the server and sent again with each refresh. The one-argument form `lyn.live(load())` is an error (`LYNZ013`).
+- `lyn.liveChannel("job:daily-export", "Idle")` starts at `"Idle"` and takes the payload of each `hub.notify("job:daily-export", payload_json)`.
+- A server function changes a channel with `lyn.lynz.serve.live()`, the running app's `LiveHub` (`null` outside `lynz serve` and `lynz build` apps). A watched SQLite table does it on its own (Step 2).
+
+When the compiler sees `lyn.live(...)` or `lyn.liveChannel(...)`, it automatically enables both `features.live = true` (`runtime/dist/live.js`) and `features.server = true` (`runtime/dist/server.js`). The app `lynz` builds allows exactly the channels its components name (deny-by-default, Step 2); to allow more, or to add guards and table watches, use the project's setup ([Projects](projects.md#the-apps-setup-bootstrap)), where `s.live` is the hub.
 
 ---
 
@@ -88,11 +101,13 @@ pub fn wireLiveHub(app: *lyn.App, hub: *lyn.live.LiveHub, conn: *lyn.db.Connecti
     app.mountLive(lyn.live.LiveHub.handleHttp, hub);
 }
 
-// In main(), next to the App:
+// In a hand-written app's main(), next to the App:
 //   var hub = lyn.live.LiveHub.init(allocator);
 //   defer hub.deinit();
 //   try wireLiveHub(&app, &hub, &conn);
 ```
+
+In a `lynz` project the hub already exists and is mounted: do steps 1 and 2 in the project's setup on `s.live` (`try s.live.channel("user:*", guardOwnUserChannel, null);`, `try s.live.watch("orders");`, `s.live.bindDb(db);`) and skip step 3.
 
 ### Triggering Notifications Manually
 
@@ -216,7 +231,7 @@ Check three things:
 
 ### 3. Nesting `lyn.live(...)` inside an `if` block (`LYNZ003`)
 
-Move `var orders = lyn.live(listOrders());` to the top level of the component function.
+Move `var open = lyn.live("orders", openOrderCount());` to the top level of the component function.
 
 ---
 

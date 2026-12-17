@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the eight current architectural limits of Lyn-Zig `v0.2.0`, why each exists, and the cleanest workaround today.
+Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the nine current architectural limits of Lyn-Zig `v0.2.0`, why each exists, and the cleanest workaround today.
 
 ---
 
@@ -33,7 +33,7 @@ Honest engineering documentation tells you clearly what a framework does well **
 
 ## 4. Browser Expressions vs. Full Zig Language Features
 
-- **Current Limit**: Code inside `.lynz` browser event handlers (`onClick`, `onInput`, etc.) and reactive JSX expressions is lowered to JavaScript (`lowerZigExprToJs` + the 60+ tree-shaken helpers in `runtime/zig.js`). You cannot run arbitrary Zig `comptime` metaprogramming, pointer arithmetic, `@ptrCast`, `std.fs`, or C interop inside a browser event handler.
+- **Current Limit**: Code inside `.lynz` browser event handlers (`onClick`, `onInput`, etc.) and reactive JSX expressions is translated to JavaScript by the compiler (with the tree-shaken helpers in `runtime/zig.js`). [Zig in the Browser](zig-in-the-browser.md#step-3-what-browser-code-can-be) lists what is translated: `if`/`while`/`for`, optionals, `catch`, `orelse`, slices, `++`, struct literals and the listed `std` and `lyn` calls. Anything else, such as `switch`, a labeled block (`blk: { ... }`), a namespace member like `Color.red`, wrapping or saturating operators, `comptime`, pointers, `std.fs`, C interop or a call that is neither a project function nor a browser helper, is reported by `lynz check` as `LYNZ012` instead of becoming broken JavaScript.
 - **Why**: Browsers execute JavaScript, not native x86_64/ARM64 machine code — and shipping a multi-megabyte WebAssembly runtime would defeat Lyn-Zig's zero-JS static page and tiny-island philosophy.
 - **Workaround**: Put any systems-level Zig code (crypto, SIMD, SQLite, file I/O, C interop, heavy computation) in a top-level `pub fn` server function and call it directly from `onClick`. Lyn-Zig turns it into a typed `POST /_lyn/rpc` call automatically.
 
@@ -95,15 +95,32 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 ---
 
+## 9. What `lynz` Projects Don't Do Yet
+
+`lynz serve` and `lynz build` turn a project into one Zig program. These parts of the framework are not wired into that program yet:
+
+| Not yet | What happens | Do this instead |
+| --- | --- | --- |
+| `lyn.call(...)` in a component | `LYNZ013` | Call the server function in an event handler (`saved = save(draft)`), or keep a value fresh with `lyn.live("channel", load())`. |
+| More than one layout (nested layouts) | Only `pages/layout.lynz` wraps pages | Put shared sections in components and use them in each page. |
+| A component tag inside markup the browser renders (a `lyn.map` or `if` that uses state) | `LYNZ013` | Write the markup inline, or render the component outside the reactive block. |
+| Browser helpers such as `formatNumber(...)` or `lyn.sum(...)` directly in markup (`{formatNumber(total, 2)}`) | `lynz check` passes, but the build fails: `use of undeclared identifier 'formatNumber'` | Use them in event handlers and store the result in state. |
+| `//lyn:service` forwarding (`LYN_SPLIT_SERVICES`, `--service`) | The app runs every function itself | Wire `Mesh` yourself ([Microservices](microservices.md)). |
+| The `pages` key of `lyn.json` | Ignored: pages are always `<sources>/pages/` | Keep pages in `ui/pages/`. |
+| Importing your own `.zig` files from a `.lynz` file by relative path | `lynz check` passes, the build fails with `unable to load` | Import them in the setup file and reach them as `@import("bootstrap")` ([Projects](projects.md#the-apps-setup-bootstrap)). |
+| `std.Io` in server functions and endpoints | Not passed in | Keep `s.io` from the project's setup. |
+
+---
+
 ## Summary Comparison Table
 
 | Area | Available Today (`v0.2.0`) | Planned Roadmap |
 | --- | --- | --- |
-| Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | Expanded Zig expression lowering |
+| Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | `lyn.call`, nested layouts, more of Zig in the browser (section 9) |
 | SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |
 | Auth, PBKDF2, Sessions, OAuth PKCE, RBAC | Complete (7 `lyn_*` SQL tables) | WebAuthn / Passkey helpers |
 | Admin Console (`/_lyn/admin`) & Studio | Complete (9 renderers, CSV, RBAC) | Custom chart themes & audit export |
-| Microservices (`--split`), Queue, Cron, S3 SigV4 | Complete, zero-dependency | Built-in HTTP/2 client pool for mesh forwarding |
+| Microservices (`Mesh`, `split:plan`), Queue, Cron, S3 SigV4 | Libraries complete, zero-dependency; `lynz serve` doesn't forward `//lyn:service` yet | Forwarding in the app `lynz` builds; HTTP/2 client pool for the mesh |
 | Mail (SMTP) & Redis clients | Plain TCP, loopback AUTH only | TLS/STARTTLS, connect timeouts, HTTP mail API drivers |
 | LSP 3.17 (`lynz lsp`) & VS Code Extension | Diagnostics, hover, completion, symbols | Cross-file go-to-definition & rename |
 

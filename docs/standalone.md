@@ -18,6 +18,15 @@ In this guide you will learn:
 
 ### Plain-English Mental Model: Inside Your Compiled Binary
 
+The quickest way to get that binary for a `lynz` project is `lynz build`: it checks the project, writes its app (your pages, endpoints and server functions plus `lyn.lynz.serve.main`) into `.lyn-cache/app/`, builds it `ReleaseSafe` and copies it to `dist/app`:
+
+```bash
+./bin/lynz build my-app            # my-app/dist/app
+cd my-app && LYN_ENV=production ./dist/app --port 8080
+```
+
+Run it in the project folder (it reads `.env` and serves `public/`). It follows the same production rules as `lynz serve` (Step 4). Write your own `main.zig` (Steps 0 and 1) only when you want to wire the server yourself; a `lynz` project's extra wiring goes in its setup ([Projects](projects.md#the-apps-setup-bootstrap)).
+
 ```text
 ./zig-out/bin/my-app   (single native executable)
 ├── Zig 0.17 std.http.Server multi-threaded TCP server (per-request ArenaAllocator)
@@ -33,7 +42,7 @@ Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection 
 
 ## Step 0: Add Lyn to Your Own Zig Project (`build.zig.zon`)
 
-`lynz new` makes an app that `lynz serve` runs, with no `build.zig` of its own. To build your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
+`lynz new` makes an app that `lynz serve` runs and `lynz build` turns into `dist/app`, with no `build.zig` of its own. To write your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
 
 ```bash
 zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.2.0   # use the release tag you want
@@ -239,10 +248,11 @@ Full release build workflow:
 
 ```bash
 ./bin/lynz check
-./bin/lynz cache
 zig build test
 zig build -Doptimize=ReleaseSafe
 ```
+
+For a `lynz` project, `./bin/lynz build` does the check and the `ReleaseSafe` build in one step (`--optimize ReleaseFast` or `ReleaseSmall` to choose another mode).
 
 ---
 
@@ -288,7 +298,7 @@ export ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" be
 ./zig-out/bin/lynz serve examples/site --port 8080
 ```
 
-Expected output:
+In production `lynz serve` builds the app `ReleaseSafe` once and runs it, without watching files; `dist/app` from `lynz build` behaves the same. Expected output:
 
 ```text
 Lyn-Zig server listening on http://127.0.0.1:8080 (production: Studio and HMR off)

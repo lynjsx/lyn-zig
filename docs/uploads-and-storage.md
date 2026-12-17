@@ -10,7 +10,7 @@ In this guide you will learn:
 2. How to store files safely on disk with `LocalDisk` (path-hardened via `validateStorageKey`) and generate **HMAC-signed temporary download URLs**.
 3. How to use `MemoryDisk` in unit tests so tests never touch the filesystem.
 4. How to sign requests and generate presigned URLs for **Amazon S3, Cloudflare R2, and MinIO** using pure-Zig **AWS Signature Version 4 (SigV4)** (`S3Disk`).
-5. How to wire reactive `0`–`100%` upload progress in `.lynz` using `lyn.call()`.
+5. How to take an upload in a `lynz` project: a page with a form, and an endpoint that receives a `lyn.UploadedFile`.
 
 ### Plain-English Mental Model
 
@@ -191,27 +191,61 @@ pub fn s3Example(allocator: std.mem.Allocator) !void {
 
 ---
 
-## Step 4: Reactive File Upload with Live `0`–`100%` `$progress` in `.lynz`
+## Step 4: An Upload Page and Endpoint in a `lynz` Project
 
-In a `.lynz` component, declare `lyn.call(...)` at the top level to wrap `POST /api/upload` with automatic `$progress`, race protection, and abort-on-unmount (`runtime/dist/call.js`):
+An endpoint parameter of type `lyn.UploadedFile` receives the file of the form field with that name (or the only file); a request without one gets `400`. Endpoints get no `std.Io`, so keep the one the app's setup receives ([Projects](projects.md#the-apps-setup-bootstrap)), together with the disk:
+
+```zig
+// app/setup.zig ("bootstrap": "app/setup.zig" in lyn.json)
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub var io: std.Io = undefined;
+pub var uploads: lyn.storage.LocalDisk = undefined;
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    io = s.io;
+    uploads = .{
+        .allocator = s.allocator,
+        .root_dir = "storage/uploads",
+        .signing_secret = try s.env.require("APP_SECRET"),
+    };
+}
+```
 
 ```zig
 // ui/pages/upload.lynz
+const std = @import("std");
 const lyn = @import("lyn");
+const app = @import("bootstrap");
+
+//lyn:route POST /api/upload
+pub fn uploadAttachment(req: *lyn.Request, attachment: lyn.UploadedFile) !lyn.Response {
+    attachment.validate(.{ .max_bytes = 5 * 1024 * 1024, .allowed_mimes = &.{ "image/*", "application/pdf" } }) catch {
+        return lyn.Response.redirect(req.allocator, "/upload?saved=rejected", 303);
+    };
+    const key = try attachment.safeStoredName(req.allocator, app.io);
+    try app.uploads.put(app.io, key, attachment.data);
+    const back = try std.mem.concat(req.allocator, u8, &.{ "/upload?saved=", key });
+    return lyn.Response.redirect(req.allocator, back, 303);
+}
 
 //lyn:route GET /upload
-pub fn UploadPage() lyn.Node {
-    var upload = lyn.call("/api/upload", .{ .method = "POST", .lazy = true });
-
+pub fn UploadPage(saved: ?[]const u8) lyn.Node {
     return (
         <main class="card">
             <h1>Upload Attachment</h1>
-            <input type="file" onChange={(e) => upload.run(e.target.files[0])} />
-            <p>Upload status: {upload}</p>
+            <form method="post" action="/api/upload" enctype="multipart/form-data">
+                <input type="file" name="attachment" required />
+                <button type="submit">Upload</button>
+            </form>
+            <p>Last upload: {saved orelse "none yet"}</p>
         </main>
     );
 }
 ```
+
+The browser posts the form from the same origin, so the endpoint's cross-site check passes. A live `0`–`100%` progress bar needs `lyn.call`, which `lynz` projects don't support (`LYNZ013`); until it does, show progress with a hand-written script on the page or use the plain form.
 
 ---
 
@@ -247,7 +281,7 @@ pub fn UploadPage() lyn.Node {
 
 | Operation | Runs On | Purpose |
 | --- | --- | --- |
-| `lyn.call("/api/upload", ...)` | Browser JS (`call.js`) | Sends multipart upload and updates progress state (`0`–`100%`). |
+| `<form enctype="multipart/form-data">` | Browser | Sends the file to the endpoint (no JavaScript). |
 | `req.parseMultipart` + `file.validate` | Native Zig Server | Enforces `app.max_upload_bytes` (10 MiB), at most 100 files and 1000 fields per body, MIME/extension rules, and magic bytes. |
 | `LocalDisk` / `S3Disk` | Native Zig Server | Persists bytes and signs temporary/presigned URLs using server secrets. |
 
@@ -280,9 +314,9 @@ A multipart body with more than 100 files or 1000 fields makes `req.parseMultipa
 
 `LocalDisk.signing_secret` is missing, empty or shorter than 32 bytes. Set it from `APP_SECRET` (`try env.require("APP_SECRET")`), which must hold at least 32 random bytes.
 
-### 4. Nesting `lyn.call(...)` inside an `if` block (`LYNZ003`)
+### 4. `lyn.call(...)` in a component (`LYNZ013`)
 
-Like `lyn.state()`, `lyn.call()` must be declared at the top level of the component function.
+`lynz` projects don't support `lyn.call` yet: `lynz check` reports it. Post the file with a form (Step 4), or call the endpoint with `fetch` from a hand-written script.
 
 ---
 

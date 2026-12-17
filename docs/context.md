@@ -60,8 +60,29 @@ pub fn ProductPage() lyn.Node {
 
 When the compiler sees `lyn.context(...)` in a `.lynz` file:
 
-- It sets `result.features.context = true` so `runtime/dist/context.js` is bundled automatically for that page.
+- The component becomes an island, and `runtime/dist/context.js` is bundled automatically for the pages that render it.
+- The server renders the initial value; in the browser, every island with the same key shares one value from then on.
+- The key is a string literal, and the initial value any Zig value that can be JSON.
 - Like `lyn.state()`, `lyn.context()` **must** be declared at the top level of the component function (nesting it inside `if`/`for` triggers diagnostic `LYNZ003`).
+
+The layout (`ui/pages/layout.lynz`) can share a context with the pages too, for a cart badge in the header:
+
+```zig
+// ui/pages/layout.lynz
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    var cartCount = lyn.context("cartCount", 0);
+    return (
+        <div class="shell">
+            <header><span class="cart-pill">Cart ({cartCount})</span></header>
+            <main>{children}</main>
+        </div>
+    );
+}
+```
+
+With this layout, the `Add to Shared Cart` button of `ProductPage` above updates the header too. A context lives as long as the page in the browser: SPA navigation keeps it, and the first island that names it sets it. A full page load starts again from the server's value (keep it on the server, through a server function, to make it last).
 
 ---
 
@@ -175,7 +196,7 @@ window.__lyn_context={"theme":"dark","cart":[{"sku":"uji-matcha","qty":2}]};
 | --- | --- | --- |
 | `ctx.define(...)`, `ctx.set(...)`, `ctx.get(...)` | Native Zig Server | Holds per-request or app-wide values safely in Zig memory. |
 | `ctx.canExposeToClient(...)` & `exportClientJson(...)` | Native Zig Server | Filters out `.server_only`, `.strict`, and failing `.guard` entries before HTML generation. |
-| `var x = lyn.context("key", init)` | SSR + Browser (`context.js`) | Reads initial value from `window.__lyn_context` and broadcasts updates across islands on the page. |
+| `var x = lyn.context("key", init)` | SSR + Browser (`context.js`) | The server renders `init`; in the browser, one value per key is shared by every island on the page. |
 
 ### What Reaches the Browser (Security)
 

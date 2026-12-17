@@ -6,28 +6,35 @@ This guide explains the heart of Lyn-Zig: writing `.lynz` components. By the end
 
 1. How Lyn-Zig distinguishes **Components** from **Server Functions (RPCs)** in the same file.
 2. Why static components ship **0 bytes of JavaScript** and how interactive **islands** hydrate.
-3. All five reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`).
-4. Event handlers, HTML5 drag-and-drop, XSS escaping, URL sanitization (`safeUrl`), trusted `html={...}`, and `permission="..."` gating.
-5. Every compiler diagnostic (`LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`, `LYNZ011`) and how to fix it.
+3. Components from other files, lists and conditionals in markup, and how values are shown.
+4. The four reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`).
+5. Event handlers, HTML5 drag-and-drop, XSS escaping, URL sanitization (`safeUrl`), trusted `html={...}`, and `permission="..."` gating.
+6. Every compiler diagnostic (`LYNZ001`–`LYNZ004`, `LYNZ010`–`LYNZ013`) and how to fix it.
 
 ### Plain-English Glossary
 
 | Term | Plain-English Meaning |
 | --- | --- |
-| **Component** | A top-level `pub fn` in a `.lynz` file that returns `lyn.Node` (or starts with an uppercase letter). You render it like an HTML tag: `<Badge label="New" />`. |
+| **Component** | A top-level `pub fn` in a `.lynz` file that returns `lyn.Node`. You render it like an HTML tag: `<Badge label="New" />`. |
 | **JSX** | HTML-like markup embedded inside Zig (`return (<h1>Hello {name}</h1>);`). The compiler translates it into `lyn.node.el(...)` calls. |
-| **Prop** | An input parameter passed to a component (`<Badge label="New" />` compiles to `Badge(.{ .label = "New" })`). |
+| **Prop** | A parameter of a component, given as an attribute of the same name: `<Badge label="New" />` calls `Badge("New")`. |
 | **State** | A reactive variable declared with `var x = lyn.state(initial);`. Changing it in an event handler automatically updates the DOM in the browser. |
 | **Island** | An interactive component rendered inside HTML with hydration markers (`data-lyn` / `data-pe-id`). Static parts of the page never download island JS. |
 | **SSR (Server-Side Rendering)** | Running your Zig component on the server first so the browser gets complete, readable HTML immediately. |
 | **Hydration** | The moment the tiny browser runtime reads the initial JSON state and attaches your compiled event handlers to existing DOM nodes. |
 | **Server Function (RPC)** | A normal non-component `pub fn` called inside a browser event handler. The compiler automatically sends it over `POST /_lyn/rpc`. |
 
+### From `.lynz` to a Program
+
+`lynz serve` and `lynz build` turn each `.lynz` file into a `.zig` file (`.lyn-cache/app/gen/`): the markup becomes `lyn.node.*` calls, on the same lines, and the browser code of each island (its event handlers, and the markup that changes with state) becomes JavaScript, stored in the generated file. Then `zig build` compiles them with the framework into one program. `lynz compile ui/pages/index.lynz` prints the generated Zig of one file.
+
+Everything else in a `.lynz` file is ordinary Zig, compiled as it is: imports, constants, types and server functions.
+
 ---
 
 ## Step 1: Static Components (0 Bytes of JavaScript)
 
-Any component that uses **no** reactive hooks (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`) and **no** event handlers (`onClick`, `onInput`, etc.) is compiled as pure Zig SSR with **0 bytes of JavaScript**:
+Any component that uses **no** reactive hooks (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`) and **no** event handlers (`onClick`, `onInput`, etc.) is compiled as pure Zig SSR with **0 bytes of JavaScript**:
 
 ```zig
 // ui/components/CourseCard.lynz
@@ -53,6 +60,63 @@ pub fn CourseCard(code: []const u8, title: []const u8, credits: []const u8) lyn.
 - **Void HTML elements**: `<input>`, `<br>`, `<hr>`, `<img>`, `<meta>`, `<link>`, `<source>`, `<wbr>`, `<area>`, `<base>`, `<col>`, `<embed>`, `<param>`, `<track>` automatically self-close even without `/>`.
 - **Fragments**: Group sibling elements without adding an extra wrapper `<div>` using `<>...</>` (compiles to `lyn.node.fragment(&.{...})`).
 - **Comments inside JSX**: Use `{/* comment */}` or `<!-- comment -->`; both are stripped cleanly by `JsxParser`.
+- **Strings and comments are code**: markup starts only where code has a `<` that opens a tag. A `"</i><b>bold</b>"` string or a `// <p>` comment is never read as markup.
+
+### Components from Other Files
+
+A component of any `.lynz` file of the project is rendered like a tag. Attributes are its parameters, by name; what is between the tags goes to a `children: lyn.Node` parameter:
+
+```zig
+// ui/components/Card.lynz
+const lyn = @import("lyn");
+
+pub fn Card(title: []const u8, children: lyn.Node) lyn.Node {
+    return (
+        <section class="card">
+            <h2>{title}</h2>
+            {children}
+        </section>
+    );
+}
+```
+
+```zig
+// ui/pages/welcome.lynz
+const lyn = @import("lyn");
+
+//lyn:route GET /welcome
+pub fn Welcome() lyn.Node {
+    return (
+        <main>
+            <Card title="Hello">
+                <p>Cards can hold any markup.</p>
+            </Card>
+        </main>
+    );
+}
+```
+
+Each parameter needs its attribute (an optional `?T` parameter may be left out), and an attribute the component has no parameter for is an error. A component tag in an island is rendered by the server: what you pass to it can't depend on the island's state, and you can't pass it an event handler (both `LYNZ013`). Give such a component its own `lyn.state` instead. A component that returns an error union (`!lyn.Node`) passes its error on when the component using it returns `!lyn.Node` too; otherwise it is rendered as nothing when it fails, and the error is logged.
+
+### Lists, Conditionals and Values in Markup
+
+```zig
+<ul>{lyn.map(todos, (t) => <li key={t.id}>{t.title}</li>)}</ul>
+<ul>{lyn.map(names, (name, i) => <li>{i}: {name}</li>)}</ul>
+{if (todos.len == 0) <p>Nothing to do</p> else <p>{todos.len} to do</p>}
+<p>{if (total > 0) "positive" else "zero"}</p>
+```
+
+- `lyn.map(items, (item) => <markup/>)` renders one piece of markup per item; the function may take the index as a second parameter. Its body is one markup expression (no `{ ... }` block).
+- `if (cond) <a/> else <b/>` picks markup; `if (cond) x else y` picks a value.
+- When these read state, the browser renders them again when the state changes. In a list that the browser renders, component tags are not allowed (`LYNZ013`): write the markup there.
+- Anything else in `{...}` is a Zig expression run by the server, and also by the browser when it reads state.
+
+Values are shown the same way on the server and in the browser: integers and floats as Zig's `{d}` writes them (`0.30000000000000004`, `-0`, `1e21` as `1000000000000000000000`), strings as they are, `true`/`false` and `null` as nothing, and a list as its items one after the other. A value that only the server has (a parameter, a constant) is rendered once and never changes in the browser.
+
+### Text Inside `<script>` and `<style>`
+
+Text in `<script>` and `<style>` is not ordinary text. In a `<script>` with no type or a JavaScript type, Lyn does not write text from expressions at all, because it would run: put code you wrote yourself in `lyn.node.rawHtml`. To pass data to a script, use `<script type="application/json">{data}</script>`: there `<`, `>`, `&`, U+2028 and U+2029 are written as `\u003c` and so on, so the data can't end the tag. In `<style>`, `<` is written as `\3c `. `<plaintext>` is never rendered. A tree deeper than 1,000 levels fails that render with `error.RenderTooDeep` (a 500).
 
 ---
 
@@ -78,7 +142,7 @@ pub fn Counter() lyn.Node {
                 <input
                     type="number"
                     value={step}
-                    onInput={(e) => step = parseInt(e.target.value, 10)}
+                    onInput={(e) => step = lyn.parseInt(e.target.value, 10)}
                 />
             </label>
             <div class="toolbar">
@@ -91,7 +155,7 @@ pub fn Counter() lyn.Node {
 }
 ```
 
-Notice `@max(0, count - step)`: the compiler automatically lowers Zig's `@max(...)` and `@min(...)` builtins into browser-compatible helpers (`__pe.zig.max` / `Math.max`). You stay in familiar Zig syntax without writing manual DOM queries.
+Notice `@max(0, count - step)`: event handlers are Zig, which the compiler translates to JavaScript (`__pe.zig.max(0, (__s.count - __s.step))`). `lyn.parseInt` is the browser helper for `std.fmt.parseInt(i64, s, 10) catch 0`: an empty or partly numeric input (`""`, `"12abc"`) gives `0`, never `NaN`. What browser code can use is listed in [Zig in the Browser](zig-in-the-browser.md); anything else is a `LYNZ012` error at its line, so a page never gets JavaScript that fails.
 
 ---
 
@@ -101,11 +165,14 @@ In a `.lynz` file, any top-level `pub fn` that does **not** return `lyn.Node` is
 
 When you call that function inside a browser event handler (`onClick`, `onSubmit`, `onDrop`, etc.):
 
-1. The compiler detects the call in `scanExprForHelpersAndRpcs`.
-2. It registers the function name as a **Server RPC** (`result.server_rpcs`).
-3. It rewrites the browser handler expression into `(await __lyn.rpc("fnName", [...]))` (and in dev mode `await __lyn.callServer("fnName", [...])`).
-4. On click, the browser sends `POST /_lyn/rpc` with header `X-Lyn-Rpc: 1` and JSON body `{"fn":"fnName","args":[...]}`.
-5. The server verifies CSRF/same-origin, checks that `args` is a JSON array (`400` otherwise), checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, runs the `//lyn:middleware` middlewares, executes the Zig function, and returns `{"ok":true,"result":...}`. An ability or permission check needs a guard registered with `app.rpc.setGuard(...)`; without one the call is denied (see [Auth & Middleware](auth-and-middleware.md)).
+1. The compiler registers the function as a **Server RPC**. Only functions that browser code calls (or that `lyn.live` uses) are registered: a `pub fn` nothing in the browser calls can't be called over HTTP.
+2. It translates the call to `(await __lyn.callServer("fnName", [...]))`. You never write `await`.
+3. On click, the browser sends `POST /_lyn/rpc` with header `X-Lyn-Rpc: 1` and JSON body `{"fn":"fnName","args":[...]}`.
+4. The server verifies CSRF/same-origin, checks that `args` is a JSON array (`400` otherwise), checks `//lyn:ratelimit`, `//lyn:auth`, and `//lyn:permission`, runs the `//lyn:middleware` middlewares, converts each argument to its parameter's type (`400 {"error":"Invalid arguments"}` when one doesn't fit), executes the Zig function, and returns `{"ok":true,"result":...}`. A function that returns an error answers `500`.
+
+A server function can take a `*lyn.Request` and a `std.mem.Allocator` (the request's) anywhere in its parameters: they are filled in by the server, not sent by the browser. Its result is sent as JSON (a `[]const u8` as a string). To answer with a status of your own, such as a `422` with field errors, return a `lyn.rpc.RpcResult` (see below). A server function can be in any `.lynz` file of the project: two files may not have server functions of the same name, because the browser calls them by name (`LYNZ013`).
+
+`lynz serve` lets whoever may use Lyn Admin pass `//lyn:auth` and `//lyn:permission` (the admin password in production, any local request in development). For your own users, set a guard with `app.rpc.setGuard(...)` in the project's setup (see [Projects](projects.md#the-apps-setup-bootstrap) and [Auth & Middleware](auth-and-middleware.md)).
 
 ```zig
 // ui/pages/tasks.lynz
@@ -153,17 +220,22 @@ pub fn TasksPage() lyn.Node {
 
 ### Handling RPC Errors
 
-When implementing an `RpcHandlerFn` in Zig (`src/http/rpc.zig`), return `.err` to send a structured error status (such as HTTP `422`) and field-level error JSON back to the browser:
+A server function (or a hand-written `RpcHandlerFn`, `src/http/rpc.zig`) that returns a `lyn.rpc.RpcResult` sends a structured error status (such as HTTP `422`) and field-level error JSON back to the browser with `.err`, and a result with `.ok_json`:
 
 ```zig
-return .{
-    .err = .{
-        .status = 422,
-        .message = "Validation failed",
-        .fields_json = "{\"title\":\"title is required\"}",
-    },
-};
+pub fn renameTask(allocator: std.mem.Allocator, title: []const u8) !lyn.rpc.RpcResult {
+    if (title.len == 0) return .{
+        .err = .{
+            .status = 422,
+            .message = "Validation failed",
+            .fields_json = "{\"title\":\"title is required\"}",
+        },
+    };
+    return .{ .ok_json = try std.json.Stringify.valueAlloc(allocator, title, .{}) };
+}
 ```
+
+In the browser, the call then throws an error with that `status` and `message`: the handler stops there, and the island reports the error.
 
 ---
 
@@ -187,17 +259,18 @@ fn addToCartRpc(_: ?*anyopaque, allocator: std.mem.Allocator, _: *lyn.Request, a
 
 ---
 
-## Step 4: All Five Reactive Primitives
+## Step 4: The Four Reactive Primitives
 
-Every reactive primitive must be declared at the **top level** of a component function (brace nesting depth `1`):
+Every reactive primitive is declared as `var name = lyn.<primitive>(...);` at the **top level** of a component function (brace nesting depth `1`):
 
 | Primitive | Browser Runtime Module Enabled | Purpose |
 | --- | --- | --- |
-| `var x = lyn.state(init);` | Core (`lyn.js`) | Local island state (JSON-serializable scalars, arrays, objects). |
-| `var c = lyn.context("key", init);` | `context.js` | Shared state synchronized across every island on the page (see [Shared Context](context.md)). |
-| `var rows = lyn.live(listRows());` | `live.js` + `server.js` | Auto-tracked live subscription that refreshes when watched SQLite tables change (see [Realtime `live()`](live.md)). |
-| `var job = lyn.liveChannel("job:1", init);` | `live.js` + `server.js` | Explicit subscription to a named live channel on `LiveHub`. |
-| `var up = lyn.call("/api/upload", .{ .method = "POST", .lazy = true });` | `call.js` | Reactive wrapper for external REST APIs, browser Promises, and multipart file uploads with live `0`–`100%` `$progress`, race protection, and abort-on-unmount. |
+| `var x = lyn.state(init);` | Core (`lyn.js`) | Local island state. `init` is any Zig value that can be JSON: numbers, strings, `[_]i64{ 3, 1, 2 }`, `[_]Todo{ .{ .id = 1, .title = "Write" } }` with `const Todo = struct { id: i64, title: []const u8 };`, a struct. |
+| `var c = lyn.context("key", init);` | `context.js` | Shared state synchronized across every island on the page, the layout's included (see [Shared Context](context.md)). |
+| `var rows = lyn.live("orders", listOrders());` | `live.js` + `server.js` | The value of a server function, fetched again in the browser whenever channel `"orders"` changes (see [Realtime `live()`](live.md)). |
+| `var job = lyn.liveChannel("job:1", init);` | `live.js` + `server.js` | Explicit subscription to a named live channel on `LiveHub`, starting at `init`. |
+
+`lyn.call(...)` is not supported by `lynz` (`LYNZ013`): call a server function in an event handler instead, or keep a value fresh with `lyn.live`.
 
 ---
 
@@ -275,7 +348,8 @@ A tag name from data that isn't a plain name renders nothing, and neither does a
 | `pub fn Foo() lyn.Node` (no state, no events) | Native Zig SSR only | 0 bytes of component JS emitted. |
 | `pub fn bar(...) !T` (never called from events) | Native Zig Server only | Private helper; not exposed over HTTP. |
 | `pub fn bar(...) !T` (called from `onClick`, etc.) | Native Zig Server via `POST /_lyn/rpc` | Automatically CSRF-guarded (`X-Lyn-Rpc: 1` + same-origin). |
-| `onClick={() => ...}` / `onInput={(e) => ...}` | Compiled Browser JS | Lowered by `lowerZigExprToJs`; `@min`/`@max`/`isAllowed` map to `__pe.zig.*`. |
+| `onClick={() => ...}` / `onInput={(e) => ...}` | Compiled Browser JS | Translated from Zig by `src/compiler/zexpr.zig`; `@min`/`@max`/`lyn.*` helpers map to `__pe.zig.*`. |
+| `{expr}` that reads state | Native Zig SSR, then Browser JS | The server renders it; the browser renders it again when the state changes. |
 | `lyn.node.safeUrlFor` & `escapeHtml` | Both Native Zig SSR and Browser JS | Identical escaping, attribute and URL filtering rules on both sides. |
 
 ### What Reaches the Browser (Security)
@@ -287,18 +361,20 @@ A tag name from data that isn't a plain name renders nothing, and neither does a
 
 ---
 
-## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ011`)
+## Compiler Diagnostics Reference (`LYNZ001`–`LYNZ013`)
 
-Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compiler.zig`, and `src/compiler/project.zig`:
+Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compiler.zig`, `src/compiler/codegen.zig`, and `src/compiler/project.zig`. `lynz check`, `lynz compile` and `lynz serve` all report them as `file:line:col`:
 
 | Code | Severity | Exact Cause | How to Fix |
 | --- | --- | --- | --- |
 | `LYNZ001` | Error | JSX syntax error: unclosed tag, mismatched closing tag (`<div></span>`), invalid attribute, or unterminated string/`{...}` expression. | Match opening and closing tag names, close quotes/braces, and wrap multi-line JSX in `( ... )`. |
 | `LYNZ002` | Error | Element with `html={...}` also contains child elements or text. | Remove all children inside the element: `<div html={trusted}></div>`. |
-| `LYNZ003` | Error | Reactive declaration (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`) nested inside `if`, `for`, `while`, or an inner `{ ... }` block. | Move the declaration to the top level of the component function body. |
+| `LYNZ003` | Error | Reactive declaration (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`) nested inside `if`, `for`, `while`, or an inner `{ ... }` block. | Move the declaration to the top level of the component function body. |
 | `LYNZ004` | Error | Empty `permission=""` attribute on a JSX tag. | Provide a non-empty permission key such as `permission="tasks.view"` or remove the attribute. |
-| `LYNZ010` | Error | Duplicate `//lyn:route` (`METHOD + path`) registered in two places in the project. | Remove or rename one of the conflicting routes; run `lynz list` to locate both files. |
+| `LYNZ010` | Error | Two routes with the same `METHOD + path` (a `//lyn:route` or a file's route), or a page file with several `pub` components and no `//lyn:route`, so the page isn't clear. | Remove or rename one of the conflicting routes (`lynz list` shows both files); give the page `//lyn:route`, or move the other components to `ui/components/` or make them not `pub`. |
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
+| `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
+| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.call`, `lyn.live` without a channel, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state. | Follow the message: it says what to write instead. |
 
 ---
 
@@ -335,11 +411,11 @@ pub fn Profile(logged_in: bool) lyn.Node {
 
 ### 3. Triggering `LYNZ001` with a Zig `<` comparison adjacent to JSX
 
-`JsxParser.looksLikeJsxStart` checks whether `<` follows `(`, `=`, `?`, `:`, `,`, `[`, `{`, `|`, `>`, `return`, or `else` and is immediately followed by `>` or a letter. Keep spaces around numeric comparisons (`if (a < b)`) and wrap JSX in parentheses (`return (<p>Hi</p>);`) so the parser is never confused.
+Outside strings and comments, a `<` that follows `(`, `=`, `?`, `:`, `,`, `[`, `{`, `|`, `>`, `return`, or `else` and is immediately followed by `>` or a letter starts markup. Keep spaces around numeric comparisons (`if (a < b)`) and wrap JSX in parentheses (`return (<p>Hi</p>);`) so the parser is never confused.
 
-### 4. Expecting a server helper to be callable from another `.lynz` file's event handler
+### 4. Calling a server function from another file
 
-The compiler checks local non-component `pub fn` declarations in the same `.lynz` file when auto-generating RPC calls. Put shared backend logic in a plain `.zig` module imported by your server functions, and expose thin RPC entrypoints in the `.lynz` file (or register them explicitly on `app.rpc`).
+A handler may call a `pub` server function of any `.lynz` file of the project. A function that isn't `pub` can only be used by server code (`LYNZ013` if the browser calls it), and two files can't both have a server function of the same name.
 
 ---
 
@@ -351,7 +427,7 @@ The compiler checks local non-component `pub fn` declarations in the same `.lynz
 
 ## Next Steps
 
-- [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — see every Zig helper that compiles to browser JS.
+- [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — see what Zig compiles to browser JS.
 - [Pages, Layouts & SPA Navigation](pages.md) — organize components into URLs and shared layouts.
 - [Shared Context & Access Policies](context.md) — share reactive state across multiple islands safely.
 - [UI Components & Z-Index](ui-components.md) — add prebuilt `DataTable`, `Modal`, and `CrudPanel` components.

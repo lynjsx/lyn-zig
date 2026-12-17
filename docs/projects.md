@@ -2,14 +2,15 @@
 
 ## What You'll Learn
 
-As your app grows beyond a single file, Lyn-Zig uses a lightweight `lyn.json` file at your project root (`src/compiler/project.zig`) to locate your `.lynz` templates, pages, static assets, navigation mode, and generated build cache.
+As your app grows beyond a single file, Lyn-Zig uses a lightweight `lyn.json` file at your project root (`src/compiler/project.zig`) to locate your `.lynz` templates, static assets, navigation mode, the app's setup, and the build cache.
 
 In this guide you will learn:
 
 1. Every configuration key supported in `lyn.json` and its exact default value.
 2. The standard Lyn-Zig directory layout and what belongs in each folder.
-3. How `ProjectScan` walks your files, detects cross-file errors like `LYNZ010`, and emits `.lyn-cache/gen/`.
-4. How to format compiler diagnostics for terminals (`text`), GitHub Actions (`github`), and tools (`json`).
+3. How `ProjectScan` walks your files, detects cross-file errors like `LYNZ010`, and writes the app into `.lyn-cache/app/`.
+4. How the app's setup (`bootstrap`) adds a database, guards, middlewares and live channels.
+5. How to format compiler diagnostics for terminals (`text`), GitHub Actions (`github`), and tools (`json`).
 
 ### Plain-English Mental Model
 
@@ -21,12 +22,11 @@ Think of `lyn.json` as the project map read by `lynz check`, `lynz list`, `lynz 
 
 ```json
 {
-  "sources": { "ui": "app" },
+  "sources": "ui",
   "cache": ".lyn-cache",
-  "pages": "ui/pages",
   "public": "public",
   "navigation": "spa",
-  "bootstrap": "src/bootstrap.zig"
+  "bootstrap": "app/setup.zig"
 }
 ```
 
@@ -35,23 +35,23 @@ Think of `lyn.json` as the project map read by `lynz check`, `lynz list`, `lynz 
 | Key | Default | Accepted Types | Purpose |
 | --- | --- | --- | --- |
 | `sources` | `"ui"` | string (e.g. `"ui"`) or object (e.g. `{"ui": "app"}`) | Root directory recursively scanned for `.lynz` files. In the object form the **key** is the folder, as in Lyn PHP (where the value is that folder's PHP namespace); Lyn-Zig has no namespaces, so the value is ignored, and only the first key is scanned. `{"ui": "app"}` scans `ui/`; write `"sources": "app"` to scan `app/`. |
-| `cache` | `".lyn-cache"` | string | Directory where `lynz compile` / `lynz cache` / `lynz serve` emit `<cache>/gen/`. |
-| `pages` | `"ui/pages"` | string | Folder containing file-based page components (`index.lynz`, `[slug].lynz`, `layout.lynz`, `not_found.lynz`). |
+| `cache` | `".lyn-cache"` | string | Directory where `lynz serve`, `lynz build` and `lynz cache` write the app (`<cache>/app/`). |
+| `pages` | `"ui/pages"` | string | Read but not used yet: file-based pages are always the `pages/` folder inside `sources` (`ui/pages/` by default), including `pages/layout.lynz` and `pages/not_found.lynz`. |
 | `public` | `"public"` | string | Static assets served directly by `lyn.App` (CSS, images, fonts) and watched by HMR for CSS hot swaps. |
 | `navigation` | `"spa"` | `"spa"` or `"ssr"` | Controls whether pages enable SPA `<lyn-slot>` transitions (`"spa"`) or traditional full-page loads (`"ssr"`). |
-| `bootstrap` | `null` | optional string | Optional Zig bootstrap source path for custom project wiring. |
+| `bootstrap` | `null` | optional string | A Zig file with the app's setup, run before the server starts ([below](#the-apps-setup-bootstrap)). |
 
 ---
 
 ## Step 2: Standard Directory Layout
 
-Here is the layout created by `lynz new my-app` and used across all 4 showcase apps (`examples/site`, `examples/taskboard`, `examples/roster`, `examples/coop`):
+Here is the layout created by `lynz new my-app` and used across the showcase apps (`examples/site`, `examples/taskboard`, `examples/roster`, `examples/coop`, `examples/kanban`):
 
 ```text
 my-app/
 ├── lyn.json                   # Project map (sources, cache, pages, public, navigation)
 ├── .env                       # Local secrets & settings, incl. a random APP_SECRET (NEVER commit to Git!)
-├── .gitignore                 # Written by lynz new: .env, .env.*, .lyn-cache/, *.db, *.sqlite*, storage/
+├── .gitignore                 # Written by lynz new: .env, .env.*, .lyn-cache/, dist/, *.db, *.sqlite*, storage/
 ├── migrations/                # Numbered .sql files tracked in SQLite _lyn_migrations
 │   └── 001_create_items.sql
 ├── public/                    # Public static assets (path-traversal hardened)
@@ -70,35 +70,81 @@ my-app/
 │   └── api/                   # //lyn:route endpoints & //lyn:admin panels
 │       ├── health.lynz
 │       └── admin.lynz
+├── app/
+│   └── setup.zig              # Optional: the app's setup ("bootstrap" in lyn.json)
 └── .lyn-cache/
-    └── gen/                   # Generated <idx>_<stem>.zig + <idx>_<stem>.js artifacts
+    └── app/                   # The app lynz writes and builds (see Step 3)
 ```
 
 ---
 
-## Step 3: How `ProjectScan` & `.lyn-cache/gen/` Work
+## Step 3: How `ProjectScan` & `.lyn-cache/app/` Work
 
-When you run `./bin/lynz check`, `./bin/lynz compile`, or `./bin/lynz list`:
+When you run `./bin/lynz check`, `./bin/lynz list`, `./bin/lynz serve` or `./bin/lynz build`:
 
 1. `ProjectScan.scan` loads `lyn.json` (or defaults) and walks every `.lynz` file inside `sources`.
 2. Each file is compiled via `compiler.compileSource` (maximum 8 MiB per source file).
-3. Every `//lyn:route` directive and every `ui/pages/` component (excluding `Layout` and `NotFound`) is added to `scan.routes`.
+3. Every `//lyn:route` directive and the page component of each file in `pages/` is added to `scan.routes` (`Layout` and `NotFound` are not routes).
 4. `ProjectScan` checks `METHOD + path` across the entire project and emits **`LYNZ010: Duplicate route definition detected`** if two functions claim the same route.
-5. `emitCache` writes `<idx>_<stem>.zig` for every `.lynz` file into `<cache>/gen/`, and writes `<idx>_<stem>.js` **only** for files whose interactive JavaScript is non-empty (0 `.js` files written for purely static templates!).
+5. `serve`, `build` and `cache` then write the app into `<cache>/app/`: `gen/` (one `.zig` file per `.lynz` file, same lines, so Zig's errors point at your lines), `main.zig` (the routes, pages and server functions of the project), `build.zig` and `build.zig.zon` (which use the lyn-zig checkout), and `src/` (copies of the sources and `lyn.json`). There are no `.js` files: an island's browser code is a string in its `.zig` file.
+6. `serve` and `build` run `zig build` there; `serve` starts `zig-out/bin/app`, `build` copies it to `dist/app`.
 
-Clean and rebuild the cache anytime:
+Clean and rewrite the cache anytime:
 
 ```bash
 ./bin/lynz clear
-./bin/lynz compile
+./bin/lynz cache
 ```
 
 Expected output:
 
 ```text
 Cleared ./.lyn-cache
-Compiled 6 .lynz file(s) into ./.lyn-cache/gen/
+Compiled 6 .lynz file(s) into ./.lyn-cache/app/ (gen/ has the Zig of each file; `zig build` there builds the app)
 ```
+
+`lynz compile <file.lynz>` prints the Zig one file becomes, without writing anything.
+
+---
+
+## The App's Setup (`bootstrap`)
+
+`lynz` writes the app's `main` for you, so anything the `.lynz` files can't say (a database, your own RPC guard, a middleware, more live channels, roles) goes in a setup function. Name its file in `lyn.json` and give it a `pub fn setup`:
+
+```json
+{
+  "sources": "ui",
+  "bootstrap": "app/setup.zig"
+}
+```
+
+```zig
+// app/setup.zig
+const lyn = @import("lyn");
+
+/// The app's database: .lynz files reach it with @import("bootstrap").db
+pub var db: *lyn.db.Connection = undefined;
+
+fn poweredBy(_: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, next_ctx: ?*anyopaque) anyerror!lyn.Response {
+    var res = try next(next_ctx, req);
+    try res.setHeader("X-Powered-By", "lyn-zig");
+    return res;
+}
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    db = try s.allocator.create(lyn.db.Connection);
+    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
+    try s.live.watch("orders");
+    s.live.bindDb(db);
+    try s.app.use("powered-by", poweredBy, null);
+}
+```
+
+- `setup` runs once, after the routes, server functions, Lyn Admin and the live hub are in place and before the server listens. If it returns an error, the app prints `the project's setup failed: <error>` and exits.
+- `s` holds `allocator`, `io`, `app` (the `lyn.App`: `use`, `defineMiddleware`, `rpc.setGuard`, `routes.add`), `env` (`.env`), `live` (the `LiveHub`), `permissions` (already holding the `//lyn:permission` keys), `admin` (Lyn Admin) and `production`.
+- Allocate what must outlive `setup` (a connection, a guard's context) with `s.allocator`, never on `setup`'s stack.
+- `.lynz` files import the setup file as `@import("bootstrap")`, and other Zig files through it (`pub const billing = @import("billing/price.zig");` in the setup file). A relative `@import("../../src/x.zig")` in a `.lynz` file passes `lynz check` but doesn't build: the generated file lives in `.lyn-cache/app/gen/`, where that path leads nowhere.
+- `lynz serve` watches the setup file (saving it rebuilds and restarts the app) but not the files it imports: after changing one of those, save the setup file or restart `lynz serve`.
 
 ---
 
@@ -124,7 +170,7 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/gen/
 | `lyn.json`, `ui/`, `migrations/`, `src/` | Yes | Never served raw; compiled on server |
 | `public/` | Yes | Yes (GET/HEAD only, path-traversal hardened by `isSafeRelativePath`) |
 | `.env`, `*.db`, `*.db-wal`, `*.db-shm` | **No** | Never |
-| `.lyn-cache/`, `.zig-cache/`, `zig-out/` | **No** | Never |
+| `.lyn-cache/`, `dist/`, `.zig-cache/`, `zig-out/` | **No** | Never |
 
 ### What Reaches the Browser (Security)
 
@@ -136,13 +182,13 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/gen/
 
 ## Common Mistakes & Troubleshooting
 
-### 1. Committing `.lyn-cache/` or `.lyn-demo.db` to version control
+### 1. Committing `.lyn-cache/` or a database to version control
 
-Add `.lyn-cache/`, `.zig-cache/`, `zig-out/`, `.env`, and `*.db*` to `.gitignore` on Day 1. New projects from `lynz new` already get a `.gitignore` covering `.env`, `.env.*` (except `.env.example`), `.lyn-cache/`, `.lyn-demo.db*`, `*.db`, `*.sqlite*` and `storage/`; add `.zig-cache/` and `zig-out/` if you build a binary inside the project.
+Add `.lyn-cache/`, `dist/`, `.zig-cache/`, `zig-out/`, `.env`, and `*.db*` to `.gitignore` on Day 1. New projects from `lynz new` already get a `.gitignore` covering `.env`, `.env.*` (except `.env.example`), `.lyn-cache/`, `dist/`, `*.db`, `*.sqlite*` and `storage/`; add `.zig-cache/` and `zig-out/` if you build a binary inside the project.
 
 ### 2. Custom stylesheet not auto-linked by `lynz serve`
 
-`detectStylesheetHref` (`src/cli/cli.zig`) automatically links the first match among `public/site.css`, `public/style.css`, and `public/app.css`. Name your main stylesheet one of those three (or link additional sheets explicitly in `ui/pages/layout.lynz` / `pg.addHead`).
+`detectStylesheetHref` (`src/lynz/serve.zig`) automatically links the first match among `public/site.css`, `public/style.css`, and `public/app.css`. Name your main stylesheet one of those three (or link additional sheets explicitly in `ui/pages/layout.lynz` / `pg.addHead`).
 
 ### 3. Duplicate route error (`LYNZ010`) between file path and `//lyn:route`
 
@@ -152,8 +198,8 @@ If `ui/pages/about.lynz` has `pub fn About() lyn.Node` (auto-mapped to `GET /abo
 
 ## Try It Yourself
 
-1. Inspect `examples/site/lyn.json` and run `./bin/lynz compile examples/site`.
-2. List `examples/site/.lyn-cache/gen/` and verify that `about.lynz` produced a `.zig` file and **no** `.js` file, while interactive `index.lynz` produced both `.zig` and `.js`.
+1. Inspect `examples/site/lyn.json` and run `./bin/lynz cache examples/site`.
+2. Open `examples/site/.lyn-cache/app/gen/pages/`: `about.zig` has no `lyn.lynz.IslandDef` (0 bytes of JS), while the interactive `index.zig` has one whose `.js` is its browser code.
 3. Run `./bin/lynz check examples/site --format=json` to inspect the JSON output format.
 
 ## Next Steps

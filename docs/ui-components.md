@@ -207,7 +207,17 @@ If you open dialogs with `zIndexNext("modal")` and never call `zIndexRelease("mo
 
 Run `./bin/lynz ui:list` to check exact spelling (matching is case-insensitive, e.g., `datatable` or `DataTable`).
 
-### 4. Unstyled UI Kit components on a new page
+### 4. `DataTable.lynz:12:60: error[LYNZ012]: unexpected '='` after `ui:add DataTable`
+
+The `DataTable` that `ui:add` installs still writes its sort toggle in JavaScript (`sortDir === "ASC" ? "DESC" : "ASC"`), which browser code in `.lynz` can't be. Until the kit is fixed, write that handler in Zig and add `const std = @import("std");` at the top of the file:
+
+```zig
+<button onClick={() => sortDir = if (std.mem.eql(u8, sortDir, "ASC")) "DESC" else "ASC"}>Sort ({sortDir})</button>
+```
+
+The other four components pass `lynz check` as installed.
+
+### 5. Unstyled UI Kit components on a new page
 
 UI Kit components emit clean semantic CSS classes (`.lyn-datatable`, `.lyn-pagination`, `.lyn-virtual-list`, `.lyn-crud`, `.lyn-modal-host`). Add rules for them in `public/app.css` so they match your own design system instead of forcing a rigid CSS framework on you.
 
