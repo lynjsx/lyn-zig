@@ -580,8 +580,14 @@ fn renderStaticLayoutElem(
     }
     try out.append(allocator, '<');
     try out.appendSlice(allocator, elem.tag);
+    var html: ?[]const u8 = null;
     for (elem.attrs.items) |attr| {
         if (std.mem.eql(u8, attr.name, "permission") or std.mem.eql(u8, attr.name, "key") or attr.isEventHandler()) continue;
+        if (std.mem.eql(u8, attr.name, "html")) {
+            try out.appendSlice(allocator, " data-pe-html");
+            html = if (attr.value == .string_lit) attr.value.string_lit else "";
+            continue;
+        }
         switch (attr.value) {
             .string_lit => |s| {
                 try out.append(allocator, ' ');
@@ -599,7 +605,7 @@ fn renderStaticLayoutElem(
     }
     try out.append(allocator, '>');
     if (node_mod.isVoidElement(elem.tag)) return;
-    for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
+    if (html) |h| try out.appendSlice(allocator, h) else for (elem.children.items) |ch| try renderStaticLayoutChild(allocator, out, ch, slot_html, show_gated);
     try out.appendSlice(allocator, "</");
     try out.appendSlice(allocator, elem.tag);
     try out.append(allocator, '>');
@@ -804,8 +810,19 @@ const DevRenderState = struct {
             try out.appendSlice(self.allocator, ns);
         }
 
+        // html={...}: the element's content, marked so that the browser doesn't take what is in it for Lyn's
+        var html: std.ArrayList(u8) = .empty;
+        defer html.deinit(self.allocator);
         for (elem.attrs.items) |attr| {
             if (std.mem.eql(u8, attr.name, "permission") or std.mem.eql(u8, attr.name, "key")) continue;
+            const is_html = std.mem.eql(u8, attr.name, "html");
+            if (is_html) {
+                try out.appendSlice(self.allocator, " data-pe-html");
+                if (attr.value == .string_lit) {
+                    try html.appendSlice(self.allocator, attr.value.string_lit);
+                    continue;
+                }
+            }
             if (attr.isEventHandler()) {
                 if (attr.value == .expr) {
                     var ev_buf: [32]u8 = undefined;
@@ -846,15 +863,23 @@ const DevRenderState = struct {
                     if (std.mem.eql(u8, elem.tag, "select") and std.mem.eql(u8, attr.name, "value")) {
                         self.active_select_val = clean_init;
                     }
-                    try out.append(self.allocator, ' ');
-                    try out.appendSlice(self.allocator, attr.name);
-                    try out.appendSlice(self.allocator, "=\"");
-                    if (node_mod.isUrlAttr(attr.name)) {
-                        const url = try node_mod.safeUrlFor(self.allocator, clean_init, attr.name);
-                        defer self.allocator.free(url);
-                        try node_mod.escapeHtml(self.allocator, out, url);
-                    } else try node_mod.escapeHtml(self.allocator, out, clean_init);
-                    try out.append(self.allocator, '"');
+                    if (is_html) {
+                        // A state's first value is JSON text
+                        if (std.json.parseFromSlice([]const u8, self.allocator, init_v, .{})) |parsed| {
+                            defer parsed.deinit();
+                            try html.appendSlice(self.allocator, parsed.value);
+                        } else |_| {}
+                    } else {
+                        try out.append(self.allocator, ' ');
+                        try out.appendSlice(self.allocator, attr.name);
+                        try out.appendSlice(self.allocator, "=\"");
+                        if (node_mod.isUrlAttr(attr.name)) {
+                            const url = try node_mod.safeUrlFor(self.allocator, clean_init, attr.name);
+                            defer self.allocator.free(url);
+                            try node_mod.escapeHtml(self.allocator, out, url);
+                        } else try node_mod.escapeHtml(self.allocator, out, clean_init);
+                        try out.append(self.allocator, '"');
+                    }
 
                     const lowered = try self.rewriteExprForJs(e);
                     defer self.allocator.free(lowered);
@@ -877,6 +902,7 @@ const DevRenderState = struct {
         try out.append(self.allocator, '>');
         if (node_mod.isVoidElement(elem.tag)) return;
 
+        try out.appendSlice(self.allocator, html.items);
         for (elem.children.items) |ch| try self.renderChild(out, ch);
 
         try out.appendSlice(self.allocator, "</");
@@ -1860,4 +1886,35 @@ test "lynz new writes a .env only its owner can read (H-03)" {
     try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, io, &.{ "lynz", "new", dir, "--minimal" }, &w.writer));
     const st = try tmp.dir.statFile(io, "app/.env", .{});
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
+}
+
+test "lynz serve renders html={...} as marked content, in pages and layouts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "layout.lynz", .data =
+        \\pub fn Layout(children: lyn.Node) lyn.Node { return (<main><footer html="<b>(c)</b>"></footer>{children}</main>); }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "index.lynz", .data =
+        \\pub fn Index() lyn.Node {
+        \\    var bio = lyn.state("<i title=\"a\" data-pe-e=\"0\">hi</i>");
+        \\    return (<div><section html={bio}></section><button onClick={() => bio = ""}>x</button></div>);
+        \\}
+        \\
+    });
+    const page_file = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/index.lynz", .{tmp.sub_path});
+    defer allocator.free(page_file);
+    const layout_file = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/layout.lynz", .{tmp.sub_path});
+    defer allocator.free(layout_file);
+    var ctx: DevPageCtx = .{ .io = io, .project_name = "x", .route_path = "/", .symbol = "Index", .source_file = page_file, .layout_file = layout_file, .hot = false };
+    var req = try req_mod.Request.init(allocator, "GET", "/");
+    defer req.deinit();
+    var res = try renderDevPage(&ctx, &req);
+    defer res.deinit();
+    errdefer std.debug.print("{s}\n", .{res.body});
+    try std.testing.expect(std.mem.indexOf(u8, res.body, "<footer data-pe-html><b>(c)</b></footer>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, " data-pe-html><i title=\"a\" data-pe-e=\"0\">hi</i></section>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, res.body, " html=\"") == null);
 }

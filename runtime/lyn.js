@@ -21,7 +21,7 @@
     'multiple', 'hidden', 'open', 'autofocus', 'novalidate'
   ]);
   // As Lyn\Runtime\Html: attributes holding a URL (see safeUrl), and those whose values are "true" and "false"
-  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'srcset']);
+  const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction', 'poster', 'cite', 'srcset', 'data']);
   // Where data:image/ URLs are kept: attributes that load an image, never ones the browser goes to (href, action)
   const IMAGE_ATTRS = new Set(['src', 'poster', 'srcset']);
   const SAFE_SCHEMES = new Set(['http', 'https', 'mailto', 'tel', 'sms', 'blob']);
@@ -1018,13 +1018,24 @@
   }
 
   /**
+   * el.closest(selector) and node.parentElement as the browser defines them. A <form> answers el.closest or
+   * el.parentElement with the control of that name, so <form><input name="closest"></form> in html={...} content
+   * would otherwise throw here, or send a walk up the tree round in circles.
+   */
+  const nativeClosest = global.Element && global.Element.prototype.closest;
+  const nativeParent = global.Node && (Object.getOwnPropertyDescriptor(global.Node.prototype, 'parentElement') || {}).get;
+
+  const closestOf = (el, selector) => (nativeClosest ? nativeClosest.call(el, selector) : el.closest(selector));
+  const parentElementOf = (node) => (nativeParent ? nativeParent.call(node) : node.parentElement);
+
+  /**
    * Whether node is inside html={...} content. Island markers there (data-pe-id, data-pe-e, data-pe-h, comments) came
    * with that HTML, which sanitizers keep, not from Lyn: taken for real ones, they would hydrate a component or attach
    * a handler wherever the HTML's author put them.
    */
   function inHtml(node) {
-    const parent = node.parentElement;
-    return !!parent && parent.closest('[data-pe-html]') !== null;
+    const parent = parentElementOf(node);
+    return !!parent && closestOf(parent, '[data-pe-html]') !== null;
   }
 
   function findStateScript(id) {
@@ -1085,7 +1096,7 @@
       elementsById.set(rootEl.getAttribute('data-pe-e'), rootEl);
     }
     rootEl.querySelectorAll('[data-pe-e]').forEach((el) => {
-      if (el.closest('[data-pe-id]') === rootEl && !inHtml(el)) {
+      if (!inHtml(el) && closestOf(el, '[data-pe-id]') === rootEl) {
         elementsById.set(el.getAttribute('data-pe-e'), el);
       }
     });
@@ -1125,8 +1136,8 @@
     const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_COMMENT);
     let comment;
     while ((comment = walker.nextNode())) {
-      const parentEl = comment.parentElement;
-      if (parentEl && (parentEl.closest('[data-pe-id]') !== rootEl || inHtml(comment))) {
+      const parentEl = parentElementOf(comment);
+      if (parentEl && (inHtml(comment) || closestOf(parentEl, '[data-pe-id]') !== rootEl)) {
         continue;
       }
       const text = comment.nodeValue;
@@ -1272,8 +1283,9 @@
   function hydrateAll() {
     const roots = document.querySelectorAll('[data-pe-id]');
     roots.forEach((root) => {
+      if (inHtml(root)) return;
       const compName = root.getAttribute('data-pe-comp');
-      if (compName && registry.has(compName) && !inHtml(root)) {
+      if (compName && registry.has(compName)) {
         hydrateIsland(root, registry.get(compName), compName);
       }
     });
@@ -1344,7 +1356,7 @@
      */
     extend(name, factory) {
       if (modules[name]) return;
-      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount }) || {};
+      modules[name] = factory({ global, lyn, php, modules, report, runHandler, applyAttr, isPlainObject, reactive, raw, writes, hydrateAll, rpcUrl, pageUrl, whenReady, mount, unmount, inHtml, closestOf, parentElementOf }) || {};
     },
     // Shows another page of the app: a normal page load, done in place by the nav module on 'spa' pages.
     // With { shallow: true } on the same origin, updates the URL via the History API without loading.

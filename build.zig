@@ -100,6 +100,23 @@ pub fn build(b: *std.Build) void {
     }
     const run_parity_tests = b.addRunArtifact(parity_tests);
 
+    // The browser runtime on pages rendered by Zig, in Node (skipped without node)
+    const runtime_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/runtime_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = enable_sqlite,
+            .imports = &.{
+                .{ .name = "lyn", .module = lyn_mod },
+            },
+        }),
+    });
+    if (enable_sqlite) {
+        runtime_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    }
+    const run_runtime_tests = b.addRunArtifact(runtime_tests);
+
     // Random input for the parsers; `zig build fuzz -Dfuzz-rounds=N` for a longer run
     const fuzz_options = b.addOptions();
     fuzz_options.addOption(usize, "rounds", b.option(usize, "fuzz-rounds", "Inputs per parser in the fuzz test (default 500)") orelse 500);
@@ -125,6 +142,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_e2e_tests.step);
     test_step.dependOn(&run_parity_tests.step);
+    test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
     const fuzz_step = b.step("fuzz", "Run only the parser fuzz test");

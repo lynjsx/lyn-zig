@@ -102,6 +102,8 @@ Keep terser pinned to an exact version (no `^` or `~`). A different terser produ
 
 `zig build test` also runs the server/browser parity test (`tests/parity_test.zig`; `zig build parity` runs it alone). It sends Zig-built JSON (`std.json.ObjectMap`, `std.json.ArrayHashMap`, structs, every integer width and float) to the embedded runtime running in Node, runs each `runtime/zig.js` helper on it, and compares the result with what the server's Zig gives, listing every value's type and every map's key order. When you change a helper, add a case there. The test is skipped when `node` is not installed.
 
+`tests/runtime_test.zig` runs the embedded runtime on pages rendered by Zig, with the security scenarios in `tests/js/runtime_security.js` (also skipped without `node`).
+
 `tests/fuzz_test.zig` feeds random and mutated input to every parser. `zig build test` runs a short version with a fixed seed. After changing a parser, run a long one: `zig build fuzz -Doptimize=ReleaseSafe -Dfuzz-rounds=100000`.
 
 ---

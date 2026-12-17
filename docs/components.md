@@ -246,12 +246,14 @@ pub fn Board() lyn.Node {
 Security is built into `src/core/node.zig` and `runtime/lyn.js` identically:
 
 1. **Text Escaping**: `{expr}` escapes `&`, `<`, `>`, `"`, and `'`. User-submitted strings like `<script>alert(1)</script>` render safely as visible text.
-2. **URL Sanitization (`safeUrlFor`)**: Attributes `href`, `xlink:href`, `src`, `action`, `formaction`, `poster`, `cite`, and `srcset` only allow relative paths, `http:`, `https:`, `mailto:`, `tel:`, `sms:`, and `blob:`. `data:image/*` is allowed **only** on image attributes (`src`, `poster`, `srcset`): an `href="data:image/svg+xml,..."` link could run script, so it is refused. In `srcset`, every candidate URL is checked, and one bad candidate blanks the whole list. Dangerous schemes like `javascript:alert(1)`, `vbscript:`, and `data:text/html` are rewritten to `about:blank` on both server and client. In your own Zig code, call `lyn.node.safeUrlFor(allocator, url, "href")` (the older `lyn.node.safeUrl` behaves like an image `src`).
+2. **URL Sanitization (`safeUrlFor`)**: Attributes `href`, `xlink:href`, `src`, `action`, `formaction`, `poster`, `cite`, `data`, and `srcset` only allow relative paths, `http:`, `https:`, `mailto:`, `tel:`, `sms:`, and `blob:`. `data:image/*` is allowed **only** on image attributes (`src`, `poster`, `srcset`): an `href="data:image/svg+xml,..."` link could run script, so it is refused. In `srcset`, every candidate URL is checked, and one bad candidate blanks the whole list. Dangerous schemes like `javascript:alert(1)`, `vbscript:`, and `data:text/html` are rewritten to `about:blank` on both server and client. In your own Zig code, call `lyn.node.safeUrlFor(allocator, url, "href")` (the older `lyn.node.safeUrl` behaves like an image `src`).
 3. **Trusted Raw HTML (`html={...}`)**: When rendering pre-sanitized HTML (such as compiled Markdown), pass it via `html={trustedHtml}` on an **empty** element:
 
 ```zig
 <div class="prose" html={trustedHtml}></div>
 ```
+
+   Lyn does not sanitize this HTML: do that first when it comes from users. The element gets a `data-pe-html` attribute, so islands and Lyn's own `data-pe-*` attributes inside it are ignored. `lyn.node.rawHtml` in Zig code has no such element: use it only for markup that you rendered yourself.
 
 4. **Declarative RBAC (`permission="..."`)**: Attach `permission="key"` to any HTML element or component tag:
 

@@ -147,6 +147,8 @@ pub fn text(s: []const u8) Node {
     return .{ .text = s };
 }
 
+/// HTML written as it is, as a part of this page: islands in it start, so it is for markup that Lyn rendered. For HTML
+/// from others (even sanitized), use an element with `html`: it is marked, and Lyn's own attributes in it are ignored.
 pub fn rawHtml(s: []const u8) Node {
     if (s.len == 0) return .{ .empty = {} };
     return .{ .raw_html = s };
@@ -200,7 +202,7 @@ pub fn isStringBoolAttr(name: []const u8) bool {
 
 pub fn isUrlAttr(name: []const u8) bool {
     const urls = [_][]const u8{
-        "href", "xlink:href", "src", "action", "formaction", "poster", "cite", "srcset",
+        "href", "xlink:href", "src", "action", "formaction", "poster", "cite", "srcset", "data",
     };
     for (urls) |u| {
         if (std.ascii.eqlIgnoreCase(name, u)) return true;
@@ -393,11 +395,13 @@ fn renderInto(
         .element => |elem| {
             // Check permission attribute first; NEVER leak `permission=` into rendered HTML!
             var trusted_html: ?[]const u8 = null;
+            var has_html = false;
             for (elem.attrs) |attr| {
                 if (std.mem.eql(u8, attr.name, "permission")) {
                     // A permission that isn't a string (null from a missing setting, a boolean) can't be checked: hidden
                     if (attr.value != .string or !perms.isAllowed(attr.value.string)) return;
                 } else if (std.mem.eql(u8, attr.name, "html")) {
+                    has_html = true;
                     if (attr.value == .string) {
                         trusted_html = attr.value.string;
                     }
@@ -408,6 +412,8 @@ fn renderInto(
             if (!isTagName(elem.tag)) return;
             try out.append(allocator, '<');
             try out.appendSlice(allocator, elem.tag);
+            // Tells the browser runtime (inHtml) that island markers in here are not Lyn's
+            if (has_html) try out.appendSlice(allocator, " data-pe-html");
 
             for (elem.attrs) |attr| {
                 // Skip compiler/framework-only attributes and event handlers on SSR
@@ -568,6 +574,8 @@ test "SSR: srcset checked, data: only on image attributes, on*/srcdoc and bad na
     const allocator = std.testing.allocator;
     const cases = [_]struct { tag: []const u8, name: []const u8, value: []const u8, bad: []const u8 }{
         .{ .tag = "img", .name = "srcset", .value = "/a.png 1x, javascript:alert(1) 2x", .bad = "javascript:" },
+        .{ .tag = "object", .name = "data", .value = "java\tscript:alert(1)", .bad = "script:" },
+        .{ .tag = "object", .name = "data", .value = "data:text/html,x", .bad = "text/html" },
         .{ .tag = "a", .name = "href", .value = "data:image/svg+xml,<svg onload=alert(1)>", .bad = "data:" },
         .{ .tag = "a", .name = "onclick", .value = "alert(1)", .bad = "onclick" },
         .{ .tag = "iframe", .name = "srcdoc", .value = "<script>alert(1)</script>", .bad = "srcdoc" },
@@ -634,4 +642,17 @@ test "gated content needs its permission" {
     const allowed = try renderWithPermissions(a, gated("tasks.view", text("shown")), .{ .check_fn = mockAllowTasks });
     defer a.free(allowed);
     try std.testing.expectEqualStrings("shown", allowed);
+}
+
+test "elements with html={...} are marked for the browser, whatever their value" {
+    const a = std.testing.allocator;
+    const marked = try render(a, el("div", &.{ Attr.str("class", "bio"), Attr.str("html", "<i data-pe-e=\"0\">x</i>") }, &.{}));
+    defer a.free(marked);
+    try std.testing.expectEqualStrings("<div data-pe-html class=\"bio\"><i data-pe-e=\"0\">x</i></div>", marked);
+    const none = try render(a, el("div", &.{.{ .name = "html", .value = .null_val }}, &.{}));
+    defer a.free(none);
+    try std.testing.expectEqualStrings("<div data-pe-html></div>", none);
+    const object = try render(a, el("object", &.{Attr.str("data", "/files/a.pdf")}, &.{}));
+    defer a.free(object);
+    try std.testing.expectEqualStrings("<object data=\"/files/a.pdf\"></object>", object);
 }

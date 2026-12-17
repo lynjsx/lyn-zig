@@ -29,6 +29,9 @@
 | H-43 | **High.** `lynz ui:install` wrote outside `ui/components` (`"name":"../../x"`) and replaced existing files. | Plain names only; `--force` to replace. | `uikit.zig` "a UI bundle can't write outside ui/components or over an existing file" |
 | H-43 | **Low.** Studio changed things on `GET`, and named the organization's old name as its component source (it downloads nothing yet). | `POST` only; `lynjsx/zig-components`. | `studio.zig` "studio changes things only on POST, and keeps an edited component" |
 | – | **Low** (development only). Studio's read-only SQL ran `PRAGMA user_version = 7` and `EXPLAIN PRAGMA foreign_keys = OFF`, which turns foreign keys off for the whole app. | A list of reading `PRAGMA`s, without values. | `studio.zig` "Studio's read-only SQL can't change the database or its settings" |
+| H-48 | **High** where a page shows HTML from others. Lyn's own attributes in `html={...}` content (sanitizers keep `data-*`) started components and took over handlers, and a form with a control named `getAttribute` stopped every island: the server never wrote the mark (`data-pe-html`) that the browser looks for. | The node renderer and `lynz serve` write it. The browser also ignores `data-pe-re` there, and form controls named like DOM properties. | `tests/runtime_test.zig` (markers, forms, rows); `node.zig` "elements with html={...} are marked for the browser…"; `cli.zig` "lynz serve renders html={...} as marked content…" |
+| H-48 | **High** where a site serves uploaded HTML as a download or sandboxed. In-page navigation showed it as a page and ran its scripts; scripts that the new page's own nonces would block ran too. | Only pages are swapped in, and only scripts that their policy allows run. | `tests/runtime_test.zig` (navigation) |
+| H-48 | **Low.** `<object data="javascript:...">` was not checked; an element with the id `__lynZ` broke the z-index helpers. | `data` is a URL attribute on both sides; only a plain object is trusted. | `node.zig` "SSR: srcset checked…"; `tests/runtime_test.zig` (zindex) |
 | H-44 | **Medium.** CSV export kept formulas; CSV import had no limits. | `'` before formulas; 100,000 rows, 1,000,000 cells. | `admin.zig` "CSV input is bounded" (the export was checked by hand) |
 | H-36 | **Medium.** Work or memory that grows with input: JSON depth and keys, multipart boundaries, the limiter's sweep (quadratic), completed jobs, live channels, recorded events, cache entries. Redis and SMTP could hang a thread. | Limits, one-pass sweeps, timeouts. | `request.zig` "JSON bodies have a depth and a key limit", "multipart: long boundaries refused…"; `middleware.zig` "sweeping and evicting rate-limit buckets is one pass"; `queue.zig` "completed jobs are forgotten after a while"; `live.zig`, `events.zig`, `cache.zig` and `mail.zig` (H-36 tests) |
 | H-38 | **Medium.** One mail field could hold several recipients. An unreadable `X-Lyn-Hops` counted as the first hop. | One address per field; unreadable is a loop. | `mail.zig` "one recipient field is one recipient"; `mesh.zig` "mesh tokens…" |
@@ -51,7 +54,8 @@ short: run `lynz check`, add `enforce=false` to permissions that a page only lis
 `app.defineMiddleware`, and give your admins `admin.rbac`.
 
 Smaller ones: `Connection.inTransaction` and `EventBus.assertDispatched` take mutable pointers; write hooks run outside
-the connection's lock; multipart boundaries over 70 characters are refused; `lynz new` writes `.env` with mode 0600.
+the connection's lock; multipart boundaries over 70 characters are refused; elements with `html={...}` carry a `data-pe-html` attribute, and
+islands inside such content no longer start; `lynz new` writes `.env` with mode 0600.
 
 ## Left open
 
@@ -65,4 +69,6 @@ the connection's lock; multipart boundaries over 70 characters are refused; `lyn
 - No TLS for Redis and SMTP, and no limit on the time to connect (std has none yet).
 - Failed jobs and expired `DatabaseCache` rows are not pruned. Sessions, limits and revocations are per process.
 - The example apps have server functions without guards, which anyone can call in `lynz serve`.
+- `lyn.node.rawHtml` writes HTML as a part of the page, without an element to mark: islands in it start. Use `html` on an
+  element for HTML from others.
 - No automated test for the CSV export in `admin.html`.

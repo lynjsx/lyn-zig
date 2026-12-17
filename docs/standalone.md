@@ -330,6 +330,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **Redis and SMTP time out** after 10 and 30 seconds; one mail field holds one address. | Send one message per recipient. |
 | **Rate limits** count an IPv6 /64 as one address. | Nothing. |
 | **`ui:install` keeps existing files**, and Studio changes things only on `POST`. | Pass `--force` to replace a component. |
+| **`html={...}` content is inert**: islands inside it don't start. Navigation leaves downloads and sandboxed pages to the browser, and runs only scripts that the new page's CSP nonces allow. | Render islands as components, not inside an HTML string. |
 | **CSV export** puts `'` before formulas. | Strip it if another program reads the file. |
 
 ---
