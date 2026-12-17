@@ -19,6 +19,7 @@ const auth_mod = @import("../auth/auth.zig");
 const perms_mod = @import("../auth/permissions.zig");
 const sync_mod = @import("../core/sync.zig");
 const security = @import("../http/security.zig");
+const rpc_mod = @import("../http/rpc.zig");
 
 /// Admin session lifetime (server-side; the cookie gets the same Max-Age).
 pub const admin_session_ttl_sec: i64 = 8 * 3600;
@@ -103,6 +104,8 @@ pub const AdminPanel = struct {
     opts: AdminOptions,
     auth: ?*auth_mod.AuthManager = null,
     permissions: ?*perms_mod.Permissions = null,
+    /// Set by `attachRpc`.
+    rpc: ?*const rpc_mod.ServerRegistry = null,
     groups: std.ArrayList(AdminGroupMeta) = .empty,
     items: std.ArrayList(AdminItem) = .empty,
     login_limiter: middleware.RateLimiter,
@@ -135,6 +138,13 @@ pub const AdminPanel = struct {
     pub fn attachAuth(self: *AdminPanel, mgr: *auth_mod.AuthManager, perms: *perms_mod.Permissions) void {
         self.auth = mgr;
         self.permissions = perms;
+    }
+
+    /// Panels then also ask the guard of the server functions (`app.rpc.setGuard`) about the signed-in user: with the
+    /// requirements of the server function named by `fn_name`, if there is one (H-13). The admin password and local
+    /// dev mode have no user to ask about and are not limited. `registry` must outlive the panel.
+    pub fn attachRpc(self: *AdminPanel, registry: *const rpc_mod.ServerRegistry) void {
+        self.rpc = registry;
     }
 
     pub fn registerGroup(self: *AdminPanel, g: AdminGroupMeta) !void {
@@ -262,7 +272,7 @@ pub const AdminPanel = struct {
 
             const api_path = sub[5..];
             if (std.mem.eql(u8, api_path, "schema")) return self.apiSchema(req);
-            if (std.mem.eql(u8, api_path, "invoke")) return self.apiInvoke(req);
+            if (std.mem.eql(u8, api_path, "invoke")) return self.apiInvoke(req, access);
             if (std.mem.eql(u8, api_path, "rbac")) return self.apiRbacState(req);
             if (std.mem.eql(u8, api_path, "rbac/permissions")) return self.apiRbacPermissions(req, access);
             if (std.mem.eql(u8, api_path, "rbac/roles")) return self.apiRbacRoles(req, access);
@@ -729,7 +739,7 @@ pub const AdminPanel = struct {
         return jsonOwned(req.allocator, 200, try out.toOwnedSlice());
     }
 
-    fn apiInvoke(self: *AdminPanel, req: *Request) !Response {
+    fn apiInvoke(self: *AdminPanel, req: *Request, access: Access) !Response {
         var parsed = req.parseJsonBody(req.allocator) catch {
             return Response.jsonRaw(req.allocator, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
         };
@@ -748,6 +758,12 @@ pub const AdminPanel = struct {
                         return Response.jsonRaw(req.allocator, 403, "{\"ok\":false,\"error\":\"Missing required ability for admin item\"}");
                     }
                 }
+                if (self.rpc) |reg| if (access != .full) {
+                    const entry = reg.get(item.fn_name) orelse rpc_mod.RpcEntry{ .name = item.id, .handler = undefined };
+                    if (!reg.guardAllows(req, entry)) {
+                        return Response.jsonRaw(req.allocator, 403, "{\"ok\":false,\"error\":\"Forbidden\"}");
+                    }
+                };
                 const result_json = blk: {
                     self.handler_mu.lock();
                     defer self.handler_mu.unlock();
@@ -1533,6 +1549,52 @@ fn adminCall(adm: *AdminPanel, method: []const u8, path: []const u8, user: ?[]co
     var res = try AdminPanel.handleHttp(adm, &req);
     defer res.deinit();
     return res.status;
+}
+
+fn testPanel(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror![]u8 {
+    return allocator.dupe(u8, "1");
+}
+
+fn testFunction(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
+    return .{ .ok_json = try allocator.dupe(u8, "1") };
+}
+
+/// Suspended users pass nothing; everyone else needs the permission.
+fn testGuard(ctx: ?*anyopaque, req: *const Request, _: []const u8, _: bool, _: ?[]const u8, permission: ?[]const u8) bool {
+    const perms: *perms_mod.Permissions = @ptrCast(@alignCast(ctx.?));
+    if (std.mem.eql(u8, req.user_id orelse return false, "suspended")) return false;
+    return if (permission) |p| perms.allowed(req.user_id, p) else true;
+}
+
+test "admin panels ask the guard of the server functions (H-13)" {
+    const allocator = std.testing.allocator;
+    var perms = perms_mod.Permissions.init(allocator);
+    defer perms.deinit();
+    try perms.createRole("viewer", "Viewer", "");
+    try perms.setRolePermissions("viewer", &.{"reports.view"});
+    try perms.assignRoleToUser("vera", "viewer");
+    try perms.assignRoleToUser("suspended", "viewer");
+    var mgr = try auth_mod.AuthManager.init(allocator, "0123456789abcdef0123456789abcdef");
+    defer mgr.deinit();
+    mgr.attachPermissions(&perms);
+    var reg = rpc_mod.ServerRegistry.init(allocator);
+    defer reg.deinit();
+    try reg.register(.{ .name = "deleteTask", .handler = testFunction, .permission_key = "tasks.delete" });
+    reg.setGuard(testGuard, &perms);
+
+    var adm = AdminPanel.init(allocator, .{ .production = true, .ability = "reports.view" });
+    defer adm.deinit();
+    adm.attachAuth(&mgr, &perms);
+    adm.attachRpc(&reg);
+    try adm.register(.{ .id = "delete", .group = "Tasks", .panel_type = .action, .title = "Delete", .fn_name = "deleteTask", .handler = testPanel });
+    try adm.register(.{ .id = "count", .group = "Tasks", .panel_type = .stats, .title = "Count", .handler = testPanel });
+
+    const invoke = "/_lyn/admin/api/invoke";
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "POST", invoke, "vera", "{\"id\":\"count\"}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", invoke, "vera", "{\"id\":\"delete\"}"));
+    try std.testing.expectEqual(@as(u16, 403), try adminCall(&adm, "POST", invoke, "suspended", "{\"id\":\"count\"}"));
+    try perms.setRolePermissions("viewer", &.{ "reports.view", "tasks.delete" });
+    try std.testing.expectEqual(@as(u16, 200), try adminCall(&adm, "POST", invoke, "vera", "{\"id\":\"delete\"}"));
 }
 
 test "a limited admin can't grant, change or hand out more than they hold (H-45)" {

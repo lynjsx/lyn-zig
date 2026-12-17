@@ -2,7 +2,7 @@
 //! Supports both `//lyn:...` and `/// @...` syntax:
 //!   - `//lyn:route [METHOD] /path/{param}`
 //!   - `//lyn:auth [ability] [redirect=/login]`
-//!   - `//lyn:permission <key> [label="..."] [group="..."] [description="..."]`
+//!   - `//lyn:permission <key> [label="..."] [group="..."] [description="..."] [enforce=false]`
 //!   - `//lyn:admin group=<Tab> type=<stats|table|chart|log|detail|form|import|action|custom> ...`
 //!   - `//lyn:ratelimit <max> <decay> [key=name]`
 //!   - `//lyn:middleware Name1,Name2`
@@ -63,6 +63,8 @@ pub const PermissionDirective = struct {
     label: ?[]const u8 = null,
     group: ?[]const u8 = null,
     description: ?[]const u8 = null,
+    /// `enforce=false` only lists the key in the Admin Console; the function or page stays open.
+    enforce: bool = true,
 };
 
 pub const AdminDirective = struct {
@@ -100,6 +102,12 @@ pub const FunctionDirectives = struct {
     pub fn deinit(self: *FunctionDirectives, allocator: std.mem.Allocator) void {
         self.permissions.deinit(allocator);
         self.middlewares.deinit(allocator);
+    }
+
+    /// The permission a visitor needs for this page or function.
+    pub fn requiredPermission(self: *const FunctionDirectives) ?[]const u8 {
+        for (self.permissions.items) |p| if (p.enforce) return p.key;
+        return null;
     }
 };
 
@@ -183,6 +191,15 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
             if (is_key and tok.val.len > 0) keys += 1;
         }
         if (keys != 1) return "//lyn:permission takes one permission key";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "admin")) {
+        // A misspelled `ability=` would leave the panel to everyone in the console
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            const known = if (tok.key) |k| for ([_][]const u8{ "group", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" }) |n| {
+                if (std.ascii.eqlIgnoreCase(k, n)) break true;
+            } else false else false;
+            if (!known) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
+        }
     } else if (std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) {
         var numbers: usize = 0;
         var it = TokenKvIter.init(d.args);
@@ -236,6 +253,7 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         var label: ?[]const u8 = null;
         var group: ?[]const u8 = null;
         var desc: ?[]const u8 = null;
+        var enforce = true;
         var it = TokenKvIter.init(args_str);
         while (it.next()) |tok| {
             if (tok.key) |k| {
@@ -243,12 +261,13 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
                 if (std.ascii.eqlIgnoreCase(k, "label")) label = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "group") or std.ascii.eqlIgnoreCase(k, "category")) group = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "description")) desc = tok.val;
+                if (std.ascii.eqlIgnoreCase(k, "enforce") and std.ascii.eqlIgnoreCase(tok.val, "false")) enforce = false;
             } else if (key == null) {
                 key = tok.val;
             }
         }
         if (key) |k| {
-            try out.permissions.append(allocator, .{ .key = k, .label = label, .group = group, .description = desc });
+            try out.permissions.append(allocator, .{ .key = k, .label = label, .group = group, .description = desc, .enforce = enforce });
         }
     } else if (std.ascii.eqlIgnoreCase(kind, "admin")) {
         var adm: AdminDirective = out.admin orelse .{};

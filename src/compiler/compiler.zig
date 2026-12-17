@@ -196,12 +196,23 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
             const directives = try dir.parseCommentBlock(allocator, comment_lines.items);
             var auths: usize = 0;
             var limits: usize = 0;
+            var reported_permissions = false;
             for (comment_lines.items) |line| {
                 const off = @intFromPtr(line.ptr) - @intFromPtr(source.ptr);
                 try attached.put(allocator, off, {});
                 const d = dir.looksLikeDirective(line) orelse continue;
                 if (d.exact and std.ascii.eqlIgnoreCase(d.kind, "auth")) auths += 1;
                 if (d.exact and std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) limits += 1;
+                if (d.exact and std.ascii.eqlIgnoreCase(d.kind, "permission")) {
+                    var required: usize = 0;
+                    for (directives.permissions.items) |perm| required += @intFromBool(perm.enforce);
+                    if (required > 1) {
+                        // Once per function: on the first line
+                        if (!reported_permissions) try reportDirective(&result, allocator, source, off, path, .err, "only one //lyn:permission is checked: add enforce=false to those that only list a key for the Admin Console");
+                        reported_permissions = true;
+                        continue;
+                    }
+                }
                 const problem = if (auths > 1 or limits > 1) "only the last of several //lyn:auth or //lyn:ratelimit lines counts: keep one" else dir.directiveProblem(d) orelse continue;
                 try reportDirective(&result, allocator, source, off, path, .err, problem);
             }
@@ -994,6 +1005,8 @@ test "guards that would be ignored are errors (H-13)" {
         "//lyn:ratelimit 0 60\npub fn f() void {}\n", // would be no limit
         "/// @auth admin\n\npub fn f() void {}\n",
         "//lyn:auth admin\nexport fn f() void {}\n", // not a function the compiler reads
+        "//lyn:permission a.view\n//lyn:permission a.edit\npub fn f() void {}\n", // only the first would be checked
+        "//lyn:admin group=A abilty=a.run\npub fn f() void {}\n", // would be open to everyone in the console
     }) |source| {
         var c = try compileSource(a, source, "api.lynz");
         defer c.deinit();
@@ -1005,6 +1018,7 @@ test "guards that would be ignored are errors (H-13)" {
     for ([_][]const u8{
         "//lyn:route GET /x\n//lyn:auth admin redirect=/login\n//lyn:ratelimit 10 60 key=login\n//lyn:permission a.b label=\"A, b\" group=\"G\"\n/// @param x what\npub fn f() void {}\n",
         "//lyn:auth\npub fn f() void {}\n",
+        "//lyn:permission a.view\n//lyn:permission a.edit label=\"Edit\" enforce=false\npub fn f() void {}\n",
         "pub fn P() lyn.Node {\n    return (<pre>\n//lyn:auth admin\n</pre>);\n}\n",
     }) |source| {
         var c = try compileSource(a, source, "api.lynz");

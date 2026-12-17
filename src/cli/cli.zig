@@ -473,7 +473,7 @@ fn serveGuard(raw: ?*anyopaque, req: *const req_mod.Request, _: []const u8, auth
 }
 
 /// Puts the `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` directives of the project on its routes and server
-/// functions (H-13). On a page `//lyn:permission` only declares keys, for the elements that use them.
+/// functions (H-13).
 fn applyDirectives(app: *app_mod.App, scan: *const project.ProjectScan, adm: *admin_mod.AdminPanel) void {
     app.rpc.setGuard(serveGuard, adm);
     for (scan.files.items) |f| {
@@ -483,11 +483,13 @@ fn applyDirectives(app: *app_mod.App, scan: *const project.ProjectScan, adm: *ad
                 if (!std.mem.eql(u8, r.name, fnm.name) or !std.mem.eql(u8, r.source_file, f.source_path)) continue;
                 applyTo(r, d);
                 if (d.auth) |a| r.auth_redirect = a.redirect;
-                // `lynz serve` has no middlewares of the project: in production such a route is refused
+                // `lynz serve` has no middlewares of the project: in production what names one is refused
                 if (app.production) r.middlewares = d.middlewares.items;
-                if (r.kind == .page) r.permission_key = null;
             }
-            if (!fnm.is_component) if (app.rpc.entries.getPtr(fnm.name)) |e| applyTo(e, d);
+            if (!fnm.is_component) if (app.rpc.entries.getPtr(fnm.name)) |e| {
+                applyTo(e, d);
+                if (app.production and d.middlewares.items.len > 0) e.middlewares = d.middlewares.items;
+            };
         }
     }
 }
@@ -497,7 +499,7 @@ fn applyTo(entry: anytype, d: *const directives_mod.FunctionDirectives) void {
         entry.auth_required = true;
         entry.auth_ability = a.ability;
     }
-    if (d.permissions.items.len > 0) entry.permission_key = d.permissions.items[0].key;
+    if (d.requiredPermission()) |key| entry.permission_key = key;
     if (d.rate_limit) |rl| {
         entry.rate_limit_max = rl.max;
         entry.rate_limit_decay = rl.decay_seconds;
@@ -1743,8 +1745,18 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
         \\pub fn wipe() ![]const u8 { return "{}"; }
         \\
     });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/reports.lynz", .data =
+        \\//lyn:permission reports.view label="View reports"
+        \\pub fn Reports() lyn.Node { return (<main>secret</main>); }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/audited.lynz", .data =
+        \\//lyn:middleware AuditLog
+        \\pub fn audited() ![]const u8 { return "{}"; }
+        \\
+    });
     try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/index.lynz", .data =
-        \\//lyn:permission tasks.delete label="Delete"
+        \\//lyn:permission tasks.delete label="Delete" enforce=false
         \\pub fn Index() lyn.Node {
         \\    var link = lyn.state("javascript:alert(1)");
         \\    var job = lyn.liveChannel("job:42", "0");
@@ -1772,6 +1784,7 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
         .handler = reachedHandler,
     });
     try app.rpc.register(.{ .name = "wipe", .handler = reachedFunction });
+    try app.rpc.register(.{ .name = "audited", .handler = reachedFunction });
     applyDirectives(&app, &scan, &adm);
 
     const call = struct {
@@ -1792,6 +1805,8 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
     try std.testing.expectEqual(@as(u16, 401), try call(&app, "GET", "/api/manage", null, ""));
     try std.testing.expectEqual(@as(u16, 401), try call(&app, "POST", "/_lyn/rpc", null, rpc_body));
     try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/", null, ""));
+    try std.testing.expectEqual(@as(u16, 401), try call(&app, "GET", "/reports", null, ""));
+    try std.testing.expectError(error.UnknownMiddleware, call(&app, "POST", "/_lyn/rpc", null, "{\"fn\":\"audited\"}"));
     try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/api/open", null, ""));
     try std.testing.expectEqual(@as(u16, 200), try call(&app, "GET", "/api/open", null, ""));
     try std.testing.expectEqual(@as(u16, 429), try call(&app, "GET", "/api/open", null, ""));

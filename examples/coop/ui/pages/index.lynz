@@ -6,7 +6,7 @@ pub fn coopSwitchPersona(member_id: i64) ![]const u8 {
 }
 
 //lyn:route GET /
-//lyn:permission coop.member label="Access Member Portal" group="Coop"
+//lyn:permission coop.member label="Access Member Portal" group="Coop" enforce=false
 pub fn Index() lyn.Node {
     var memberName = lyn.state("Maria Santos");
     var shareCapital = lyn.state(45000);

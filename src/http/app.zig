@@ -105,6 +105,7 @@ pub const App = struct {
     /// Registers a middleware for the routes that name it in `RouteEntry.middlewares`.
     pub fn defineMiddleware(self: *App, name: []const u8, func: middleware.MiddlewareFn, ctx: ?*anyopaque) !void {
         try self.named.use(name, func, ctx);
+        try self.rpc.named.use(name, func, ctx);
     }
 
     pub fn mountStudio(self: *App, handler: router_mod.HandlerFn, ctx: ?*anyopaque) void {
@@ -605,4 +606,24 @@ test "a path that reaches a route is the one its middleware sees, and named midd
     var res = try app.handle(&req);
     defer res.deinit();
     try std.testing.expectEqual(@as(u16, 403), res.status);
+
+    // Server functions too
+    try app.rpc.register(.{ .name = "wipe", .handler = plainFunction, .middlewares = &.{"staffOnly"} });
+    try app.rpc.register(.{ .name = "typo", .handler = plainFunction, .middlewares = &.{"stafOnly"} });
+    try app.rpc.register(.{ .name = "open", .handler = plainFunction });
+    var call = try Request.init(allocator, "POST", "/_lyn/rpc");
+    defer call.deinit();
+    try call.addHeader("X-Lyn-Rpc", "1");
+    call.body = "{\"fn\":\"typo\"}";
+    try std.testing.expectError(error.UnknownMiddleware, app.handle(&call));
+    for ([_][]const u8{ "{\"fn\":\"wipe\"}", "{\"fn\":\"open\"}" }, [_]u16{ 403, 200 }) |body, status| {
+        call.body = body;
+        var r = try app.handle(&call);
+        defer r.deinit();
+        try std.testing.expectEqual(status, r.status);
+    }
+}
+
+fn plainFunction(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
+    return .{ .ok_json = try allocator.dupe(u8, "1") };
 }

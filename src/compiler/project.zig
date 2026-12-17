@@ -213,6 +213,19 @@ pub const ProjectScan = struct {
                 {
                     const rel_page = entry.path[6..]; // strip "pages/"
                     const inferred = try router.RouteTable.filePathToRoute(allocator, rel_page);
+                    // Only the first component of a page file is the page
+                    if (guarded(&f.directives)) for (result.routes.items) |r| {
+                        if (!std.mem.eql(u8, r.path, inferred) or !std.mem.eql(u8, r.method, "GET")) continue;
+                        try result.diagnostics.append(allocator, .{
+                            .file = full_path,
+                            .line = f.line,
+                            .col = 1,
+                            .severity = .err,
+                            .code = compiler.directive_code,
+                            .message = "this component is not the page (another one has its path already), so its //lyn: guards would not run: put them on the page",
+                        });
+                        break;
+                    };
                     try result.routes.append(allocator, .{
                         .method = try allocator.dupe(u8, "GET"),
                         .path = inferred,
@@ -221,14 +234,14 @@ pub const ProjectScan = struct {
                         .source_file = try allocator.dupe(u8, full_path),
                         .auth_ability = if (f.directives.auth) |a| (if (a.ability) |ab| try allocator.dupe(u8, ab) else null) else null,
                     });
-                } else if (f.is_component and (f.directives.auth != null or f.directives.rate_limit != null or f.directives.middlewares.items.len > 0)) {
+                } else if (f.is_component and guarded(&f.directives)) {
                     try result.diagnostics.append(allocator, .{
                         .file = full_path,
                         .line = f.line,
                         .col = 1,
                         .severity = .err,
                         .code = compiler.directive_code,
-                        .message = "//lyn:auth, //lyn:ratelimit and //lyn:middleware have no effect on a component without a route: put them on the page",
+                        .message = "//lyn:auth, //lyn:permission, //lyn:ratelimit and //lyn:middleware do not run for a component without a route: put them on the page, or permission=\"key\" on the element (enforce=false only lists a key)",
                     });
                 }
             }
@@ -261,6 +274,10 @@ pub const ProjectScan = struct {
         return written;
     }
 };
+
+fn guarded(d: *const @import("directives.zig").FunctionDirectives) bool {
+    return d.auth != null or d.rate_limit != null or d.middlewares.items.len > 0 or d.requiredPermission() != null;
+}
 
 pub const DiagFormat = enum { text, github, json };
 
@@ -372,4 +389,44 @@ test "diagnostic formatting in text, github, and json" {
     const js = try formatDiagnostics(allocator, &diags, .json);
     defer allocator.free(js);
     try std.testing.expect(std.mem.indexOf(u8, js, "\"code\":\"LYNZ003\"") != null);
+}
+
+test "a guard on something that never runs it is an error (H-13)" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const guards = [_][]const u8{ "//lyn:auth admin", "//lyn:permission a.view", "//lyn:ratelimit 5 60", "//lyn:middleware Audit" };
+    const Target = struct { file: []const u8, source: []const u8, runs: bool };
+    for ([_]Target{
+        .{ .file = "ui/pages/index.lynz", .source = "pub fn Index() lyn.Node { return (<main>x</main>); }\n", .runs = true },
+        .{ .file = "ui/Any.lynz", .source = "//lyn:route GET /any\npub fn Any() lyn.Node { return (<main>x</main>); }\n", .runs = true },
+        .{ .file = "ui/api.lynz", .source = "//lyn:route GET /api/x\npub fn x() ![]const u8 { return \"1\"; }\n", .runs = true },
+        .{ .file = "ui/api.lynz", .source = "pub fn x() ![]const u8 { return \"1\"; }\n", .runs = true },
+        .{ .file = "ui/pages/layout.lynz", .source = "pub fn Layout(slot: lyn.Node) lyn.Node { return (<main>{slot}</main>); }\n", .runs = false },
+        .{ .file = "ui/pages/not_found.lynz", .source = "pub fn NotFound() lyn.Node { return (<main>x</main>); }\n", .runs = false },
+        .{ .file = "ui/components/Card.lynz", .source = "pub fn Card() lyn.Node { return (<div>x</div>); }\n", .runs = false },
+    }) |target| for (guards) |guard| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "ui/pages");
+        try tmp.dir.createDirPath(io, "ui/components");
+        const source = try std.fmt.allocPrint(allocator, "{s}\n{s}", .{ guard, target.source });
+        defer allocator.free(source);
+        try tmp.dir.writeFile(io, .{ .sub_path = target.file, .data = source });
+        try expectDirectiveErrors(io, &tmp.sub_path, !target.runs);
+    };
+
+    // The second component of a page file is not the page
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ui/pages");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/index.lynz", .data = "pub fn Index() lyn.Node { return (<Row />); }\n//lyn:auth admin\npub fn Row() lyn.Node { return (<p>x</p>); }\n" });
+    try expectDirectiveErrors(io, &tmp.sub_path, true);
+}
+
+fn expectDirectiveErrors(io: std.Io, sub_path: []const u8, expected: bool) !void {
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}", .{sub_path});
+    defer std.testing.allocator.free(root);
+    var scan = try ProjectScan.scan(std.testing.allocator, io, root);
+    defer scan.deinit();
+    try std.testing.expectEqual(expected, scan.hasDirectiveErrors());
 }

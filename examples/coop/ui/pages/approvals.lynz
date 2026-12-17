@@ -11,7 +11,7 @@ pub fn coopRejectLoan(loan_id: i64) ![]const u8 {
 }
 
 //lyn:route GET /approvals
-//lyn:permission coop.approve label="Approve Cooperative Loans" group="Coop"
+//lyn:permission coop.approve label="Approve Cooperative Loans" group="Coop" enforce=false
 pub fn Approvals() lyn.Node {
     var pending = lyn.state(2);
     var logMsg = lyn.state("2 loan applications awaiting Credit Committee review");
