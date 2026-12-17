@@ -510,7 +510,7 @@ pub const DemoRuntime = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const sku = argStr(args, 0, "uji-matcha");
-        const qty = @max(@as(i64, 1), argInt(args, 1, 1));
+        const qty = argIntIn(args, 1, 1, 1, 1000);
         var total: i64 = 0;
         if (self.conn) |*c| {
             _ = try c.execute(
@@ -519,7 +519,7 @@ pub const DemoRuntime = struct {
             );
             total = try self.scalarInt("SELECT COALESCE(SUM(qty), 0) FROM site_cart", &.{});
         } else {
-            self.fallback_cart += qty;
+            self.fallback_cart +|= qty;
             total = self.fallback_cart;
         }
         return .{ .ok_json = try std.fmt.allocPrint(allocator, "{d}", .{total}) };
@@ -534,11 +534,10 @@ pub const DemoRuntime = struct {
         const prio = argStr(args, 1, "medium");
         var id: i64 = 1;
         if (self.conn) |*c| {
-            _ = try c.execute("INSERT INTO tasks (title, priority, col) VALUES (?, ?, 'todo')", &.{
+            id = try c.insert("INSERT INTO tasks (title, priority, col) VALUES (?, ?, 'todo')", &.{
                 .{ .text = title },
                 .{ .text = prio },
             });
-            id = c.lastInsertId();
         } else {
             self.fallback_tasks_open += 1;
             id = self.fallback_tasks_open + self.fallback_tasks_done;
@@ -582,7 +581,7 @@ pub const DemoRuntime = struct {
         const self: *DemoRuntime = @ptrCast(@alignCast(raw_ctx.?));
         self.mu.lock();
         defer self.mu.unlock();
-        const sprint_id = argInt(args, 0, 3);
+        const sprint_id = argIntIn(args, 0, 3, 0, 1_000_000);
         const done = if (self.conn != null)
             try self.scalarInt("SELECT COUNT(*) FROM tasks WHERE col = 'done'", &.{})
         else
@@ -614,11 +613,10 @@ pub const DemoRuntime = struct {
         const stype = argStr(args, 1, "day");
         var id: i64 = 104;
         if (self.conn) |*c| {
-            _ = try c.execute(
+            id = try c.insert(
                 "INSERT INTO roster_shifts (dept, shift_type, role, status) VALUES (?, ?, 'Staff Clinician', 'open')",
                 &.{ .{ .text = dept }, .{ .text = stype } },
             );
-            id = c.lastInsertId();
         } else {
             self.fallback_shifts_open += 1;
         }
@@ -686,7 +684,7 @@ pub const DemoRuntime = struct {
         const self: *DemoRuntime = @ptrCast(@alignCast(raw_ctx.?));
         self.mu.lock();
         defer self.mu.unlock();
-        const amount = @max(@as(i64, 1), argInt(args, 0, 1000));
+        const amount = argIntIn(args, 0, 1000, 1, 10_000_000);
         var bal: i64 = 0;
         if (self.conn) |*c| {
             _ = try c.execute(
@@ -698,7 +696,7 @@ pub const DemoRuntime = struct {
                 &.{},
             );
         } else {
-            self.fallback_coop_savings += amount;
+            self.fallback_coop_savings +|= amount;
             bal = self.fallback_coop_savings;
         }
         return .{ .ok_json = try std.fmt.allocPrint(allocator, "{d}", .{bal}) };
@@ -708,7 +706,7 @@ pub const DemoRuntime = struct {
         const self: *DemoRuntime = @ptrCast(@alignCast(raw_ctx.?));
         self.mu.lock();
         defer self.mu.unlock();
-        const amount = @max(@as(i64, 1), argInt(args, 0, 1000));
+        const amount = argIntIn(args, 0, 1000, 1, 10_000_000);
         var bal: i64 = 0;
         if (self.conn) |*c| {
             _ = try c.execute(
@@ -730,8 +728,8 @@ pub const DemoRuntime = struct {
         const self: *DemoRuntime = @ptrCast(@alignCast(raw_ctx.?));
         self.mu.lock();
         defer self.mu.unlock();
-        const principal = @max(@as(i64, 1000), argInt(args, 0, 20000));
-        const months = @max(@as(i64, 3), argInt(args, 1, 12));
+        const principal = argIntIn(args, 0, 20000, 1000, 10_000_000);
+        const months = argIntIn(args, 1, 12, 3, 360);
         var loan_id: i64 = 3;
         if (self.conn) |*c| {
             var qr = try c.query(
@@ -741,11 +739,10 @@ pub const DemoRuntime = struct {
             );
             defer qr.deinit();
             const member_name = if (qr.rows.items.len > 0) (qr.rows.items[0].getText("name") orelse "Maria Santos") else "Maria Santos";
-            _ = try c.execute(
+            loan_id = try c.insert(
                 "INSERT INTO coop_loans (member, purpose, principal_php, months, status) VALUES (?, 'Member Loan', ?, ?, 'pending')",
                 &.{ .{ .text = member_name }, .{ .int = principal }, .{ .int = months } },
             );
-            loan_id = c.lastInsertId();
         } else {
             self.fallback_coop_pending += 1;
         }
@@ -878,6 +875,12 @@ fn argInt(args: std.json.Value, idx: usize, default_val: i64) i64 {
     return default_val;
 }
 
+/// An integer argument that is added to or multiplied: kept in a range where that can't overflow. An i64 from the
+/// client can, and an overflow stops the whole server in safe builds.
+fn argIntIn(args: std.json.Value, idx: usize, default_val: i64, min: i64, max: i64) i64 {
+    return std.math.clamp(argInt(args, idx, default_val), min, max);
+}
+
 fn jsonQuote(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     var w: std.Io.Writer.Allocating = .init(allocator);
     errdefer w.deinit();
@@ -954,4 +957,26 @@ test "DemoRuntime persists cart, tasks, roster shifts, and coop savings/loans in
     const hydrated = (try demo.hydrateStateJson(allocator, "examples/coop", "Index", "savingsBalance")).?;
     defer allocator.free(hydrated);
     try std.testing.expectEqualStrings("33500", hydrated);
+}
+
+test "extreme integers in server function arguments don't overflow (H-24)" {
+    const allocator = std.testing.allocator;
+    var demo = try DemoRuntime.init(allocator, ":memory:");
+    defer demo.deinit();
+    var req = try req_mod.Request.init(allocator, "POST", "/_lyn/rpc");
+    defer req.deinit();
+    var p = try std.json.parseFromSlice(std.json.Value, allocator, "[9223372036854775807, 9223372036854775807]", .{});
+    defer p.deinit();
+    var sku = try std.json.parseFromSlice(std.json.Value, allocator, "[\"uji-matcha\", 9223372036854775807]", .{});
+    defer sku.deinit();
+    const self: *anyopaque = &demo;
+    for (0..2) |_| {
+        for ([_]rpc_mod.RpcHandlerFn{ DemoRuntime.rpcComputeSprintVelocity, DemoRuntime.rpcCoopDeposit, DemoRuntime.rpcCoopWithdraw, DemoRuntime.rpcCoopApplyLoan }) |f| {
+            allocator.free((try f(self, allocator, &req, p.value)).ok_json);
+        }
+        const total = (try DemoRuntime.rpcSiteAddToCart(self, allocator, &req, sku.value)).ok_json;
+        defer allocator.free(total);
+        // SUM(qty) used to fail with "integer overflow" from the second call on, and the page with it
+        try std.testing.expect(try std.fmt.parseInt(i64, total, 10) <= 10_000);
+    }
 }

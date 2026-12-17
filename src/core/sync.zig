@@ -11,8 +11,13 @@ pub const Mutex = struct {
             if (spins < 32) {
                 std.atomic.spinLoopHint();
                 spins += 1;
-            } else {
+            } else if (spins < 256 or @import("builtin").os.tag == .windows) {
                 std.Thread.yield() catch std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                // Held for long (a slow query): wait without using up a processor
+                const pause: std.posix.timespec = .{ .sec = 0, .nsec = 100_000 };
+                _ = std.posix.system.nanosleep(&pause, null);
             }
         }
     }
