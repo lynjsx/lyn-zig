@@ -1258,7 +1258,7 @@ pub const Emitter = struct {
                 try self.w(");");
             },
             .assign => |a| {
-                if (std.mem.indexOfScalar(u8, a.op, '%') != null and a.op.len > 2 or std.mem.indexOfScalar(u8, a.op, '|') != null and a.op.len > 2) {
+                if ((std.mem.indexOfScalar(u8, a.op, '%') != null and a.op.len > 2) or (std.mem.indexOfScalar(u8, a.op, '|') != null and a.op.len > 2)) {
                     return self.failFmt(s.start, "'{s}' (wrapping or saturating arithmetic) is not supported in browser code", .{a.op});
                 }
                 try self.assignTarget(a.target);
