@@ -15,7 +15,8 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
     prefetched: new Map(),
     current: null,
     active: new Set(),
-    announcer: null
+    announcer: null,
+    loaded: new Set() // the script files navigations loaded (see loadScripts)
   };
   const PREFETCH_MS = 10000;
 
@@ -137,18 +138,56 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
     return !nonces || nonces.indexOf(script.nonce || script.getAttribute('nonce') || '') >= 0;
   }
 
-  /** Runs a script from a fetched page (component registrations) with this page's CSP nonce. */
-  function runScript(code) {
+  /** The component a script's code is for, when it holds the code of just one (lyn.guard("Name", ...)); else null. */
+  function scriptComponent(code) {
+    const re = /__lyn\.guard\(\s*("(?:[^"\\\n]|\\.)*")/g;
+    const first = re.exec(code);
+    if (!first || re.exec(code)) return null;
+    try {
+      return JSON.parse(first[1]);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /**
+   * Runs a script from a fetched page (component registrations) with this page's CSP nonce. Like the page's own
+   * scripts on a first load, each runs on its own: one that throws is reported (where: 'navigating', 'hot reload')
+   * and the scripts after it still run, so one broken island never takes down the others.
+   */
+  function runScript(code, where) {
+    const failed = (err) => {
+      if (typeof lyn.report === 'function') lyn.report(err, scriptComponent(code), where || 'navigating');
+      else if (typeof console !== 'undefined') console.error('[Lyn] ' + (where || 'navigating') + ' failed:', err);
+    };
     if (typeof lyn.evalScript === 'function') {
-      lyn.evalScript(code);
+      try {
+        lyn.evalScript(code);
+      } catch (err) {
+        failed(err);
+      }
       return;
     }
     const el = document.createElement('script');
     const nonce = scriptNonce();
     if (nonce) el.setAttribute('nonce', nonce);
     el.textContent = code;
-    document.body.appendChild(el);
-    el.parentNode.removeChild(el);
+    // A browser doesn't throw an added script's error to the code that added it: it fires "error" on the window
+    // while the script runs. Taken there, it is reported like the others, once (not also as uncaught).
+    const onError = (event) => {
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      failed(event && event.error !== undefined && event.error !== null ? event.error : new Error((event && event.message) || 'the script failed'));
+    };
+    const listen = typeof global.addEventListener === 'function' && typeof global.removeEventListener === 'function';
+    if (listen) global.addEventListener('error', onError);
+    try {
+      document.body.appendChild(el);
+    } catch (err) {
+      failed(err);
+    } finally {
+      if (listen) global.removeEventListener('error', onError);
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }
   }
 
   /** Adds the new page's <head> elements this document doesn't have yet (stylesheets, meta tags). */
@@ -183,13 +222,69 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
     }
   }
 
+  /**
+   * Loads the scripts with a src that the new page has in its <body> and this one doesn't: the runtime modules
+   * (blocks.js, server.js, ...) of a server that serves them as files of their own. A page loaded directly runs
+   * them before its components, so the components of the new page wait for them too. A script that fails to load
+   * is the islands' to report (the module they need is not on the page).
+   */
+  async function loadScripts(next, newSlot, nonces) {
+    const have = nav.loaded;
+    for (const el of Array.from(document.querySelectorAll('script[src]'))) have.add(new URL(el.getAttribute('src'), global.location.href).href);
+    for (const el of Array.from(next.querySelectorAll('script[src]'))) {
+      if (newSlot.contains(el) || (next.head && next.head.contains(el))) continue; // (the head's are mergeHead's)
+      const type = (el.getAttribute('type') || '').trim().toLowerCase();
+      if (type !== '' && type !== 'module' && !/^(text|application)\/(javascript|ecmascript)$/.test(type)) continue;
+      const src = new URL(el.getAttribute('src'), global.location.href).href;
+      if (have.has(src)) continue;
+      have.add(src);
+      if (typeof lyn.loadScript === 'function') {
+        await lyn.loadScript(src);
+        continue;
+      }
+      await new Promise((resolve) => {
+        const s = document.createElement('script');
+        for (const attr of Array.from(el.attributes)) s.setAttribute(attr.name, attr.value);
+        const nonce = scriptNonce();
+        // (as in mergeHead: this page's policy decides about the host; only a script the new page allowed gets the nonce)
+        if (nonce && allowedBy(nonces, el)) s.setAttribute('nonce', nonce);
+        s.async = false;
+        s.onload = s.onerror = () => resolve();
+        document.body.appendChild(s);
+      });
+    }
+  }
+
+  /**
+   * The new page's island state (<script type="application/json" data-pe-state>) that is outside its slot, where a
+   * server may write it (at the end of the <body>): it replaces this page's state of the same island id, so an
+   * island of the new page never starts from the state of an island of the page before it.
+   */
+  function swapState(next, newSlot, oldSlot) {
+    const sel = 'script[type="application/json"][data-pe-state]';
+    // Only the state of the islands that come in with the slot: those outside it stay as they are
+    const ids = new Set(Array.from(newSlot.querySelectorAll('[data-pe-id]')).map((el) => el.getAttribute('data-pe-id')));
+    if (ids.size === 0) return;
+    for (const el of Array.from(document.querySelectorAll(sel))) {
+      if (ids.has(el.getAttribute('data-pe-state')) && !oldSlot.contains(el) && el.parentNode) el.parentNode.removeChild(el);
+    }
+    for (const el of Array.from(next.querySelectorAll(sel))) {
+      if (!ids.has(el.getAttribute('data-pe-state')) || newSlot.contains(el) || inHtml(el)) continue;
+      const s = document.createElement('script');
+      s.setAttribute('type', 'application/json');
+      s.setAttribute('data-pe-state', el.getAttribute('data-pe-state'));
+      s.textContent = el.textContent;
+      document.body.appendChild(s);
+    }
+  }
+
   function setMeta(name, value) {
     const el = document.querySelector('meta[name="' + name + '"]');
     if (el) el.setAttribute('content', value);
   }
 
-  /** Swaps the new page in below the deepest shared layout. Returns false if it can't. */
-  function swapPage(next, nonces) {
+  /** Swaps the new page in below the deepest shared layout. Returns (a promise of) its slot, or null if it can't. */
+  async function swapPage(next, nonces) {
     const before = layoutsOf(document);
     const after = layoutsOf(next);
     let shared = 0;
@@ -202,15 +297,17 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
     document.title = next.title;
     setMeta('lyn-layouts', after.join(','));
     mergeHead(next, nonces);
+    swapState(next, newSlot, oldSlot);
 
     // onMount cleanups (intervals, listeners) of what leaves the page
     for (const node of Array.from(oldSlot.childNodes)) lyn.unmount(node);
     while (oldSlot.childNodes.length) oldSlot.removeChild(oldSlot.childNodes[0]);
     for (const node of Array.from(newSlot.childNodes)) oldSlot.appendChild(node);
 
+    await loadScripts(next, newSlot, nonces);
     // One script, or while debugging, the runtime's part and then each component's
     for (const script of Array.from(next.querySelectorAll('script[data-lyn-components]'))) {
-      if (allowedBy(nonces, script)) runScript(script.textContent);
+      if (allowedBy(nonces, script)) runScript(script.textContent, 'navigating');
     }
     hydrateAll();
     return oldSlot;
@@ -338,7 +435,8 @@ __lyn.extend('nav', ({ global, lyn, hydrateAll, rpcUrl, pageUrl, whenReady, inHt
       if (opts.replace) global.history.replaceState(state, '', finalUrl.href);
       else global.history.pushState(state, '', finalUrl.href);
     }
-    const slot = swapPage(next, page.nonces);
+    const slot = await swapPage(next, page.nonces);
+    if (seq !== nav.seq) return; // a newer navigation started while the page's scripts loaded
     if (!slot) {
       fullLoad(finalUrl.href);
       return;

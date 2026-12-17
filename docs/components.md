@@ -110,9 +110,26 @@ Each parameter needs its attribute (an optional `?T` parameter may be left out),
 - `lyn.map(items, (item) => <markup/>)` renders one piece of markup per item; the function may take the index as a second parameter. Its body is one markup expression (no `{ ... }` block).
 - `if (cond) <a/> else <b/>` picks markup; `if (cond) x else y` picks a value.
 - When these read state, the browser renders them again when the state changes. In a list that the browser renders, component tags are not allowed (`LYNZ013`): write the markup there.
+- Give list items a `key={...}` (an id) when the list can change order: the browser then moves the existing rows instead of rewriting them, and an `<input>` in a moved row keeps the focus and its caret.
 - Anything else in `{...}` is a Zig expression run by the server, and also by the browser when it reads state.
 
 Values are shown the same way on the server and in the browser: integers and floats as Zig's `{d}` writes them (`0.30000000000000004`, `-0`, `1e21` as `1000000000000000000000`), strings as they are, `true`/`false` and `null` as nothing, and a list as its items one after the other. A value that only the server has (a parameter, a constant) is rendered once and never changes in the browser.
+
+On the first load the browser keeps the text the server wrote for a number it would write another way, until that value changes. An `i64` past 2^53 (`9007199254740993`) is held rounded in the browser (`9007199254740992`), so the page keeps showing the server's digits instead of changing on load. `{n}{n}` with `n = 0` stays `00`.
+
+### When Browser Code Fails
+
+Each island runs on its own. When an island's code throws, Lyn reports the error with `console.error` and a `lyn:error` event on `window` (`event.detail` holds `error`, `component` and `where`). The other islands on the page keep working. This applies when:
+
+- an island throws while it registers or on its first render (`where` is `registering` or `hydrating`): it stays as the server rendered it;
+- an event handler, a binding or an update throws (`updating`, `updating block N`, ...): the island keeps its last good markup;
+- one component's script fails after SPA navigation (`navigating`) or after a hot reload (`hot reload`): the scripts after it still run.
+
+Each island's code is wrapped in `__lyn.guard("Name", ...)`, so a report names its component. To log the errors yourself, listen for them:
+
+```js
+window.addEventListener("lyn:error", (e) => console.warn(e.detail.component, e.detail.where, e.detail.error));
+```
 
 ### Text Inside `<script>` and `<style>`
 

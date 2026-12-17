@@ -8,7 +8,8 @@ const Attr = lyn.Attr;
 const el = lyn.node.el;
 const text = lyn.node.text;
 
-/// As the compiler writes components: a counter, and a list of notes whose rows have HTML from others and a button.
+/// As the compiler writes components: a counter, a list of notes whose rows have HTML from others and a button, and
+/// (as no compiled markup does) elements whose tag names come from data.
 const components =
     \\__lyn.register("Counter", {
     \\  events: [{ el: 0, event: "click", fn: (s, p, e) => { s.n++; } }],
@@ -21,6 +22,9 @@ const components =
     \\      (r, v, o) => { v[o] = __pe.h("div", { "class": "body", "html": r.body }); },
     \\      [(s, p, e, r) => { s.log = s.log.concat(["deleted " + r.id]); }])
     \\  }
+    \\});
+    \\__lyn.register("Tags", {
+    \\  blocks: { 0: (s, p) => s.tags.map((t) => __pe.h(t, { "class": "made" }, "x")) }
     \\});
 ;
 
@@ -43,7 +47,7 @@ fn page(a: Allocator, title: []const u8) ![]u8 {
     return pg.renderDocument(a, try lyn.node.render(a, el("h1", &.{}, &.{text(title)})));
 }
 
-test "html={...} content reaches no handler or island, and navigation swaps in only pages" {
+test "html={...} content reaches no handler or island, navigation swaps in only pages, __pe.h makes no script" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -73,6 +77,8 @@ test "html={...} content reaches no handler or island, and navigation swaps in o
             el("ul", &.{}, &.{lyn.node.rawHtml("<!--pe:b:0--><!--/pe:b:0-->")}),
             el("p", &.{}, &.{lyn.node.rawHtml("<!--pe:t:0--><!--/pe:t:0-->")}),
         }) },
+        // Tag names from data, as no compiled markup has them: script and base are never made
+        .{ "tags.html", try island(a, "Tags", "{\"tags\":[]}", &.{el("div", &.{Attr.str("class", "out")}, &.{lyn.node.rawHtml("<!--pe:b:0--><!--/pe:b:0-->")})}) },
         .{ "pages.json", pages },
     }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
 

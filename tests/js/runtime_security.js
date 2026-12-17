@@ -102,6 +102,27 @@ const scenarios = {
     assert.ok(__pe.zig.zIndexNext('modal') > first, 'and it is kept from then on');
   },
 
+  /**
+   * __pe.h never makes a <script> (any case, SVG too) or a <base>, nor anything for what isn't a tag name: a port that
+   * passed a tag from data would run it. Nothing is rendered for one, and it is reported once per component and name.
+   */
+  async tags() {
+    const { $, errors, settle } = page('tags.html');
+    const S = $('[data-pe-comp]').__peState;
+    const tags = ['script', 'SCRIPT', 'svg:script', 'base', '#text', '', 'b'];
+    S.tags = tags;
+    await settle();
+    const made = () => $('[class="out"]').children.map((el) => el.tagName + ':' + el.textContent).join(' ');
+    assert.strictEqual(made(), 'B:x', 'only the <b> is made');
+    assert.deepStrictEqual(global.document.body.querySelectorAll('script').map((el) => el.getAttribute('type')), ['application/json'], 'no <script> but the island state');
+    const reported = () => errors.map((e) => e.component + ': ' + e.where);
+    assert.deepStrictEqual(reported(), ['Tags: rendering <script>', 'Tags: rendering <svg:script>', 'Tags: rendering <base>', 'Tags: rendering <#text>', 'Tags: rendering <>']);
+    S.tags = tags.concat(['i']);
+    await settle();
+    assert.strictEqual(made(), 'B:x I:x', 'the island goes on working');
+    assert.strictEqual(errors.length, 5, 'each name is reported once');
+  },
+
   /** Only pages are swapped in, and of their scripts only those that their own policy would run. */
   async navigation() {
     const { installBrowser, settle } = require('./fake-browser.js');

@@ -140,7 +140,12 @@ function installBrowser(pages, startUrl, origin) {
     if (!windowListeners.has(type)) windowListeners.set(type, []);
     windowListeners.get(type).push(fn);
   };
-  global.dispatchEvent = (ev) => { for (const fn of windowListeners.get(ev.type) || []) fn(ev); return true; };
+  global.removeEventListener = (type, fn) => {
+    const list = windowListeners.get(type) || [];
+    if (list.indexOf(fn) >= 0) list.splice(list.indexOf(fn), 1);
+  };
+  // (a copy: a listener may remove itself, as nav.js's script "error" listener does)
+  global.dispatchEvent = (ev) => { for (const fn of [...(windowListeners.get(ev.type) || [])]) fn(ev); return true; };
   global.addEventListener('lyn:error', (ev) => errors.push(ev.detail));
 
   const loc = () => new URL(entries[index].url);
@@ -212,9 +217,12 @@ function installBrowser(pages, startUrl, origin) {
       try { (0, eval)(s.textContent); } catch (e) { errors.push({ script: String(e) }); }
     }
   };
+  // The script files navigation loaded (lyn.loadScript): a fake document never fires a <script src>'s onload
+  const loadedScripts = [];
   return {
     document: doc,
     errors,
+    loadedScripts,
     fullLoads,
     fetches,
     history: global.history,
@@ -231,6 +239,7 @@ function installBrowser(pages, startUrl, origin) {
       }
       global.__lyn.parseHtml = (html) => new FakeDocument(html);
       global.__lyn.evalScript = (code) => (0, eval)(code);
+      global.__lyn.loadScript = async (src) => { loadedScripts.push(src); };
       runComponents(doc);
     },
   };

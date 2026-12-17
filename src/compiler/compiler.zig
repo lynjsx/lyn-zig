@@ -5,6 +5,7 @@ const std = @import("std");
 const jsx = @import("jsx_parser.zig");
 const dir = @import("directives.zig");
 const runtime_mod = @import("../runtime/embed.zig");
+const codegen = @import("codegen.zig");
 
 pub const StateVar = struct {
     name: []const u8,
@@ -419,6 +420,19 @@ fn analyzeFunctionBody(
                         .code = "LYNZ003",
                         .message = "Reactive declarations (lyn.state/context/live/call) must be at the top level of a component",
                         .hint = "Move this declaration outside of if/for/while blocks to the top of the component function",
+                    });
+                }
+                if (h.kind == .call) {
+                    // Not supported (codegen reports the same for `lynz check`; the project keeps one): reported here
+                    // too so an editor's LSP, which only runs this scan, shows it as you type
+                    const loc = jsx.JsxParser.locAt(full_source, body_offset + i);
+                    try result.diagnostics.append(allocator, .{
+                        .file = path,
+                        .line = loc.line,
+                        .col = loc.col,
+                        .severity = .err,
+                        .code = codegen.code_structure,
+                        .message = codegen.call_unsupported,
                     });
                 }
                 const var_name = findAssignedVarName(body, i) orelse "state_var";

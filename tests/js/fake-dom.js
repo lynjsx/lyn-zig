@@ -88,7 +88,16 @@ FakeNode.TEXT_NODE = 3;
 FakeNode.COMMENT_NODE = 8;
 FakeNode.DOCUMENT_FRAGMENT_NODE = 11;
 
-class FakeText extends FakeNode { constructor(v) { super(3); this.nodeValue = v; } }
+class FakeText extends FakeNode {
+  constructor(v) { super(3); this.nodeValue = v; }
+  // As Text.splitText: this node keeps the text before offset, a new node after it gets the rest
+  splitText(offset) {
+    const rest = new FakeText(this.nodeValue.slice(offset));
+    this.nodeValue = this.nodeValue.slice(0, offset);
+    if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+    return rest;
+  }
+}
 class FakeComment extends FakeNode { constructor(v) { super(8); this.nodeValue = v; } }
 class FakeFragment extends FakeNode { constructor() { super(11); } }
 
@@ -286,8 +295,12 @@ function install(html) {
     if (!windowListeners.has(type)) windowListeners.set(type, []);
     windowListeners.get(type).push(fn);
   };
+  global.removeEventListener = (type, fn) => {
+    const list = windowListeners.get(type) || [];
+    if (list.indexOf(fn) >= 0) list.splice(list.indexOf(fn), 1);
+  };
   global.dispatchEvent = (ev) => {
-    for (const fn of windowListeners.get(ev.type) || []) fn(ev);
+    for (const fn of [...(windowListeners.get(ev.type) || [])]) fn(ev);
     return true;
   };
   global.addEventListener('lyn:error', (ev) => errors.push(ev.detail));

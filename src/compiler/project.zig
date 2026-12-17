@@ -369,7 +369,14 @@ pub const ProjectScan = struct {
                 try sources.append(ga, .{ .path = f.source_path, .rel = result.rels.items[idx], .src = result.sources_owned.items[idx] });
             }
             const gen = try codegen.generate(ga, sources.items);
-            for (gen.diagnostics) |d| try result.diagnostics.append(allocator, d);
+            // (the scan already reported some of the same, such as lyn.call's LYNZ013: each is listed once)
+            gen: for (gen.diagnostics) |d| {
+                for (result.diagnostics.items) |seen| {
+                    if (seen.line == d.line and seen.col == d.col and std.mem.eql(u8, seen.code, d.code) and
+                        std.mem.eql(u8, seen.message, d.message) and std.mem.eql(u8, seen.file, d.file)) continue :gen;
+                }
+                try result.diagnostics.append(allocator, d);
+            }
             result.gen = gen;
         }
 
