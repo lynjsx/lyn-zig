@@ -4,6 +4,43 @@
 //! `hover`, `completion`, `documentSymbol`, `shutdown`, and `exit`.
 const std = @import("std");
 const compiler = @import("../compiler/compiler.zig");
+const codegen = @import("../compiler/codegen.zig");
+
+/// The general hover text.
+const hover_general =
+    \\{"contents":{"kind":"markdown","value":"**Lyn-Zig (`.lynz`)**\n\nReactive primitives: `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.liveChannel()`.\nDirectives: `//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`."}}
+;
+
+/// The byte offset of an LSP position (0-based line, and a character counted in UTF-16 code units) in text, or null.
+fn offsetOf(text: []const u8, line: usize, character: usize) ?usize {
+    var at: usize = 0;
+    var l: usize = 0;
+    while (l < line) : (l += 1) {
+        at = (std.mem.indexOfScalarPos(u8, text, at, '\n') orelse return null) + 1;
+    }
+    const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+    var units: usize = 0;
+    var i = at;
+    while (i < end and units < character) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        units += if (n == 4) 2 else 1;
+        i += n;
+    }
+    return @min(i, end);
+}
+
+/// Whether offset is on a `lyn.call` (the name, up to its `(`) in text.
+fn onLynCall(text: []const u8, offset: usize) bool {
+    const needle = "lyn.call";
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, needle)) |at| : (from = at + 1) {
+        const end = at + needle.len;
+        const before_ok = at == 0 or !(std.ascii.isAlphanumeric(text[at - 1]) or text[at - 1] == '_' or text[at - 1] == '.');
+        const after_ok = end == text.len or !(std.ascii.isAlphanumeric(text[end]) or text[end] == '_');
+        if (before_ok and after_ok and offset >= at and offset <= end) return true;
+    }
+    return false;
+}
 
 fn stringField(v: std.json.Value, name: []const u8) ?[]const u8 {
     if (v != .object) return null;
@@ -83,14 +120,20 @@ pub const LspServer = struct {
         }
 
         if (std.mem.eql(u8, method, "textDocument/hover")) {
-            return try self.buildResponse(allocator, id_val,
-                \\{"contents":{"kind":"markdown","value":"**Lyn-Zig (`.lynz`)**\n\nReactive primitives: `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.call()`.\nDirectives: `//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`."}}
-            );
+            // On existing code that uses lyn.call: what LYNZ013 says about it
+            if (self.hoverOnLynCall(obj)) {
+                var w: std.Io.Writer.Allocating = .init(allocator);
+                defer w.deinit();
+                var jw: std.json.Stringify = .{ .writer = &w.writer };
+                try jw.write(.{ .contents = .{ .kind = "markdown", .value = "**`lyn.call` is not supported in browser code** (`" ++ codegen.code_structure ++ "`)\n\n" ++ codegen.call_unsupported } });
+                return try self.buildResponse(allocator, id_val, w.written());
+            }
+            return try self.buildResponse(allocator, id_val, hover_general);
         }
 
         if (std.mem.eql(u8, method, "textDocument/completion")) {
             return try self.buildResponse(allocator, id_val,
-                \\{"isIncomplete":false,"items":[{"label":"lyn.state","kind":3,"detail":"Reactive component state"},{"label":"lyn.context","kind":3,"detail":"Cross-island shared context"},{"label":"lyn.live","kind":3,"detail":"Realtime DB/channel subscription"},{"label":"lyn.call","kind":3,"detail":"Reactive fetch/upload wrapper with $progress"},{"label":"//lyn:route","kind":14,"detail":"Route directive (page or endpoint)"},{"label":"//lyn:admin","kind":14,"detail":"Expose panel in /_lyn/admin"},{"label":"//lyn:permission","kind":14,"detail":"Declare Granular RBAC Permission Object"},{"label":"//lyn:service","kind":14,"detail":"Assign RPC to microservice split group"},{"label":"isAllowed","kind":3,"detail":"Check RBAC permission in SSR & browser"}]}
+                \\{"isIncomplete":false,"items":[{"label":"lyn.state","kind":3,"detail":"Reactive component state"},{"label":"lyn.context","kind":3,"detail":"Cross-island shared context"},{"label":"lyn.live","kind":3,"detail":"Realtime DB/channel subscription"},{"label":"lyn.liveChannel","kind":3,"detail":"Realtime channel value"},{"label":"//lyn:route","kind":14,"detail":"Route directive (page or endpoint)"},{"label":"//lyn:admin","kind":14,"detail":"Expose panel in /_lyn/admin"},{"label":"//lyn:permission","kind":14,"detail":"Declare Granular RBAC Permission Object"},{"label":"//lyn:service","kind":14,"detail":"Assign RPC to microservice split group"},{"label":"isAllowed","kind":3,"detail":"Check RBAC permission in SSR & browser"}]}
             );
         }
 
@@ -158,6 +201,20 @@ pub const LspServer = struct {
             }
             if (self.shutdown_requested and std.mem.indexOf(u8, body, "\"exit\"") != null) break;
         }
+    }
+
+    /// Whether a hover request points at a `lyn.call` in a document the server holds.
+    fn hoverOnLynCall(self: *const LspServer, message: std.json.ObjectMap) bool {
+        const uri = documentUri(message) orelse return false;
+        const text = self.documents.get(uri) orelse return false;
+        const params = message.get("params") orelse return false;
+        const pos = params.object.get("position") orelse return false;
+        if (pos != .object) return false;
+        const line = pos.object.get("line") orelse return false;
+        const character = pos.object.get("character") orelse return false;
+        if (line != .integer or character != .integer or line.integer < 0 or character.integer < 0) return false;
+        const offset = offsetOf(text, @intCast(line.integer), @intCast(character.integer)) orelse return false;
+        return onLynCall(text, offset);
     }
 
     fn storeDoc(self: *LspServer, uri: []const u8, text: []const u8) !void {
@@ -246,4 +303,63 @@ test "LSP 3.17 initialize, real-time diagnostics, completion, and documentSymbol
     const sym_reply = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app/ui/Index.lynz\"}}}")).?;
     defer allocator.free(sym_reply);
     try std.testing.expect(std.mem.indexOf(u8, sym_reply, "\"Index\"") != null);
+}
+
+test "LSP: lyn.call is not offered, is reported as LYNZ013 as lynz check does, and its hover says why" {
+    const allocator = std.testing.allocator;
+    var lsp = LspServer.init(allocator);
+    defer lsp.deinit();
+
+    const completion = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/completion\",\"params\":{}}")).?;
+    defer allocator.free(completion);
+    try std.testing.expect(std.mem.indexOf(u8, completion, "lyn.call") == null);
+    try std.testing.expect(std.mem.indexOf(u8, completion, "\"lyn.state\"") != null);
+
+    // Line 3 (0-based 2) is `    var v = lyn.call(load);`: lyn.call starts at character 12
+    const open_msg =
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///app/ui/pages/p.lynz","text":"const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load);\n    return (<p>{v}</p>);\n}\n"}}}
+    ;
+    const diag_reply = (try lsp.handleMessage(allocator, open_msg)).?;
+    defer allocator.free(diag_reply);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, diag_reply, .{});
+    defer parsed.deinit();
+    const diags = parsed.value.object.get("params").?.object.get("diagnostics").?.array.items;
+    var found = false;
+    for (diags) |d| {
+        if (!std.mem.eql(u8, d.object.get("code").?.string, "LYNZ013")) continue;
+        found = true;
+        try std.testing.expectEqualStrings(codegen.call_unsupported, d.object.get("message").?.string);
+        const start = d.object.get("range").?.object.get("start").?.object;
+        try std.testing.expectEqual(@as(i64, 2), start.get("line").?.integer);
+        try std.testing.expectEqual(@as(i64, 12), start.get("character").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), d.object.get("severity").?.integer);
+    }
+    try std.testing.expect(found);
+
+    // The same file through codegen (`lynz compile`, and `lynz check` with the project): the same line, column and text
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load);\n    return (<p>{v}</p>);\n}\n";
+    const gen = try codegen.generate(arena.allocator(), &.{.{ .path = "p.lynz", .rel = "pages/p.lynz", .src = src }});
+    var in_gen = false;
+    for (gen.diagnostics) |d| {
+        if (std.mem.eql(u8, d.message, codegen.call_unsupported) and d.line == 3 and d.col == 13) in_gen = true;
+    }
+    try std.testing.expect(in_gen);
+
+    const hover = struct {
+        fn at(l: *LspServer, line: usize, character: usize) ![]u8 {
+            const msg = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///app/ui/pages/p.lynz\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}", .{ line, character });
+            defer std.testing.allocator.free(msg);
+            return (try l.handleMessage(std.testing.allocator, msg)).?;
+        }
+    };
+    const on_call = try hover.at(&lsp, 2, 17);
+    defer allocator.free(on_call);
+    try std.testing.expect(std.mem.indexOf(u8, on_call, "not supported in browser code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on_call, "call the server function in an event handler") != null);
+    const elsewhere = try hover.at(&lsp, 1, 3);
+    defer allocator.free(elsewhere);
+    try std.testing.expect(std.mem.indexOf(u8, elsewhere, "not supported") == null);
+    try std.testing.expect(std.mem.indexOf(u8, elsewhere, "lyn.call") == null);
 }

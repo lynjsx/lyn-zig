@@ -1104,6 +1104,26 @@ test "the project lynz new writes passes lynz check, and the UI kit's components
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "lynz check reports lyn.call once, as LYNZ013 at its line (the editor's LSP says the same)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/app", .{tmp.sub_path});
+    defer std.testing.allocator.free(dir);
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, io, &.{ "lynz", "new", dir, "--minimal" }, &w.writer));
+    try tmp.dir.writeFile(io, .{ .sub_path = "app/ui/pages/calls.lynz", .data = "const lyn = @import(\"lyn\");\npub fn load() i64 {\n    return 1;\n}\n//lyn:route GET /calls\npub fn Calls() lyn.Node {\n    var v = lyn.call(load);\n    return (<p>{v}</p>);\n}\n" });
+    w.clearRetainingCapacity();
+    const code = try run(std.testing.allocator, io, &.{ "lynz", "check", dir }, &w.writer);
+    const out = w.written();
+    errdefer std.debug.print("{s}\n", .{out});
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "lyn.call is not supported by lynz"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "calls.lynz:7:13") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "LYNZ013") != null);
+}
+
 test "lynz new writes a .env only its owner can read (H-03)" {
     if (comptime !std.Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     const io = std.testing.io;
