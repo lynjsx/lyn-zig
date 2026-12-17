@@ -309,6 +309,8 @@ test "service mesh round-robin, hop loop guard, HMAC auth, and split plan" {
 
     try std.testing.expectError(error.LoopDetected, Mesh.checkHopCount("8"));
     try std.testing.expectEqual(@as(u8, 3), try Mesh.checkHopCount("2"));
+    // A count that can't be read is not a fresh request (H-38)
+    for ([_][]const u8{ "999", "-1", "x", "" }) |bad| try std.testing.expectError(error.LoopDetected, Mesh.checkHopCount(bad));
 
     var mesh = try Mesh.init(allocator, key);
     defer mesh.deinit();
