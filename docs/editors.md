@@ -23,7 +23,7 @@ An **LSP server** is a background program your code editor launches over `stdin`
 
 | LSP Method | What You Get in Your Editor |
 | --- | --- |
-| `initialize` | Advertises `lynz-lsp` v0.1.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
+| `initialize` | Advertises `lynz-lsp` v0.2.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
 | `textDocument/didOpen` & `didChange` -> `publishDiagnostics` | Runs the `.lynz` compiler live on every edit, reporting `LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, and `LYNZ010` at exact zero-indexed `line:character` positions. |
 | `textDocument/hover` | Markdown reference for `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.call()`, and directives (`//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`). |
 | `textDocument/completion` | Autocompletes `lyn.state`, `lyn.context`, `lyn.live`, `lyn.call`, `//lyn:route`, `//lyn:admin`, `//lyn:permission`, `//lyn:service`, and `isAllowed`. |

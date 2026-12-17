@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_sqlite", enable_sqlite);
-    build_options.addOption([]const u8, "version", "0.1.0");
+    build_options.addOption([]const u8, "version", "0.2.0");
 
     const assets_mod = b.createModule(.{
         .root_source_file = b.path("runtime/assets.zig"),
