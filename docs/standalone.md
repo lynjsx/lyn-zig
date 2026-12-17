@@ -8,12 +8,13 @@ Because Lyn-Zig embeds every minified browser script (`runtime/dist/*`), Studio,
 
 In this guide you will learn:
 
-1. How to wire `lyn.App`, `lyn.HttpServer`, SQLite WAL, security headers, `Permissions`, `LiveHub`, and `AdminPanel` in a production `src/main.zig`.
-2. How Zig's optimization modes (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`) and `-Dsqlite=false` affect your binary.
-3. How to turn on **production mode** (`LYN_ENV=production`) for `lynz serve` and for your own binary.
-4. How to terminate HTTPS/TLS cleanly in front of `lyn.HttpServer` using Caddy or Nginx (and tell Lyn to trust the proxy).
-5. A complete pre-deployment production security checklist.
-6. What to change when you **upgrade an existing app** to the security-hardened release.
+1. How to add Lyn to your own Zig project as a `build.zig.zon` dependency.
+2. How to wire `lyn.App`, `lyn.HttpServer`, SQLite WAL, security headers, `Permissions`, `LiveHub`, and `AdminPanel` in a production `src/main.zig`.
+3. How Zig's optimization modes (`Debug`, `ReleaseSafe`, `ReleaseFast`, `ReleaseSmall`) and `-Dsqlite=false` affect your binary.
+4. How to turn on **production mode** (`LYN_ENV=production`) for `lynz serve` and for your own binary.
+5. How to terminate HTTPS/TLS cleanly in front of `lyn.HttpServer` using Caddy or Nginx (and tell Lyn to trust the proxy).
+6. A complete pre-deployment production security checklist.
+7. What to change when you **upgrade an existing app** to the security-hardened release.
 
 ### Plain-English Mental Model: Inside Your Compiled Binary
 
@@ -27,6 +28,60 @@ In this guide you will learn:
 ```
 
 Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection worker thread reuses a fast `std.heap.ArenaAllocator` that resets (`arena_inst.reset(.retain_capacity)`) after every HTTP response — giving you predictable, garbage-collector-free latency and zero per-request memory fragmentation.
+
+---
+
+## Step 0: Add Lyn to Your Own Zig Project (`build.zig.zon`)
+
+`lynz new` makes an app that `lynz serve` runs, with no `build.zig` of its own. To build your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
+
+```bash
+zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.2.0   # use the release tag you want
+```
+
+Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* package name: if it is missing or wrong, `zig build` stops and prints the value to use. For a local checkout, use `.path` instead of `.url` and `.hash`:
+
+```zig
+.{
+    .name = .my_app,
+    .version = "0.1.0",
+    .fingerprint = 0x542b89b0369aa47b, // the value zig prints for .my_app
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.2.0", .hash = "..." },
+        // or: .lyn = .{ .path = "../lyn-zig" },
+    },
+    .paths = .{""},
+}
+```
+
+In `build.zig`, take the `lyn` module from the dependency and import it into your executable. Lyn's build options pass through: `.sqlite = false` builds Lyn without SQLite.
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const sqlite = b.option(bool, "sqlite", "Link libsqlite3 (default: true)") orelse true;
+    const lyn_dep = b.dependency("lyn", .{ .target = target, .optimize = optimize, .sqlite = sqlite });
+    const exe = b.addExecutable(.{
+        .name = "my-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "lyn", .module = lyn_dep.module("lyn") }},
+        }),
+    });
+    b.installArtifact(exe);
+    const run = b.addRunArtifact(exe);
+    run.addPassthruArgs();
+    b.step("run", "Run the app").dependOn(&run.step);
+}
+```
+
+Now `const lyn = @import("lyn");` works in `src/main.zig`, and `zig build run` starts your app.
 
 ---
 
@@ -320,7 +375,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **Named middlewares run.** `RouteEntry.middlewares` was ignored before. | Register each with `app.defineMiddleware(name, handler, ctx)`, or requests fail with `error.UnknownMiddleware`. |
 | **`permission="..."` on a component tag is checked**, and `lyn.node.render` leaves gated content out. `lyn.Node` has a new variant `.gated`. | Use `renderWithPermissions`; add the variant to your own `switch`. |
 | **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability` and `login_attempts_per_minute`. |
-| **Strict HTTP.** Ambiguous framing gets `400`, `Expect` values other than `100-continue` `417`, large headers `431`; slow connections are closed. | Raise the timeouts in `ListenOptions` for very slow uploads. |
+| **Strict HTTP.** Ambiguous framing gets `400`, `Expect` values other than `100-continue` `417`, more than 100 headers or more than 16 KiB of headers `431`; slow connections are closed. | Raise the timeouts in `ListenOptions` for very slow uploads. |
 | **Paths.** `req.path` has no slash at the end, and `//admin` no longer reaches `/admin`. | Use `req.target` for the original. |
 | **Responses for one user** get `Cache-Control: private, no-cache`. CORS answers name the caller's origin and send `Vary: Origin`. | Set your own `Cache-Control` if a CDN may keep the page. |
 | **Transactions belong to their thread.** Others wait up to 5 seconds, then get `error.DatabaseBusy`. `inTransaction` takes `*Connection` and answers for the calling thread. | Begin and end a transaction on one thread. |
@@ -332,6 +387,20 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **`ui:install` keeps existing files**, and Studio changes things only on `POST`. | Pass `--force` to replace a component. |
 | **`html={...}` content is inert**: islands inside it don't start. Navigation leaves downloads and sandboxed pages to the browser, and runs only scripts that the new page's CSP nonces allow. | Render islands as components, not inside an HTML string. |
 | **CSV export** puts `'` before formulas. | Strip it if another program reads the file. |
+
+### Third Hardening Round
+
+| What changed | What you do |
+| --- | --- |
+| **Depth limits.** A `lyn.node` tree deeper than 1,000 levels fails that render with `error.RenderTooDeep` (a `500` for that request; the server keeps serving). `render` and `renderWithPermissions` return `lyn.node.RenderError`. | Nothing, unless you `switch` on the error set. ([Limits](limits.md#8-depth-and-size-limits)) |
+| **Raw-text elements.** Text from data inside `<script>` is no longer written (it would run). Inside `<script type="application/json">` (or any non-JS type) `<`, `>` and `&` are written as `\u003c` and so on; inside `<style>`, `<` is written as `\3c `. `<plaintext>` is never rendered. | Put code you wrote yourself in `lyn.node.rawHtml`. Pass data to scripts in a `type="application/json"` tag. ([Components](components.md)) |
+| **`srcset`** candidates split by tabs or newlines (`java\tscript:`) are checked whole too. | Nothing. |
+| **JSON bodies.** `req.parseJsonBody` returns `error.InvalidJson` for a body that isn't JSON. `App` answers it, and the depth and key limits, with `400 {"error": ...}`, never a `500`. | Match `error.InvalidJson` instead of `std.json`'s errors. ([Endpoints](endpoints.md)) |
+| **JSON 404.** An API client (`Accept` or `Content-Type: application/json`) gets `{"error":"Not Found"}` even when the app has its own `NotFound` page. | Nothing. |
+| **`Response.jsonValue`** writes NaN and ±inf as `null` and bytes that aren't UTF-8 as U+FFFD (it uses `lyn.rpc.encodeValue`). | Use `lyn.rpc.encodeValue` wherever you wrote JSON with `std.json` yourself. ([Limits](limits.md#7-numbers-and-maps-crossing-into-the-browser)) |
+| **Repeated query keys.** `req.query` gives the last value; the new `req.queryAll` gives all of them. | Use `queryAll` for `?tag=a&tag=b`. |
+| **Validation.** `email` refuses control characters, spaces and odd shapes (`a..b@x.com`, `a@-x.com`); `date` refuses days that don't exist (`2025-02-30`). | Nothing, unless you stored such values. |
+| **Batch RPC.** `POST /_lyn/rpc` also takes `{"batch": [...]}` (up to 100 calls). | Nothing. |
 
 ---
 
