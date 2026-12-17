@@ -364,6 +364,67 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  async ifHeldGuest() {
+    const p = open('/if/held');
+    for (const id of 'abcdefghijklmnopqrstuv') {
+      for (let n = 0; n < 2; n++) await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifHeldAdmin() {
+    const p = open('/if/held-admin');
+    for (const id of 'abcdefghijklmnopqrstuv') {
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+      await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'SECRET-' + id);
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifComparedGuest() {
+    const p = open('/if/compared');
+    for (const id of 'abcdefghijklmnopqrstuv') {
+      for (let n = 0; n < 2; n++) await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+    }
+    assert.strictEqual(p.text('[id="open"]'), 'for everyone');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifComparedAdmin() {
+    const p = open('/if/compared-admin');
+    for (const id of 'abcdefghijklmnopqrstuv') {
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+      await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'SECRET-' + id);
+    }
+    assert.strictEqual(p.text('[id="open"]'), 'no');
+    await p.click('[id="open"]');
+    assert.strictEqual(p.text('[id="open"]'), 'for everyone');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifTwiceGuest() {
+    const p = open('/if/twice');
+    for (const id of 'abcdefghijklmn') {
+      for (let n = 0; n < 2; n++) await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  async ifTwiceAdmin() {
+    const p = open('/if/twice-admin');
+    for (const id of 'abcdefghijklmn') {
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'no', id);
+      await p.click('[id="' + id + '"]');
+      assert.strictEqual(p.text('[id="' + id + '"]'), 'SECRET-' + id);
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** Components of other files and the UI Kit's DataTable (DC-07, DC-08) */
   async shop() {
     const p = open('/shop');

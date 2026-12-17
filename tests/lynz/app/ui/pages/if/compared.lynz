@@ -1,0 +1,278 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn load(id: []const u8) []const u8 {
+    return std.fmt.allocPrint(lyn.node.scratchAllocator(), "SECRET-{s}", .{id}) catch "";
+}
+
+// Locals compared with true, false and null: a guest's page (no ?admin=true) must not have SECRET-... anywhere
+fn IsTrue(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("a");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = "no";
+    if (show == true) line = secret;
+    return (<button id="a" onClick={() => n += 1}>{line}</button>);
+}
+
+fn IsntFalse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("b");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = "no";
+    if (show != false) line = secret;
+    return (<button id="b" onClick={() => n += 1}>{line}</button>);
+}
+
+fn TrueIs(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("c");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = "no";
+    if (true == show) line = secret;
+    return (<button id="c" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FalseIsnt(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("d");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = "no";
+    if (false != show) line = secret;
+    return (<button id="d" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FalseLeaves(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("e");
+    var show = n > 0;
+    if (!admin) show = false;
+    if (show == false) return (<button id="e" onClick={() => n += 1}>no</button>);
+    return (<b id="e">{secret}</b>);
+}
+
+fn FalseElse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("f");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = undefined;
+    if (show == false) {
+        line = "no";
+    } else {
+        line = secret;
+    }
+    return (<button id="f" onClick={() => n += 1}>{line}</button>);
+}
+
+fn IsntTrueElse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("g");
+    var show = n > 0;
+    if (!admin) show = false;
+    const line = if (true != show) "no" else secret;
+    return (<button id="g" onClick={() => n += 1}>{line}</button>);
+}
+
+fn IsntNull(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("h");
+    var found: ?i64 = null;
+    if (admin and n > 0) found = n;
+    var line: []const u8 = "no";
+    if (found != null) line = secret;
+    return (<button id="h" onClick={() => n += 1}>{line}</button>);
+}
+
+fn NullIsnt(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("i");
+    var found: ?i64 = null;
+    if (admin and n > 0) found = n;
+    var line: []const u8 = "no";
+    if (null != found) line = secret;
+    return (<button id="i" onClick={() => n += 1}>{line}</button>);
+}
+
+fn IsNullLeaves(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("j");
+    var found: ?i64 = null;
+    if (admin and n > 0) found = n;
+    if (found == null) return (<button id="j" onClick={() => n += 1}>no</button>);
+    return (<b id="j">{secret}</b>);
+}
+
+fn MaybeTrue(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("k");
+    var show: ?bool = null;
+    if (admin) show = n > 0;
+    var line: []const u8 = "no";
+    if (show == true) line = secret;
+    return (<button id="k" onClick={() => n += 1}>{line}</button>);
+}
+
+fn OrElse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("l");
+    var show: ?bool = null;
+    if (admin) show = n > 0;
+    var line: []const u8 = "no";
+    if (show orelse false) line = secret;
+    return (<button id="l" onClick={() => n += 1}>{line}</button>);
+}
+
+fn NotTheOther(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("m");
+    var show = n > 0;
+    if (!admin) show = false;
+    const hidden = show == false;
+    var line: []const u8 = "no";
+    if (hidden != true) line = secret;
+    return (<button id="m" onClick={() => n += 1}>{line}</button>);
+}
+
+fn Hide(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("n");
+    var hide = false;
+    if (!admin) {
+        hide = true;
+    } else if (n == 0) {
+        hide = true;
+    }
+    var line: []const u8 = "no";
+    if (!hide) line = secret;
+    return (<button id="n" onClick={() => n += 1}>{line}</button>);
+}
+
+fn LeavesInside(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("o");
+    var line: []const u8 = "no";
+    if (n > 0) {
+        if (!admin) return (<button id="o" onClick={() => n += 1}>no</button>);
+        line = secret;
+    }
+    return (<button id="o" onClick={() => n += 1}>{line}</button>);
+}
+
+fn InTheBranch(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("p");
+    var show = n > 1;
+    var line: []const u8 = "no";
+    if (n > 0) {
+        show = admin;
+        if (show == true) line = secret;
+    }
+    return (<button id="p" onClick={() => n += 1}>{line}</button>);
+}
+
+fn EachRound(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("q");
+    var show = n > 0;
+    for ([_]i64{ 1, 2, 3 }) |_| {
+        show = show and admin;
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="q" onClick={() => n += 1}>{line}</button>);
+}
+
+fn BothAreTrue(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("r");
+    var line: []const u8 = "no";
+    if ((n > 0 and admin) == true) line = secret;
+    return (<button id="r" onClick={() => n += 1}>{line}</button>);
+}
+
+fn SameCondition(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("s");
+    var show = true;
+    if (n > 0) show = admin;
+    var line: []const u8 = "no";
+    if (n > 0 and show) line = secret;
+    return (<button id="s" onClick={() => n += 1}>{line}</button>);
+}
+
+fn TwoFlags(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("t");
+    const open = n > 0;
+    const role: []const u8 = if (admin) "admin" else "guest";
+    const right = std.mem.eql(u8, role, "admin") == open;
+    var line: []const u8 = "no";
+    if (open and right) line = secret;
+    return (<button id="t" onClick={() => n += 1}>{line}</button>);
+}
+
+// (a number in JavaScript, unless the compiler sees to it)
+fn WithBits(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("u");
+    var show = (n > 0) | (n > 5);
+    show &= admin;
+    var line: []const u8 = "no";
+    if (show == true) line = secret;
+    return (<button id="u" onClick={() => n += 1}>{line}</button>);
+}
+
+fn OverwrittenLater(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("v");
+    var line: []const u8 = "no";
+    for ([_]i64{ 0, 1 }) |at| {
+        if (n > at - 1) line = secret[0..8];
+    }
+    if (!admin or n == 0) line = "no";
+    return (<button id="v" onClick={() => n += 1}>{line}</button>);
+}
+
+fn NullIsntFalse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const text = std.fmt.allocPrint(lyn.node.scratchAllocator(), "for {s}", .{"everyone"}) catch "";
+    var show: ?bool = null;
+    if (admin) show = n > 0;
+    return (<button id="open" onClick={() => n += 1}>{if (show != false) text else "no"}</button>);
+}
+
+pub fn Compared(admin: ?bool) lyn.Node {
+    const is_admin = admin orelse false;
+    return (
+        <main>
+            <IsTrue admin={is_admin} />
+            <IsntFalse admin={is_admin} />
+            <TrueIs admin={is_admin} />
+            <FalseIsnt admin={is_admin} />
+            <FalseLeaves admin={is_admin} />
+            <FalseElse admin={is_admin} />
+            <IsntTrueElse admin={is_admin} />
+            <IsntNull admin={is_admin} />
+            <NullIsnt admin={is_admin} />
+            <IsNullLeaves admin={is_admin} />
+            <MaybeTrue admin={is_admin} />
+            <OrElse admin={is_admin} />
+            <NotTheOther admin={is_admin} />
+            <Hide admin={is_admin} />
+            <LeavesInside admin={is_admin} />
+            <InTheBranch admin={is_admin} />
+            <EachRound admin={is_admin} />
+            <BothAreTrue admin={is_admin} />
+            <SameCondition admin={is_admin} />
+            <TwoFlags admin={is_admin} />
+            <WithBits admin={is_admin} />
+            <OverwrittenLater admin={is_admin} />
+            <NullIsntFalse admin={is_admin} />
+        </main>
+    );
+}

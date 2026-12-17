@@ -55,6 +55,8 @@ const targets = [_]Target{
         @embedFile("lynz/app/ui/pages/if/forms.lynz"),
         @embedFile("lynz/app/ui/pages/if/markup.lynz"),
         @embedFile("lynz/app/ui/pages/if/returns.lynz"),
+        @embedFile("lynz/app/ui/pages/if/held.lynz"),
+        @embedFile("lynz/app/ui/pages/if/twice.lynz"),
         "pub fn P(a: ?i64) !lyn.Node {\n    var n = lyn.state(0);\n    const v = a orelse return (<p>{n}</p>);\n    for (0..3) |i| { if (i == n) return error.X; }\n    const s = b: { while (n > v) : (n -= 1) { break :b \"x\"; } };\n    return if (n > 0) <b permission=\"k\" onClick={() => n = v}>{s}</b> else <i/>;\n}\n",
     } },
     .{ .name = "language server", .run = languageServer, .seeds = &.{
@@ -251,7 +253,7 @@ fn mutate(rnd: std.Random, seeds: []const []const u8, buf: []u8) []u8 {
 test "parsers survive random and mutated input" {
     for (targets) |t| {
         var prng = std.Random.DefaultPrng.init(0x6c796e);
-        var buf: [4096]u8 = undefined;
+        var buf: [16384]u8 = undefined;
         for (t.seeds) |seed| try t.run(seed);
         for (0..options.rounds) |round| {
             const input = mutate(prng.random(), t.seeds, &buf);

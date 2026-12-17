@@ -144,6 +144,17 @@ test "what the server's conditions rule out is nowhere in the page: values, fiel
         try std.testing.expect(has(admin, &.{ 'S', 'E', 'C', 'R', 'E', 'T', '-', c }));
     }
     try std.testing.expect(has(admin, "987654"));
+    // Conditions held in locals, whatever way they were given their value, and compared with true, false and null
+    for ([_][2][]const u8{ .{ "held", "abcdefghijklmnopqrstuv" }, .{ "compared", "abcdefghijklmnopqrstuv" }, .{ "twice", "abcdefghijklmn" } }) |page| {
+        const for_guest = try f.body(a, try std.fmt.allocPrint(a, "/if/{s}", .{page[0]}));
+        errdefer std.debug.print("{s}\n", .{for_guest});
+        try std.testing.expect(!has(for_guest, "SECRET"));
+        const for_admin = try f.body(a, try std.fmt.allocPrint(a, "/if/{s}?admin=true", .{page[0]}));
+        for (page[1]) |c| {
+            errdefer std.debug.print("SECRET-{c} isn't in the admin's page\n{s}\n", .{ c, for_admin });
+            try std.testing.expect(has(for_admin, &.{ 'S', 'E', 'C', 'R', 'E', 'T', '-', c }));
+        }
+    }
     // permission="..." alone
     const reader = try f.body(a, "/if/secrets");
     try std.testing.expect(has(reader, "SECRET-l") and has(reader, "SECRET-m") and has(reader, "SECRET-n") and !has(reader, "SECRET-a"));
@@ -160,12 +171,15 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
 
     const headers = .{ .@"Content-Type" = "text/html; charset=utf-8" };
     var pages: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets" }) |path| {
+    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice" }) |path| {
         const html = try f.body(a, path);
         try pages.put(a, path, try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .status = 200, .headers = headers, .body = html }, .{}), .{}));
     }
     f.setup.permission_check = allowReports;
     try pages.put(a, "/if/admin", try pageEntry(a, "text/html; charset=utf-8", try f.body(a, "/if/secrets?admin=true")));
+    try pages.put(a, "/if/held-admin", try pageEntry(a, "text/html; charset=utf-8", try f.body(a, "/if/held?admin=true")));
+    try pages.put(a, "/if/twice-admin", try pageEntry(a, "text/html; charset=utf-8", try f.body(a, "/if/twice?admin=true")));
+    try pages.put(a, "/if/compared-admin", try pageEntry(a, "text/html; charset=utf-8", try f.body(a, "/if/compared?admin=true")));
     f.setup.permission_check = null;
     // A component whose script doesn't load, before one that does: each is a script of its own
     {

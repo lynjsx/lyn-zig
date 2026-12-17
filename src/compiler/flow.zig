@@ -42,6 +42,8 @@ pub const Decl = struct {
     reactive: bool = false,
     /// Its markup has handlers or values that change, which work where the server puts it (once)
     live: bool = false,
+    /// Markup was assigned to it
+    markup: bool = false,
     /// The browser renders it (see codegen.zig)
     in_browser: bool = false,
     /// Browser code reads it
@@ -74,8 +76,12 @@ pub const Assign = struct {
     pos: usize,
     kind: Kind,
     value: ?*Expr,
+    /// Of `op`
+    op: []const u8 = "",
     /// What decides whether (and how often) it runs, outermost first
     ctls: []const Ctl,
+    /// What the code before it and around it decided: `if (!admin) return ...;`
+    known: []const zx.Guard = &.{},
 
     /// `set`: with `=` (or the declaration). `op`: `+=` and the like. `many`: in `const a, const b = ...`.
     /// `field`: of a field or an item. `call`: by a call, through a pointer. `inner`: inside an expression, or code
@@ -89,9 +95,16 @@ pub const Ctl = struct {
     /// What its condition (a loop: its lists) reads
     names: []const Name,
     loop: bool = false,
-    /// The condition of an `if`, and which branch this is
-    cond: ?*Expr = null,
-    yes: bool = true,
+    /// The branch (or the loop's body) the code is in
+    from: usize = 0,
+    to: usize = 0,
+    /// Of a loop: what its lists and ranges read, the condition of a `while`, and the conditions its `break`s and
+    /// `continue`s are under
+    lists: []const Name = &.{},
+    while_cond: ?struct { expr: *Expr, some: bool } = null,
+    jumps: []const *Expr = &.{},
+    /// What decides it: the condition of an `if` (`some`: with a capture) and which branch this is, or a switch's prong
+    on: union(enum) { other, cond: struct { expr: *Expr, some: bool, yes: bool }, prong: struct { of: *zx.Switch, index: usize } } = .other,
 };
 
 pub const CondInfo = struct {
@@ -103,6 +116,16 @@ pub const CondInfo = struct {
     noted: bool = false,
     /// A `permission="key"` on markup rather than a condition
     permission: ?[]const u8 = null,
+    /// The Zig of one that isn't in the source as it is: `mode == "full"` for the value of a local
+    zig: ?[]const u8 = null,
+    /// It may fail where the code it is in doesn't run
+    risky: bool = false,
+    /// One of these holds (a guard of its own for `(admin and ...) or (owner and ...)`)
+    any: ?[]const []const zx.Guard = null,
+    /// On state, so the browser's: only told apart so that `open and !open` is never (see codegen.zig)
+    dynamic: ?[]const u8 = null,
+    /// The server can't tell: `cond.expr` is what it can't follow
+    lost: bool = false,
 };
 
 pub const Ret = struct {
@@ -165,6 +188,14 @@ pub const Body = struct {
             error.Syntax => unreachable, // (lenient)
         };
         try self.walk(self.stmts, end);
+        var again = true;
+        while (again) {
+            again = false;
+            for (self.decls.items) |d| if (!d.markup and self.givenMarkup(d)) {
+                d.markup = true;
+                again = true;
+            };
+        }
         try self.settle();
     }
 
@@ -211,6 +242,14 @@ pub const Body = struct {
         return id;
     }
 
+    /// A condition that isn't one of the source.
+    pub fn newCond(self: *Body, info: CondInfo) Error!u32 {
+        const id: u32 = @intCast(self.conds.items.len);
+        try self.conds.append(self.arena, info);
+        self.conds.items[id].id = id;
+        return id;
+    }
+
     /// `value orelse return x` and `value catch return x`, as a whole statement's value: the condition, and the return.
     pub fn leavesOn(e: *const Expr) ?struct { cond: zx.Cond, ret: *Expr } {
         switch (e.kind) {
@@ -243,6 +282,8 @@ pub const Body = struct {
 
     fn walkBranch(self: *Body, s: *Stmt, ctl: Ctl) Error!void {
         try self.ctls.append(self.arena, ctl);
+        self.ctls.items[self.ctls.items.len - 1].from = s.start;
+        self.ctls.items[self.ctls.items.len - 1].to = s.end;
         const mark = self.known.items.len;
         const one = try self.arena.dupe(*Stmt, &.{s});
         try self.walk(one, s.end);
@@ -289,7 +330,10 @@ pub const Body = struct {
                 const d = if (rootName(a.target)) |n| self.resolve(n, a.target.start) else null;
                 try self.value(a.value, if (d) |x| .{ .decl = x } else .none, s.start);
                 if (a.target.kind != .ident) try self.scan(a.target, .none, s.start);
-                if (d) |x| try self.assign(x, s.start, if (a.target.kind != .ident) .field else if (std.mem.eql(u8, a.op, "=")) .set else .op, a.value);
+                if (d) |x| {
+                    try self.assign(x, s.start, if (a.target.kind != .ident) .field else if (std.mem.eql(u8, a.op, "=")) .set else .op, a.value);
+                    x.assigns.items[x.assigns.items.len - 1].op = a.op;
+                }
             },
             .discard => |e| {
                 if (e.kind == .unary and std.mem.eql(u8, e.kind.unary.op, "&") and e.kind.unary.operand.kind == .ident) return; // _ = &x;
@@ -303,13 +347,13 @@ pub const Body = struct {
             .block => |b| {
                 if (b.label != null and hasBreak(s)) {
                     // What follows a `break :label` in it may not run
-                    try self.walkBranchList(b.stmts, s, .{ .start = s.start, .end = s.end, .names = try self.jumpNames(b.stmts), .loop = true });
+                    try self.walkBranchList(b.stmts, s, .{ .start = s.start, .end = s.end, .names = try self.jumpNames(b.stmts), .loop = true, .from = s.start, .to = s.end, .jumps = try self.jumpConds(b.stmts) });
                 } else try self.walk(b.stmts, s.end);
             },
             .if_stmt => |f| {
                 try self.scan(f.cond, .none, s.start);
                 const id = try self.condId(.{ .kind = if (f.capture != null) .some else .bool_, .expr = f.cond }, true);
-                const ctl: Ctl = .{ .start = s.start, .end = s.end, .names = try self.namesOf(f.cond), .cond = if (f.capture == null) f.cond else null };
+                const ctl: Ctl = .{ .start = s.start, .end = s.end, .names = try self.namesOf(f.cond), .on = .{ .cond = .{ .expr = f.cond, .some = f.capture != null, .yes = true } } };
                 if (f.capture) |name| if (!std.mem.eql(u8, name, "_")) {
                     const d = try self.declare(.{ .name = name, .kind = .capture, .pos = s.start, .after = f.then.start, .scope_end = f.then.end, .source = f.cond, .body = f.then });
                     try self.assign(d, s.start, .set, f.cond);
@@ -325,7 +369,7 @@ pub const Body = struct {
                     };
                     try self.know(id, false);
                     var other = ctl;
-                    other.yes = false;
+                    other.on.cond.yes = false;
                     try self.walkBranch(o, other);
                     self.known.shrinkRetainingCapacity(mark);
                 }
@@ -335,7 +379,7 @@ pub const Body = struct {
                 try self.scan(sw.subject, .none, s.start);
                 const names = try self.namesOf(sw.subject);
                 const mark = self.known.items.len;
-                for (sw.prongs) |p| {
+                for (sw.prongs, 0..) |p, index_of| {
                     const before = self.known.items.len;
                     var id: ?u32 = null;
                     if (p.patterns.len > 0) {
@@ -346,7 +390,7 @@ pub const Body = struct {
                         const d = try self.declare(.{ .name = name, .kind = .item, .pos = s.start, .after = p.stmt.?.start, .scope_end = p.stmt.?.end, .body = p.stmt.? });
                         try self.assign(d, s.start, .inner, sw.subject);
                     };
-                    try self.walkBranch(p.stmt.?, .{ .start = s.start, .end = s.end, .names = names });
+                    try self.walkBranch(p.stmt.?, .{ .start = s.start, .end = s.end, .names = names, .on = .{ .prong = .{ .of = sw, .index = index_of } } });
                     self.known.shrinkRetainingCapacity(before);
                     if (id) |x| try self.know(x, false);
                 }
@@ -365,8 +409,13 @@ pub const Body = struct {
                     try self.assign(d, s.start, .inner, w.cond);
                 };
                 try names.appendSlice(self.arena, try self.jumpNames(&.{w.body}));
-                const ctl: Ctl = .{ .start = s.start, .end = s.end, .names = names.items, .loop = true };
-                if (w.cont) |c| try self.walkBranch(c, ctl);
+                const ctl: Ctl = .{ .start = s.start, .end = s.end, .names = names.items, .loop = true, .while_cond = .{ .expr = w.cond, .some = w.capture != null }, .jumps = try self.jumpConds(&.{w.body}) };
+                if (w.cont) |c| {
+                    // (it runs after the body, which it is written before)
+                    try self.ctls.append(self.arena, ctl);
+                    defer _ = self.ctls.pop();
+                    try self.walkBranch(c, .{ .start = c.start, .end = c.end, .names = names.items });
+                }
                 try self.walkBranch(w.body, ctl);
             },
             .for_stmt => |f| {
@@ -379,8 +428,9 @@ pub const Body = struct {
                     const d = try self.declare(.{ .name = name, .kind = .item, .pos = s.start, .after = f.body.start, .scope_end = f.body.end, .body = f.body });
                     try self.assign(d, s.start, .inner, in.expr orelse in.range_from);
                 };
+                const lists = try self.arena.dupe(Name, names.items);
                 try names.appendSlice(self.arena, try self.jumpNames(&.{f.body}));
-                try self.walkBranch(f.body, .{ .start = s.start, .end = s.end, .names = names.items, .loop = true });
+                try self.walkBranch(f.body, .{ .start = s.start, .end = s.end, .names = names.items, .loop = true, .lists = lists, .jumps = try self.jumpConds(&.{f.body}) });
             },
             .return_stmt => |e| try self.ret(s.start, e, false),
             .break_value => |b| try self.value(b.value, .none, s.start),
@@ -412,6 +462,30 @@ pub const Body = struct {
         return out.items;
     }
 
+    /// The conditions those are under.
+    fn jumpConds(self: *Body, list: []const *Stmt) Error![]const *Expr {
+        var out: std.ArrayList(*Expr) = .empty;
+        for (list) |s| {
+            if (!hasJump(s)) continue;
+            switch (s.kind) {
+                .block => |b| try out.appendSlice(self.arena, try self.jumpConds(b.stmts)),
+                .if_stmt => |f| {
+                    try out.append(self.arena, f.cond);
+                    try out.appendSlice(self.arena, try self.jumpConds(&.{f.then}));
+                    if (f.otherwise) |o| try out.appendSlice(self.arena, try self.jumpConds(&.{o}));
+                },
+                .switch_stmt => |sw| {
+                    try out.append(self.arena, sw.subject);
+                    for (sw.prongs) |p| try out.appendSlice(self.arena, try self.jumpConds(&.{p.stmt.?}));
+                },
+                .while_stmt => |w| try out.appendSlice(self.arena, try self.jumpConds(&.{w.body})),
+                .for_stmt => |f| try out.appendSlice(self.arena, try self.jumpConds(&.{f.body})),
+                else => {},
+            }
+        }
+        return out.items;
+    }
+
     fn walkBranchList(self: *Body, list: []const *Stmt, s: *const Stmt, ctl: Ctl) Error!void {
         try self.ctls.append(self.arena, ctl);
         const mark = self.known.items.len;
@@ -426,7 +500,10 @@ pub const Body = struct {
     }
 
     fn assign(self: *Body, d: *Decl, pos: usize, kind: Assign.Kind, e: ?*Expr) Error!void {
-        try d.assigns.append(self.arena, .{ .pos = pos, .kind = kind, .value = e, .ctls = try self.snapshot() });
+        try d.assigns.append(self.arena, .{ .pos = pos, .kind = kind, .value = e, .ctls = try self.snapshot(), .known = try self.arena.dupe(zx.Guard, self.known.items) });
+        if (kind == .set and !d.markup) if (e) |x| {
+            d.markup = self.markupDepth(x, 0);
+        };
     }
 
     const Owner = @FieldType(Site, "owner");
@@ -663,39 +740,6 @@ pub const Body = struct {
         return false;
     }
 
-    /// The condition a local holds where it is read at `pos`: its one value, or what `var show = false;` and
-    /// `if (admin and n > 0) show = true;` come to.
-    pub fn held(self: *Body, d: *const Decl, pos: usize) Error!?*const Expr {
-        if (d.kind != .local or d.assigns.items.len == 0) return null;
-        const first = d.assigns.items[0];
-        for (first.ctls) |c| if (c.loop) return null;
-        if (first.kind != .set or first.pos != d.pos or first.value == null) return null;
-        if (d.assigns.items.len == 1) return first.value;
-        const init = branchesOf(first.value.?);
-        const then = d.assigns.items[1];
-        if (d.assigns.items.len != 2 or then.kind != .set or then.pos >= pos or init.kind != .bool_lit) return null;
-        const to = branchesOf(then.value.?);
-        // (set to the other value, or from false to some condition)
-        if (init.kind.bool_lit and !(to.kind == .bool_lit and !to.kind.bool_lit)) return null;
-        var all: ?*Expr = if (init.kind.bool_lit) null else @constCast(to);
-        var i = then.ctls.len;
-        while (i > first.ctls.len) {
-            i -= 1;
-            const c = then.ctls[i];
-            var e = c.cond orelse return null;
-            if (!c.yes) e = try self.made(e, .{ .unary = .{ .op = "!", .operand = e } });
-            all = if (all) |rest| try self.made(e, .{ .binary = .{ .op = "and", .lhs = e, .rhs = rest } }) else e;
-        }
-        const e = all orelse return null;
-        return if (init.kind.bool_lit) try self.made(e, .{ .unary = .{ .op = "!", .operand = e } }) else e;
-    }
-
-    fn made(self: *Body, at: *const Expr, kind: @FieldType(Expr, "kind")) Error!*Expr {
-        const e = try self.arena.create(Expr);
-        e.* = .{ .start = at.start, .end = at.end, .kind = kind };
-        return e;
-    }
-
     /// Whether the value assigned depends on state.
     pub fn assignChanges(self: *Body, a: Assign) Error!bool {
         return if (a.value) |e| self.anyChanges(try self.namesOf(e), .code) else false;
@@ -910,7 +954,7 @@ pub const Body = struct {
                 for (c.args) |a| if (a.kind == .lambda) if (a.kind.lambda.body_expr) |b| if (self.markupDepth(b, depth + 1)) return true;
                 return false;
             },
-            .ident => |n| return self.isMarkupDecl(self.resolve(n, e.start) orelse return false, depth + 1),
+            .ident => |n| return self.isMarkupDecl(self.resolve(n, e.start) orelse return false),
             else => return false,
         }
     }
@@ -931,10 +975,15 @@ pub const Body = struct {
         };
     }
 
-    pub fn isMarkupDecl(self: *const Body, d: *const Decl, depth: usize) bool {
+    pub fn isMarkupDecl(_: *const Body, d: *const Decl) bool {
         if (std.mem.endsWith(u8, d.type_src, "Node")) return d.kind != .state;
         if (d.type_src.len > 0 or d.kind == .state or d.kind == .param) return false;
-        for (d.assigns.items) |a| if (a.kind == .set) if (a.value) |e| if (self.markupDepth(e, depth)) return true;
+        return d.markup;
+    }
+
+    /// Whether an assignment of `d` gives it markup, as far as that is known of the locals it reads.
+    fn givenMarkup(self: *const Body, d: *const Decl) bool {
+        for (d.assigns.items) |a| if (a.kind == .set) if (a.value) |e| if (self.markupDepth(e, 0)) return true;
         return false;
     }
 };

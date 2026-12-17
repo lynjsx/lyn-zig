@@ -1394,6 +1394,9 @@ pub const Cond = struct {
     }
 };
 
+/// When a value is needed: as JavaScript, and as guards.
+pub const Need = struct { js: []const u8, guards: []const Guard };
+
 /// The component browser code is translated for (codegen.zig): it knows the locals, and decides on the server what
 /// doesn't depend on state.
 pub const Host = struct {
@@ -1407,9 +1410,13 @@ pub const Host = struct {
     /// The code that follows runs only when these hold, until popGuards(what this returned)
     pushGuards: *const fn (ctx: *anyopaque, guards: []const Guard) error{OutOfMemory}!usize,
     popGuards: *const fn (ctx: *anyopaque, mark: usize) void,
+    /// What the server knows of a condition the browser decides: what must hold for it to be true, and to be false
+    truth: *const fn (ctx: *anyopaque, em: *Emitter, c: Cond) error{OutOfMemory}!Emitter.Branches,
+    /// Whether a value is true or false, as far as its declarations say
+    isBool: *const fn (ctx: *anyopaque, e: *const Expr) bool,
+    /// What must hold for the value `s` gives a local to be read (nothing gives it another one first); null: nothing
+    needed: *const fn (ctx: *anyopaque, s: *const Stmt) error{OutOfMemory}!?Need,
     /// A state is assigned
-    /// The value of a local that depends on state and is only given one, where it is declared
-    valueOf: *const fn (ctx: *anyopaque, e: *const Expr, name: []const u8) error{OutOfMemory}!?*const Expr,
     assigned: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!void,
 };
 
@@ -1525,6 +1532,11 @@ pub const Emitter = struct {
     pub fn stmts(self: *Emitter, list: []const *Stmt) EmitError!void {
         const mark = self.locals.items.len;
         defer self.locals.shrinkRetainingCapacity(mark);
+        return self.stmtsOpen(list);
+    }
+
+    /// Statements whose locals the code after them can still read.
+    pub fn stmtsOpen(self: *Emitter, list: []const *Stmt) EmitError!void {
         var before: ?usize = null;
         defer if (before) |m| self.unguard(m);
         for (list) |s| {
@@ -1553,12 +1565,19 @@ pub const Emitter = struct {
             .var_decl => |d| {
                 try self.w(if (d.is_const) "const " else "let ");
                 // The value is read before the name is in scope (Zig doesn't allow shadowing anyway)
+                const need = try self.needed(s);
+                const mark = if (need) |x| try self.guard(x.guards) else 0;
                 const init_out = try self.capture(d.init);
+                if (need != null) self.unguard(mark);
                 try self.pushLocal(d.name);
                 try self.localName(d.name);
                 try self.w(" = ");
+                if (need) |x| {
+                    try self.w(x.js);
+                    try self.w(" ? ");
+                }
                 try self.w(init_out);
-                try self.w(";");
+                try self.w(if (need != null) " : undefined;" else ";");
             },
             .destructure => |d| {
                 const value = try self.captureExpr(d.value);
@@ -1591,12 +1610,30 @@ pub const Emitter = struct {
                 if ((std.mem.indexOfScalar(u8, a.op, '%') != null and a.op.len > 2) or (std.mem.indexOfScalar(u8, a.op, '|') != null and a.op.len > 2)) {
                     return self.failFmt(s.start, "'{s}' (wrapping or saturating arithmetic) is not supported in browser code", .{a.op});
                 }
+                const need = if (std.mem.eql(u8, a.op, "=")) try self.needed(s) else null;
+                const mark = if (need) |x| try self.guard(x.guards) else 0;
+                defer if (need != null) self.unguard(mark);
+                if (need) |x| {
+                    try self.w("if ");
+                    try self.w(x.js);
+                    try self.w(" {");
+                }
                 try self.assignTarget(a.target);
                 try self.w(" ");
+                if (self.ofBools(a.op, a.target, a.value)) {
+                    try self.w("= !!(");
+                    try self.expr(a.target);
+                    try self.w(" ");
+                    try self.w(a.op[0..1]);
+                    try self.w(" ");
+                    try self.expr(a.value);
+                    try self.w(");");
+                    return;
+                }
                 try self.w(a.op);
                 try self.w(" ");
                 try self.expr(a.value);
-                try self.w(";");
+                try self.w(if (need != null) ";}" else ";");
             },
             .discard => |e| {
                 try self.expr(e);
@@ -1644,6 +1681,7 @@ pub const Emitter = struct {
                         } else if (leaves(i.then)) self.rest = try self.arena.dupe(Guard, &.{.{ .id = c.guard.id, .yes = !c.guard.yes }});
                         return;
                     }
+                    const g = try self.truth(.{ .kind = .some, .expr = i.cond });
                     const t = try self.tmp();
                     try self.w("{const ");
                     try self.w(t);
@@ -1660,13 +1698,17 @@ pub const Emitter = struct {
                     try self.w(" = ");
                     try self.w(t);
                     try self.w(";");
+                    const yes = try self.guard(g.yes);
                     try self.stmt(i.then);
+                    self.unguard(yes);
                     self.locals.shrinkRetainingCapacity(mark);
                     try self.w("}");
                     if (i.otherwise) |o| {
+                        const no = try self.guard(g.no);
+                        defer self.unguard(no);
                         try self.w(" else ");
                         try self.stmt(o);
-                    }
+                    } else if (leaves(i.then)) self.rest = g.no;
                     try self.w("}");
                     return;
                 }
@@ -1693,20 +1735,16 @@ pub const Emitter = struct {
                 for (sw.prongs, 0..) |p, n| {
                     if (p.capture != null) return self.fail(p.start, "a switch prong with a capture (|x|) is not supported in browser code");
                     if (n > 0) try self.w(" else ");
-                    const mark = try self.guard(guards.items);
-                    defer self.unguard(mark);
+                    const mark = if (n > 0) try self.guard(guards.items) else 0;
+                    defer if (n > 0) self.unguard(mark);
                     if (p.patterns.len > 0) {
                         try self.w("if (");
                         const g = try self.prongCond(sw, p, subject);
                         try self.w(") ");
-                        if (g) |guard_| {
-                            const inner = try self.guard(&.{guard_});
-                            defer self.unguard(inner);
-                            try self.blockOf(p.stmt.?);
-                            try guards.append(self.arena, .{ .id = guard_.id, .yes = !guard_.yes });
-                            continue;
-                        }
+                        const inner = try self.guard(g.yes);
+                        defer self.unguard(inner);
                         try self.blockOf(p.stmt.?);
+                        try guards.appendSlice(self.arena, g.no);
                     } else {
                         if (n + 1 != sw.prongs.len) return self.fail(p.start, "write the else prong of a switch last in browser code");
                         if (n == 0) try self.w("if (true) ");
@@ -1731,7 +1769,9 @@ pub const Emitter = struct {
                     try self.w(": ");
                 }
                 try self.w("for (; ");
-                try self.cond(wh.cond);
+                const g = try self.condition(wh.cond);
+                const mark = try self.guard(g.yes);
+                defer self.unguard(mark);
                 try self.w("; ");
                 if (wh.cont) |c| {
                     const a = c.kind.assign;
@@ -1893,10 +1933,6 @@ pub const Emitter = struct {
         return self.out.items;
     }
 
-    fn cond(self: *Emitter, e: *const Expr) EmitError!void {
-        try self.expr(e);
-    }
-
     // --- conditions, and what the server decides of them
 
     /// What holds in the branch taken when a condition is true, and in the other one.
@@ -1919,12 +1955,27 @@ pub const Emitter = struct {
         return .{ .js = self.out.items, .guard = g };
     }
 
+    fn decided(self: *Emitter, g: Guard) EmitError!Branches {
+        return .{ .yes = try self.arena.dupe(Guard, &.{g}), .no = try self.arena.dupe(Guard, &.{.{ .id = g.id, .yes = !g.yes }}) };
+    }
+
+    fn needed(self: *Emitter, s: *const Stmt) EmitError!?Need {
+        if (!self.recomputing) return null;
+        return if (self.host) |h| h.needed(h.ctx, s) else null;
+    }
+
+    /// What the server knows of a condition the browser decides.
+    pub fn truth(self: *Emitter, c: Cond) EmitError!Branches {
+        return if (self.host) |h| try h.truth(h.ctx, self, c) else .{};
+    }
+
     /// Writes a condition. An operand of its `and`s and `or`s that reads no state is what the server decided, and
-    /// what comes after it (the next operands, the branches) is guarded by that. So is a condition held in a local.
+    /// what comes after it (the next operands, the branches) is guarded by that. So it is when locals hold parts of
+    /// the condition (see `Host.truth`).
     pub fn condition(self: *Emitter, e: *const Expr) EmitError!Branches {
         if (try self.hostCond(.{ .kind = .bool_, .expr = e })) |c| {
             try self.w(c.js);
-            return .{ .yes = try self.arena.dupe(Guard, &.{c.guard}), .no = try self.arena.dupe(Guard, &.{.{ .id = c.guard.id, .yes = !c.guard.yes }}) };
+            return self.decided(c.guard);
         }
         switch (e.kind) {
             .paren => |inner| return self.condition(inner),
@@ -1940,54 +1991,19 @@ pub const Emitter = struct {
                     try self.w("(");
                     const l = try self.condition(b.lhs);
                     try self.w(if (is_and) " && " else " || ");
-                    const mark = try self.guard(if (is_and) l.yes else l.no);
-                    const r = blk: {
+                    {
+                        const mark = try self.guard(if (is_and) l.yes else l.no);
                         defer self.unguard(mark);
-                        break :blk try self.condition(b.rhs);
-                    };
+                        _ = try self.condition(b.rhs);
+                    }
                     try self.w(")");
-                    const both = try std.mem.concat(self.arena, Guard, if (is_and) &.{ l.yes, r.yes } else &.{ l.no, r.no });
-                    return if (is_and) .{ .yes = both } else .{ .no = both };
+                    return self.truth(.{ .kind = .bool_, .expr = e });
                 }
-            },
-            .ident => |name| if (!self.isLocal(name)) if (self.host) |h| if (try h.valueOf(h.ctx, e, name)) |value| {
-                if (try self.heldCondition(value)) |b| return b;
             },
             else => {},
         }
         try self.expr(e);
-        return .{};
-    }
-
-    /// Writes the value of `const show = admin and n > 0;` where `show` is the condition; null (and nothing written)
-    /// when the server decides no part of it.
-    fn heldCondition(self: *Emitter, value: *const Expr) EmitError!?Branches {
-        const mark = self.out.items.len;
-        const diag_mark = self.diags.items.len;
-        // (code of the component's body: it sees neither the names of the code around `show` nor its awaits)
-        const locals = self.locals;
-        const async_ok = self.async_ok;
-        const recomputing = self.recomputing;
-        self.locals = .empty;
-        self.async_ok = false;
-        self.recomputing = true;
-        defer {
-            self.locals = locals;
-            self.async_ok = async_ok;
-            self.recomputing = recomputing;
-        }
-        const b = self.condition(value) catch |err| switch (err) {
-            error.Unsupported => {
-                // (said of the local, as anywhere else it is read)
-                self.diags.shrinkRetainingCapacity(diag_mark);
-                self.out.shrinkRetainingCapacity(mark);
-                return null;
-            },
-            else => return err,
-        };
-        if (b.yes.len > 0 or b.no.len > 0) return b;
-        self.out.shrinkRetainingCapacity(mark);
-        return null;
+        return self.truth(.{ .kind = .bool_, .expr = e });
     }
 
     /// `$t1 = subject` to declare before the prongs, or "" when the server decides all of them.
@@ -2002,13 +2018,14 @@ pub const Emitter = struct {
     }
 
     /// Whether `subject` (`$t1 = ...`, see switchSubject()) is one of the prong's values.
-    fn prongCond(self: *Emitter, sw: *const Switch, p: Switch.Prong, subject: []const u8) EmitError!?Guard {
-        if (subject.len == 0) if (try self.hostCond(.{ .kind = .prong, .expr = sw.subject, .patterns = p.patterns })) |c| {
-            try self.w(c.js);
-            return c.guard;
+    fn prongCond(self: *Emitter, sw: *const Switch, p: Switch.Prong, subject: []const u8) EmitError!Branches {
+        const c: Cond = .{ .kind = .prong, .expr = sw.subject, .patterns = p.patterns };
+        if (subject.len == 0) if (try self.hostCond(c)) |x| {
+            try self.w(x.js);
+            return self.decided(x.guard);
         };
         try self.prongTest(p.patterns, subject[0 .. std.mem.indexOfScalar(u8, subject, ' ') orelse subject.len]);
-        return null;
+        return self.truth(c);
     }
 
     pub fn prongTest(self: *Emitter, patterns: []const Switch.Pattern, subject: []const u8) EmitError!void {
@@ -2149,9 +2166,14 @@ pub const Emitter = struct {
                         try self.w(")");
                         return;
                     }
+                    const g = try self.truth(.{ .kind = .some, .expr = i.cond });
                     const t = try self.tmp();
+                    const yes = try self.guard(g.yes);
                     const then = try self.captureWith(cap, i.then);
+                    self.unguard(yes);
+                    const no = try self.guard(g.no);
                     const otherwise = if (i.otherwise) |o| try self.captureExpr(o) else "null";
+                    self.unguard(no);
                     const value = try self.captureExpr(i.cond);
                     // (a server call in a branch: the functions around it wait too)
                     const close = if (awaits(then.js)) ")" else "";
@@ -2181,17 +2203,17 @@ pub const Emitter = struct {
                 var closed = false;
                 for (sw.prongs, 0..) |p, n| {
                     if (p.capture != null) return self.fail(p.start, "a switch prong with a capture (|x|) is not supported in browser code");
-                    const mark = try self.guard(guards.items);
-                    defer self.unguard(mark);
+                    const mark = if (n > 0) try self.guard(guards.items) else 0;
+                    defer if (n > 0) self.unguard(mark);
                     if (p.patterns.len > 0) {
                         try self.w("(");
                         const g = try self.prongCond(sw, p, subject);
                         try self.w(") ? ");
-                        const inner = try self.guard(if (g) |x| &.{x} else &.{});
+                        const inner = try self.guard(g.yes);
                         defer self.unguard(inner);
                         try self.expr(p.expr.?);
                         try self.w(" : ");
-                        if (g) |x| try guards.append(self.arena, .{ .id = x.id, .yes = !x.yes });
+                        try guards.appendSlice(self.arena, g.no);
                     } else {
                         if (n + 1 != sw.prongs.len) return self.fail(p.start, "write the else prong of a switch last in browser code");
                         try self.expr(p.expr.?);
@@ -2584,7 +2606,23 @@ pub const Emitter = struct {
         return self.failFmt(e.start, "{s} is not supported in browser code", .{name});
     }
 
+    /// `&`, `|` or `^` of two bools, which is a number in JavaScript: `(a & b) === true` is never true there.
+    fn ofBools(self: *const Emitter, op: []const u8, lhs: *const Expr, rhs: *const Expr) bool {
+        if (op.len == 0 or std.mem.indexOfScalar(u8, "&|^", op[0]) == null or (op.len == 2 and op[1] != '=')) return false;
+        const h = self.host orelse return false;
+        return h.isBool(h.ctx, lhs) or h.isBool(h.ctx, rhs);
+    }
+
     fn binary(self: *Emitter, e: *const Expr, op: []const u8, lhs: *const Expr, rhs: *const Expr) EmitError!void {
+        if (op.len == 1 and self.ofBools(op, lhs, rhs)) {
+            try self.w("!!(");
+            try self.expr(lhs);
+            try self.w(" ");
+            try self.w(op);
+            try self.w(" ");
+            try self.expr(rhs);
+            return self.w(")");
+        }
         const js: []const u8 = if (std.mem.eql(u8, op, "and"))
             "&&"
         else if (std.mem.eql(u8, op, "or"))
@@ -2612,6 +2650,16 @@ pub const Emitter = struct {
             return;
         }
         if (std.mem.eql(u8, op, "orelse") and rhs.kind == .return_expr and self.recomputing) return self.expr(lhs);
+        if (std.mem.eql(u8, op, "orelse")) {
+            try self.w("(");
+            try self.expr(lhs);
+            try self.w(" ?? ");
+            const g = try self.truth(.{ .kind = .some, .expr = lhs });
+            const mark = try self.guard(g.no);
+            defer self.unguard(mark);
+            try self.expr(rhs);
+            return self.w(")");
+        }
         // `.len / 2` is a whole number in Zig
         const whole = std.mem.eql(u8, op, "/") and (countsItems(lhs) or countsItems(rhs));
         try self.w(if (whole) "Math.trunc(" else "(");

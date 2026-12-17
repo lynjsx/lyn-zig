@@ -241,7 +241,23 @@ pub fn Salaries(is_admin: bool) !lyn.Node {
 }
 ```
 
-A visitor who isn't an admin gets no `rows`, and `loadSalaries` doesn't run. The same goes for values assigned in branches (`if (is_admin) label = secret;`), for the part of a condition that reads no state (`if (open and is_admin)`, in either order), also when a local holds it (`const show = open and is_admin; if (show)`), and for what only markup with a `permission="..."` reads. Such a condition can use any Zig, as it never runs in the browser. Of a struct, only the fields browser code reads are sent; a list is sent whole, with every field of its items.
+A visitor who isn't an admin gets no `rows`, and `loadSalaries` doesn't run. The same goes for values assigned in branches (`if (is_admin) label = secret;`), for the part of a condition that reads no state (`if (open and is_admin)`, in either order), and for what only markup with a `permission="..."` reads. Such a condition can use any Zig, as it never runs in the browser. Of a struct, only the fields browser code reads are sent; a list is sent whole, with every field of its items.
+
+A local can hold the condition. It is followed through every value the local is given, so in each of these only an admin's page has `secret`:
+
+```zig
+const show = open and is_admin;       // if (show) line = secret;
+
+var shown = open;
+if (!is_admin) shown = false;         // if (shown == true) line = secret;
+
+var found: ?i64 = null;
+if (is_admin and open) found = 1;     // if (found != null) line = secret;
+```
+
+The same condition on state asked twice has one answer. After `if (open and !is_admin) return (<p>denied</p>);`, what `if (open)` guards is for admins only.
+
+When the server can't tell whether such a condition can hold for this visitor (it depends on an item of a list the server has, on a `break` the server decides, on a `blk: { ... }` value, or on a function given the local), a value that depends on it is the error `LYNZ014`. Write what the server decides as a condition of its own: `if (is_admin and shown)`. Arithmetic, calls and loops that compare the items of a list with state are the browser's to decide (`if (limit * n > 3)`, `lyn.filter(...).len > 0`, `if (item.id == selected) found = true;`): everyone gets what the branch reads.
 
 What stays in the page for everyone is the code itself: the markup's own text and the handlers of every branch are in its JavaScript. So don't write a secret as a literal in a branch, and check permissions again in the server functions that handlers call.
 
@@ -465,7 +481,7 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
 | `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
 | `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.call`, `lyn.live` without a channel, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
-| `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
+| `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Or a condition in a local that may keep a value from some visitors, in a way the server can't follow. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
 
 ---
 

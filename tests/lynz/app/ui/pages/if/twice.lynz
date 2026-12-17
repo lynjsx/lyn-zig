@@ -1,0 +1,163 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn load(id: []const u8) []const u8 {
+    return std.fmt.allocPrint(lyn.node.scratchAllocator(), "SECRET-{s}", .{id}) catch "";
+}
+
+// The same condition on state asked twice has one answer, so after `if (n > 0 and !admin) return ...;` what is for
+// n > 0 is for admins: a guest's page (no ?admin=true) must not have SECRET-... anywhere
+fn Returns(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("a");
+    if (n > 0 and !admin) return (<button id="a" onClick={() => n += 1}>no</button>);
+    if (n > 0) return (<button id="a" onClick={() => n += 1}>{secret}</button>);
+    return (<button id="a" onClick={() => n += 1}>no</button>);
+}
+
+fn ElseIf(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("b");
+    if (n > 0 and !admin) {
+        return (<button id="b" onClick={() => n += 1}>no</button>);
+    } else if (n > 0) {
+        return (<button id="b" onClick={() => n += 1}>{secret}</button>);
+    }
+    return (<button id="b" onClick={() => n += 1}>no</button>);
+}
+
+fn Assigned(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("c");
+    var line: []const u8 = "no";
+    if (n > 0 and !admin) {
+        line = "no";
+    } else if (n > 0) {
+        line = secret;
+    }
+    return (<button id="c" onClick={() => n += 1}>{line}</button>);
+}
+
+fn Nested(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("d");
+    var line: []const u8 = "no";
+    if (n > 0) {
+        if (!admin) return (<button id="d" onClick={() => n += 1}>no</button>);
+    }
+    if (n > 0) line = secret;
+    return (<button id="d" onClick={() => n += 1}>{line}</button>);
+}
+
+fn NestedReturns(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("e");
+    if (n > 0) {
+        if (!admin) return (<button id="e" onClick={() => n += 1}>no</button>);
+    }
+    if (n > 0) return (<button id="e" onClick={() => n += 1}>{secret}</button>);
+    return (<button id="e" onClick={() => n += 1}>no</button>);
+}
+
+fn InLocal(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("f");
+    var line: []const u8 = "no";
+    const open = n > 0;
+    if (open and !admin) return (<button id="f" onClick={() => n += 1}>no</button>);
+    if (open) line = secret;
+    return (<button id="f" onClick={() => n += 1}>{line}</button>);
+}
+
+fn LocalAndPlain(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("g");
+    const open = n > 0;
+    if (n > 0 and !admin) return (<button id="g" onClick={() => n += 1}>no</button>);
+    if (open) return (<button id="g" onClick={() => n += 1}>{secret}</button>);
+    return (<button id="g" onClick={() => n += 1}>no</button>);
+}
+
+fn Opposite(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("h");
+    if (n == 0) return (<button id="h" onClick={() => n += 1}>no</button>);
+    if (n != 0 and !admin) return (<button id="h" onClick={() => n += 1}>no</button>);
+    return (<button id="h" onClick={() => n += 1}>{secret}</button>);
+}
+
+fn NotIt(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("i");
+    if (!(n > 0)) return (<button id="i" onClick={() => n += 1}>no</button>);
+    if (n > 0 and !admin) return (<button id="i" onClick={() => n += 1}>no</button>);
+    return (<button id="i" onClick={() => n += 1}>{secret}</button>);
+}
+
+fn AtMost(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("j");
+    if (n <= 0) return (<button id="j" onClick={() => n += 1}>no</button>);
+    if (0 < n and !admin) return (<button id="j" onClick={() => n += 1}>no</button>);
+    return (<button id="j" onClick={() => n += 1}>{secret}</button>);
+}
+
+fn InMarkup(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("k");
+    return (<button id="k" onClick={() => n += 1}>{if (n > 0 and !admin) "no" else if (n > 0) secret else "no"}</button>);
+}
+
+fn Switched(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("l");
+    var line: []const u8 = "no";
+    switch (n) {
+        0 => {},
+        else => {
+            if (!admin) return (<button id="l" onClick={() => n += 1}>no</button>);
+        },
+    }
+    if (n != 0) line = secret;
+    return (<button id="l" onClick={() => n += 1}>{line}</button>);
+}
+
+fn Remembered(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("m");
+    var line: []const u8 = "no";
+    var ok = true;
+    if (n > 0 and !admin) ok = false;
+    if (n > 0 and ok) line = secret;
+    return (<button id="m" onClick={() => n += 1}>{line}</button>);
+}
+
+fn OfText(admin: bool) lyn.Node {
+    var tab = lyn.state("none");
+    const secret = load("n");
+    if (std.mem.eql(u8, tab, "pay") and !admin) return (<button id="n" onClick={() => tab = "pay"}>no</button>);
+    if (std.mem.eql(u8, tab, "pay")) return (<button id="n" onClick={() => tab = "pay"}>{secret}</button>);
+    return (<button id="n" onClick={() => tab = "pay"}>no</button>);
+}
+
+pub fn Twice(admin: ?bool) lyn.Node {
+    const is_admin = admin orelse false;
+    return (
+        <main>
+            <Returns admin={is_admin} />
+            <ElseIf admin={is_admin} />
+            <Assigned admin={is_admin} />
+            <Nested admin={is_admin} />
+            <NestedReturns admin={is_admin} />
+            <InLocal admin={is_admin} />
+            <LocalAndPlain admin={is_admin} />
+            <Opposite admin={is_admin} />
+            <NotIt admin={is_admin} />
+            <AtMost admin={is_admin} />
+            <InMarkup admin={is_admin} />
+            <Switched admin={is_admin} />
+            <Remembered admin={is_admin} />
+            <OfText admin={is_admin} />
+        </main>
+    );
+}

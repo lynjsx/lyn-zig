@@ -1,0 +1,293 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+const Role = enum { admin, guest };
+const Flags = struct { show: bool, wide: bool };
+
+fn load(id: []const u8) []const u8 {
+    return std.fmt.allocPrint(lyn.node.scratchAllocator(), "SECRET-{s}", .{id}) catch "";
+}
+
+fn isAdmin(admin: bool) bool {
+    return admin;
+}
+
+// What the server knows of a local is followed through each value it is given: a guest's page (no ?admin=true) must
+// not have SECRET-... anywhere
+fn FlagElse(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("a");
+    var show: bool = undefined;
+    if (admin) {
+        show = n > 0;
+    } else {
+        show = false;
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="a" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagReset(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("b");
+    var show = n > 0;
+    if (!admin) show = false;
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="b" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagSteps(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("c");
+    var show = n > 0;
+    show = show and admin;
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="c" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagNot(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("d");
+    var hide = n == 0;
+    if (!admin) hide = true;
+    var line: []const u8 = "no";
+    if (!hide) line = secret;
+    return (<button id="d" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagElseIf(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("e");
+    var show = false;
+    if (!admin) {
+        show = false;
+    } else if (n > 5) {
+        show = false;
+    } else if (n > 0) {
+        show = true;
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="e" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagSwitch(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("f");
+    const role: Role = if (admin) .admin else .guest;
+    var show = n > 0;
+    switch (role) {
+        .admin => {},
+        .guest => show = false,
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="f" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagSwitchState(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("g");
+    var show: bool = undefined;
+    switch (n) {
+        0 => show = false,
+        1, 2, 3 => show = admin,
+        else => show = admin and n < 10,
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="g" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagLevels(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("h");
+    const open = n > 0;
+    const may = open and admin;
+    var first = may;
+    if (n > 100) first = false;
+    const hidden = !first;
+    const show = !hidden;
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="h" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagEarly(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("i");
+    var show = n > 0;
+    if (!admin) show = false;
+    if (!show) return (<button id="i" onClick={() => n += 1}>no</button>);
+    return (<b id="i">{secret}</b>);
+}
+
+fn FlagMarkup(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("j");
+    var show = n > 0;
+    if (!admin) show = false;
+    return (<div><button id="j" onClick={() => n += 1}>{if (show) secret else "no"}</button>{if (show) <p class={secret}>{secret}</p> else null}{if (!show) null else <i>{secret}</i>}</div>);
+}
+
+fn EitherWay(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("k");
+    const owner = isAdmin(admin);
+    var line: []const u8 = "no";
+    if ((admin and n > 0) or (owner and n > 1)) line = secret;
+    return (<button id="k" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagOption(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("l");
+    const found: ?[]const u8 = if (admin and n > 0) secret else null;
+    const copy = found;
+    var line: []const u8 = "no";
+    if (copy != null) line = secret;
+    return (<button id="l" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagCapture(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("m");
+    const rank: ?i64 = if (admin) n else null;
+    var line: []const u8 = "no";
+    if (rank) |r| {
+        if (r > 0) line = secret;
+    }
+    return (<button id="m" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagNumber(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("n");
+    var level: i64 = 0;
+    if (admin) level = n;
+    var line: []const u8 = "no";
+    if (level > 0) line = secret;
+    return (<button id="n" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagName(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("o");
+    var mode: []const u8 = "none";
+    if (admin and n > 0) mode = "full";
+    var line: []const u8 = "no";
+    if (std.mem.eql(u8, mode, "full")) line = secret;
+    return (<button id="o" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagField(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("p");
+    const flags: Flags = .{ .show = admin and n > 0, .wide = n > 3 };
+    var line: []const u8 = "no";
+    if (flags.show) line = secret;
+    return (<button id="p" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagLoop(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("q");
+    var show = false;
+    for ([_]i64{ 0, 5 }) |at| {
+        if (admin and n > at) show = true;
+    }
+    var line: []const u8 = "no";
+    if (show) line = secret;
+    return (<button id="q" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagHandler(admin: bool) lyn.Node {
+    var note = lyn.state("no");
+    var n = lyn.state(0);
+    const secret = load("r");
+    var show = n == 0;
+    if (!admin) show = false;
+    return (<button id="r" onClick={() => {
+        n += 0;
+        if (show) note = secret;
+    }}>{note}</button>);
+}
+
+fn FlagChoice(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("s");
+    const show = if (admin) n > 0 else false;
+    const again = switch (n) {
+        0 => false,
+        else => show,
+    };
+    var line: []const u8 = "no";
+    if (again == true) line = secret;
+    return (<button id="s" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagTaken(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("t");
+    var line: []const u8 = secret[0..8];
+    if (n == 0) line = "no";
+    if (!admin) line = "no";
+    return (<button id="t" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagRole(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("u");
+    var role: Role = .guest;
+    if (admin and n > 0) role = .admin;
+    const line = switch (role) {
+        .admin => secret,
+        .guest => "no",
+    };
+    return (<button id="u" onClick={() => n += 1}>{line}</button>);
+}
+
+fn FlagInner(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("v");
+    var line: []const u8 = "no";
+    if (n > 0) {
+        var show = true;
+        if (!admin) show = false;
+        if (show) line = secret;
+    }
+    return (<button id="v" onClick={() => n += 1}>{line}</button>);
+}
+
+pub fn Held(admin: ?bool) lyn.Node {
+    const is_admin = admin orelse false;
+    return (
+        <main>
+            <FlagElse admin={is_admin} />
+            <FlagReset admin={is_admin} />
+            <FlagSteps admin={is_admin} />
+            <FlagNot admin={is_admin} />
+            <FlagElseIf admin={is_admin} />
+            <FlagSwitch admin={is_admin} />
+            <FlagSwitchState admin={is_admin} />
+            <FlagLevels admin={is_admin} />
+            <FlagEarly admin={is_admin} />
+            <FlagMarkup admin={is_admin} />
+            <EitherWay admin={is_admin} />
+            <FlagOption admin={is_admin} />
+            <FlagCapture admin={is_admin} />
+            <FlagNumber admin={is_admin} />
+            <FlagName admin={is_admin} />
+            <FlagField admin={is_admin} />
+            <FlagLoop admin={is_admin} />
+            <FlagHandler admin={is_admin} />
+            <FlagChoice admin={is_admin} />
+            <FlagTaken admin={is_admin} />
+            <FlagRole admin={is_admin} />
+            <FlagInner admin={is_admin} />
+        </main>
+    );
+}
