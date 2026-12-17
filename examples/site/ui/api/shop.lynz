@@ -1,4 +1,14 @@
+const std = @import("std");
 const lyn = @import("lyn");
+
+var cart_items: std.atomic.Value(i64) = .init(0);
+
+/// Called from the Add to Cart buttons of the pages: the number of items in the cart
+pub fn siteAddToCart(sku: []const u8, qty: i64) !i64 {
+    _ = sku;
+    if (qty < 1 or qty > 99) return error.InvalidQuantity;
+    return cart_items.fetchAdd(qty, .monotonic) + qty;
+}
 
 //lyn:route GET /api/admin/kpis
 //lyn:admin group=Dashboard type=stats title="Store KPIs" order=1

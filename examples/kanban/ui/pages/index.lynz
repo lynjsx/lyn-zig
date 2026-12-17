@@ -1,7 +1,12 @@
 const lyn = @import("lyn");
 
-pub fn listTasks() ![]const u8 {
-    return "[{\"id\":1,\"title\":\"Compile .lynz to native Zig\",\"col\":\"doing\"}]";
+const std = @import("std");
+
+var doing: std.atomic.Value(i64) = .init(1);
+
+/// How many tasks are in the Doing column: shown with lyn.live, so every open board updates when it changes
+pub fn doingCount() !i64 {
+    return doing.load(.monotonic);
 }
 
 pub fn createTask(title: []const u8) ![]const u8 {
@@ -10,6 +15,8 @@ pub fn createTask(title: []const u8) ![]const u8 {
 
 pub fn moveTask(id: i64, col: []const u8) ![]const u8 {
     _ = id;
+    if (std.mem.eql(u8, col, "doing")) _ = doing.fetchAdd(1, .monotonic) else _ = doing.fetchSub(1, .monotonic);
+    if (lyn.lynz.serve.live()) |hub| hub.notify("tasks", "{}") catch {};
     return col;
 }
 
@@ -23,9 +30,8 @@ pub fn computeSprintVelocity(sprint_id: i64) !i64 {
 //lyn:permission tasks.create label="Create Tasks" group="Tasks" enforce=false
 //lyn:permission tasks.delete label="Delete Tasks" group="Tasks" enforce=false
 pub fn Index() lyn.Node {
-    var tasks = lyn.live(listTasks());
+    var tasks = lyn.live("tasks", doingCount());
     var draft = lyn.state("");
-    var upload = lyn.call("/api/attachments", .{ .method = "POST", .lazy = true });
     var velocity = lyn.state(0);
 
     return (
@@ -45,7 +51,6 @@ pub fn Index() lyn.Node {
                     </article>
                 </div>
             </section>
-            <footer>Upload progress: {upload}</footer>
         </main>
     );
 }

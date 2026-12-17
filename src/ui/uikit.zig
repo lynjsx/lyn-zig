@@ -15,6 +15,7 @@ pub const BUILTINS = [_]UiComponentDef{
         .summary = "Searchable, sortable, multi-select table with per-page pagination",
         .filename = "DataTable.lynz",
         .source =
+        \\const std = @import("std");
         \\const lyn = @import("lyn");
         \\
         \\pub fn DataTable(title: []const u8, rows_count: i64) lyn.Node {
@@ -26,7 +27,7 @@ pub const BUILTINS = [_]UiComponentDef{
         \\            <header>
         \\                <strong>{title}</strong>
         \\                <input type="search" value={search} placeholder="Search..." onInput={(e) => { search = e.target.value; page = 1; }} />
-        \\                <button onClick={() => sortDir = sortDir === "ASC" ? "DESC" : "ASC"}>Sort ({sortDir})</button>
+        \\                <button onClick={() => sortDir = if (std.mem.eql(u8, sortDir, "ASC")) "DESC" else "ASC"}>Sort ({sortDir})</button>
         \\            </header>
         \\            <p>Showing page {page} of {rows_count} rows</p>
         \\        </section>
