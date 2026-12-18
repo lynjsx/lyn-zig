@@ -31,6 +31,7 @@ pub fn Loans() lyn.Node {
                 <button class="btn btn-primary" onClick={() => receipt = coopApplyLoan(principal, months)}>Submit Loan Application</button>
                 <p class="muted">{receipt}</p>
             </section>
+            <CoMakerCheck />
         </div>
     );
 }

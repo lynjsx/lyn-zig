@@ -1,0 +1,28 @@
+const lyn = @import("lyn");
+
+pub fn checkShiftLength(hours: i64) ![]const u8 {
+    return if (hours >= 9) "Too long: split this shift" else "Allowed, with a 30-minute break";
+}
+
+/// Asks the server with checkShiftLength() and shows the answer: the if follows the state in the browser.
+pub fn ShiftCheck() lyn.Node {
+    var hours = lyn.state(4);
+    var answer = lyn.state("");
+
+    if (answer.len > 0) {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={() => answer = ""}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Shift length:</strong> {hours} hours
+            {" "}<button type="button" class="btn btn-sm" disabled={hours <= 4} onClick={() => hours = hours - 1}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={() => hours = hours + 1}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={() => answer = checkShiftLength(hours)}>Check the rules</button>
+        </div>
+    );
+}

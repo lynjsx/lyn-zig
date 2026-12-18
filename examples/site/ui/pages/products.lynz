@@ -26,6 +26,7 @@ pub fn Products() lyn.Node {
                     <button class="btn btn-primary" onClick={() => cartCount = siteAddToCart("tokoname-kyusu", 1)}>Quick Add</button>
                 </article>
             </section>
+            <DeliveryQuote />
         </div>
     );
 }
