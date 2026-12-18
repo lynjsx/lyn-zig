@@ -2356,7 +2356,7 @@ pub const Emitter = struct {
         if (self.callee != e) if (self.host) |h| if (try h.field(h.ctx, self, e)) return;
         if (rootName(obj)) |root| if (!self.isLocal(root)) {
             const k = self.resolver.lookup(self.resolver.ctx, root);
-            if (k == .namespace or k == .unknown and (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "lyn"))) {
+            if (k == .namespace or (k == .unknown and (std.mem.eql(u8, root, "std") or std.mem.eql(u8, root, "lyn")))) {
                 const path = (try self.dottedPath(e)) orelse return self.fail(e.start, "not supported in browser code");
                 return self.failFmt(e.start, "'{s}' is not available in browser code (see docs/zig-in-the-browser.md for what is)", .{path});
             }
