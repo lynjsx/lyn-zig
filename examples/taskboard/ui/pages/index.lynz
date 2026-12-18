@@ -103,6 +103,7 @@ pub fn Index() lyn.Node {
                     </article>
                 </div>
             </div>
+            <SizeCheck />
         </section>
     );
 }

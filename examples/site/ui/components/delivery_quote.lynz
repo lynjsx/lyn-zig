@@ -1,0 +1,28 @@
+const lyn = @import("lyn");
+
+pub fn quoteDelivery(items: i64) ![]const u8 {
+    return if (items >= 5) "Free delivery in 2 days" else "Delivery in 2 days for $4";
+}
+
+/// Asks the server with quoteDelivery() and shows the answer: the if follows the state in the browser.
+pub fn DeliveryQuote() lyn.Node {
+    var items = lyn.state(1);
+    var answer = lyn.state("");
+
+    if (answer.len > 0) {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={() => answer = ""}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Delivery:</strong> {items} items
+            {" "}<button type="button" class="btn btn-sm" disabled={items <= 1} onClick={() => items = items - 1}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={() => items = items + 1}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={() => answer = quoteDelivery(items)}>Ask the shop</button>
+        </div>
+    );
+}

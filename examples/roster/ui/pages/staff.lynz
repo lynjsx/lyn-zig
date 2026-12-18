@@ -19,6 +19,7 @@ pub fn Staff() lyn.Node {
                     </tbody>
                 </table>
             </section>
+            <ShiftCheck />
         </div>
     );
 }

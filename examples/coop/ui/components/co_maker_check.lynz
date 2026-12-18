@@ -1,0 +1,28 @@
+const lyn = @import("lyn");
+
+pub fn checkCoMaker(amount: i64) ![]const u8 {
+    return if (amount >= 5000) "This loan needs a co-maker" else "No co-maker needed";
+}
+
+/// Asks the server with checkCoMaker() and shows the answer: the if follows the state in the browser.
+pub fn CoMakerCheck() lyn.Node {
+    var amount = lyn.state(1000);
+    var answer = lyn.state("");
+
+    if (answer.len > 0) {
+        return (
+            <div class="card" style="display:block;margin-top:16px;padding:16px">
+                <strong>{answer}</strong>
+                {" "}<button type="button" class="btn btn-sm" onClick={() => answer = ""}>Change</button>
+            </div>
+        );
+    }
+    return (
+        <div class="card" style="display:block;margin-top:16px;padding:16px">
+            <strong>Co-maker check:</strong> {amount} to borrow
+            {" "}<button type="button" class="btn btn-sm" disabled={amount <= 1000} onClick={() => amount = amount - 1000}>Less</button>
+            {" "}<button type="button" class="btn btn-sm" onClick={() => amount = amount + 1000}>More</button>
+            {" "}<button type="button" class="btn btn-sm btn-primary" onClick={() => answer = checkCoMaker(amount)}>Ask the co-op</button>
+        </div>
+    );
+}
