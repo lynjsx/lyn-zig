@@ -347,20 +347,6 @@ pub const ProjectScan = struct {
             }
         }
 
-        // A guard runs for calls from outside. The compiler can't see functions registered by hand, so this is a warning.
-        for (result.files.items) |file| for (file.functions.items) |f| {
-            if (f.is_component or f.directives.route != null or f.directives.admin != null or !guarded(&f.directives)) continue;
-            if (result.calledFromBrowser(f.name)) continue;
-            try result.diagnostics.append(allocator, .{
-                .file = file.source_path,
-                .line = f.line,
-                .col = 1,
-                .severity = .warning,
-                .code = compiler.directive_code,
-                .message = "no page calls this function from the browser and it has no route: its //lyn: guards do not run when your own code calls it, only for calls that come in through app.rpc",
-            });
-        };
-
         // The Zig and JavaScript of the whole project, and what can't be made of it
         if (generate) {
             var sources: std.ArrayList(codegen.Source) = .empty;
@@ -380,6 +366,20 @@ pub const ProjectScan = struct {
             result.gen = gen;
         }
 
+        // A guard runs for calls from outside. The compiler can't see functions registered by hand, so this is a warning.
+        for (result.files.items) |file| for (file.functions.items) |f| {
+            if (f.is_component or f.directives.route != null or f.directives.admin != null or !guarded(&f.directives)) continue;
+            if (result.calledFromBrowser(f.name)) continue;
+            try result.diagnostics.append(allocator, .{
+                .file = file.source_path,
+                .line = f.line,
+                .col = 1,
+                .severity = .warning,
+                .code = compiler.directive_code,
+                .message = "no page calls this function from the browser and it has no route: its //lyn: guards do not run when your own code calls it, only for calls that come in through app.rpc",
+            });
+        };
+
         return result;
     }
 
@@ -394,6 +394,8 @@ pub const ProjectScan = struct {
     }
 
     fn calledFromBrowser(self: *const ProjectScan, name: []const u8) bool {
+        // (the generated code knows the calls made from another file than the function's own)
+        if (self.gen) |gen| for (gen.rpcs) |r| if (std.mem.eql(u8, r.name, name)) return true;
         for (self.files.items) |file| {
             for (file.server_rpcs.items) |r| if (std.mem.eql(u8, r, name)) return true;
             // `lyn.live(orders())` and `lyn.call(save)` fetch it from the browser too
@@ -881,6 +883,32 @@ test "a guard on a function that only the app itself calls is reported (H-13)" {
     try std.testing.expectEqual(@as(usize, 1), scan.diagnostics.items.len);
     try std.testing.expectEqual(@as(usize, 2), scan.diagnostics.items[0].line);
     try std.testing.expectEqual(jsx.DiagnosticSeverity.warning, scan.diagnostics.items[0].severity);
+}
+
+test "a guarded function that a click in another file calls is not reported as unreached" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ui/pages");
+    try tmp.dir.createDirPath(io, "ui/data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/data/pay.lynz", .data =
+        \\//lyn:auth
+        \\pub fn charge(id: i64) !i64 { return id; }
+        \\//lyn:auth
+        \\pub fn unused() !i64 { return 1; }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/index.lynz", .data =
+        \\pub fn Index() lyn.Node { return (<button onClick={() => charge(1)}>x</button>); }
+        \\
+    });
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var scan = try ProjectScan.scan(allocator, io, root);
+    defer scan.deinit();
+    try std.testing.expectEqual(@as(usize, 1), scan.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 4), scan.diagnostics.items[0].line);
 }
 
 fn expectDirectiveErrors(io: std.Io, sub_path: []const u8, expected: bool) !void {
