@@ -4,7 +4,7 @@
 
 Write reactive UI components as typed Zig functions with JSX-style markup (`.lynz`), zero `async`/`await` (server RPCs auto-await), realtime `lyn.live()` database subscriptions (SQLite write hooks, ETag `304`, native SSE `?stream=1`), durable background job queues with live progress tracking, multipart uploads & pure-Zig AWS SigV4 S3/R2 storage, Mailer (`.lynz` HTML emails, SMTP with TLS, Resend/Postmark/Mailgun), 5-field Cron Scheduler, OAuth 2.0 PKCE S256, a microservices mesh (`Mesh`, `ServiceAuth`), native SQLite3 + multi-dialect Query Builder / Migrator / ORM, a built-in LSP 3.17 server (`lynz lsp`), HTTP & headless Chrome CDP E2E testing (`AppTester` & `BrowserSession`), an Application Admin Console (`/_lyn/admin`) with RFC-4180 CSV Import & Granular RBAC Permission Objects, and **Lyn Studio (`/_lyn/studio`)** — compiled into a **single native Zig binary** with the browser runtime embedded via `@embedFile`. `lynz serve` turns your project into that program (one generated `.zig` file per `.lynz` file, built with `zig build`) and rebuilds it as you edit; `lynz build` writes it to `dist/app`.
 
-- **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Rails, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn Zig**)
+- **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn Zig**)
 - **Docs**: [`docs/README.md`](docs/README.md) · [`docs/snippets.md`](docs/snippets.md) · [`llms.txt`](llms.txt)
 - **Requirements**: **Zig 0.17.1+** and a lyn-zig checkout, which `lynz` builds your app against (zero external Zig package dependencies; optional `-Dsqlite=false` for pure-Zig freestanding builds; Node.js not required)
 
@@ -108,7 +108,7 @@ Or run any of the showcase apps (push SSE HMR, SPA `<lyn-slot>` layouts, Lyn Stu
 
 ## Full-Stack Showcase Apps
 
-The standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn-java`, `lyn-rails`, `lyn-perl`) are included under `examples/` with in-memory or fixed data (no database: it resets when the app restarts), SPA `<lyn-slot>` layouts, 0-JS static pages, push SSE HMR, Lyn Studio (`/_lyn/studio`), and Admin Console (`/_lyn/admin`) + RBAC:
+The standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn-java`, `lyn-ruby`, `lyn-perl`) are included under `examples/` with in-memory or fixed data (no database: it resets when the app restarts), SPA `<lyn-slot>` layouts, 0-JS static pages, push SSE HMR, Lyn Studio (`/_lyn/studio`), and Admin Console (`/_lyn/admin`) + RBAC:
 
 - **`examples/site` (Kumo Tea & Craft)**: Editorial storefront with `/`, `/products`, `/products/{slug}`, 0-JS `/about`, custom 404, cart RPC (`siteAddToCart`), and Store Admin KPIs/Catalog/Cache Flush panels.
 - **`examples/taskboard` (Zig TaskBoard)**: Full-stack sprint Kanban with HTML5 Drag-and-Drop, live priority filtering, task CRUD RPCs, a `//lyn:service analytics` velocity calculation, RFC-4180 CSV Import Admin panel, `/api/health`, `/api/upload`, and 0-JS `/about` (plus compact `examples/kanban` board).
