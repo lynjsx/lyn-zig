@@ -18,6 +18,8 @@ pub const middleware = @import("http/middleware.zig");
 pub const rpc = @import("http/rpc.zig");
 pub const app = @import("http/app.zig");
 pub const server = @import("http/server.zig");
+pub const http = @import("http/client.zig");
+pub const outbound = @import("core/outbound.zig");
 pub const wire = @import("http/wire.zig");
 pub const security = @import("http/security.zig");
 
@@ -57,6 +59,7 @@ pub const cli = @import("cli/cli.zig");
 pub const title = lynz.title;
 pub const meta = lynz.meta;
 pub const currentRequest = lynz.currentRequest;
+pub const serverContext = lynz.serverContext;
 
 pub const Node = node.Node;
 pub const Attr = node.Attr;

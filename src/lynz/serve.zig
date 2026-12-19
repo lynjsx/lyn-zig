@@ -645,6 +645,7 @@ pub const Host = struct {
             .permission_ctx_for = gateFor,
             .grants_for = if (self.perms.defs.count() > 0) grantsOf else null,
             .setup_ctx = &self.access,
+            .contexts = &app.contexts,
         };
         self.routes = try mountRoutes(allocator, app, self.spec, scan, &self.pages, app_name);
         app.rpc.setGuard(Access.guard, &self.access);

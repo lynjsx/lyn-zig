@@ -3004,7 +3004,13 @@ const CompGen = struct {
                 const what = if (kind == .context) "lyn.context(\"key\", value)" else "lyn.liveChannel(\"channel\", value)";
                 if (args.len != 2 or args[0].kind != .string_lit) return self.failFmt(pos, code_structure, "write it as {s}", .{what});
                 sv.key = (try zx.decodeString(a, args[0].kind.string_lit)) orelse return self.fail(args[0].start, code_structure, "this string can't be read");
-                try self.fg.edits.append(a, .{ .start = pos, .end = args[1].start, .text = "lyn.lynz.state(" });
+                var text: std.ArrayList(u8) = .empty;
+                if (kind == .context) {
+                    try text.appendSlice(a, "lyn.lynz.context(");
+                    try appendZigString(a, &text, sv.key);
+                    try text.appendSlice(a, ", ");
+                } else try text.appendSlice(a, "lyn.lynz.state(");
+                try self.fg.edits.append(a, .{ .start = pos, .end = args[1].start, .text = text.items });
             },
             .live => {
                 const usage_live = "write it as lyn.live(\"channel\", load(args)): the channel first, then the server function that gives the value (called again in the browser when the channel changes)";

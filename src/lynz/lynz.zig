@@ -9,6 +9,7 @@ const security = @import("../http/security.zig");
 const req_mod = @import("../http/request.zig");
 const res_mod = @import("../http/response.zig");
 const runtime = @import("../runtime/embed.zig");
+const context_mod = @import("../core/context.zig");
 const queue_mod = @import("../queue/queue.zig");
 
 pub const serve = @import("serve.zig");
@@ -63,6 +64,32 @@ pub fn orNull(v: anytype) ?Payload(@TypeOf(v)) {
         return x;
     }
     return v;
+}
+
+/// `lyn.context("key", v)`: the value the app's setup provides for this request (`s.app.contexts`), else `v`. A value
+/// whose policy keeps it on the server is never used here, since an island's state goes to the browser.
+pub fn context(key: []const u8, v: anytype) State(@TypeOf(v)) {
+    const T = State(@TypeOf(v));
+    const ctx = current orelse return state(v);
+    const reg = ctx.contexts orelse return state(v);
+    const json = reg.clientValueFor(node.scratchAllocator(), ctx.req orelse return state(v), key) catch |err| {
+        if (err == error.ContextIsPrivate) {
+            std.log.warn("lyn.context(\"{s}\"): its policy keeps it on the server, so the page starts with the component's own value", .{key});
+        } else std.log.warn("lyn.context(\"{s}\"): {s}", .{ key, @errorName(err) });
+        return state(v);
+    } orelse return state(v);
+    return std.json.parseFromSliceLeaky(T, node.scratchAllocator(), json, .{ .ignore_unknown_fields = true }) catch |err| {
+        std.log.warn("lyn.context(\"{s}\"): the setup's value doesn't fit the component's type {s}: {s}", .{ key, @typeName(T), @errorName(err) });
+        return state(v);
+    };
+}
+
+/// The context `key` of this request for server code, whatever its policy; null when the setup doesn't provide it.
+pub fn serverContext(comptime T: type, key: []const u8) !?T {
+    const ctx = current orelse return null;
+    const reg = ctx.contexts orelse return null;
+    const json = try reg.valueFor(node.scratchAllocator(), ctx.req orelse return null, key) orelse return null;
+    return try std.json.parseFromSliceLeaky(T, node.scratchAllocator(), json, .{ .ignore_unknown_fields = true });
 }
 
 /// What `lyn.call` and `lyn.fetch` keep of a call the browser makes: `saved.loading`, `saved.data`...
@@ -278,6 +305,7 @@ pub const RenderCtx = struct {
     seq: u32 = 0,
     defs: std.ArrayList(*const IslandDef) = .empty,
     req: ?*Request = null,
+    contexts: ?*const context_mod.ContextRegistry = null,
     title: ?[]const u8 = null,
     metas: std.ArrayList(page_mod.MetaTag) = .empty,
     in_layout: bool = false,
@@ -612,6 +640,8 @@ pub const PageSetup = struct {
     permission_check: ?node.PermissionCheckFn = null,
     permission_ctx_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?*anyopaque = null,
     setup_ctx: ?*anyopaque = null,
+    /// What `lyn.context` starts with
+    contexts: ?*const context_mod.ContextRegistry = null,
     csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
     /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser
     grants_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 = null,
@@ -630,7 +660,7 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
         return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 
-    var ctx: RenderCtx = .{ .allocator = a, .req = req };
+    var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts };
     defer ctx.defs.deinit(a);
     defer ctx.metas.deinit(a);
     const prev = beginRender(&ctx);
@@ -759,4 +789,38 @@ test "endpoint parameters come from the route, the query, a JSON body or a form"
     try std.testing.expectEqual(@as(i64, 9), try call(H.g, &.{ "title", "n" }, "application/x-www-form-urlencoded", "title=a+%26b&n=5"));
     try std.testing.expectEqual(@as(i64, 7), try call(H.g, &.{ "title", "n" }, "multipart/form-data; boundary=X", "--X\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nab\r\n--X\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n5\r\n--X--\r\n"));
     try std.testing.expectError(error.MissingParam, call(H.g, &.{ "title", "n" }, "text/plain", "title=a"));
+}
+
+test "lyn.context starts with what the setup provides, and never with a private value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prev = node.enterScope(a);
+    defer node.leaveScope(prev);
+    var reg = context_mod.ContextRegistry.init(a);
+    const give = struct {
+        fn who(_: std.mem.Allocator, req: *Request) ![]const u8 {
+            return req.query("name") orelse "nobody";
+        }
+        fn no(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+            return false;
+        }
+    };
+    try reg.provide("who", .allow, give.who);
+    try reg.provide("key", .server_only, give.who);
+    try reg.define(.{ .name = "guarded", .policy = .guard, .default_json = "5", .guard_fn = give.no });
+    try reg.set("count", "3");
+    var req = try Request.init(a, "GET", "/?name=Ada");
+    var ctx: RenderCtx = .{ .allocator = a, .req = &req, .contexts = &reg };
+    const outer = beginRender(&ctx);
+    defer endRender(outer);
+    try std.testing.expectEqualStrings("Ada", context("who", "x"));
+    try std.testing.expectEqual(@as(i64, 3), context("count", 0));
+    try std.testing.expectEqual(@as(i64, 9), context("unknown", 9));
+    try std.testing.expectEqualStrings("x", context("key", "x"));
+    try std.testing.expectEqual(@as(i64, 1), context("guarded", 1));
+    try std.testing.expectEqual(@as(i64, 1), context("who", 1)); // another type
+    try std.testing.expectEqualStrings("Ada", (try serverContext([]const u8, "key")).?);
+    reg.strict_mode = true;
+    try std.testing.expectEqual(@as(i64, 0), context("count", 0));
 }

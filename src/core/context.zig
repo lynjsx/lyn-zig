@@ -1,6 +1,7 @@
 //! Request-wide Context values and cross-island shared state with access policies.
 //! Mirrors `phpeir/src/Context.php`: `serverOnly`, `allow`, `guard`, and `strict` policies.
 const std = @import("std");
+const Request = @import("../http/request.zig").Request;
 
 pub const Policy = enum {
     server_only,
@@ -17,7 +18,11 @@ pub const ContextDef = struct {
     default_json: []const u8 = "null",
     guard_fn: ?GuardFn = null,
     guard_ctx: ?*anyopaque = null,
+    /// Gives the value for one request, as JSON (see `provide`)
+    load: ?LoadFn = null,
 };
+
+pub const LoadFn = *const fn (allocator: std.mem.Allocator, req: *Request) anyerror![]const u8;
 
 pub const ContextRegistry = struct {
     allocator: std.mem.Allocator,
@@ -54,6 +59,43 @@ pub const ContextRegistry = struct {
         var stored = def;
         stored.name = key_copy;
         try self.defs.put(self.allocator, key_copy, stored);
+    }
+
+    /// The value of context `name` on every page, from `f(allocator, req)`, which runs when a page reads it. With
+    /// `.allow`, `lyn.context(name, ...)` starts with it in the browser too; with `.server_only`, only server code
+    /// gets it (`lyn.serverContext`).
+    pub fn provide(self: *ContextRegistry, name: []const u8, policy: Policy, comptime f: anytype) !void {
+        const Wrapped = struct {
+            fn load(allocator: std.mem.Allocator, req: *Request) anyerror![]const u8 {
+                const r = f(allocator, req);
+                const v = if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r;
+                return @import("../http/rpc.zig").encodeValue(allocator, v);
+            }
+        };
+        try self.define(.{ .name = name, .policy = policy, .load = Wrapped.load });
+    }
+
+    /// What `name` is for this request, for server code: JSON, or null when nothing defines it.
+    pub fn valueFor(self: *const ContextRegistry, allocator: std.mem.Allocator, req: *Request, name: []const u8) !?[]const u8 {
+        if (self.defs.get(name)) |d| if (d.load) |f| return try f(allocator, req);
+        return self.get(name);
+    }
+
+    /// `valueFor`, when its policy lets it go to the browser; `error.ContextIsPrivate` when it doesn't.
+    pub fn clientValueFor(self: *const ContextRegistry, allocator: std.mem.Allocator, req: *Request, name: []const u8) !?[]const u8 {
+        const def = self.defs.get(name) orelse {
+            const v = self.values.get(name) orelse return null;
+            return if (self.strict_mode) error.ContextIsPrivate else v;
+        };
+        switch (def.policy) {
+            .server_only, .strict => return error.ContextIsPrivate,
+            .allow => return self.valueFor(allocator, req, name),
+            .guard => {
+                const v = try self.valueFor(allocator, req, name) orelse return null;
+                const f = def.guard_fn orelse return error.ContextIsPrivate;
+                return if (f(def.guard_ctx, name, v)) v else error.ContextIsPrivate;
+            },
+        }
     }
 
     pub fn set(self: *ContextRegistry, name: []const u8, value_json: []const u8) !void {
