@@ -444,6 +444,8 @@ pub const Host = struct {
         hot: bool = false,
         poll: bool = false,
         status_path: []const u8 = status_file,
+        /// The folder of migrations to apply to the database first (tests do).
+        migrate: ?[]const u8 = null,
     };
 
     /// Null when the app can't start: the reason is in `out`.
@@ -651,6 +653,15 @@ pub const Host = struct {
         if (db_mod.sqlite_enabled) if (self.envValue(opts.environ, "DB_PATH")) |path| if (path.len > 0) {
             if (db_mod.Connection.openSqlite(allocator, path, true)) |c| {
                 self.own_db = c;
+                if (opts.migrate) |dir| {
+                    var m = db_mod.Migrator.init(allocator, &self.own_db.?);
+                    defer m.deinit();
+                    try m.addDir(io, dir);
+                    _ = m.migrate() catch |err| {
+                        try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", self.own_db.?.lastError(), @errorName(err) });
+                        return false;
+                    };
+                }
                 self.attachDb(&self.own_db.?) catch |err| {
                     try out.print("the database {s} (DB_PATH) can't be used: {s}\n", .{ path, @errorName(err) });
                     return false;

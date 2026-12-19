@@ -66,10 +66,10 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.eql(u8, cmd, "ui:export")) return cmdUiExport(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "ui:install")) return cmdUiInstall(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "make") or std.mem.startsWith(u8, cmd, "make:")) return cmdMake(allocator, io, cmd, rest, out);
-    if (std.mem.startsWith(u8, cmd, "migrate")) return cmdMigrate(allocator, io, cmd, rest, out);
-    if (std.mem.startsWith(u8, cmd, "queue:")) return cmdQueue(allocator, io, cmd, rest, out);
-    if (std.mem.startsWith(u8, cmd, "schedule:")) return cmdSchedule(cmd, rest, out);
-    if (std.mem.eql(u8, cmd, "test")) return cmdTest(allocator, io, rest, out);
+    if (std.mem.startsWith(u8, cmd, "migrate")) return cmdMigrate(allocator, io, cmd, rest, out, environ);
+    const app_commands = [_][]const u8{ "queue:work", "queue:status", "queue:failed", "queue:retry", "queue:forget", "schedule:list", "schedule:run", "schedule:work" };
+    for (app_commands) |c| if (std.mem.eql(u8, cmd, c)) return runApp(allocator, io, cmd, rest, out, environ);
+    if (std.mem.eql(u8, cmd, "test")) return cmdTest(allocator, io, rest, out, environ);
 
     try out.print("Unknown command: {s}\nRun `lynz help` for usage.\n", .{cmd});
     return 1;
@@ -93,10 +93,14 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\                                                 Show the Zig a .lynz file becomes, or write the app of a project
         \\  build [target] [--out dist] [--optimize ReleaseSafe]
         \\                                                 Build the project's app into one program: <out>/app
-        \\  test [target]                                  Run static checks and `zig build test`
+        \\  test [target] [--filter name]                  Run the static checks and the project's tests/*.zig
         \\  migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
-        \\  queue:work|status|failed|retry [target]        Inspect or process durable background job queue
-        \\  schedule:list|run|work [target]                Inspect or execute scheduled 5-field cron tasks
+        \\  queue:work [target] [--queue a,b] [--threads N] [--stop-when-empty]
+        \\                                                 Run the app's background jobs (in its DB_PATH database)
+        \\  queue:status|failed|retry|forget [target] [id|--all]
+        \\                                                 Count jobs; list, run again or delete the failed ones
+        \\  schedule:work|list [target], schedule:run [target] [name]
+        \\                                                 Run the app's scheduled tasks; list them; run the due ones (or one) now
         \\  split:plan [target] [--port 8080] [--replicas 1] [--json]
         \\                                                 Print microservice worker commands & LYN_SPLIT_SERVICES
         \\  lsp                                            Start built-in LSP 3.17 stdio Language Server
@@ -124,6 +128,13 @@ fn flagValue(args: []const []const u8, flag: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Flags whose value is the next word, unless it came with a `=`.
+fn valueFlag(a: []const u8) bool {
+    const flags = [_][]const u8{ "--host", "--port", "--replicas", "--service", "--format", "--out", "--out-zig", "--app-out", "--lyn-root", "--optimize", "--queue", "--steps", "--threads", "--filter" };
+    for (flags) |f| if (std.mem.eql(u8, a, f)) return true;
+    return false;
+}
+
 fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8 {
     var skip_next = false;
     for (args) |a| {
@@ -132,16 +143,7 @@ fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8
             continue;
         }
         if (std.mem.startsWith(u8, a, "--")) {
-            if (std.mem.indexOfScalar(u8, a, '=') == null and
-                (std.mem.eql(u8, a, "--host") or std.mem.eql(u8, a, "--port") or
-                std.mem.eql(u8, a, "--replicas") or std.mem.eql(u8, a, "--service") or
-                std.mem.eql(u8, a, "--format") or std.mem.eql(u8, a, "--out") or
-                std.mem.eql(u8, a, "--out-zig") or std.mem.eql(u8, a, "--app-out") or std.mem.eql(u8, a, "--lyn-root") or
-                std.mem.eql(u8, a, "--optimize") or
-                std.mem.eql(u8, a, "--queue") or std.mem.eql(u8, a, "--steps")))
-            {
-                skip_next = true;
-            }
+            skip_next = valueFlag(a);
             continue;
         }
         return a;
@@ -474,6 +476,9 @@ const AppBuild = struct {
     lyn_root: []const u8,
     environ: ?*const std.process.Environ.Map,
     optimize: []const u8 = "Debug",
+    /// "test" also builds and runs the project's tests/
+    step: []const u8 = "install",
+    filter: ?[]const u8 = null,
 
     /// The folder of the built app (the caller frees it); null when the project doesn't compile, with what went wrong
     /// in `failure` (the generated files' paths turned back into the `.lynz` files' paths).
@@ -494,8 +499,14 @@ const AppBuild = struct {
         const zig_exe = if (self.environ) |e| e.get("ZIG") orelse "zig" else "zig";
         const opt_arg = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{self.optimize});
         defer allocator.free(opt_arg);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(allocator);
+        try argv.appendSlice(allocator, &.{ zig_exe, "build", self.step, opt_arg });
+        const filter_arg = try std.fmt.allocPrint(allocator, "-Dtest-filter={s}", .{self.filter orelse ""});
+        defer allocator.free(filter_arg);
+        if (self.filter != null) try argv.append(allocator, filter_arg);
         const res = std.process.run(allocator, self.io, .{
-            .argv = &.{ zig_exe, "build", opt_arg },
+            .argv = argv.items,
             .cwd = .{ .path = app_dir },
             .stderr_limit = .limited(4 * 1024 * 1024),
             .stdout_limit = .limited(4 * 1024 * 1024),
@@ -837,93 +848,158 @@ fn cmdMake(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []co
     return 0;
 }
 
-fn cmdMigrate(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !u8 {
+/// Starts the project's own program with a command of its own (`queue:work`, `schedule:run`...): builds the app first,
+/// so that the project's job handlers and scheduled tasks are in it. This process becomes the app where the system can
+/// do that, so Ctrl+C and a service manager's signals reach the worker.
+fn runApp(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
+    // The first word is the project's folder when there is one of that name: `queue:retry my-app 12`, `queue:retry 12`
+    var target: []const u8 = ".";
+    var target_at: ?usize = null;
+    for (args, 0..) |a, i| {
+        if (i > 0 and valueFlag(args[i - 1])) continue;
+        if (std.mem.startsWith(u8, a, "--")) continue;
+        var d = std.Io.Dir.cwd().openDir(io, a, .{}) catch break;
+        d.close(io);
+        target = a;
+        target_at = i;
+        break;
+    }
+    const lyn_root = (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
+    defer allocator.free(lyn_root);
+    var env = env_mod.Env.init(allocator);
+    defer env.deinit();
+    const env_path = try std.fs.path.join(allocator, &.{ target, ".env" });
+    defer allocator.free(env_path);
+    try env.loadFile(io, env_path);
+    const mode = ServeMode.resolve(environ, &env);
+    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = if (mode.production) "ReleaseSafe" else "Debug" };
+    var failure: std.ArrayList(u8) = .empty;
+    defer failure.deinit(allocator);
+    const app_dir = (try builder.build(&failure)) orelse {
+        try out.writeAll(failure.items);
+        return 1;
+    };
+    defer allocator.free(app_dir);
+    const rel = try std.fs.path.join(allocator, &.{ app_dir, "zig-out", "bin", "app" });
+    defer allocator.free(rel);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, rel, allocator);
+    defer allocator.free(exe);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ exe, cmd });
+    // The app reads its command's argument right after the command
+    for (args, 0..) |a, i| if (i != target_at and !std.mem.startsWith(u8, a, "--") and (i == 0 or !valueFlag(args[i - 1]))) try argv.append(allocator, a);
+    for (args, 0..) |a, i| if (std.mem.startsWith(u8, a, "--")) {
+        try argv.append(allocator, a);
+        if (valueFlag(a) and i + 1 < args.len) try argv.append(allocator, args[i + 1]);
+    };
+    try out.flush();
+    if (std.process.can_replace) {
+        const err = std.process.replace(io, .{ .argv = argv.items, .cwd = .{ .path = target } });
+        try out.print("could not start {s}: {s}\n", .{ exe, @errorName(err) });
+        return 1;
+    }
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .cwd = .{ .path = target } });
+    return switch (try child.wait(io)) {
+        .exited => |code| code,
+        else => 1,
+    };
+}
+
+fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
+    if (!db_mod.sqlite_enabled) {
+        try out.writeAll("This lynz was built without SQLite (-Dsqlite=false): it has no database to migrate.\n");
+        return 1;
+    }
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
     const target = firstPositional(args, ".");
-    const db_path = try std.fs.path.join(allocator, &.{ target, "app.db" });
-    defer allocator.free(db_path);
-    var conn = try db_mod.Connection.openSqlite(allocator, db_path, true);
+    var env = env_mod.Env.init(a);
+    try env.loadFile(io, try std.fs.path.join(a, &.{ target, ".env" }));
+    const given = blk: {
+        if (environ) |e| if (e.get("DB_PATH")) |p| if (p.len > 0) break :blk p;
+        const p = env.get("DB_PATH") orelse "";
+        break :blk if (p.len > 0) p else "app.db";
+    };
+    const db_path = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(a, &.{ target, given });
+    var conn = db_mod.Connection.openSqlite(gpa, db_path, true) catch |err| {
+        try out.print("could not open the database {s}: {s}\n", .{ db_path, @errorName(err) });
+        return 1;
+    };
     defer conn.deinit();
-    var mig = db_mod.Migrator.init(allocator, &conn);
+    var mig = db_mod.Migrator.init(gpa, &conn);
     defer mig.deinit();
+    const dir = try std.fs.path.join(a, &.{ target, "migrations" });
+    try mig.addDir(io, dir);
 
-    const mig_dir_path = try std.fs.path.join(allocator, &.{ target, "migrations" });
-    defer allocator.free(mig_dir_path);
-
-    var sql_owned: std.ArrayList([]u8) = .empty;
-    defer {
-        for (sql_owned.items) |s| allocator.free(s);
-        sql_owned.deinit(allocator);
-    }
-    var names_owned: std.ArrayList([]u8) = .empty;
-    defer {
-        for (names_owned.items) |n| allocator.free(n);
-        names_owned.deinit(allocator);
-    }
-
-    if (std.Io.Dir.cwd().openDir(io, mig_dir_path, .{ .iterate = true })) |dir_h| {
-        var d = dir_h;
-        defer d.close(io);
-        var it = d.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".sql")) {
-                const fp = try std.fs.path.join(allocator, &.{ mig_dir_path, entry.name });
-                defer allocator.free(fp);
-                const sql = try std.Io.Dir.cwd().readFileAlloc(io, fp, allocator, .limited(2 * 1024 * 1024));
-                try sql_owned.append(allocator, sql);
-                const nc = try allocator.dupe(u8, entry.name);
-                try names_owned.append(allocator, nc);
-                try mig.add(.{ .name = nc, .up_sql = sql, .down_sql = "" });
+    if (std.mem.eql(u8, cmd, "migrate:status")) {
+        const states = try mig.status();
+        defer mig.allocator.free(states);
+        var waiting: usize = 0;
+        for (states) |s| {
+            if (s.batch) |b| try out.print("  applied (batch {d})  {s}\n", .{ b, s.name }) else {
+                waiting += 1;
+                try out.print("  pending            {s}\n", .{s.name});
             }
         }
-    } else |_| {}
-
+        try out.print("{d} migration(s) in {s}, {d} pending ({s}).\n", .{ states.len, dir, waiting, db_path });
+        return 0;
+    }
     if (std.mem.eql(u8, cmd, "migrate:rollback")) {
-        const steps = std.fmt.parseInt(usize, flagValue(args, "--steps") orelse "1", 10) catch 1;
-        const rolled = try mig.rollback(steps);
+        const steps = std.fmt.parseInt(usize, flagValue(args, "--steps") orelse "1", 10) catch {
+            try out.writeAll("--steps is a number\n");
+            return 1;
+        };
+        const rolled = mig.rollback(steps) catch |err| return migrationFailed(out, &mig, &conn, err);
         try out.print("Rolled back {d} migration(s).\n", .{rolled});
-    } else if (std.mem.eql(u8, cmd, "migrate:status")) {
-        try out.print("Found {d} migration file(s) in {s}.\n", .{ mig.migrations.items.len, mig_dir_path });
-    } else {
-        const applied = try mig.migrate();
-        try out.print("Applied {d} migration(s) to {s}.\n", .{ applied, db_path });
+        return 0;
     }
+    if (!std.mem.eql(u8, cmd, "migrate")) {
+        try out.print("Unknown command: {s} (migrate, migrate:status, migrate:rollback)\n", .{cmd});
+        return 1;
+    }
+    const applied = mig.migrate() catch |err| return migrationFailed(out, &mig, &conn, err);
+    try out.print("Applied {d} migration(s) to {s}.\n", .{ applied, db_path });
     return 0;
 }
 
-fn cmdQueue(allocator: std.mem.Allocator, _: std.Io, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const queue_name = flagValue(args, "--queue") orelse "default";
-    var q = queue_mod.Queue.init(allocator);
-    defer q.deinit();
-    const st = q.stats(1700000000);
-    if (std.mem.eql(u8, cmd, "queue:status")) {
-        try out.print("Queue '{s}': pending={d} delayed={d} running={d} completed={d} failed={d}\n", .{
-            queue_name, st.pending, st.delayed, st.running, st.completed, st.failed,
-        });
-    } else if (std.mem.eql(u8, cmd, "queue:failed")) {
-        try out.print("Failed jobs on '{s}': {d}\n", .{ queue_name, st.failed });
-    } else if (std.mem.eql(u8, cmd, "queue:retry")) {
-        try out.print("Re-queued {d} failed job(s).\n", .{q.retryFailed(null, 1700000000)});
-    } else {
-        try out.print("Worker listening on queue '{s}' (stop-when-empty={}).\n", .{ queue_name, hasFlag(args, "--stop-when-empty") });
+fn migrationFailed(out: *std.Io.Writer, mig: *const db_mod.Migrator, conn: *db_mod.Connection, err: anyerror) !u8 {
+    const name = mig.failed orelse "?";
+    switch (err) {
+        error.MigrationNotReversible => try out.print("{s} has no `-- down` part: nothing was rolled back for it.\n", .{name}),
+        error.MigrationMissing => try out.print("the file of the applied migration {s} is gone: it can't be rolled back.\n", .{name}),
+        else => try out.print("{s} failed and was undone: {s} ({s})\n", .{ name, conn.lastError(), @errorName(err) }),
     }
-    return 0;
+    return 1;
 }
 
-fn cmdSchedule(cmd: []const u8, _: []const []const u8, out: *std.Io.Writer) !u8 {
-    if (std.mem.eql(u8, cmd, "schedule:list")) {
-        try out.writeAll("Registered scheduled tasks: 0 (register via lyn.schedule.Scheduler in bootstrap)\n");
-    } else if (std.mem.eql(u8, cmd, "schedule:run")) {
-        try out.writeAll("Evaluated scheduled cron tasks (0 due).\n");
-    } else {
-        try out.writeAll("Scheduler daemon ready (60s cron tick).\n");
-    }
-    return 0;
-}
-
-fn cmdTest(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+/// `lynz test`: the static checks, then `tests/*.zig` of the project, compiled against its app (`@import("app").spec`).
+fn cmdTest(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const check_rc = try cmdCheck(allocator, io, args, out);
     if (check_rc != 0) return check_rc;
-    try out.writeAll("Static checks passed. Run `zig build test` to execute Zig unit/integration tests.\n");
+    const target = firstPositional(args, ".");
+    const tests = try std.fs.path.join(allocator, &.{ target, "tests" });
+    defer allocator.free(tests);
+    std.Io.Dir.cwd().access(io, tests, .{}) catch {
+        try out.print("No tests: there is no folder {s} (docs/testing.md).\n", .{tests});
+        return 0;
+    };
+    const lyn_root = (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
+    defer allocator.free(lyn_root);
+    try out.writeAll("Building and running the tests...\n");
+    try out.flush();
+    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .step = "test", .filter = flagValue(args, "--filter") };
+    var failure: std.ArrayList(u8) = .empty;
+    defer failure.deinit(allocator);
+    const app_dir = (try builder.build(&failure)) orelse {
+        try out.writeAll(failure.items);
+        try out.writeAll("Tests failed.\n");
+        return 1;
+    };
+    allocator.free(app_dir);
+    try out.writeAll("All tests passed.\n");
     return 0;
 }
 

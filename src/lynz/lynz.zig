@@ -312,14 +312,40 @@ pub fn islandOf(def: *const IslandDef, data: anytype, inner: Node) Node {
 
 pub const ParamError = error{ MissingParam, InvalidParam };
 
-/// A page's or endpoint's parameter `name`: the route's `{name}`, else the query string's `name`.
+/// A page's or endpoint's parameter `name`: the route's `{name}`, else the query string's `name`, else the body's
+/// (a JSON object's value, or a form's field). A struct parameter is the body's value of that name, or the whole body.
 pub fn param(comptime T: type, req: *Request, name: []const u8) !T {
-    const raw = req.param(name) orelse req.query(name);
+    if (comptime !isText(T)) return bodyParam(T, req, name);
+    const raw = req.param(name) orelse req.query(name) orelse {
+        const body = try req.bodyFields() orelse return if (@typeInfo(T) == .optional) null else error.MissingParam;
+        const v = if (body == .object) body.object.get(name) orelse .null else .null;
+        if (v == .string) return try parse(if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T, v.string);
+        return bodyParam(T, req, name);
+    };
     if (@typeInfo(T) == .optional) {
-        const r = raw orelse return null;
-        return try parse(@typeInfo(T).optional.child, r);
+        return try parse(@typeInfo(T).optional.child, raw);
     }
-    return parse(T, raw orelse return error.MissingParam);
+    return parse(T, raw);
+}
+
+/// Types a route or query string can hold.
+fn isText(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool, .@"enum" => true,
+        .optional => |o| isText(o.child),
+        .pointer => T == []const u8,
+        else => false,
+    };
+}
+
+fn bodyParam(comptime T: type, req: *Request, name: []const u8) !T {
+    const optional = comptime @typeInfo(T) == .optional;
+    const body = try req.bodyFields() orelse return if (optional) null else error.MissingParam;
+    const named: ?std.json.Value = if (body == .object) body.object.get(name) else null;
+    const V = if (optional) @typeInfo(T).optional.child else T;
+    const v = named orelse if (comptime @typeInfo(V) == .@"struct" or V == std.json.Value) body else return if (optional) null else error.MissingParam;
+    if (v == .null) return if (optional) null else error.MissingParam;
+    return std.json.parseFromValueLeaky(V, req.allocator, v, .{ .ignore_unknown_fields = true }) catch error.InvalidParam;
 }
 
 fn parse(comptime T: type, s: []const u8) ParamError!T {
@@ -615,4 +641,36 @@ test "an island is its root element marked, then its state, escaped for a script
     try std.testing.expect(std.mem.indexOf(u8, html, "<div data-pe-id=\"isl-0\" data-pe-comp=\"Counter\"><!--pe:t:0-->x<!----></div>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "{\"state\":{\"msg\":\"\\u003c/script\\u003e\\u003cb\\u003e\"},\"props\":{}}") != null);
     try std.testing.expectEqual(@as(usize, 1), ctx.defs.items.len);
+}
+
+test "endpoint parameters come from the route, the query, a JSON body or a form" {
+    const Address = struct { city: []const u8, zip: ?i64 = null };
+    const H = struct {
+        fn f(id: i64, qty: u8, memo: ?[]const u8, to: Address) !i64 {
+            try std.testing.expectEqualStrings("Oslo", to.city);
+            return id * qty + @as(i64, if (memo) |n| @intCast(n.len) else 0);
+        }
+        fn g(title: []const u8, n: i64) !i64 {
+            return n + @as(i64, @intCast(title.len));
+        }
+    };
+    const call = struct {
+        fn c(comptime f: anytype, comptime names: []const []const u8, ct: []const u8, body: []const u8) !i64 {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var req = try Request.init(arena.allocator(), "POST", "/x?qty=3");
+            try req.addHeader("Content-Type", ct);
+            req.body = body;
+            return callWithRequest(f, &req, names);
+        }
+    }.c;
+    const names = &.{ "id", "qty", "note", "to" };
+    try std.testing.expectEqual(@as(i64, 23), try call(H.f, names, "application/json", "{\"id\":7,\"qty\":99,\"note\":\"hi\",\"to\":{\"city\":\"Oslo\"}}"));
+    try std.testing.expectEqual(@as(i64, 21), try call(H.f, names, "application/json; charset=utf-8", "{\"id\":7,\"city\":\"Oslo\"}"));
+    try std.testing.expectError(error.MissingParam, call(H.f, names, "application/json", "{\"to\":{\"city\":\"Oslo\"}}"));
+    try std.testing.expectError(error.InvalidParam, call(H.f, names, "application/json", "{\"id\":\"x\",\"city\":\"Oslo\"}"));
+    try std.testing.expectError(error.InvalidJson, call(H.f, names, "application/json", "{"));
+    try std.testing.expectEqual(@as(i64, 9), try call(H.g, &.{ "title", "n" }, "application/x-www-form-urlencoded", "title=a+%26b&n=5"));
+    try std.testing.expectEqual(@as(i64, 7), try call(H.g, &.{ "title", "n" }, "multipart/form-data; boundary=X", "--X\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nab\r\n--X\r\nContent-Disposition: form-data; name=\"n\"\r\n\r\n5\r\n--X--\r\n"));
+    try std.testing.expectError(error.MissingParam, call(H.g, &.{ "title", "n" }, "text/plain", "title=a"));
 }

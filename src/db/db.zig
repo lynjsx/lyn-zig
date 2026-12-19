@@ -585,6 +585,16 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
         return self.afterRawStatementLocked(sql);
     }
 
+    /// What the database said about the last statement that failed, or "".
+    pub fn lastError(self: *const Connection) []const u8 {
+        var i = self.query_log.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.query_log.items[i].err_msg) |m| return m;
+        }
+        return "";
+    }
+
     /// Runs one statement and returns the number of rows it changed.
     pub fn execute(self: *Connection, sql: []const u8, args: []const Value) !i64 {
         return (try self.run(sql, args)).changes;
@@ -1634,6 +1644,7 @@ pub const Migrator = struct {
     migrations: std.ArrayList(Migration) = .empty,
     /// The migration that `migrate` or `rollback` stopped at.
     failed: ?[]const u8 = null,
+    owned: std.ArrayList([]u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, conn: *Connection) Migrator {
         return .{ .allocator = allocator, .conn = conn };
@@ -1641,10 +1652,40 @@ pub const Migrator = struct {
 
     pub fn deinit(self: *Migrator) void {
         self.migrations.deinit(self.allocator);
+        for (self.owned.items) |o| self.allocator.free(o);
+        self.owned.deinit(self.allocator);
     }
 
     pub fn add(self: *Migrator, m: Migration) !void {
         try self.migrations.append(self.allocator, m);
+    }
+
+    /// Adds the `.sql` files of a folder, in the order of their names. Nothing when there is no such folder.
+    pub fn addDir(self: *Migrator, io: std.Io, dir: []const u8) !void {
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer d.close(io);
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(self.allocator);
+        var it = d.iterate();
+        while (try it.next(io)) |entry| if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".sql")) {
+            try names.append(self.allocator, try self.own(try self.allocator.dupe(u8, entry.name)));
+        };
+        // A folder lists its files in any order
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn f(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.f);
+        for (names.items) |n| try self.add(.parse(n, try self.own(try d.readFileAlloc(io, n, self.allocator, .limited(2 * 1024 * 1024)))));
+    }
+
+    fn own(self: *Migrator, bytes: []u8) ![]u8 {
+        errdefer self.allocator.free(bytes);
+        try self.owned.append(self.allocator, bytes);
+        return bytes;
     }
 
     fn ensureTable(self: *Migrator) !void {
@@ -1737,6 +1778,12 @@ pub const Migrator = struct {
     }
 };
 
+/// The database of the running app: the one at `DB_PATH`, or the one its setup gave to `useDb`. For server functions,
+/// job handlers and scheduled tasks.
+pub fn default() error{NoDatabase}!*Connection {
+    return @import("../core/running.zig").db() orelse error.NoDatabase;
+}
+
 /// How the rows of one table belong to those of another. Put them in `ModelRepo.relations` and load them with `load`.
 pub const Relation = struct {
     name: []const u8,
@@ -1754,7 +1801,8 @@ pub const Relation = struct {
 /// A table with the columns that may be written (`fillable`), those that never go to a browser (`hidden`), soft
 /// deletes, and relations that are loaded with one query each.
 pub const ModelRepo = struct {
-    conn: *Connection,
+    /// Null: the app's own database (`DB_PATH`, or the one given to `Setup.useDb`).
+    conn: ?*Connection = null,
     table_name: []const u8,
     fillable: []const []const u8 = &.{},
     hidden: []const []const u8 = &.{},
@@ -1762,6 +1810,10 @@ pub const ModelRepo = struct {
     /// Sets `updated_at` in `update`.
     timestamps: bool = false,
     relations: []const Relation = &.{},
+
+    fn connection(self: *const ModelRepo) error{NoDatabase}!*Connection {
+        return self.conn orelse default();
+    }
 
     pub fn isFillable(self: *const ModelRepo, col: []const u8) bool {
         if (self.fillable.len == 0) return false;
@@ -1787,7 +1839,7 @@ pub const ModelRepo = struct {
         defer f.cols.deinit(allocator);
         defer f.vals.deinit(allocator);
         if (f.cols.items.len == 0) return error.NothingFillable;
-        var qb = self.conn.table(self.table_name);
+        var qb = (try self.connection()).table(self.table_name);
         defer qb.deinit();
         return qb.insertGetId(f.cols.items, f.vals.items);
     }
@@ -1809,7 +1861,8 @@ pub const ModelRepo = struct {
     }
 
     fn utcNow(self: *const ModelRepo) ![19]u8 {
-        var res = try self.conn.query(self.conn.allocator, "SELECT CURRENT_TIMESTAMP AS t", &.{});
+        const conn = try self.connection();
+        var res = try conn.query(conn.allocator, "SELECT CURRENT_TIMESTAMP AS t", &.{});
         defer res.deinit();
         const t = if (res.rows.items.len > 0) res.rows.items[0].getText("t") orelse "" else "";
         var out: [19]u8 = undefined;
@@ -1820,7 +1873,7 @@ pub const ModelRepo = struct {
 
     /// A query over the rows that aren't soft deleted; `get` it with the repo's `fetch` to keep `hidden` out of JSON.
     pub fn query(self: *const ModelRepo) !QueryBuilder {
-        var qb = self.conn.table(self.table_name);
+        var qb = (try self.connection()).table(self.table_name);
         errdefer qb.deinit();
         if (self.soft_deletes) _ = try qb.whereNull("deleted_at");
         return qb;
@@ -1863,7 +1916,7 @@ pub const ModelRepo = struct {
     /// Brings a soft-deleted row back. False when there is none.
     pub fn restore(self: *const ModelRepo, id_val: i64) !bool {
         if (!self.soft_deletes) return error.NoSoftDeletes;
-        var qb = self.conn.table(self.table_name);
+        var qb = (try self.connection()).table(self.table_name);
         defer qb.deinit();
         _ = try qb.where("id", .{ .int = id_val });
         _ = try qb.whereNotNull("deleted_at");
@@ -1885,7 +1938,7 @@ pub const ModelRepo = struct {
         }
     }
 
-    pub const LoadError = error{ UnknownRelation, RelationHasNoKey, OutOfMemory, SqliteDisabled, NotConnected, DatabaseBusy, SqlPrepareFailed, SqlStepFailed, SqlBindFailed, InvalidText, InvalidIdentifier, NoSpaceLeft };
+    pub const LoadError = error{ UnknownRelation, RelationHasNoKey, NoDatabase, OutOfMemory, SqliteDisabled, NotConnected, DatabaseBusy, SqlPrepareFailed, SqlStepFailed, SqlBindFailed, InvalidText, InvalidIdentifier, NoSpaceLeft };
 
     fn loadOne(allocator: std.mem.Allocator, res: *QueryResult, rel: *const Relation, nested: ?[]const u8) LoadError!void {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -1917,7 +1970,7 @@ pub const ModelRepo = struct {
             wanted = .empty;
             var start: usize = 0;
             while (start < keys.count()) : (start += chunk) {
-                var qb = rel.repo.conn.table(rel.pivot_table);
+                var qb = (try rel.repo.connection()).table(rel.pivot_table);
                 defer qb.deinit();
                 _ = try qb.whereIn(rel.foreign_key, try ints(a, keys.keys()[start..@min(start + chunk, keys.count())]));
                 const res2 = try qb.get(a);

@@ -481,9 +481,22 @@ pub const ProjectScan = struct {
         try build.appendSlice(a,
             \\    const exe = b.addExecutable(.{ .name = "app", .root_module = root });
             \\    b.installArtifact(exe);
-            \\}
+            \\
+            \\    // lynz test: each tests/*.zig of the project, with the app to test as @import("app").spec
+            \\    const test_step = b.step("test", "Run the project's tests");
+            \\    const filter = b.option([]const u8, "test-filter", "Only the tests with this in their name");
             \\
         );
+        for (try self.testFiles(io, a)) |t| {
+            try build.appendSlice(a, "    {\n        const t = b.addTest(.{ .filters = if (filter) |f| &.{f} else &.{}, .root_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = ");
+            try codegen.appendZigString(a, &build, t);
+            try build.appendSlice(a, " }, .target = target, .optimize = optimize, .imports = &.{ .{ .name = \"lyn\", .module = lyn }, .{ .name = \"app\", .module = root }");
+            if (bootstrap_abs != null) try build.appendSlice(a, ", .{ .name = \"bootstrap\", .module = bootstrap }");
+            try build.appendSlice(a, " } }) });\n        const run = b.addRunArtifact(t);\n        run.setCwd(.{ .cwd_relative = ");
+            try codegen.appendZigString(a, &build, try cwd.realPathFileAlloc(io, self.root, a));
+            try build.appendSlice(a, " });\n        run.has_side_effects = true;\n        test_step.dependOn(&run.step);\n    }\n");
+        }
+        try build.appendSlice(a, "    _ = .{ &test_step, &filter };\n}\n");
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig" }), .data = build.items });
 
         // The fingerprint belongs to the package name (.lyn_app): its upper half is the name's CRC-32
@@ -498,6 +511,24 @@ pub const ProjectScan = struct {
         try zon.appendSlice(a, " },\n    },\n    .paths = .{\"\"},\n}\n");
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig.zon" }), .data = zon.items });
         return app_dir;
+    }
+
+    /// The absolute paths of `<project>/tests/*.zig`, in order.
+    fn testFiles(self: *const ProjectScan, io: std.Io, a: std.mem.Allocator) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        const dir = try std.fs.path.join(a, &.{ self.root, "tests" });
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return &.{};
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.name, ".zig")) {
+            try out.append(a, try std.Io.Dir.cwd().realPathFileAlloc(io, try std.fs.path.join(a, &.{ dir, e.name }), a));
+        };
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn f(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.f);
+        return out.items;
     }
 
     fn fnDecl(self: *const ProjectScan, file: usize, name: []const u8) ?codegen.FnDecl {

@@ -8,6 +8,7 @@ pub const sync = @import("core/sync.zig");
 pub const node = @import("core/node.zig");
 pub const page = @import("core/page.zig");
 pub const context = @import("core/context.zig");
+pub const running = @import("core/running.zig");
 pub const zindex = @import("ui/zindex.zig");
 
 pub const request = @import("http/request.zig");
