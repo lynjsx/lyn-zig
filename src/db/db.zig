@@ -1,5 +1,5 @@
 //! Native SQLite3 Database Engine, Multi-Dialect SQL Builder (SQLite/Postgres/MySQL/SQL Server),
-//! Fluent Query Builder, Schema DDL, Migrator, ActiveRecord ModelRepo (with eager loading & soft deletes),
+//! Fluent Query Builder, Schema DDL, Migrator, ModelRepo (relations loaded in one query each, soft deletes),
 //! Nested Savepoint Transactions, Query Profiler, and Live Read/Write Tracking Hooks.
 const std = @import("std");
 const build_options = @import("lyn_build_options");
@@ -122,6 +122,8 @@ pub const Value = union(enum) {
 pub const Row = struct {
     allocator: std.mem.Allocator,
     cols: std.StringArrayHashMapUnmanaged(Value) = .empty,
+    /// What `ModelRepo.load` found for this row, by relation name.
+    related: std.StringArrayHashMapUnmanaged(Related) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Row {
         return .{ .allocator = allocator };
@@ -134,6 +136,33 @@ pub const Row = struct {
             if (e.value_ptr.* == .text) self.allocator.free(e.value_ptr.text);
         }
         self.cols.deinit(self.allocator);
+        for (self.related.values()) |*r| r.rows.deinit();
+        self.related.deinit(self.allocator);
+    }
+
+    /// The rows of a relation that was loaded with `ModelRepo.load`; null when it wasn't.
+    pub fn relatedRows(self: *const Row, name: []const u8) ?[]Row {
+        const r = self.related.getPtr(name) orelse return null;
+        return r.rows.rows.items;
+    }
+
+    fn clone(self: *const Row, allocator: std.mem.Allocator) !Row {
+        var out = Row.init(allocator);
+        errdefer out.deinit();
+        var it = self.cols.iterator();
+        while (it.next()) |e| {
+            const v: Value = if (e.value_ptr.* == .text) .{ .text = try allocator.dupe(u8, e.value_ptr.text) } else e.value_ptr.*;
+            errdefer if (v == .text) allocator.free(v.text);
+            const key = try allocator.dupe(u8, e.key_ptr.*);
+            errdefer allocator.free(key);
+            try out.cols.put(allocator, key, v);
+        }
+        for (self.related.keys(), self.related.values()) |name, r| {
+            var rows = try r.rows.clone(allocator);
+            errdefer rows.deinit();
+            try out.related.put(allocator, name, .{ .rows = rows, .many = r.many });
+        }
+        return out;
     }
 
     pub fn get(self: *const Row, col: []const u8) ?Value {
@@ -151,39 +180,144 @@ pub const Row = struct {
     }
 };
 
+pub const Related = struct {
+    rows: QueryResult,
+    /// A list in JSON (has many), or one object or null (has one, belongs to).
+    many: bool,
+};
+
 pub const QueryResult = struct {
     allocator: std.mem.Allocator,
     rows: std.ArrayList(Row) = .empty,
+    /// Columns that JSON leaves out: a `ModelRepo` sets its own `hidden` here.
+    hidden: []const []const u8 = &.{},
 
     pub fn deinit(self: *QueryResult) void {
         for (self.rows.items) |*r| r.deinit();
         self.rows.deinit(self.allocator);
     }
 
+    /// A JSON array of the rows, without the `hidden` columns.
     pub fn toJson(self: *const QueryResult, allocator: std.mem.Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(allocator);
         errdefer out.deinit();
         var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginArray();
-        for (self.rows.items) |*row| {
-            try jw.beginObject();
-            var it = row.cols.iterator();
-            while (it.next()) |e| {
-                try jw.objectField(e.key_ptr.*);
-                switch (e.value_ptr.*) {
-                    .null_val => try jw.write(null),
-                    .int => |v| try jw.write(v),
-                    .float => |v| try jw.write(v),
-                    .text => |s| try jw.write(s),
-                    .bool_val => |b| try jw.write(b),
-                }
-            }
-            try jw.endObject();
-        }
-        try jw.endArray();
+        try self.jsonStringify(&jw);
         return out.toOwnedSlice();
     }
+
+    /// A server function can return a `QueryResult`: the browser gets `toJson`.
+    pub fn jsonStringify(self: *const QueryResult, jw: *std.json.Stringify) std.Io.Writer.Error!void {
+        try jw.beginArray();
+        for (self.rows.items) |*row| try self.writeRow(jw, row);
+        try jw.endArray();
+    }
+
+    fn writeRow(self: *const QueryResult, jw: *std.json.Stringify, row: *const Row) std.Io.Writer.Error!void {
+        try jw.beginObject();
+        var it = row.cols.iterator();
+        cols: while (it.next()) |e| {
+            for (self.hidden) |h| if (std.ascii.eqlIgnoreCase(h, e.key_ptr.*)) continue :cols;
+            try jw.objectField(e.key_ptr.*);
+            switch (e.value_ptr.*) {
+                .null_val => try jw.write(null),
+                .int => |v| try jw.write(v),
+                .float => |v| if (std.math.isFinite(v)) try jw.write(v) else try jw.write(null),
+                .text => |str| try jw.write(str),
+                .bool_val => |v| try jw.write(v),
+            }
+        }
+        for (row.related.keys(), row.related.values()) |name, *r| {
+            try jw.objectField(name);
+            if (r.many) {
+                try r.rows.jsonStringify(jw);
+            } else if (r.rows.rows.items.len > 0) {
+                try r.rows.writeRow(jw, &r.rows.rows.items[0]);
+            } else try jw.write(null);
+        }
+        try jw.endObject();
+    }
+
+    fn clone(self: *const QueryResult, allocator: std.mem.Allocator) std.mem.Allocator.Error!QueryResult {
+        var out = QueryResult{ .allocator = allocator, .hidden = self.hidden };
+        errdefer out.deinit();
+        for (self.rows.items) |*r| {
+            var row = try r.clone(allocator);
+            errdefer row.deinit();
+            try out.rows.append(allocator, row);
+        }
+        return out;
+    }
+
+    /// The rows as structs: each field takes the column (or loaded relation) of its name. A column that isn't there or
+    /// is null needs an optional or a default. Text is copied, so the structs outlive the result: use an arena, such
+    /// as the request's allocator.
+    pub fn as(self: *const QueryResult, comptime T: type, allocator: std.mem.Allocator) ![]T {
+        const out = try allocator.alloc(T, self.rows.items.len);
+        for (self.rows.items, out) |*row, *item| item.* = try rowAs(T, allocator, row);
+        return out;
+    }
+
+    /// The first row as a struct, or null.
+    pub fn firstAs(self: *const QueryResult, comptime T: type, allocator: std.mem.Allocator) !?T {
+        if (self.rows.items.len == 0) return null;
+        return try rowAs(T, allocator, &self.rows.items[0]);
+    }
 };
+
+pub const RowError = error{ MissingColumn, WrongColumnType, OutOfMemory };
+
+fn rowAs(comptime T: type, allocator: std.mem.Allocator, row: *const Row) RowError!T {
+    const info = @typeInfo(T).@"struct";
+    var out: T = undefined;
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        const base = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+        if (try fieldAs(base, allocator, row, name)) |v| {
+            @field(out, name) = v;
+        } else if (comptime attrs.defaultValue(F)) |d| {
+            @field(out, name) = d;
+        } else if (@typeInfo(F) == .optional) {
+            @field(out, name) = null;
+        } else return error.MissingColumn;
+    }
+    return out;
+}
+
+fn fieldAs(comptime T: type, allocator: std.mem.Allocator, row: *const Row, name: []const u8) RowError!?T {
+    const info = @typeInfo(T);
+    if (info == .@"struct") {
+        const rel = row.relatedRows(name) orelse return null;
+        return if (rel.len > 0) try rowAs(T, allocator, &rel[0]) else null;
+    }
+    if (info == .pointer and info.pointer.size == .slice and @typeInfo(info.pointer.child) == .@"struct") {
+        const rel = row.relatedRows(name) orelse return null;
+        const items = try allocator.alloc(info.pointer.child, rel.len);
+        for (rel, items) |*r, *i| i.* = try rowAs(info.pointer.child, allocator, r);
+        return items;
+    }
+    const v = row.get(name) orelse return null;
+    return if (v == .null_val) null else try valueAs(T, allocator, v);
+}
+
+/// One column value as a Zig type; text is copied.
+fn valueAs(comptime T: type, allocator: std.mem.Allocator, v: Value) RowError!T {
+    switch (@typeInfo(T)) {
+        .int => return std.math.cast(T, v.asInt() orelse return error.WrongColumnType) orelse error.WrongColumnType,
+        .float => return switch (v) {
+            .float => |f| @floatCast(f),
+            .int => |n| @floatFromInt(n),
+            .text => |t| std.fmt.parseFloat(T, t) catch error.WrongColumnType,
+            else => error.WrongColumnType,
+        },
+        .bool => return (v.asInt() orelse return error.WrongColumnType) != 0,
+        .@"enum" => return std.meta.stringToEnum(T, v.asText() orelse return error.WrongColumnType) orelse error.WrongColumnType,
+        .pointer => {
+            if (T != []const u8 and T != []u8) @compileError("a column can't become " ++ @typeName(T));
+            return v.toOwnedString(allocator);
+        },
+        else => @compileError("a column can't become " ++ @typeName(T)),
+    }
+}
 
 pub const ReadEvent = struct {
     table: []const u8,
@@ -546,7 +680,14 @@ fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
                         },
                         else => .{ .null_val = {} },
                     };
-                    try row.cols.put(allocator, cname, val);
+                    errdefer if (val == .text) allocator.free(val.text);
+                    const slot = try row.cols.getOrPut(allocator, cname);
+                    if (slot.found_existing) {
+                        // Two tables of a join with a column of the same name: the last one wins
+                        allocator.free(cname);
+                        if (slot.value_ptr.* == .text) allocator.free(slot.value_ptr.text);
+                    }
+                    slot.value_ptr.* = val;
                 }
                 try res.rows.append(allocator, row);
             } else if (rc == SQLITE_DONE) {
@@ -680,6 +821,28 @@ pub const WhereClause = struct {
     op: []const u8,
     val: ?Value,
     is_or: bool = false,
+    /// For `whereIn` and `whereNotIn`: the values, which must live until the query has run.
+    list: ?[]const Value = null,
+};
+
+const JoinClause = struct {
+    kind: []const u8,
+    table: []const u8,
+    left: []const u8,
+    op: []const u8,
+    right: []const u8,
+};
+
+pub const Pagination = struct {
+    rows: QueryResult,
+    total: i64,
+    page: usize,
+    per_page: usize,
+    last_page: usize,
+
+    pub fn deinit(self: *Pagination) void {
+        self.rows.deinit();
+    }
 };
 
 pub const QueryBuilder = struct {
@@ -688,8 +851,12 @@ pub const QueryBuilder = struct {
     table_name: []const u8,
     select_cols: []const u8 = "*",
     wheres: std.ArrayList(WhereClause) = .empty,
+    joins: std.ArrayList(JoinClause) = .empty,
+    group_cols: []const []const u8 = &.{},
+    having: ?WhereClause = null,
     order_by_col: ?[]const u8 = null,
     order_dir: []const u8 = "ASC",
+    then_by: std.ArrayList(struct { col: []const u8, dir: []const u8 }) = .empty,
     limit_val: ?usize = null,
     offset_val: ?usize = null,
     for_update: bool = false,
@@ -700,6 +867,33 @@ pub const QueryBuilder = struct {
 
     pub fn deinit(self: *QueryBuilder) void {
         self.wheres.deinit(self.allocator);
+        self.joins.deinit(self.allocator);
+        self.then_by.deinit(self.allocator);
+    }
+
+    /// Quotes a column name. Once the query joins another table, `"users.name"` is the column of that table.
+    fn quoteCol(self: *const QueryBuilder, allocator: std.mem.Allocator, col: []const u8) ![]u8 {
+        const d = self.conn.dialect;
+        if (self.joins.items.len == 0) return d.quoteIdent(allocator, col);
+        const dot = std.mem.indexOfScalar(u8, col, '.') orelse return d.quoteIdent(allocator, col);
+        const t = try d.quoteIdent(allocator, col[0..dot]);
+        defer allocator.free(t);
+        const c = try d.quoteIdent(allocator, col[dot + 1 ..]);
+        defer allocator.free(c);
+        return std.mem.concat(allocator, u8, &.{ t, ".", c });
+    }
+
+    /// `join("users", "users.id", "=", "notes.user_id")`. Select the columns you need with `select`: two tables with a
+    /// column of the same name give only one of them.
+    pub fn join(self: *QueryBuilder, other: []const u8, left: []const u8, op: []const u8, right: []const u8) !*QueryBuilder {
+        try self.joins.append(self.allocator, .{ .kind = " INNER JOIN ", .table = other, .left = left, .op = try canonicalOp(op), .right = right });
+        return self;
+    }
+
+    /// As `join`, keeping the rows that have no match.
+    pub fn leftJoin(self: *QueryBuilder, other: []const u8, left: []const u8, op: []const u8, right: []const u8) !*QueryBuilder {
+        try self.joins.append(self.allocator, .{ .kind = " LEFT JOIN ", .table = other, .left = left, .op = try canonicalOp(op), .right = right });
+        return self;
     }
 
     /// Raw SQL select list (`"id, name"`, `"COUNT(*) AS n"`): never pass user input here; use
@@ -716,7 +910,7 @@ pub const QueryBuilder = struct {
         errdefer out.deinit(allocator);
         for (cols, 0..) |c, i| {
             if (i > 0) try out.appendSlice(allocator, ", ");
-            const q = try self.conn.dialect.quoteIdent(allocator, c);
+            const q = try self.quoteCol(allocator, c);
             defer allocator.free(q);
             try out.appendSlice(allocator, q);
         }
@@ -742,6 +936,40 @@ pub const QueryBuilder = struct {
 
     pub fn whereNull(self: *QueryBuilder, col: []const u8) !*QueryBuilder {
         try self.wheres.append(self.allocator, .{ .col = col, .op = "IS NULL", .val = null });
+        return self;
+    }
+
+    pub fn whereNotNull(self: *QueryBuilder, col: []const u8) !*QueryBuilder {
+        try self.wheres.append(self.allocator, .{ .col = col, .op = "IS NOT NULL", .val = null });
+        return self;
+    }
+
+    /// `col` is one of `vals`; an empty list matches no row. `vals` must live until the query has run.
+    pub fn whereIn(self: *QueryBuilder, col: []const u8, vals: []const Value) !*QueryBuilder {
+        try self.wheres.append(self.allocator, .{ .col = col, .op = "IN", .val = null, .list = vals });
+        return self;
+    }
+
+    /// `col` is none of `vals`; an empty list matches every row.
+    pub fn whereNotIn(self: *QueryBuilder, col: []const u8, vals: []const Value) !*QueryBuilder {
+        try self.wheres.append(self.allocator, .{ .col = col, .op = "NOT IN", .val = null, .list = vals });
+        return self;
+    }
+
+    pub fn groupBy(self: *QueryBuilder, cols: []const []const u8) *QueryBuilder {
+        self.group_cols = cols;
+        return self;
+    }
+
+    /// For `groupBy`: `col` is a name from the select list, as `n` in `select("user_id, COUNT(*) AS n")`.
+    pub fn havingOp(self: *QueryBuilder, col: []const u8, op: []const u8, val: Value) !*QueryBuilder {
+        self.having = .{ .col = col, .op = try canonicalOp(op), .val = val };
+        return self;
+    }
+
+    /// Sorts rows that `orderBy` leaves equal.
+    pub fn thenBy(self: *QueryBuilder, col: []const u8, dir_str: []const u8) !*QueryBuilder {
+        try self.then_by.append(self.allocator, .{ .col = col, .dir = if (std.ascii.eqlIgnoreCase(dir_str, "DESC")) "DESC" else "ASC" });
         return self;
     }
 
@@ -779,15 +1007,43 @@ pub const QueryBuilder = struct {
         try sql.appendSlice(allocator, self.select_cols);
         try sql.appendSlice(allocator, " FROM ");
         try sql.appendSlice(allocator, qtable);
+        for (self.joins.items) |j| {
+            const t = try self.conn.dialect.quoteIdent(allocator, j.table);
+            defer allocator.free(t);
+            const l = try self.quoteCol(allocator, j.left);
+            defer allocator.free(l);
+            const r = try self.quoteCol(allocator, j.right);
+            defer allocator.free(r);
+            try sql.print(allocator, "{s}{s} ON {s} {s} {s}", .{ j.kind, t, l, j.op, r });
+        }
         try self.appendWhereSql(allocator, &sql, &args);
 
+        for (self.group_cols, 0..) |gcol, i| {
+            const qcol = try self.quoteCol(allocator, gcol);
+            defer allocator.free(qcol);
+            try sql.appendSlice(allocator, if (i == 0) " GROUP BY " else ", ");
+            try sql.appendSlice(allocator, qcol);
+        }
+        if (self.having) |h| {
+            const qcol = try self.quoteCol(allocator, h.col);
+            defer allocator.free(qcol);
+            try args.append(allocator, h.val.?);
+            const ph = try self.conn.dialect.placeholder(allocator, args.items.len);
+            defer allocator.free(ph);
+            try sql.print(allocator, " HAVING {s} {s} {s}", .{ qcol, h.op, ph });
+        }
         if (self.order_by_col) |ocol| {
-            const qcol = try self.conn.dialect.quoteIdent(allocator, ocol);
+            const qcol = try self.quoteCol(allocator, ocol);
             defer allocator.free(qcol);
             try sql.appendSlice(allocator, " ORDER BY ");
             try sql.appendSlice(allocator, qcol);
             try sql.append(allocator, ' ');
             try sql.appendSlice(allocator, self.order_dir);
+        }
+        for (self.then_by.items, 0..) |o, i| {
+            const qcol = try self.quoteCol(allocator, o.col);
+            defer allocator.free(qcol);
+            try sql.print(allocator, "{s}{s} {s}", .{ if (i == 0 and self.order_by_col == null) " ORDER BY " else ", ", qcol, o.dir });
         }
         if (self.limit_val) |lim| {
             const s = try std.fmt.allocPrint(allocator, " LIMIT {d}", .{lim});
@@ -795,6 +1051,12 @@ pub const QueryBuilder = struct {
             try sql.appendSlice(allocator, s);
         }
         if (self.offset_val) |off| {
+            // SQLite and MySQL take an OFFSET only after a LIMIT
+            if (self.limit_val == null) switch (self.conn.dialect) {
+                .sqlite => try sql.appendSlice(allocator, " LIMIT -1"),
+                .mysql => try sql.appendSlice(allocator, " LIMIT 18446744073709551615"),
+                else => {},
+            };
             const s = try std.fmt.allocPrint(allocator, " OFFSET {d}", .{off});
             defer allocator.free(s);
             try sql.appendSlice(allocator, s);
@@ -816,19 +1078,135 @@ pub const QueryBuilder = struct {
                 }
             }
             hook(self.conn.read_hook_ctx, .{ .table = self.table_name, .id_filter = id_filter });
+            for (self.joins.items) |j| hook(self.conn.read_hook_ctx, .{ .table = j.table });
         }
 
         return self.conn.query(allocator, sql.items, args.items);
     }
 
+    /// The number of rows the query matches; `limit`, `offset` and `orderBy` don't count.
     pub fn count(self: *QueryBuilder) !i64 {
-        const prev = self.select_cols;
-        self.select_cols = "COUNT(*) AS cnt";
-        defer self.select_cols = prev;
-        var res = try self.get(self.allocator);
+        if (self.group_cols.len > 0) {
+            var all = try self.aggregate("1 AS cnt");
+            defer all.deinit();
+            return @intCast(all.rows.items.len);
+        }
+        var res = try self.aggregate("COUNT(*) AS cnt");
         defer res.deinit();
         if (res.rows.items.len == 0) return 0;
         return res.rows.items[0].getInt("cnt") orelse 0;
+    }
+
+    fn aggregate(self: *QueryBuilder, expr: []const u8) !QueryResult {
+        var q = self.*;
+        q.select_cols = expr;
+        q.limit_val = null;
+        q.offset_val = null;
+        q.order_by_col = null;
+        q.then_by = .empty;
+        q.for_update = false;
+        return q.get(self.allocator);
+    }
+
+    fn number(self: *QueryBuilder, comptime func: []const u8, col: []const u8) !?f64 {
+        const qcol = try self.quoteCol(self.allocator, col);
+        defer self.allocator.free(qcol);
+        const expr = try std.fmt.allocPrint(self.allocator, func ++ "({s}) AS n", .{qcol});
+        defer self.allocator.free(expr);
+        var res = try self.aggregate(expr);
+        defer res.deinit();
+        if (res.rows.items.len == 0) return null;
+        return switch (res.rows.items[0].get("n") orelse return null) {
+            .int => |v| @floatFromInt(v),
+            .float => |v| v,
+            else => null,
+        };
+    }
+
+    /// The sum of a column, 0 without rows. `min`, `max` and `avg` give null without rows.
+    pub fn sum(self: *QueryBuilder, col: []const u8) !f64 {
+        return try self.number("SUM", col) orelse 0;
+    }
+
+    pub fn avg(self: *QueryBuilder, col: []const u8) !?f64 {
+        return self.number("AVG", col);
+    }
+
+    pub fn min(self: *QueryBuilder, col: []const u8) !?f64 {
+        return self.number("MIN", col);
+    }
+
+    pub fn max(self: *QueryBuilder, col: []const u8) !?f64 {
+        return self.number("MAX", col);
+    }
+
+    pub fn exists(self: *QueryBuilder) !bool {
+        var q = self.*;
+        q.select_cols = "1 AS x";
+        q.limit_val = 1;
+        q.order_by_col = null;
+        q.then_by = .empty;
+        var res = try q.get(self.allocator);
+        defer res.deinit();
+        return res.rows.items.len > 0;
+    }
+
+    /// The values of one column: `try q.pluck([]const u8, allocator, "title")`. Null values are left out.
+    pub fn pluck(self: *QueryBuilder, comptime T: type, allocator: std.mem.Allocator, col: []const u8) ![]T {
+        const qcol = try self.quoteCol(self.allocator, col);
+        defer self.allocator.free(qcol);
+        const expr = try std.fmt.allocPrint(self.allocator, "{s} AS v", .{qcol});
+        defer self.allocator.free(expr);
+        var q = self.*;
+        q.select_cols = expr;
+        var res = try q.get(self.allocator);
+        defer res.deinit();
+        var out: std.ArrayList(T) = .empty;
+        errdefer {
+            if (@typeInfo(T) == .pointer) for (out.items) |t| allocator.free(t);
+            out.deinit(allocator);
+        }
+        try out.ensureTotalCapacity(allocator, res.rows.items.len);
+        for (res.rows.items) |*row| {
+            const v = row.get("v") orelse continue;
+            if (v == .null_val) continue;
+            out.appendAssumeCapacity(try valueAs(T, allocator, v));
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// One page of the rows (the first page is 1) and how many there are in all. Give the query an `orderBy`.
+    pub fn paginate(self: *QueryBuilder, allocator: std.mem.Allocator, page_number: usize, per_page: usize) !Pagination {
+        const size = std.math.clamp(per_page, 1, 1000);
+        const total = try self.count();
+        const last = @max(1, std.math.divCeil(usize, @intCast(total), size) catch 1);
+        const page = std.math.clamp(page_number, 1, last);
+        var q = self.*;
+        q.limit_val = size;
+        q.offset_val = (page - 1) * size;
+        return .{ .rows = try q.get(allocator), .total = total, .page = page, .per_page = size, .last_page = last };
+    }
+
+    /// Adds `by` (negative to take away) to a number column, in the database.
+    pub fn increment(self: *QueryBuilder, col: []const u8, by: i64) !i64 {
+        const a = self.allocator;
+        if (self.joins.items.len > 0) return error.JoinNotSupported;
+        var sql: std.ArrayList(u8) = .empty;
+        defer sql.deinit(a);
+        var args: std.ArrayList(Value) = .empty;
+        defer args.deinit(a);
+        const t = try self.conn.dialect.quoteIdent(a, self.table_name);
+        defer a.free(t);
+        const c = try self.conn.dialect.quoteIdent(a, col);
+        defer a.free(c);
+        const ph = try self.conn.dialect.placeholder(a, 1);
+        defer a.free(ph);
+        try sql.print(a, "UPDATE {s} SET {s} = {s} + {s}", .{ t, c, c, ph });
+        try args.append(a, .{ .int = by });
+        try self.appendWhereSql(a, &sql, &args);
+        const changed = try self.conn.execute(sql.items, args.items);
+        self.conn.notifyWrite(.{ .table = self.table_name, .action = "update" });
+        return changed;
     }
 
     pub fn insertGetId(self: *QueryBuilder, cols: []const []const u8, vals: []const Value) !i64 {
@@ -861,6 +1239,7 @@ pub const QueryBuilder = struct {
     }
 
     pub fn update(self: *QueryBuilder, cols: []const []const u8, vals: []const Value) !i64 {
+        if (self.joins.items.len > 0) return error.JoinNotSupported;
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(self.allocator);
         var args: std.ArrayList(Value) = .empty;
@@ -890,6 +1269,7 @@ pub const QueryBuilder = struct {
     }
 
     pub fn delete(self: *QueryBuilder) !i64 {
+        if (self.joins.items.len > 0) return error.JoinNotSupported;
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(self.allocator);
         var args: std.ArrayList(Value) = .empty;
@@ -926,7 +1306,9 @@ pub const QueryBuilder = struct {
         try sql.appendSlice(self.allocator, ") VALUES (");
         for (vals, 0..) |_, i| {
             if (i > 0) try sql.appendSlice(self.allocator, ", ");
-            try sql.append(self.allocator, '?');
+            const ph = try self.conn.dialect.placeholder(self.allocator, i + 1);
+            defer self.allocator.free(ph);
+            try sql.appendSlice(self.allocator, ph);
         }
         try sql.appendSlice(self.allocator, ") ON CONFLICT(");
         try sql.appendSlice(self.allocator, qconf);
@@ -952,7 +1334,11 @@ pub const QueryBuilder = struct {
         try sql.appendSlice(allocator, " WHERE ");
         for (self.wheres.items, 0..) |w, idx| {
             if (idx > 0) try sql.appendSlice(allocator, if (w.is_or) " OR " else " AND ");
-            const qcol = try self.conn.dialect.quoteIdent(allocator, w.col);
+            if (w.list) |vals| if (vals.len == 0) {
+                try sql.appendSlice(allocator, if (std.mem.eql(u8, w.op, "IN")) "1 = 0" else "1 = 1");
+                continue;
+            };
+            const qcol = try self.quoteCol(allocator, w.col);
             defer allocator.free(qcol);
             try sql.appendSlice(allocator, qcol);
             try sql.append(allocator, ' ');
@@ -963,6 +1349,16 @@ pub const QueryBuilder = struct {
                 defer allocator.free(ph);
                 try sql.appendSlice(allocator, ph);
                 try args.append(allocator, v);
+            }
+            if (w.list) |vals| {
+                for (vals, 0..) |v, i| {
+                    const ph = try self.conn.dialect.placeholder(allocator, args.items.len + 1);
+                    defer allocator.free(ph);
+                    try sql.appendSlice(allocator, if (i == 0) " (" else ", ");
+                    try sql.appendSlice(allocator, ph);
+                    try args.append(allocator, v);
+                }
+                try sql.append(allocator, ')');
             }
         }
     }
@@ -975,13 +1371,23 @@ pub const SchemaColumn = struct {
     primary_key: bool = false,
     auto_increment: bool = false,
     unique: bool = false,
+    /// Raw SQL, as `CURRENT_TIMESTAMP`. `default_value` is written as a quoted literal.
     default_sql: ?[]const u8 = null,
+    default_value: ?Value = null,
+    max_length: ?u32 = null,
+    references: ?struct { table: []const u8, col: []const u8 } = null,
+    on_delete: ?OnDelete = null,
 };
 
+pub const OnDelete = enum { cascade, set_null, restrict };
+
+/// Builds `CREATE TABLE` and `ALTER TABLE`. The column methods add a column; `nullable`, `unique`, `default`,
+/// `references` and `onDelete` change the one added last.
 pub const TableBuilder = struct {
     allocator: std.mem.Allocator,
     name: []const u8,
     columns: std.ArrayList(SchemaColumn) = .empty,
+    indexes: std.ArrayList(struct { cols: []const []const u8, unique: bool }) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8) TableBuilder {
         return .{ .allocator = allocator, .name = name };
@@ -989,66 +1395,200 @@ pub const TableBuilder = struct {
 
     pub fn deinit(self: *TableBuilder) void {
         self.columns.deinit(self.allocator);
+        self.indexes.deinit(self.allocator);
+    }
+
+    pub fn column(self: *TableBuilder, col: SchemaColumn) !*TableBuilder {
+        try self.columns.append(self.allocator, col);
+        return self;
     }
 
     pub fn id(self: *TableBuilder) !*TableBuilder {
-        try self.columns.append(self.allocator, .{
-            .name = "id",
-            .sql_type = "INTEGER",
-            .primary_key = true,
-            .auto_increment = true,
-        });
-        return self;
+        return self.column(.{ .name = "id", .sql_type = "INTEGER", .primary_key = true, .auto_increment = true });
     }
 
     pub fn string(self: *TableBuilder, col: []const u8) !*TableBuilder {
-        try self.columns.append(self.allocator, .{ .name = col, .sql_type = "TEXT" });
-        return self;
+        return self.column(.{ .name = col, .sql_type = "TEXT" });
+    }
+
+    /// Text of at most `max_chars` characters: the database refuses longer ones.
+    pub fn stringMax(self: *TableBuilder, col: []const u8, max_chars: u32) !*TableBuilder {
+        return self.column(.{ .name = col, .sql_type = "TEXT", .max_length = max_chars });
     }
 
     pub fn integer(self: *TableBuilder, col: []const u8) !*TableBuilder {
-        try self.columns.append(self.allocator, .{ .name = col, .sql_type = "INTEGER" });
-        return self;
+        return self.column(.{ .name = col, .sql_type = "INTEGER" });
+    }
+
+    pub fn float(self: *TableBuilder, col: []const u8) !*TableBuilder {
+        return self.column(.{ .name = col, .sql_type = "REAL" });
     }
 
     pub fn boolean(self: *TableBuilder, col: []const u8) !*TableBuilder {
-        try self.columns.append(self.allocator, .{ .name = col, .sql_type = "INTEGER", .default_sql = "0" });
+        return self.column(.{ .name = col, .sql_type = "INTEGER", .default_sql = "0" });
+    }
+
+    /// `YYYY-MM-DD HH:MM:SS` in UTC, as `CURRENT_TIMESTAMP` gives it.
+    pub fn dateTime(self: *TableBuilder, col: []const u8) !*TableBuilder {
+        return self.column(.{ .name = col, .sql_type = "TEXT" });
+    }
+
+    /// `foreignId("user_id", "users")`: an integer that must be the `id` of a row of that table.
+    pub fn foreignId(self: *TableBuilder, col: []const u8, table: []const u8) !*TableBuilder {
+        return (try self.integer(col)).references(table, "id");
+    }
+
+    fn last(self: *TableBuilder) *SchemaColumn {
+        std.debug.assert(self.columns.items.len > 0); // add a column first
+        return &self.columns.items[self.columns.items.len - 1];
+    }
+
+    pub fn nullable(self: *TableBuilder) *TableBuilder {
+        self.last().not_null = false;
+        return self;
+    }
+
+    pub fn unique(self: *TableBuilder) *TableBuilder {
+        self.last().unique = true;
+        return self;
+    }
+
+    pub fn default(self: *TableBuilder, value: Value) *TableBuilder {
+        self.last().default_value = value;
+        return self;
+    }
+
+    pub fn references(self: *TableBuilder, table: []const u8, col: []const u8) *TableBuilder {
+        self.last().references = .{ .table = table, .col = col };
+        return self;
+    }
+
+    pub fn onDelete(self: *TableBuilder, what: OnDelete) *TableBuilder {
+        self.last().on_delete = what;
+        return self;
+    }
+
+    /// An index over these columns, so that looking rows up by them is fast.
+    pub fn index(self: *TableBuilder, cols: []const []const u8) !*TableBuilder {
+        try self.indexes.append(self.allocator, .{ .cols = cols, .unique = false });
+        return self;
+    }
+
+    /// No two rows may have the same values in these columns together.
+    pub fn uniqueIndex(self: *TableBuilder, cols: []const []const u8) !*TableBuilder {
+        try self.indexes.append(self.allocator, .{ .cols = cols, .unique = true });
         return self;
     }
 
     pub fn timestamps(self: *TableBuilder) !*TableBuilder {
-        try self.columns.append(self.allocator, .{ .name = "created_at", .sql_type = "TEXT", .default_sql = "CURRENT_TIMESTAMP" });
-        try self.columns.append(self.allocator, .{ .name = "updated_at", .sql_type = "TEXT", .default_sql = "CURRENT_TIMESTAMP" });
-        return self;
+        _ = try self.column(.{ .name = "created_at", .sql_type = "TEXT", .default_sql = "CURRENT_TIMESTAMP" });
+        return self.column(.{ .name = "updated_at", .sql_type = "TEXT", .default_sql = "CURRENT_TIMESTAMP" });
     }
 
     pub fn softDeletes(self: *TableBuilder) !*TableBuilder {
-        try self.columns.append(self.allocator, .{ .name = "deleted_at", .sql_type = "TEXT", .not_null = false });
-        return self;
+        return self.column(.{ .name = "deleted_at", .sql_type = "TEXT", .not_null = false });
     }
 
+    fn ident(out: *std.ArrayList(u8), a: std.mem.Allocator, name: []const u8) !void {
+        const q = try Dialect.sqlite.quoteIdent(a, name);
+        defer a.free(q);
+        try out.appendSlice(a, q);
+    }
+
+    fn literal(out: *std.ArrayList(u8), a: std.mem.Allocator, v: Value) !void {
+        switch (v) {
+            .null_val => try out.appendSlice(a, "NULL"),
+            .int => |n| try out.print(a, "{d}", .{n}),
+            .float => |n| if (std.math.isFinite(n)) try out.print(a, "{d}", .{n}) else return error.InvalidDefault,
+            .bool_val => |b| try out.appendSlice(a, if (b) "1" else "0"),
+            .text => |t| {
+                if (std.mem.indexOfScalar(u8, t, 0) != null) return error.InvalidText;
+                try out.append(a, '\'');
+                for (t) |c| {
+                    if (c == '\'') try out.append(a, '\'');
+                    try out.append(a, c);
+                }
+                try out.append(a, '\'');
+            },
+        }
+    }
+
+    fn columnSql(out: *std.ArrayList(u8), a: std.mem.Allocator, c: SchemaColumn) !void {
+        try ident(out, a, c.name);
+        try out.print(a, " {s}", .{c.sql_type});
+        if (c.primary_key) try out.appendSlice(a, " PRIMARY KEY");
+        if (c.auto_increment) try out.appendSlice(a, " AUTOINCREMENT");
+        if (c.not_null and !c.primary_key) try out.appendSlice(a, " NOT NULL");
+        if (c.unique) try out.appendSlice(a, " UNIQUE");
+        if (c.default_value) |v| {
+            try out.appendSlice(a, " DEFAULT ");
+            try literal(out, a, v);
+        } else if (c.default_sql) |d| try out.print(a, " DEFAULT {s}", .{d});
+        if (c.max_length) |n| {
+            try out.appendSlice(a, " CHECK (length(");
+            try ident(out, a, c.name);
+            try out.print(a, ") <= {d})", .{n});
+        }
+        if (c.references) |r| {
+            try out.appendSlice(a, " REFERENCES ");
+            try ident(out, a, r.table);
+            try out.appendSlice(a, " (");
+            try ident(out, a, r.col);
+            try out.append(a, ')');
+            if (c.on_delete) |d| try out.appendSlice(a, switch (d) {
+                .cascade => " ON DELETE CASCADE",
+                .set_null => " ON DELETE SET NULL",
+                .restrict => " ON DELETE RESTRICT",
+            });
+        }
+    }
+
+    fn indexSql(self: *const TableBuilder, out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
+        for (self.indexes.items) |ix| {
+            try out.appendSlice(a, if (ix.unique) "; CREATE UNIQUE INDEX IF NOT EXISTS " else "; CREATE INDEX IF NOT EXISTS ");
+            var name: std.ArrayList(u8) = .empty;
+            defer name.deinit(a);
+            try name.print(a, "{s}_{s}", .{ if (ix.unique) "ux" else "ix", self.name });
+            for (ix.cols) |c| try name.print(a, "_{s}", .{c});
+            try ident(out, a, name.items);
+            try out.appendSlice(a, " ON ");
+            try ident(out, a, self.name);
+            for (ix.cols, 0..) |c, i| {
+                try out.appendSlice(a, if (i == 0) " (" else ", ");
+                try ident(out, a, c);
+            }
+            try out.append(a, ')');
+        }
+    }
+
+    /// `CREATE TABLE`, and its indexes after a `;`. Run it with `conn.exec`.
     pub fn toCreateSql(self: *const TableBuilder, allocator: std.mem.Allocator) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.appendSlice(allocator, "CREATE TABLE IF NOT EXISTS \"");
-        try out.appendSlice(allocator, self.name);
-        try out.appendSlice(allocator, "\" (");
+        try out.appendSlice(allocator, "CREATE TABLE IF NOT EXISTS ");
+        try ident(&out, allocator, self.name);
+        try out.appendSlice(allocator, " (");
         for (self.columns.items, 0..) |c, idx| {
             if (idx > 0) try out.appendSlice(allocator, ", ");
-            try out.append(allocator, '"');
-            try out.appendSlice(allocator, c.name);
-            try out.appendSlice(allocator, "\" ");
-            try out.appendSlice(allocator, c.sql_type);
-            if (c.primary_key) try out.appendSlice(allocator, " PRIMARY KEY");
-            if (c.auto_increment) try out.appendSlice(allocator, " AUTOINCREMENT");
-            if (c.not_null and !c.primary_key) try out.appendSlice(allocator, " NOT NULL");
-            if (c.unique) try out.appendSlice(allocator, " UNIQUE");
-            if (c.default_sql) |d| {
-                try out.appendSlice(allocator, " DEFAULT ");
-                try out.appendSlice(allocator, d);
-            }
+            try columnSql(&out, allocator, c);
         }
         try out.append(allocator, ')');
+        try self.indexSql(&out, allocator);
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// `ALTER TABLE ... ADD COLUMN` for each column, and the indexes. SQLite wants a default or `nullable()` here.
+    pub fn toAlterSql(self: *const TableBuilder, allocator: std.mem.Allocator) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        for (self.columns.items, 0..) |c, idx| {
+            if (idx > 0) try out.appendSlice(allocator, "; ");
+            try out.appendSlice(allocator, "ALTER TABLE ");
+            try ident(&out, allocator, self.name);
+            try out.appendSlice(allocator, " ADD COLUMN ");
+            try columnSql(&out, allocator, c);
+        }
+        try self.indexSql(&out, allocator);
         return out.toOwnedSlice(allocator);
     }
 };
@@ -1056,13 +1596,44 @@ pub const TableBuilder = struct {
 pub const Migration = struct {
     name: []const u8,
     up_sql: []const u8,
+    /// Undoes `up_sql`. When it is empty, `rollback` refuses with `error.MigrationNotReversible`.
     down_sql: []const u8,
+
+    /// Splits a migration file: the SQL after a line `-- up`, and the SQL after a line `-- down`. A file without
+    /// these lines is all up.
+    pub fn parse(name: []const u8, text: []const u8) Migration {
+        var up_from: usize = 0;
+        var up_to: usize = text.len;
+        var down: []const u8 = "";
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const eol = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
+            const line = std.mem.trim(u8, text[pos..eol], " \t\r");
+            const next = @min(eol + 1, text.len);
+            if (std.mem.startsWith(u8, line, "--")) {
+                const word = std.mem.trim(u8, line[2..], " \t");
+                if (std.ascii.eqlIgnoreCase(word, "up")) {
+                    up_from = next;
+                } else if (std.ascii.eqlIgnoreCase(word, "down")) {
+                    up_to = pos;
+                    down = text[next..];
+                    break;
+                }
+            }
+            pos = next;
+        }
+        return .{ .name = name, .up_sql = text[@min(up_from, up_to)..up_to], .down_sql = down };
+    }
 };
+
+pub const MigrationState = struct { name: []const u8, batch: ?i64 };
 
 pub const Migrator = struct {
     allocator: std.mem.Allocator,
     conn: *Connection,
     migrations: std.ArrayList(Migration) = .empty,
+    /// The migration that `migrate` or `rollback` stopped at.
+    failed: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator, conn: *Connection) Migrator {
         return .{ .allocator = allocator, .conn = conn };
@@ -1086,21 +1657,31 @@ pub const Migrator = struct {
         );
     }
 
+    fn lastBatch(self: *Migrator) !i64 {
+        var res = try self.conn.query(self.allocator, "SELECT COALESCE(MAX(batch), 0) AS b FROM \"_lyn_migrations\"", &.{});
+        defer res.deinit();
+        return if (res.rows.items.len > 0) (res.rows.items[0].getInt("b") orelse 0) else 0;
+    }
+
+    fn batchOf(self: *Migrator, name: []const u8) !?i64 {
+        var res = try self.conn.query(self.allocator, "SELECT batch FROM \"_lyn_migrations\" WHERE name = ?", &.{.{ .text = name }});
+        defer res.deinit();
+        return if (res.rows.items.len > 0) res.rows.items[0].getInt("batch") else null;
+    }
+
     pub fn migrate(self: *Migrator) !usize {
         try self.ensureTable();
-        var batch_res = try self.conn.query(self.allocator, "SELECT COALESCE(MAX(batch), 0) AS b FROM \"_lyn_migrations\"", &.{});
-        defer batch_res.deinit();
-        const next_batch = (if (batch_res.rows.items.len > 0) (batch_res.rows.items[0].getInt("b") orelse 0) else 0) + 1;
-
+        const next_batch = try self.lastBatch() + 1;
         var applied: usize = 0;
         for (self.migrations.items) |m| {
-            var chk = try self.conn.query(self.allocator, "SELECT 1 AS x FROM \"_lyn_migrations\" WHERE name = ?", &.{.{ .text = m.name }});
-            const exists = chk.rows.items.len > 0;
-            chk.deinit();
-            if (exists) continue;
-
+            self.failed = m.name;
             try self.conn.begin(true);
             errdefer self.conn.rollback() catch {};
+            // Inside the transaction: two servers that start together apply it once
+            if (try self.batchOf(m.name) != null) {
+                try self.conn.rollback();
+                continue;
+            }
             try self.conn.exec(m.up_sql);
             _ = try self.conn.execute(
                 "INSERT INTO \"_lyn_migrations\" (name, batch) VALUES (?, ?)",
@@ -1109,50 +1690,78 @@ pub const Migrator = struct {
             try self.conn.commit();
             applied += 1;
         }
+        self.failed = null;
         return applied;
     }
 
+    /// Undoes the last `steps` batches (one batch is what one `migrate` applied), the newest migration first. Each
+    /// migration is undone whole or not at all.
     pub fn rollback(self: *Migrator, steps: usize) !usize {
         try self.ensureTable();
         var rolled: usize = 0;
-        var s: usize = 0;
-        while (s < steps) : (s += 1) {
-            var bres = try self.conn.query(self.allocator, "SELECT COALESCE(MAX(batch), 0) AS b FROM \"_lyn_migrations\"", &.{});
-            const max_batch = if (bres.rows.items.len > 0) (bres.rows.items[0].getInt("b") orelse 0) else 0;
-            bres.deinit();
-            if (max_batch == 0) break;
-
+        for (0..steps) |_| {
+            const batch = try self.lastBatch();
+            if (batch == 0) break;
             var names = try self.conn.query(
                 self.allocator,
                 "SELECT name FROM \"_lyn_migrations\" WHERE batch = ? ORDER BY id DESC",
-                &.{.{ .int = max_batch }},
+                &.{.{ .int = batch }},
             );
             defer names.deinit();
-
             for (names.rows.items) |*row| {
                 const mname = row.getText("name") orelse continue;
-                for (self.migrations.items) |m| {
-                    if (std.mem.eql(u8, m.name, mname)) {
-                        try self.conn.exec(m.down_sql);
-                        _ = try self.conn.execute("DELETE FROM \"_lyn_migrations\" WHERE name = ?", &.{.{ .text = mname }});
-                        rolled += 1;
-                        break;
-                    }
-                }
+                const m = for (self.migrations.items) |m| {
+                    if (std.mem.eql(u8, m.name, mname)) break m;
+                } else return error.MigrationMissing;
+                self.failed = m.name;
+                if (std.mem.trim(u8, m.down_sql, " \t\r\n;").len == 0) return error.MigrationNotReversible;
+                try self.conn.begin(true);
+                errdefer self.conn.rollback() catch {};
+                try self.conn.exec(m.down_sql);
+                _ = try self.conn.execute("DELETE FROM \"_lyn_migrations\" WHERE name = ?", &.{.{ .text = mname }});
+                try self.conn.commit();
+                rolled += 1;
             }
         }
+        self.failed = null;
         return rolled;
+    }
+
+    /// Every migration with the batch it was applied in, or null. Free the list, not the names.
+    pub fn status(self: *Migrator) ![]MigrationState {
+        try self.ensureTable();
+        const out = try self.allocator.alloc(MigrationState, self.migrations.items.len);
+        errdefer self.allocator.free(out);
+        for (self.migrations.items, out) |m, *st| st.* = .{ .name = m.name, .batch = try self.batchOf(m.name) };
+        return out;
     }
 };
 
-/// ActiveRecord-style Model repository with fillable whitelist, hidden fields, soft deletes,
-/// and N+1-free batched eager loading.
+/// How the rows of one table belong to those of another. Put them in `ModelRepo.relations` and load them with `load`.
+pub const Relation = struct {
+    name: []const u8,
+    kind: enum { belongs_to, has_one, has_many, belongs_to_many },
+    /// The other table.
+    repo: *const ModelRepo,
+    /// `belongs_to`: the column of this table with the other row's id. Otherwise the column that has this row's id, in
+    /// the other table or in the pivot table.
+    foreign_key: []const u8,
+    /// `belongs_to_many`: the table between the two, and its column with the other row's id.
+    pivot_table: []const u8 = "",
+    pivot_other_key: []const u8 = "",
+};
+
+/// A table with the columns that may be written (`fillable`), those that never go to a browser (`hidden`), soft
+/// deletes, and relations that are loaded with one query each.
 pub const ModelRepo = struct {
     conn: *Connection,
     table_name: []const u8,
     fillable: []const []const u8 = &.{},
     hidden: []const []const u8 = &.{},
     soft_deletes: bool = false,
+    /// Sets `updated_at` in `update`.
+    timestamps: bool = false,
+    relations: []const Relation = &.{},
 
     pub fn isFillable(self: *const ModelRepo, col: []const u8) bool {
         if (self.fillable.len == 0) return false;
@@ -1160,28 +1769,81 @@ pub const ModelRepo = struct {
         return false;
     }
 
+    const Filled = struct { cols: std.ArrayList([]const u8) = .empty, vals: std.ArrayList(Value) = .empty };
+
+    fn fill(self: *const ModelRepo, allocator: std.mem.Allocator, cols: []const []const u8, vals: []const Value) !Filled {
+        var out: Filled = .{};
+        errdefer out.cols.deinit(allocator);
+        errdefer out.vals.deinit(allocator);
+        for (cols, vals) |c, v| if (self.isFillable(c)) {
+            try out.cols.append(allocator, c);
+            try out.vals.append(allocator, v);
+        };
+        return out;
+    }
+
     pub fn create(self: *const ModelRepo, allocator: std.mem.Allocator, cols: []const []const u8, vals: []const Value) !i64 {
-        var fcols: std.ArrayList([]const u8) = .empty;
-        defer fcols.deinit(allocator);
-        var fvals: std.ArrayList(Value) = .empty;
-        defer fvals.deinit(allocator);
-        for (cols, 0..) |c, i| {
-            if (self.isFillable(c)) {
-                try fcols.append(allocator, c);
-                try fvals.append(allocator, vals[i]);
-            }
-        }
+        var f = try self.fill(allocator, cols, vals);
+        defer f.cols.deinit(allocator);
+        defer f.vals.deinit(allocator);
+        if (f.cols.items.len == 0) return error.NothingFillable;
         var qb = self.conn.table(self.table_name);
         defer qb.deinit();
-        return qb.insertGetId(fcols.items, fvals.items);
+        return qb.insertGetId(f.cols.items, f.vals.items);
+    }
+
+    /// Changes the `fillable` columns of a row. False when there is no such row.
+    pub fn update(self: *const ModelRepo, allocator: std.mem.Allocator, id_val: i64, cols: []const []const u8, vals: []const Value) !bool {
+        var f = try self.fill(allocator, cols, vals);
+        defer f.cols.deinit(allocator);
+        defer f.vals.deinit(allocator);
+        if (f.cols.items.len == 0) return error.NothingFillable;
+        if (self.timestamps) {
+            try f.cols.append(allocator, "updated_at");
+            try f.vals.append(allocator, .{ .text = &(try self.utcNow()) });
+        }
+        var qb = try self.query();
+        defer qb.deinit();
+        _ = try qb.where("id", .{ .int = id_val });
+        return try qb.update(f.cols.items, f.vals.items) > 0;
+    }
+
+    fn utcNow(self: *const ModelRepo) ![19]u8 {
+        var res = try self.conn.query(self.conn.allocator, "SELECT CURRENT_TIMESTAMP AS t", &.{});
+        defer res.deinit();
+        const t = if (res.rows.items.len > 0) res.rows.items[0].getText("t") orelse "" else "";
+        var out: [19]u8 = undefined;
+        if (t.len < out.len) return error.UnexpectedTimestamp;
+        @memcpy(&out, t[0..out.len]);
+        return out;
+    }
+
+    /// A query over the rows that aren't soft deleted; `get` it with the repo's `fetch` to keep `hidden` out of JSON.
+    pub fn query(self: *const ModelRepo) !QueryBuilder {
+        var qb = self.conn.table(self.table_name);
+        errdefer qb.deinit();
+        if (self.soft_deletes) _ = try qb.whereNull("deleted_at");
+        return qb;
+    }
+
+    pub fn fetch(self: *const ModelRepo, allocator: std.mem.Allocator, qb: *QueryBuilder) !QueryResult {
+        var res = try qb.get(allocator);
+        res.hidden = self.hidden;
+        return res;
+    }
+
+    /// Every row, by id.
+    pub fn all(self: *const ModelRepo, allocator: std.mem.Allocator) !QueryResult {
+        var qb = try self.query();
+        defer qb.deinit();
+        return self.fetch(allocator, qb.orderBy("id", "ASC"));
     }
 
     pub fn findOrFail(self: *const ModelRepo, allocator: std.mem.Allocator, id_val: i64) !QueryResult {
-        var qb = self.conn.table(self.table_name);
+        var qb = try self.query();
         defer qb.deinit();
         _ = try qb.where("id", .{ .int = id_val });
-        if (self.soft_deletes) _ = try qb.whereNull("deleted_at");
-        var res = try qb.get(allocator);
+        var res = try self.fetch(allocator, &qb);
         if (res.rows.items.len == 0) {
             res.deinit();
             return error.ModelNotFound;
@@ -1189,14 +1851,133 @@ pub const ModelRepo = struct {
         return res;
     }
 
+    /// Deletes a row; with `soft_deletes` the row stays, with the time in `deleted_at`.
     pub fn softDelete(self: *const ModelRepo, id_val: i64) !i64 {
+        var qb = try self.query();
+        defer qb.deinit();
+        _ = try qb.where("id", .{ .int = id_val });
+        if (self.soft_deletes) return qb.update(&.{"deleted_at"}, &.{.{ .text = &(try self.utcNow()) }});
+        return qb.delete();
+    }
+
+    /// Brings a soft-deleted row back. False when there is none.
+    pub fn restore(self: *const ModelRepo, id_val: i64) !bool {
+        if (!self.soft_deletes) return error.NoSoftDeletes;
         var qb = self.conn.table(self.table_name);
         defer qb.deinit();
         _ = try qb.where("id", .{ .int = id_val });
-        if (self.soft_deletes) {
-            return qb.update(&.{"deleted_at"}, &.{.{ .text = "deleted" }});
+        _ = try qb.whereNotNull("deleted_at");
+        return try qb.update(&.{"deleted_at"}, &.{.{ .null_val = {} }}) > 0;
+    }
+
+    /// Loads relations of these rows, one query for each name (two for a pivot table): `load(a, &res, &.{"author",
+    /// "comments.author"})`. They show up in JSON, `row.relatedRows(name)` and `res.as(T, a)`.
+    pub fn load(self: *const ModelRepo, allocator: std.mem.Allocator, res: *QueryResult, names: []const []const u8) LoadError!void {
+        for (names) |path| {
+            const dot = std.mem.indexOfScalar(u8, path, '.');
+            const name = if (dot) |d| path[0..d] else path;
+            const rel = for (self.relations) |*r| {
+                if (std.mem.eql(u8, r.name, name)) break r;
+            } else return error.UnknownRelation;
+            // `comments` and then `comments.author`: the comments are already there
+            const loaded = res.rows.items.len > 0 and res.rows.items[0].related.contains(rel.name);
+            if (!loaded or dot != null) try loadOne(allocator, res, rel, if (dot) |d| path[d + 1 ..] else null);
         }
-        return qb.delete();
+    }
+
+    pub const LoadError = error{ UnknownRelation, RelationHasNoKey, OutOfMemory, SqliteDisabled, NotConnected, DatabaseBusy, SqlPrepareFailed, SqlStepFailed, SqlBindFailed, InvalidText, InvalidIdentifier, NoSpaceLeft };
+
+    fn loadOne(allocator: std.mem.Allocator, res: *QueryResult, rel: *const Relation, nested: ?[]const u8) LoadError!void {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const own_key = if (rel.kind == .belongs_to) rel.foreign_key else "id";
+
+        // Nested below a relation that is already loaded: its rows are copies, so load into each
+        if (nested) |rest| if (res.rows.items.len > 0 and res.rows.items[0].related.contains(rel.name)) {
+            for (res.rows.items) |*row| if (row.related.getPtr(rel.name)) |r| try rel.repo.load(allocator, &r.rows, &.{rest});
+            return;
+        };
+
+        var keys: std.AutoArrayHashMapUnmanaged(i64, void) = .empty;
+        for (res.rows.items) |*row| {
+            const v = row.get(own_key) orelse return error.RelationHasNoKey;
+            if (v.asInt()) |k| try keys.put(a, k, {});
+        }
+        // Which of the other rows go with which key
+        var pairs: std.AutoArrayHashMapUnmanaged(i64, std.ArrayList(i64)) = .empty;
+        var found = QueryResult{ .allocator = allocator, .hidden = rel.repo.hidden };
+        defer found.deinit();
+        const match_col: []const u8 = switch (rel.kind) {
+            .belongs_to, .belongs_to_many => "id",
+            .has_one, .has_many => rel.foreign_key,
+        };
+        var wanted = keys;
+        if (rel.kind == .belongs_to_many) {
+            wanted = .empty;
+            var start: usize = 0;
+            while (start < keys.count()) : (start += chunk) {
+                var qb = rel.repo.conn.table(rel.pivot_table);
+                defer qb.deinit();
+                _ = try qb.whereIn(rel.foreign_key, try ints(a, keys.keys()[start..@min(start + chunk, keys.count())]));
+                const res2 = try qb.get(a);
+                for (res2.rows.items) |*row| {
+                    const mine = row.getInt(rel.foreign_key) orelse continue;
+                    const other = row.getInt(rel.pivot_other_key) orelse continue;
+                    const gop = try pairs.getOrPut(a, mine);
+                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                    try gop.value_ptr.append(a, other);
+                    try wanted.put(a, other, {});
+                }
+            }
+        }
+        var start: usize = 0;
+        while (start < wanted.count()) : (start += chunk) {
+            var qb = try rel.repo.query();
+            defer qb.deinit();
+            _ = try qb.whereIn(match_col, try ints(a, wanted.keys()[start..@min(start + chunk, wanted.count())]));
+            _ = qb.orderBy("id", "ASC");
+            var part = try qb.get(allocator);
+            defer part.rows.deinit(allocator);
+            found.rows.appendSlice(allocator, part.rows.items) catch |err| {
+                for (part.rows.items) |*r| r.deinit();
+                return err;
+            };
+        }
+        if (nested) |rest| try rel.repo.load(allocator, &found, &.{rest});
+
+        var by_key: std.AutoArrayHashMapUnmanaged(i64, std.ArrayList(usize)) = .empty;
+        for (found.rows.items, 0..) |*row, i| {
+            const k = row.getInt(match_col) orelse continue;
+            const gop = try by_key.getOrPut(a, k);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(a, i);
+        }
+        const many = rel.kind == .has_many or rel.kind == .belongs_to_many;
+        for (res.rows.items) |*row| {
+            var mine = QueryResult{ .allocator = row.allocator, .hidden = rel.repo.hidden };
+            errdefer mine.deinit();
+            if (row.getInt(own_key)) |k| {
+                const single = [_]i64{k};
+                const others: []const i64 = if (rel.kind == .belongs_to_many) (if (pairs.get(k)) |p| p.items else &.{}) else &single;
+                for (others) |o| for (if (by_key.get(o)) |l| l.items else &.{}) |i| {
+                    if (!many and mine.rows.items.len == 1) break;
+                    var copy = try found.rows.items[i].clone(row.allocator);
+                    errdefer copy.deinit();
+                    try mine.rows.append(row.allocator, copy);
+                };
+            }
+            try row.related.put(row.allocator, rel.name, .{ .rows = mine, .many = many });
+        }
+    }
+
+    /// SQLite takes a limited number of values in one statement.
+    const chunk = 500;
+
+    fn ints(a: std.mem.Allocator, keys: []const i64) ![]const Value {
+        const out = try a.alloc(Value, keys.len);
+        for (keys, out) |k, *v| v.* = .{ .int = k };
+        return out;
     }
 };
 
@@ -1387,4 +2168,251 @@ test "a write from another thread doesn't join an open transaction (H-47)" {
     }.run, .{&conn});
     holder.join();
     try std.testing.expectError(error.DatabaseBusy, conn.execute("INSERT INTO t (n) VALUES (3)", &.{}));
+}
+
+test "a rollback that fails changes nothing, and a migration without a way down says so" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    var mig = Migrator.init(allocator, &conn);
+    defer mig.deinit();
+    try mig.add(.{ .name = "001_a", .up_sql = "CREATE TABLE a (id INTEGER)", .down_sql = "DROP TABLE a; DROP TABLE missing" });
+    _ = try mig.migrate();
+    try std.testing.expectError(error.SqlExecFailed, mig.rollback(1));
+    try std.testing.expect(conn.hasTable("a")); // the half that worked was undone
+    try std.testing.expectEqual(@as(usize, 0), try mig.migrate()); // and it still counts as applied
+
+    var one_way = Migrator.init(allocator, &conn);
+    defer one_way.deinit();
+    try one_way.add(.{ .name = "001_a", .up_sql = "", .down_sql = " \n" });
+    try std.testing.expectError(error.MigrationNotReversible, one_way.rollback(1));
+    try std.testing.expectEqual(@as(usize, 0), try mig.migrate());
+}
+
+test "soft deletes store the time, and hidden columns stay out of JSON" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT, deleted_at TEXT)");
+    const users = ModelRepo{ .conn = &conn, .table_name = "users", .fillable = &.{ "email", "password" }, .hidden = &.{"password"}, .soft_deletes = true };
+    const id = try users.create(allocator, &.{ "email", "password" }, &.{ .{ .text = "a@x.test" }, .{ .text = "hash" } });
+    {
+        var res = try users.findOrFail(allocator, id);
+        defer res.deinit();
+        const json = try res.toJson(allocator);
+        defer allocator.free(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, "a@x.test") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json, "password") == null);
+        try std.testing.expectEqualStrings("hash", res.rows.items[0].getText("password").?); // the server still has it
+    }
+    _ = try users.softDelete(id);
+    var row = try conn.query(allocator, "SELECT deleted_at FROM users", &.{});
+    defer row.deinit();
+    const at = row.rows.items[0].getText("deleted_at").?;
+    try std.testing.expectEqual(@as(usize, 19), at.len); // 2026-12-19 09:30:00
+    try std.testing.expect(std.mem.startsWith(u8, at, "20"));
+}
+
+test "joins, whereIn, groups, pluck, pages and rows as structs" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, stars INTEGER, done INTEGER);" ++
+        "INSERT INTO users VALUES (1,'Ada'),(2,'Bo'),(3,'Cy'); INSERT INTO notes VALUES (1,1,'a',3,0),(2,1,'b',5,1),(3,2,'c',1,0),(4,NULL,'d',2,0);");
+
+    var q = conn.table("notes");
+    defer q.deinit();
+    _ = try q.join("users", "users.id", "=", "notes.user_id");
+    _ = try q.where("users.name", .{ .text = "Ada" });
+    _ = q.select("notes.title, users.name AS author").orderBy("notes.id", "DESC");
+    const Item = struct { title: []const u8, author: ?[]const u8, missing: u8 = 7 };
+    var res = try q.get(allocator);
+    defer res.deinit();
+    const items = try res.as(Item, a);
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqualStrings("b", items[0].title);
+    try std.testing.expectEqualStrings("Ada", items[0].author.?);
+    try std.testing.expectEqual(@as(u8, 7), items[0].missing);
+    try std.testing.expectError(error.MissingColumn, res.as(struct { nope: i64 }, a));
+    try std.testing.expectError(error.JoinNotSupported, q.delete());
+
+    // `SELECT *` of a join has two columns called id: no leak, the last one
+    var star = conn.table("notes");
+    defer star.deinit();
+    _ = try star.leftJoin("users", "users.id", "=", "notes.user_id");
+    var all = try star.get(allocator);
+    defer all.deinit();
+    try std.testing.expectEqual(@as(usize, 4), all.rows.items.len);
+
+    var in = conn.table("notes");
+    defer in.deinit();
+    _ = try in.whereIn("id", &.{ .{ .int = 2 }, .{ .int = 3 }, .{ .int = 99 } });
+    _ = in.orderBy("stars", "ASC");
+    try std.testing.expectEqualSlices(i64, &.{ 3, 2 }, try in.pluck(i64, a, "id"));
+    try std.testing.expectEqualStrings("c", (try in.pluck([]const u8, a, "title"))[0]);
+    try std.testing.expectEqual(@as(f64, 6), try in.sum("stars"));
+    try std.testing.expectEqual(@as(?f64, 5), try in.max("stars"));
+    try std.testing.expect(try in.exists());
+    var none = conn.table("notes");
+    defer none.deinit();
+    _ = try none.whereIn("id", &.{});
+    try std.testing.expectEqual(@as(i64, 0), try none.count());
+    try std.testing.expectEqual(@as(?f64, null), try none.min("stars"));
+    var not = conn.table("notes");
+    defer not.deinit();
+    _ = try not.whereNotIn("id", &.{.{ .int = 1 }});
+    _ = try not.whereNotNull("user_id");
+    try std.testing.expectEqual(@as(i64, 2), try not.count());
+
+    var g = conn.table("notes");
+    defer g.deinit();
+    _ = g.select("user_id, COUNT(*) AS n").groupBy(&.{"user_id"});
+    _ = try g.havingOp("n", ">", .{ .int = 1 });
+    var groups = try g.get(allocator);
+    defer groups.deinit();
+    try std.testing.expectEqual(@as(usize, 1), groups.rows.items.len);
+    try std.testing.expectEqual(@as(i64, 2), groups.rows.items[0].getInt("n").?);
+
+    var pq = conn.table("notes");
+    defer pq.deinit();
+    _ = pq.orderBy("id", "ASC");
+    var page = try pq.paginate(allocator, 2, 3);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(i64, 4), page.total);
+    try std.testing.expectEqual(@as(usize, 2), page.last_page);
+    try std.testing.expectEqual(@as(usize, 1), page.rows.rows.items.len);
+
+    var inc = conn.table("notes");
+    defer inc.deinit();
+    _ = try inc.where("id", .{ .int = 1 });
+    try std.testing.expectEqual(@as(i64, 1), try inc.increment("stars", 4));
+    try std.testing.expectEqual(@as(?f64, 7), try inc.max("stars"));
+}
+
+test "column options are enforced by the database, and migration files have an up and a down" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY)");
+    try conn.exec("INSERT INTO users VALUES (1)");
+    var tb = TableBuilder.init(allocator, "we\"ird");
+    defer tb.deinit();
+    _ = try tb.id();
+    _ = (try tb.stringMax("code", 3)).unique();
+    _ = (try tb.string("label")).default(.{ .text = "it's" });
+    _ = (try tb.float("score")).nullable();
+    _ = (try tb.foreignId("user_id", "users")).onDelete(.cascade);
+    _ = try tb.index(&.{"label"});
+    const ddl = try tb.toCreateSql(allocator);
+    defer allocator.free(ddl);
+    try conn.exec(ddl);
+    var t = conn.table("we\"ird");
+    defer t.deinit();
+    _ = try t.insertGetId(&.{ "code", "user_id" }, &.{ .{ .text = "abc" }, .{ .int = 1 } });
+    const labels = try t.pluck([]const u8, allocator, "label");
+    defer allocator.free(labels);
+    defer for (labels) |l| allocator.free(l);
+    try std.testing.expectEqualStrings("it's", labels[0]);
+    for ([_][2]Value{ .{ .{ .text = "abc" }, .{ .int = 1 } }, .{ .{ .text = "abcd" }, .{ .int = 1 } }, .{ .{ .text = "x" }, .{ .int = 9 } } }) |bad| {
+        try std.testing.expectError(error.SqlStepFailed, t.insertGetId(&.{ "code", "user_id" }, &bad));
+    }
+    var alter = TableBuilder.init(allocator, "we\"ird");
+    defer alter.deinit();
+    _ = (try alter.string("extra")).nullable();
+    const alter_sql = try alter.toAlterSql(allocator);
+    defer allocator.free(alter_sql);
+    try conn.exec(alter_sql);
+    try conn.exec("DELETE FROM users");
+    try std.testing.expectEqual(@as(i64, 0), try t.count());
+
+    const m = Migration.parse("002_x", "-- adds x\n-- up\nCREATE TABLE x (id INTEGER);\n-- down\nDROP TABLE x;\n");
+    try std.testing.expectEqualStrings("CREATE TABLE x (id INTEGER);\n", m.up_sql);
+    try std.testing.expectEqualStrings("DROP TABLE x;\n", m.down_sql);
+    const plain = Migration.parse("003", "CREATE TABLE y (id INTEGER);");
+    try std.testing.expectEqualStrings("CREATE TABLE y (id INTEGER);", plain.up_sql);
+    var mig = Migrator.init(allocator, &conn);
+    defer mig.deinit();
+    try mig.add(m);
+    try mig.add(plain);
+    try std.testing.expectEqual(@as(usize, 2), try mig.migrate());
+    const st = try mig.status();
+    defer allocator.free(st);
+    try std.testing.expectEqual(@as(?i64, 1), st[0].batch);
+    try std.testing.expectError(error.MigrationNotReversible, mig.rollback(1));
+    try std.testing.expectEqualStrings("003", mig.failed.?);
+}
+
+const ReadCounter = struct {
+    reads: usize = 0,
+    fn hook(ctx: ?*anyopaque, _: ReadEvent) void {
+        const self: *ReadCounter = @ptrCast(@alignCast(ctx.?));
+        self.reads += 1;
+    }
+};
+
+test "relations are loaded with one query each, nested too, without hidden columns or soft-deleted rows" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var conn = try Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, password TEXT); CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, deleted_at TEXT);" ++
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT); CREATE TABLE note_tag (note_id INTEGER, tag_id INTEGER);" ++
+        "INSERT INTO users VALUES (1,'Ada','pw1'),(2,'Bo','pw2'); INSERT INTO notes VALUES (1,1,'a',NULL),(2,1,'b',NULL),(3,2,'c',NULL),(4,NULL,'d',NULL),(5,1,'gone','2026-01-01 00:00:00');" ++
+        "INSERT INTO tags VALUES (1,'red'),(2,'blue'); INSERT INTO note_tag VALUES (1,1),(1,2),(3,2);");
+    const users_plain = ModelRepo{ .conn = &conn, .table_name = "users", .hidden = &.{"password"} };
+    const tags = ModelRepo{ .conn = &conn, .table_name = "tags" };
+    const notes = ModelRepo{ .conn = &conn, .table_name = "notes", .fillable = &.{"title"}, .soft_deletes = true, .relations = &.{
+        .{ .name = "user", .kind = .belongs_to, .repo = &users_plain, .foreign_key = "user_id" },
+        .{ .name = "tags", .kind = .belongs_to_many, .repo = &tags, .foreign_key = "note_id", .pivot_table = "note_tag", .pivot_other_key = "tag_id" },
+    } };
+    const users = ModelRepo{ .conn = &conn, .table_name = "users", .hidden = &.{"password"}, .relations = &.{
+        .{ .name = "notes", .kind = .has_many, .repo = &notes, .foreign_key = "user_id" },
+    } };
+
+    var counter = ReadCounter{};
+    var res = try notes.all(allocator);
+    defer res.deinit();
+    conn.setReadHook(ReadCounter.hook, &counter);
+    try notes.load(allocator, &res, &.{ "user", "tags" });
+    try std.testing.expectEqual(@as(usize, 3), counter.reads); // users, note_tag, tags
+    const User = struct { id: i64, name: []const u8 };
+    const Tag = struct { label: []const u8 };
+    const Note = struct { id: i64, title: []const u8, user: ?User = null, tags: []const Tag = &.{} };
+    const list = try res.as(Note, a);
+    try std.testing.expectEqual(@as(usize, 4), list.len);
+    try std.testing.expectEqualStrings("Ada", list[1].user.?.name);
+    try std.testing.expect(list[3].user == null);
+    try std.testing.expectEqual(@as(usize, 2), list[0].tags.len);
+    const json = try res.toJson(a);
+    try std.testing.expect(std.mem.indexOf(u8, json, "pw1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"user\":{\"id\":1,\"name\":\"Ada\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"user\":null") != null);
+
+    counter.reads = 0;
+    var people = try users.all(allocator);
+    defer people.deinit();
+    try users.load(allocator, &people, &.{"notes.tags"});
+    try std.testing.expectEqual(@as(usize, 4), counter.reads);
+    try std.testing.expectEqual(@as(usize, 2), people.rows.items[0].relatedRows("notes").?.len); // not the deleted one
+    try std.testing.expectEqualStrings("red", people.rows.items[0].relatedRows("notes").?[0].relatedRows("tags").?[0].getText("label").?);
+    try std.testing.expectError(error.UnknownRelation, users.load(allocator, &people, &.{"nope"}));
+
+    try std.testing.expect(try notes.update(allocator, 1, &.{ "title", "user_id" }, &.{ .{ .text = "new" }, .{ .int = 2 } }));
+    var one = try notes.findOrFail(allocator, 1);
+    defer one.deinit();
+    try std.testing.expectEqualStrings("new", one.rows.items[0].getText("title").?);
+    try std.testing.expectEqual(@as(i64, 1), one.rows.items[0].getInt("user_id").?); // not fillable
+    try std.testing.expect(!try notes.update(allocator, 5, &.{"title"}, &.{.{ .text = "x" }}));
+    try std.testing.expect(try notes.restore(5));
+    try std.testing.expect(!try notes.restore(5));
 }

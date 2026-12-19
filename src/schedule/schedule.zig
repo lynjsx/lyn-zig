@@ -158,7 +158,10 @@ pub const Scheduler = struct {
             if (t.without_overlapping and t.running) continue;
             t.running = true;
             defer t.running = false;
-            try t.callback(t.ctx);
+            t.callback(t.ctx) catch |err| {
+                std.log.warn("the scheduled task \"{s}\" failed: {s}", .{ t.name, @errorName(err) });
+                continue;
+            };
             t.runs += 1;
             executed += 1;
         }
@@ -204,4 +207,18 @@ test "the task pointer from call() stays valid after more tasks are added" {
     while (i < 64) : (i += 1) _ = try sched.call("filler", "0 0 1 1 *", bumpCounter, &runs);
     _ = first.everyMinute();
     try std.testing.expectEqualStrings("* * * * *", sched.tasks.items[0].cron);
+}
+
+fn failTask(_: ?*anyopaque) anyerror!void {
+    return error.Broken;
+}
+
+test "a task that fails doesn't keep the others from running" {
+    var sched = Scheduler.init(std.testing.allocator);
+    defer sched.deinit();
+    var runs: usize = 0;
+    _ = try sched.call("broken", "* * * * *", failTask, null);
+    _ = try sched.call("fine", "* * * * *", bumpCounter, &runs);
+    try std.testing.expectEqual(@as(usize, 1), try sched.runDue(.{ .minute = 0, .hour = 0, .day = 1, .month = 1, .weekday = 0 }));
+    try std.testing.expectEqual(@as(usize, 1), runs);
 }

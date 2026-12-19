@@ -3113,6 +3113,10 @@ const CompGen = struct {
         return e;
     }
 
+    fn isHandlerName(name: []const u8) bool {
+        return name.len > 2 and name[0] == 'o' and name[1] == 'n' and std.ascii.isUpper(name[2]);
+    }
+
     /// Markup is rendered on the server first: a browser helper (`lyn.sum(...)`, `formatNumber(...)`) isn't there.
     fn checkServerCode(self: *CompGen, start: usize, end: usize) Err!void {
         const src = self.source();
@@ -3128,7 +3132,23 @@ const CompGen = struct {
             }
             toks[n] = t;
             n += 1;
-            if (!(t.tag == .punct and std.mem.eql(u8, src[t.start..t.end], "("))) continue;
+            if (t.tag != .punct) continue;
+            // `onClick={...}`: that code runs in the browser
+            if (n >= 3 and std.mem.eql(u8, src[t.start..t.end], "{") and isHandlerName(src[toks[n - 3].start..toks[n - 3].end]) and
+                std.mem.eql(u8, src[toks[n - 2].start..toks[n - 2].end], "="))
+            {
+                var depth: usize = 1;
+                while (depth > 0) {
+                    const h = lex.next();
+                    if (h.tag == .eof) return;
+                    if (h.tag != .punct) continue;
+                    if (std.mem.eql(u8, src[h.start..h.end], "{") or std.mem.eql(u8, src[h.start..h.end], ".{")) depth += 1;
+                    if (std.mem.eql(u8, src[h.start..h.end], "}")) depth -= 1;
+                }
+                n = 0;
+                continue;
+            }
+            if (!std.mem.eql(u8, src[t.start..t.end], "(")) continue;
             if (n >= 2 and toks[n - 2].tag == .ident) {
                 const name = src[toks[n - 2].start..toks[n - 2].end];
                 const qualified = n >= 4 and toks[n - 4].tag == .ident and std.mem.eql(u8, src[toks[n - 4].start..toks[n - 4].end], "lyn") and
@@ -4066,4 +4086,24 @@ test "the server sends what only a branch reads when its own conditions let it: 
         if (n == 6 or n == 7) try std.testing.expect(std.mem.indexOf(u8, line, " = user.name") != null and std.mem.indexOf(u8, line, " = user,") == null and std.mem.indexOf(u8, line, " = user ") == null);
     }
     try std.testing.expect(n > 7);
+}
+
+test "a handler inside a list of server values may use browser helpers: it runs in the browser (F03)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = try genOne(a,
+        \\const lyn = @import("lyn");
+        \\pub fn P() lyn.Node {
+        \\    var picked = lyn.state(&[_]i64{});
+        \\    const xs = [_]i64{ 1, 2 };
+        \\    return (<ul>{lyn.map(&xs, (x) => <li onClick={() => { picked = lyn.append(picked, x); }}>{x}</li>)}{picked.len}</ul>);
+        \\}
+        \\
+    );
+    errdefer for (r.diagnostics) |d| std.debug.print("{d}: {s} {s}\n", .{ d.line, d.code, d.message });
+    try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+    // The markup around the handler is still the server's
+    const bad = try genOne(a, "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    const xs = [_]i64{ 1, 2 };\n    return (<ul>{lyn.map(&xs, (x) => <li onClick={() => { n = 1; }}>{lyn.sum(&xs)}</li>)}{n}</ul>);\n}\n");
+    try std.testing.expect(bad.diagnostics.len >= 1);
 }

@@ -57,8 +57,10 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the lynz CLI");
     run_step.dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test-filter", "Only the unit tests whose name has this text") orelse &.{};
     const mod_tests = b.addTest(.{
         .root_module = lyn_mod,
+        .filters = test_filters,
     });
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
@@ -182,6 +184,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
 
+    const unit_step = b.step("unit", "Run only the unit tests of src/ (-Dtest-filter=... for some of them)");
+    unit_step.dependOn(&run_mod_tests.step);
     const lynz_step = b.step("lynz", "Run only the tests of a .lynz project, tests/lynz/app (its browser part needs node)");
     lynz_step.dependOn(&run_lynz_tests.step);
 
