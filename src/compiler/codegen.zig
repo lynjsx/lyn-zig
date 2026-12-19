@@ -3054,6 +3054,7 @@ const CompGen = struct {
                 const fname = fetch.kind.call.callee.kind.ident;
                 if (self.fg.p.findServerFn(self.fg.file, fname) == null) return self.failFmt(fetch.start, code_structure, "'{s}' is not a server function of this project (a pub fn that doesn't return lyn.Node)", .{fname});
                 try self.fg.p.expose(self.fg.file, fetch.start, fname);
+                _ = try self.fg.importName(self.fg.p.findServerFn(self.fg.file, fname).?.file, fname);
                 var live_args: std.ArrayList([]const u8) = .empty;
                 for (fetch.kind.call.args) |arg| try live_args.append(a, src[arg.start..arg.end]);
                 sv.live_channels = channels.items;
@@ -3100,6 +3101,7 @@ const CompGen = struct {
                     sv.call_fn = args[0].kind.ident;
                     if (self.fg.p.findServerFn(self.fg.file, sv.call_fn) == null) return self.failFmt(args[0].start, code_structure, "'{s}' is not a server function of this project (a pub fn that doesn't return lyn.Node)", .{sv.call_fn});
                     try self.fg.p.expose(self.fg.file, args[0].start, sv.call_fn);
+                    _ = try self.fg.importName(self.fg.p.findServerFn(self.fg.file, sv.call_fn).?.file, sv.call_fn);
                     if (args.len > 1) sv.call_args = switch (args[1].kind) {
                         .anon_list => |items| items,
                         .anon_struct => |f| if (f.len == 0) &.{} else return self.fail(args[1].start, code_structure, usage_call),
@@ -4281,6 +4283,19 @@ test "a handler inside a list of server values may use browser helpers: it runs 
     // The markup around the handler is still the server's
     const bad = try genOne(a, "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    const xs = [_]i64{ 1, 2 };\n    return (<ul>{lyn.map(&xs, (x) => <li onClick={() => { n = 1; }}>{lyn.sum(&xs)}</li>)}{n}</ul>);\n}\n");
     try std.testing.expect(bad.diagnostics.len >= 1);
+}
+
+test "lyn.call and lyn.live of a server function in another file import it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const res = try generate(a, &.{
+        .{ .path = "api/x.lynz", .rel = "api/x.lynz", .src = "const lyn = @import(\"lyn\");\npub fn load() !i64 { return 1; }\npub fn count() !i64 { return 1; }\n" },
+        .{ .path = "p.lynz", .rel = "pages/p.lynz", .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load, .{}, .{});\n    var n = lyn.live(\"c\", count());\n    return (<p>{v.data}{n}</p>);\n}\n" },
+    });
+    try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+    for ([_][]const u8{ "const load = @import(\"../api/x.zig\").load;", "const count = @import(\"../api/x.zig\").count;" }) |want|
+        try std.testing.expect(std.mem.indexOf(u8, res.files[1].code, want) != null);
 }
 
 test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
