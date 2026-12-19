@@ -1,9 +1,12 @@
-//! Durable Background Job Queue with priority queues, delayed jobs, `unique_key` deduplication,
-//! crash-safe worker leases, exponential backoff retries, dead-letter recovery, and live UI progress!
+//! Background jobs: named queues, priorities, delays, unique keys, retries with backoff, failed jobs, progress.
+//! Without a database the jobs are in this process's memory. After `attachDb` the table `_lyn_jobs` is the only place
+//! they are in: any number of processes (`lynz queue:work`) take jobs from it, each under a lease that its worker
+//! renews while the handler runs, so the job of a worker that died is taken by another one.
 const std = @import("std");
 const db_mod = @import("../db/db.zig");
 const build_options = @import("lyn_build_options");
 const sync_mod = @import("../core/sync.zig");
+const running = @import("../core/running.zig");
 
 pub const JobStatus = enum {
     pending,
@@ -18,6 +21,8 @@ pub const DispatchOptions = struct {
     delay_sec: i64 = 0,
     max_attempts: u32 = 3,
     unique_key: ?[]const u8 = null,
+    /// The user the job belongs to: with one, only that user may follow its progress.
+    owner: ?[]const u8 = null,
 };
 
 pub const JobProgress = struct {
@@ -46,8 +51,7 @@ pub const Job = struct {
     reserved_until_sec: i64 = 0,
     status: JobStatus = .pending,
     last_error: ?[]u8 = null,
-    /// Dispatched inside a database transaction that has not committed yet: not run until it does (B1).
-    held: bool = false,
+    owner: ?[]u8 = null,
     /// Position among completed jobs, 0 until then.
     completed_seq: u64 = 0,
 
@@ -57,6 +61,7 @@ pub const Job = struct {
         allocator.free(self.payload_json);
         if (self.unique_key) |u| allocator.free(u);
         if (self.last_error) |e| allocator.free(e);
+        if (self.owner) |o| allocator.free(o);
     }
 };
 
@@ -64,8 +69,29 @@ pub const JobContext = struct {
     queue_mgr: *Queue,
     job_id: u64,
     payload_json: []const u8,
+    /// Freed when the handler returns.
+    allocator: std.mem.Allocator,
+    /// 1 for the first run of the job, 2 after its first retry...
+    attempt: u32 = 1,
+    max_attempts: u32 = 1,
+    owner: ?[]const u8 = null,
+    claim: i64 = 0,
+
+    /// The payload as a struct. Fields that aren't in it need a default.
+    pub fn payload(self: *const JobContext, comptime T: type) !T {
+        return std.json.parseFromSliceLeaky(T, self.allocator, self.payload_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    }
 
     pub fn progress(self: *JobContext, pct: u8, message: []const u8, result_json: ?[]const u8) !void {
+        if (self.queue_mgr.db) |conn| {
+            const changed = try conn.execute(
+                "UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result) WHERE id = ? AND claims = ? AND status = 'running'",
+                &.{ .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(self.job_id) }, .{ .int = self.claim } },
+            );
+            // Another worker has the job by now: what this one says about it doesn't count
+            if (changed == 0) return error.LeaseLost;
+            return self.queue_mgr.notifyProgress(self.job_id, pct, message);
+        }
         try self.queue_mgr.reportProgress(self.job_id, pct, message, .running, result_json);
     }
 };
@@ -81,6 +107,21 @@ pub const QueueStats = struct {
     failed: usize = 0,
 };
 
+pub const FailedJob = struct {
+    id: u64,
+    queue: []const u8,
+    name: []const u8,
+    attempts: u32,
+    last_error: []const u8,
+};
+
+fn optText(t: ?[]const u8) db_mod.Value {
+    return if (t) |v| .{ .text = v } else .{ .null_val = {} };
+}
+
+/// A job that a handler of this process is working on now, so that its lease can be renewed.
+const Active = struct { id: i64, claim: i64, until_sec: i64 };
+
 /// Thread-safe: `mu` guards jobs and progress; handlers and the progress listener run without it held.
 pub const Queue = struct {
     allocator: std.mem.Allocator,
@@ -95,6 +136,11 @@ pub const Queue = struct {
     /// Completed jobs kept in memory with their progress; older ones are forgotten. Failed ones stay for `retryFailed`.
     keep_completed: usize = 1000,
     completions: u64 = 0,
+    /// How long a worker may be silent before its job is taken by another one. The worker renews it while it runs.
+    lease_sec: i64 = 300,
+    /// A handler that runs longer than this loses its lease.
+    max_runtime_sec: i64 = 3600,
+    active: std.ArrayList(Active) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Queue {
         return .{ .allocator = allocator };
@@ -107,10 +153,21 @@ pub const Queue = struct {
         var pit = self.progress_map.valueIterator();
         while (pit.next()) |p| p.deinit(self.allocator);
         self.progress_map.deinit(self.allocator);
+        self.active.deinit(self.allocator);
     }
 
+    const added_columns = [_][2][]const u8{
+        .{ "reserved_until", "INTEGER NOT NULL DEFAULT 0" },
+        .{ "claims", "INTEGER NOT NULL DEFAULT 0" },
+        .{ "owner", "TEXT" },
+        .{ "result", "TEXT" },
+        .{ "finished_at", "INTEGER NOT NULL DEFAULT 0" },
+    };
+
+    /// Keeps the jobs in this database's `_lyn_jobs` table from now on.
     pub fn attachDb(self: *Queue, conn: *db_mod.Connection) !void {
-        self.db = conn;
+        try conn.begin(true);
+        errdefer conn.rollback() catch {};
         try conn.exec(
             "CREATE TABLE IF NOT EXISTS \"_lyn_jobs\" (" ++
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, name TEXT NOT NULL, " ++
@@ -119,6 +176,38 @@ pub const Queue = struct {
                 "status TEXT NOT NULL DEFAULT 'pending', available_at INTEGER NOT NULL DEFAULT 0, " ++
                 "last_error TEXT, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '')",
         );
+        var cols = try conn.query(self.allocator, "PRAGMA table_info(\"_lyn_jobs\")", &.{});
+        defer cols.deinit();
+        var old_layout = false;
+        inline for (added_columns) |c| {
+            const there = for (cols.rows.items) |*row| {
+                if (std.mem.eql(u8, row.getText("name") orelse "", c[0])) break true;
+            } else false;
+            if (!there) {
+                old_layout = true;
+                try conn.exec("ALTER TABLE \"_lyn_jobs\" ADD COLUMN " ++ c[0] ++ " " ++ c[1]);
+            }
+        }
+        // Up to 0.4 the table was only written: its rows say "pending" whether or not the job ran. Don't run them again
+        // on our own judgement; `queue:failed` lists them and `queue:retry <id>` runs one
+        if (old_layout) _ = try conn.execute("UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'Queued by an older lyn-zig: it may have run already' WHERE status IN ('pending', 'running')", &.{});
+        try conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS \"_lyn_jobs_unique\" ON \"_lyn_jobs\" (unique_key) WHERE unique_key IS NOT NULL AND status IN ('pending', 'running')");
+        try conn.exec("CREATE INDEX IF NOT EXISTS \"_lyn_jobs_ready\" ON \"_lyn_jobs\" (status, queue, available_at)");
+        try conn.commit();
+        self.db = conn;
+    }
+
+    /// Registers `f` for the jobs called `name`: `fn (job: *lyn.queue.JobContext, args: T) !void`, where `T` is the
+    /// struct that the payload is read into, or just `fn (job: *lyn.queue.JobContext) !void`.
+    pub fn on(self: *Queue, name: []const u8, comptime f: anytype) !void {
+        const types = @typeInfo(@TypeOf(f)).@"fn".param_types;
+        const Wrapped = struct {
+            fn run(_: ?*anyopaque, job: *JobContext) anyerror!void {
+                if (types.len == 1) return f(job);
+                return f(job, try job.payload(types[1].?));
+            }
+        };
+        try self.register(name, Wrapped.run, null);
     }
 
     pub fn register(self: *Queue, name: []const u8, fn_ptr: JobHandlerFn, ctx: ?*anyopaque) !void {
@@ -137,6 +226,7 @@ pub const Queue = struct {
         opts: DispatchOptions,
         now_sec: i64,
     ) !u64 {
+        if (self.db) |conn| return self.dispatchDb(conn, name, payload_json, opts, now_sec);
         self.mu.lock();
         var locked = true;
         defer if (locked) self.mu.unlock();
@@ -162,37 +252,16 @@ pub const Queue = struct {
                 .priority = opts.priority,
                 .max_attempts = opts.max_attempts,
                 .available_at_sec = now_sec +| opts.delay_sec,
-                .held = self.db != null, // until its row is written
             };
             errdefer job.deinit(self.allocator);
             job.queue = try self.allocator.dupe(u8, opts.queue);
             job.name = try self.allocator.dupe(u8, name);
             job.payload_json = try self.allocator.dupe(u8, payload_json);
             if (opts.unique_key) |u| job.unique_key = try self.allocator.dupe(u8, u);
+            if (opts.owner) |o| job.owner = try self.allocator.dupe(u8, o);
             try self.jobs.append(self.allocator, job);
         }
 
-        if (self.db) |conn| {
-            // Without the lock: the statement may wait for another thread's transaction, which can dispatch jobs too
-            self.mu.unlock();
-            locked = false;
-            errdefer self.forget(id); // no row, no job
-            _ = try conn.execute(
-                "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                &.{
-                    .{ .text = opts.queue },
-                    .{ .text = name },
-                    .{ .text = payload_json },
-                    if (opts.unique_key) |u| .{ .text = u } else .{ .null_val = {} },
-                    .{ .int = opts.priority },
-                    .{ .int = opts.max_attempts },
-                    .{ .int = now_sec +| opts.delay_sec },
-                },
-            );
-            // Releases the job when the transaction commits, or right away outside one; drops it on a rollback
-            try conn.afterTransaction(onTransactionEnd, self, id);
-            return id;
-        }
         try self.setProgressLocked(id, 0, "Queued", .pending, null);
         self.mu.unlock();
         locked = false;
@@ -200,14 +269,37 @@ pub const Queue = struct {
         return id;
     }
 
-    fn forget(self: *Queue, job_id: u64) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        for (self.jobs.items, 0..) |j, idx| {
-            if (j.id != job_id) continue;
-            var gone = self.jobs.orderedRemove(idx);
-            gone.deinit(self.allocator);
-            return;
+    fn dispatchDb(self: *Queue, conn: *db_mod.Connection, name: []const u8, payload_json: []const u8, opts: DispatchOptions, now_sec: i64) !u64 {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            var res = try conn.query(
+                self.allocator,
+                "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at, owner, progress_msg) " ++
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Queued') ON CONFLICT DO NOTHING RETURNING id",
+                &.{
+                    .{ .text = opts.queue },
+                    .{ .text = name },
+                    .{ .text = payload_json },
+                    optText(opts.unique_key),
+                    .{ .int = opts.priority },
+                    .{ .int = @max(1, opts.max_attempts) },
+                    .{ .int = now_sec +| opts.delay_sec },
+                    optText(opts.owner),
+                },
+            );
+            defer res.deinit();
+            if (res.rows.items.len > 0) {
+                const id: u64 = @intCast(res.rows.items[0].getInt("id") orelse return error.SqlStepFailed);
+                // Tells the listener once the transaction has committed (right away outside one)
+                try conn.afterTransaction(onTransactionEnd, self, id);
+                return id;
+            }
+            // A job with this key is waiting or running
+            var dup = try conn.query(self.allocator, "SELECT id FROM \"_lyn_jobs\" WHERE unique_key = ? AND status IN ('pending', 'running')", &.{optText(opts.unique_key)});
+            defer dup.deinit();
+            if (dup.rows.items.len > 0) return @intCast(dup.rows.items[0].getInt("id") orelse return error.SqlStepFailed);
+            // It ended in between
+            if (tries > 10) return error.DatabaseBusy;
         }
     }
 
@@ -237,22 +329,7 @@ pub const Queue = struct {
 
     fn onTransactionEnd(raw: ?*anyopaque, job_id: u64, committed: bool) void {
         const self: *Queue = @ptrCast(@alignCast(raw.?));
-        self.mu.lock();
-        for (self.jobs.items, 0..) |*j, idx| {
-            if (j.id != job_id) continue;
-            if (committed) {
-                j.held = false;
-                self.setProgressLocked(job_id, 0, "Queued", .pending, null) catch {};
-                self.mu.unlock();
-                self.notifyProgress(job_id, 0, "Queued");
-            } else {
-                var gone = self.jobs.orderedRemove(idx);
-                gone.deinit(self.allocator);
-                self.mu.unlock();
-            }
-            return;
-        }
-        self.mu.unlock();
+        if (committed) self.notifyProgress(job_id, 0, "Queued");
     }
 
     fn notifyProgress(self: *Queue, job_id: u64, pct: u8, message: []const u8) void {
@@ -267,7 +344,11 @@ pub const Queue = struct {
         status: JobStatus,
         result_json: ?[]const u8,
     ) !void {
-        {
+        if (self.db) |conn| {
+            _ = try conn.execute("UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result) WHERE id = ?", &.{
+                .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(job_id) },
+            });
+        } else {
             self.mu.lock();
             defer self.mu.unlock();
             try self.setProgressLocked(job_id, pct, message, status, result_json);
@@ -305,6 +386,14 @@ pub const Queue = struct {
     /// The latest progress. `message` and `result_json` belong to the queue and are freed by the job's next update:
     /// where a worker can be running (any request handler), use `jobProgressAlloc`.
     pub fn jobProgress(self: *Queue, job_id: u64) ?JobProgress {
+        if (self.db != null) {
+            var p = (self.jobProgressAlloc(self.allocator, job_id) catch return null) orelse return null;
+            defer p.deinit(self.allocator);
+            self.mu.lock();
+            defer self.mu.unlock();
+            self.setProgressLocked(job_id, p.percent, p.message, p.status, p.result_json) catch return null;
+            return self.progress_map.get(job_id);
+        }
         self.mu.lock();
         defer self.mu.unlock();
         return self.progress_map.get(job_id);
@@ -312,21 +401,225 @@ pub const Queue = struct {
 
     /// A copy of the latest progress. Free it with `progress.deinit(allocator)`.
     pub fn jobProgressAlloc(self: *Queue, allocator: std.mem.Allocator, job_id: u64) !?JobProgress {
+        if (self.db) |conn| {
+            var res = try conn.query(self.allocator, "SELECT status, progress_pct, progress_msg, result FROM \"_lyn_jobs\" WHERE id = ?", &.{.{ .int = @intCast(job_id) }});
+            defer res.deinit();
+            if (res.rows.items.len == 0) return null;
+            const row = &res.rows.items[0];
+            const status = std.meta.stringToEnum(JobStatus, row.getText("status") orelse "") orelse .pending;
+            const pct: u8 = @intCast(std.math.clamp(row.getInt("progress_pct") orelse 0, 0, 100));
+            return try newProgress(allocator, job_id, pct, row.getText("progress_msg") orelse "", status, row.getText("result"));
+        }
         self.mu.lock();
         defer self.mu.unlock();
         const p = self.progress_map.get(job_id) orelse return null;
         return try newProgress(allocator, job_id, p.percent, p.message, p.status, p.result_json);
     }
 
+    fn finishActive(self: *Queue, id: i64, claim: i64) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.active.items, 0..) |a, i| if (a.id == id and a.claim == claim) {
+            _ = self.active.swapRemove(i);
+            return;
+        };
+    }
+
+    /// Renews the leases of the jobs that this process is working on. `runWorker` calls it.
+    pub fn renewLeases(self: *Queue, now_sec: i64) void {
+        const conn = self.db orelse return;
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            self.mu.lock();
+            const a = if (i < self.active.items.len) self.active.items[i] else {
+                self.mu.unlock();
+                return;
+            };
+            self.mu.unlock();
+            if (now_sec > a.until_sec) continue;
+            _ = conn.execute("UPDATE \"_lyn_jobs\" SET reserved_until = ? WHERE id = ? AND claims = ? AND status = 'running'", &.{
+                .{ .int = now_sec + self.lease_sec }, .{ .int = a.id }, .{ .int = a.claim },
+            }) catch |err| std.log.warn("queue: the lease of job {d} could not be renewed: {s}", .{ a.id, @errorName(err) });
+        }
+    }
+
+    fn workNextDb(self: *Queue, conn: *db_mod.Connection, queue_name: []const u8, now_sec: i64) !bool {
+        // Jobs of this thread's own open transaction aren't there yet for anybody (B1)
+        if (conn.inTransaction()) return false;
+        const now: db_mod.Value = .{ .int = now_sec };
+        const q: db_mod.Value = .{ .text = queue_name };
+        // The worker died on its last attempt each time: another run would take the next worker down too
+        _ = try conn.execute(
+            "UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'The worker stopped while it ran', progress_msg = 'Failed', finished_at = ? " ++
+                "WHERE queue = ? AND status = 'running' AND reserved_until <= ? AND attempts >= max_attempts",
+            &.{ now, q, now },
+        );
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        // `claims` goes up with every claim and never back: it tells this worker's hold on the job from any later one
+        const res = try conn.query(
+            a,
+            "UPDATE \"_lyn_jobs\" SET status = 'running', attempts = attempts + 1, claims = claims + 1, reserved_until = ? WHERE id = (" ++
+                "SELECT id FROM \"_lyn_jobs\" WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'running' AND reserved_until <= ?)) " ++
+                "ORDER BY priority DESC, id ASC LIMIT 1) RETURNING id, name, payload, attempts, max_attempts, claims, owner",
+            &.{ .{ .int = now_sec + self.lease_sec }, q, now, now },
+        );
+        if (res.rows.items.len == 0) return false;
+        const row = &res.rows.items[0];
+        const id = row.getInt("id") orelse return error.SqlStepFailed;
+        const claim = row.getInt("claims") orelse 0;
+        const attempts = row.getInt("attempts") orelse 1;
+        const max_attempts = row.getInt("max_attempts") orelse 1;
+        const name = row.getText("name") orelse "";
+        const job_id: u64 = @intCast(id);
+
+        self.mu.lock();
+        const handler = self.handlers.get(name);
+        self.active.append(self.allocator, .{ .id = id, .claim = claim, .until_sec = now_sec +| self.max_runtime_sec }) catch {};
+        self.mu.unlock();
+        defer self.finishActive(id, claim);
+
+        const outcome: anyerror!void = if (handler) |h| blk: {
+            var jctx = JobContext{
+                .queue_mgr = self,
+                .job_id = job_id,
+                .payload_json = row.getText("payload") orelse "",
+                .allocator = a,
+                .attempt = @intCast(attempts),
+                .max_attempts = @intCast(max_attempts),
+                .owner = row.getText("owner"),
+                .claim = claim,
+            };
+            break :blk h.fn_ptr(h.ctx, &jctx);
+        } else error.NoHandlerRegistered;
+        // A transaction that the handler left open would swallow what comes next
+        while (conn.inTransaction()) {
+            std.log.warn("queue: the handler of \"{s}\" left a transaction open: rolled back", .{name});
+            conn.rollback() catch break;
+            if (conn.tx_depth == 0 and conn.inTransaction()) conn.exec("ROLLBACK") catch break;
+        }
+
+        const end = if (running.io) |io| running.secondsOf(io) else now_sec;
+        if (outcome) |_| {
+            const changed = try conn.execute(
+                "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?, progress_pct = 100, progress_msg = 'Completed' WHERE id = ? AND claims = ? AND status = 'running'",
+                &.{ .{ .int = end }, .{ .int = id }, .{ .int = claim } },
+            );
+            if (changed == 0) return lostLease(name, id);
+            self.mu.lock();
+            self.completions += 1;
+            const prune = self.completions % 100 == 1;
+            self.mu.unlock();
+            if (prune) _ = conn.execute("DELETE FROM \"_lyn_jobs\" WHERE status = 'completed' AND id <= (SELECT id FROM \"_lyn_jobs\" WHERE status = 'completed' ORDER BY id DESC LIMIT 1 OFFSET ?)", &.{.{ .int = @intCast(self.keep_completed) }}) catch {};
+            self.notifyProgress(job_id, 100, "Completed");
+        } else |err| {
+            const missing = err == error.NoHandlerRegistered and handler == null;
+            const again = !missing and attempts < max_attempts;
+            const backoff: i64 = @as(i64, 1) << @intCast(@min(attempts, 10));
+            const msg: []const u8 = if (again) "Retrying with backoff" else "Failed";
+            const changed = try conn.execute(
+                "UPDATE \"_lyn_jobs\" SET status = ?, reserved_until = 0, available_at = ?, last_error = ?, finished_at = ?, progress_pct = 0, progress_msg = ? WHERE id = ? AND claims = ? AND status = 'running'",
+                &.{
+                    .{ .text = if (again) "pending" else "failed" },
+                    .{ .int = end + (if (again) backoff else 0) },
+                    .{ .text = if (missing) "No handler registered" else @errorName(err) },
+                    .{ .int = if (again) 0 else end },
+                    .{ .text = msg },
+                    .{ .int = id },
+                    .{ .int = claim },
+                },
+            );
+            if (changed == 0) return lostLease(name, id);
+            self.notifyProgress(job_id, 0, msg);
+        }
+        return true;
+    }
+
+    fn lostLease(name: []const u8, id: i64) bool {
+        std.log.warn("queue: job {d} ({s}) ended after its lease had run out and another worker had taken it: the late result doesn't count", .{ id, name });
+        return true;
+    }
+
+    pub const WorkerOptions = struct {
+        /// In this order: a job of the second queue runs when the first one is empty.
+        queues: []const []const u8 = &.{"default"},
+        stop_when_empty: bool = false,
+        /// How often to look for a job when there is none.
+        poll_ms: u32 = 500,
+        /// Jobs at the same time, each in its own thread.
+        threads: u16 = 1,
+        /// Set it to true to end the worker after the jobs it is running.
+        stop: ?*std.atomic.Value(bool) = null,
+    };
+
+    const WorkerState = struct {
+        queue: *Queue,
+        io: std.Io,
+        opts: *const WorkerOptions,
+        done: std.atomic.Value(usize) = .init(0),
+        ran: std.atomic.Value(usize) = .init(0),
+
+        fn stopping(self: *const WorkerState) bool {
+            return if (self.opts.stop) |s| s.load(.acquire) else false;
+        }
+
+        fn work(self: *WorkerState) void {
+            defer _ = self.done.fetchAdd(1, .acq_rel);
+            while (!self.stopping()) {
+                var did = false;
+                for (self.opts.queues) |name| {
+                    did = self.queue.workNext(name, running.secondsOf(self.io)) catch |err| blk: {
+                        std.log.warn("queue: looking for a job failed: {s}", .{@errorName(err)});
+                        break :blk false;
+                    };
+                    if (did) break;
+                }
+                if (did) {
+                    _ = self.ran.fetchAdd(1, .monotonic);
+                    continue;
+                }
+                if (self.opts.stop_when_empty) return;
+                sync_mod.sleepMs(self.opts.poll_ms);
+            }
+        }
+    };
+
+    /// Runs jobs until told to stop, or until there are none with `stop_when_empty`. Returns how many it ran.
+    pub fn runWorker(self: *Queue, io: std.Io, opts: WorkerOptions) !usize {
+        var st = WorkerState{ .queue = self, .io = io, .opts = &opts };
+        const n = @max(1, opts.threads);
+        const threads = try self.allocator.alloc(std.Thread, n);
+        defer self.allocator.free(threads);
+        var started: usize = 0;
+        for (threads) |*t| {
+            t.* = std.Thread.spawn(.{}, WorkerState.work, .{&st}) catch |err| if (started == 0) return err else break;
+            started += 1;
+        }
+        // This thread keeps the leases
+        const every: i64 = @max(1, @divTrunc(self.lease_sec, 3));
+        var renewed = running.secondsOf(io);
+        while (st.done.load(.acquire) < started) {
+            sync_mod.sleepMs(20);
+            const now = running.secondsOf(io);
+            if (now - renewed >= every) {
+                renewed = now;
+                self.renewLeases(now);
+            }
+        }
+        for (threads[0..started]) |t| t.join();
+        return st.ran.load(.monotonic);
+    }
+
     /// Claims and executes the highest-priority ready job in `queue_name`. The handler runs without the lock.
     pub fn workNext(self: *Queue, queue_name: []const u8, now_sec: i64) !bool {
+        if (self.db) |conn| return self.workNextDb(conn, queue_name, now_sec);
         self.mu.lock();
         var locked = true;
         defer if (locked) self.mu.unlock();
         var best_idx: ?usize = null;
         for (self.jobs.items, 0..) |j, idx| {
             if (!std.mem.eql(u8, j.queue, queue_name)) continue;
-            if (j.held) continue;
             const ready_pending = j.status == .pending and j.available_at_sec <= now_sec;
             const expired_lease = j.status == .running and j.reserved_until_sec > 0 and j.reserved_until_sec <= now_sec;
             if (!ready_pending and !expired_lease) continue;
@@ -339,7 +632,7 @@ pub const Queue = struct {
         const job = &self.jobs.items[idx];
         job.status = .running;
         job.attempts += 1;
-        job.reserved_until_sec = now_sec + 300; // 5 min lease
+        job.reserved_until_sec = now_sec +| self.max_runtime_sec; // a thread of this process has it, or nobody
 
         const job_id = job.id;
         const handler = self.handlers.get(job.name) orelse {
@@ -353,8 +646,12 @@ pub const Queue = struct {
         };
 
         // The jobs array can grow while the handler runs: work on a copy of the payload, find the job again after
-        const payload = try self.allocator.dupe(u8, job.payload_json);
-        defer self.allocator.free(payload);
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const payload = try arena_state.allocator().dupe(u8, job.payload_json);
+        const attempts = job.attempts;
+        const max_attempts = job.max_attempts;
+        const owner = if (job.owner) |o| try arena_state.allocator().dupe(u8, o) else null;
         self.mu.unlock();
         locked = false;
 
@@ -362,6 +659,10 @@ pub const Queue = struct {
             .queue_mgr = self,
             .job_id = job_id,
             .payload_json = payload,
+            .allocator = arena_state.allocator(),
+            .attempt = attempts,
+            .max_attempts = max_attempts,
+            .owner = owner,
         };
         const outcome = handler.fn_ptr(handler.ctx, &jctx);
 
@@ -398,12 +699,36 @@ pub const Queue = struct {
         return true;
     }
 
+    /// A copy of the job's `owner`; null when it has none.
+    pub fn ownerOf(self: *Queue, allocator: std.mem.Allocator, job_id: u64) !?[]u8 {
+        if (self.db) |conn| {
+            var res = try conn.query(self.allocator, "SELECT owner FROM \"_lyn_jobs\" WHERE id = ?", &.{.{ .int = @intCast(job_id) }});
+            defer res.deinit();
+            if (res.rows.items.len == 0) return null;
+            return try allocator.dupe(u8, res.rows.items[0].getText("owner") orelse return null);
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        const j = self.findLocked(job_id) orelse return null;
+        return try allocator.dupe(u8, j.owner orelse return null);
+    }
+
     fn findLocked(self: *Queue, job_id: u64) ?*Job {
         for (self.jobs.items) |*j| if (j.id == job_id) return j;
         return null;
     }
 
+    /// Failed jobs run again, from their first attempt: one of them, or all.
     pub fn retryFailed(self: *Queue, job_id: ?u64, now_sec: i64) usize {
+        if (self.db) |conn| {
+            // OR IGNORE: a job with the same unique key was queued since, so this one stays as it is
+            const base = "UPDATE OR IGNORE \"_lyn_jobs\" SET status = 'pending', attempts = 0, available_at = ?, finished_at = 0, progress_pct = 0, progress_msg = 'Queued' WHERE status = 'failed'";
+            const changed = (if (job_id) |id|
+                conn.execute(base ++ " AND id = ?", &.{ .{ .int = now_sec }, .{ .int = @intCast(id) } })
+            else
+                conn.execute(base, &.{.{ .int = now_sec }})) catch return 0;
+            return @intCast(@max(0, changed));
+        }
         self.mu.lock();
         defer self.mu.unlock();
         var count: usize = 0;
@@ -418,14 +743,155 @@ pub const Queue = struct {
         return count;
     }
 
+    pub const ListedJob = struct {
+        id: u64,
+        queue: []const u8,
+        name: []const u8,
+        status: JobStatus,
+        priority: i32,
+        attempts: u32,
+        max_attempts: u32,
+        available_at: i64,
+        payload_json: []const u8,
+        last_error: []const u8,
+        percent: u8,
+        message: []const u8,
+    };
+
+    /// The newest jobs of any status. Use an arena: the strings are copies.
+    pub fn recentJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]ListedJob {
+        var out: std.ArrayList(ListedJob) = .empty;
+        if (self.db) |conn| {
+            const res = try conn.query(arena, "SELECT * FROM \"_lyn_jobs\" ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
+            for (res.rows.items) |*r| try out.append(arena, .{
+                .id = @intCast(r.getInt("id") orelse 0),
+                .queue = r.getText("queue") orelse "",
+                .name = r.getText("name") orelse "",
+                .status = std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse .failed,
+                .priority = std.math.lossyCast(i32, r.getInt("priority") orelse 0),
+                .attempts = std.math.lossyCast(u32, r.getInt("attempts") orelse 0),
+                .max_attempts = std.math.lossyCast(u32, r.getInt("max_attempts") orelse 0),
+                .available_at = r.getInt("available_at") orelse 0,
+                .payload_json = r.getText("payload") orelse "",
+                .last_error = r.getText("last_error") orelse "",
+                .percent = std.math.lossyCast(u8, r.getInt("progress_pct") orelse 0),
+                .message = r.getText("progress_msg") orelse "",
+            });
+            return out.items;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i = self.jobs.items.len;
+        while (i > 0 and out.items.len < limit) {
+            i -= 1;
+            const j = &self.jobs.items[i];
+            const p = self.progress_map.get(j.id);
+            try out.append(arena, .{
+                .id = j.id,
+                .queue = try arena.dupe(u8, j.queue),
+                .name = try arena.dupe(u8, j.name),
+                .status = j.status,
+                .priority = j.priority,
+                .attempts = j.attempts,
+                .max_attempts = j.max_attempts,
+                .available_at = j.available_at_sec,
+                .payload_json = try arena.dupe(u8, j.payload_json),
+                .last_error = try arena.dupe(u8, j.last_error orelse ""),
+                .percent = if (p) |x| x.percent else 0,
+                .message = if (p) |x| try arena.dupe(u8, x.message) else "",
+            });
+        }
+        return out.items;
+    }
+
+    /// The failed jobs, newest first. Use an arena: the strings are copies.
+    pub fn failedJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]FailedJob {
+        var out: std.ArrayList(FailedJob) = .empty;
+        if (self.db) |conn| {
+            const res = try conn.query(arena, "SELECT id, queue, name, attempts, COALESCE(last_error, '') AS e FROM \"_lyn_jobs\" WHERE status = 'failed' ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
+            for (res.rows.items) |*r| try out.append(arena, .{
+                .id = @intCast(r.getInt("id") orelse 0),
+                .queue = r.getText("queue") orelse "",
+                .name = r.getText("name") orelse "",
+                .attempts = @intCast(r.getInt("attempts") orelse 0),
+                .last_error = r.getText("e") orelse "",
+            });
+            return out.items;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i = self.jobs.items.len;
+        while (i > 0 and out.items.len < limit) {
+            i -= 1;
+            const j = &self.jobs.items[i];
+            if (j.status != .failed) continue;
+            try out.append(arena, .{ .id = j.id, .queue = try arena.dupe(u8, j.queue), .name = try arena.dupe(u8, j.name), .attempts = j.attempts, .last_error = try arena.dupe(u8, j.last_error orelse "") });
+        }
+        return out.items;
+    }
+
+    /// Deletes failed jobs: one of them, or all.
+    pub fn forgetFailed(self: *Queue, job_id: ?u64) !usize {
+        if (self.db) |conn| {
+            const base = "DELETE FROM \"_lyn_jobs\" WHERE status = 'failed'";
+            return @intCast(if (job_id) |id| try conn.execute(base ++ " AND id = ?", &.{.{ .int = @intCast(id) }}) else try conn.execute(base, &.{}));
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        var kept: usize = 0;
+        const before = self.jobs.items.len;
+        for (self.jobs.items) |*j| {
+            if (j.status == .failed and (job_id == null or job_id.? == j.id)) {
+                if (self.progress_map.fetchRemove(j.id)) |kv| {
+                    var p = kv.value;
+                    p.deinit(self.allocator);
+                }
+                j.deinit(self.allocator);
+                continue;
+            }
+            self.jobs.items[kept] = j.*;
+            kept += 1;
+        }
+        self.jobs.shrinkRetainingCapacity(kept);
+        return before - kept;
+    }
+
     pub fn stats(self: *Queue, now_sec: i64) QueueStats {
+        return self.statsOf(null, now_sec);
+    }
+
+    /// The counts of one queue, or of all of them.
+    pub fn statsOf(self: *Queue, queue_name: ?[]const u8, now_sec: i64) QueueStats {
+        if (self.db) |conn| {
+            var out = QueueStats{};
+            var res = conn.query(self.allocator, "SELECT status, available_at > ? AS later, COUNT(*) AS n FROM \"_lyn_jobs\" WHERE ? IS NULL OR queue = ? GROUP BY 1, 2", &.{ .{ .int = now_sec }, optText(queue_name), optText(queue_name) }) catch return out;
+            defer res.deinit();
+            for (res.rows.items) |*r| {
+                const n: usize = @intCast(r.getInt("n") orelse 0);
+                switch (std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse continue) {
+                    .pending => if ((r.getInt("later") orelse 0) != 0) {
+                        out.delayed += n;
+                    } else {
+                        out.pending += n;
+                    },
+                    .running => out.running += n,
+                    .completed => out.completed += n,
+                    .failed => out.failed += n,
+                }
+            }
+            return out;
+        }
         self.mu.lock();
         defer self.mu.unlock();
         var st = QueueStats{};
         for (self.jobs.items) |j| {
-            if (j.held) continue;
+            if (queue_name) |qn| if (!std.mem.eql(u8, qn, j.queue)) continue;
             switch (j.status) {
-                .pending => if (j.available_at_sec > now_sec) { st.delayed += 1; } else { st.pending += 1; },
+                .pending => if (j.available_at_sec > now_sec) {
+                    st.delayed += 1;
+                } else {
+                    st.pending += 1;
+                },
                 .running => st.running += 1,
                 .completed => st.completed += 1,
                 .failed => st.failed += 1,
@@ -434,6 +900,72 @@ pub const Queue = struct {
         return st;
     }
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The running app's queue, for the functions of .lynz files
+
+/// Queues a job in the running app: `const job = try lyn.queue.dispatch(a, "send_report", .{ .week = 51 }, .{});`. The
+/// result is the job's reference: its number with a signature. Give it to the browser to follow the job with
+/// `lyn.liveJob(job)`; without the signature nobody can read another job's progress by counting.
+pub fn dispatch(allocator: std.mem.Allocator, name: []const u8, payload: anytype, opts: DispatchOptions) ![]u8 {
+    const q = running.queue() orelse return error.NoQueue;
+    const json = if (@TypeOf(payload) == void) try allocator.dupe(u8, "{}") else try std.json.Stringify.valueAlloc(allocator, payload, .{});
+    defer allocator.free(json);
+    return jobRef(allocator, try q.dispatch(name, json, opts, running.nowSec()));
+}
+
+const ref_domain = "lyn.job.v1";
+
+pub fn jobRef(allocator: std.mem.Allocator, job_id: u64) ![]u8 {
+    if (running.secret.len == 0) return error.NoSecret;
+    var mac: [32]u8 = undefined;
+    refMac(&mac, job_id);
+    return std.fmt.allocPrint(allocator, "{d}-{s}", .{ job_id, std.fmt.bytesToHex(mac[0..16].*, .lower) });
+}
+
+fn refMac(out: *[32]u8, job_id: u64) void {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var buf: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, ref_domain ++ ":{d}", .{job_id}) catch unreachable;
+    Hmac.create(out, text, running.secret);
+}
+
+/// The job of a reference made by `dispatch` or `jobRef`; null when it was changed or made up.
+pub fn jobOfRef(ref: []const u8) ?u64 {
+    if (running.secret.len == 0) return null;
+    const dash = std.mem.indexOfScalar(u8, ref, '-') orelse return null;
+    if (dash == 0 or dash > 19 or ref.len != dash + 33) return null;
+    const id = std.fmt.parseInt(u64, ref[0..dash], 10) catch return null;
+    var given: [16]u8 = undefined;
+    _ = std.fmt.hexToBytes(&given, ref[dash + 1 ..]) catch return null;
+    var mac: [32]u8 = undefined;
+    refMac(&mac, id);
+    return if (std.crypto.timing_safe.eql([16]u8, given, mac[0..16].*)) id else null;
+}
+
+/// What a page shows of a job.
+pub const JobView = struct {
+    status: JobStatus = .pending,
+    percent: u8 = 0,
+    message: []const u8 = "",
+    /// What the handler gave `progress` as its result, as JSON text ("" without one).
+    result: []const u8 = "",
+    /// False for a job that is gone, or isn't this user's.
+    found: bool = true,
+};
+
+/// The progress of the job of `ref`, for `user_id` (the signed-in user, if any). Null when the reference is wrong, the
+/// job is gone, or it belongs to another user.
+pub fn view(allocator: std.mem.Allocator, ref: []const u8, user_id: ?[]const u8) !?JobView {
+    const q = running.queue() orelse return null;
+    const id = jobOfRef(ref) orelse return null;
+    if (try q.ownerOf(allocator, id)) |owner| {
+        defer allocator.free(owner);
+        if (!std.mem.eql(u8, owner, user_id orelse return null)) return null;
+    }
+    const p = (try q.jobProgressAlloc(allocator, id)) orelse return null;
+    return .{ .status = p.status, .percent = p.percent, .message = p.message, .result = p.result_json orelse "" };
+}
 
 fn exportCsvJob(_: ?*anyopaque, jctx: *JobContext) anyerror!void {
     try jctx.progress(50, "Exporting rows...", null);
@@ -534,4 +1066,147 @@ test "completed jobs are forgotten after a while (H-36)" {
     try std.testing.expect(q.progress_map.count() <= 21);
     try std.testing.expectEqual(JobStatus.completed, q.jobProgress(last).?.status);
     try std.testing.expectEqual(@as(usize, 1), q.retryFailed(failed, 1000));
+}
+
+const Report = struct { week: i64, title: []const u8 = "untitled" };
+var last_report: i64 = 0;
+
+fn reportJob(job: *JobContext, args: Report) !void {
+    last_report = args.week;
+    try job.progress(40, args.title, "{\"rows\":1}");
+    if (args.week == 13 and job.attempt < 2) return error.TryAgain;
+}
+
+test "jobs in a database: shared by two queues, unique, retried, failed, retried by hand, and no old rows run again" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    // The table as 0.4 made it, with a job whose outcome nobody recorded
+    try conn.exec("CREATE TABLE \"_lyn_jobs\" (id INTEGER PRIMARY KEY AUTOINCREMENT, queue TEXT NOT NULL, name TEXT NOT NULL, payload TEXT NOT NULL, unique_key TEXT, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, status TEXT NOT NULL DEFAULT 'pending', available_at INTEGER NOT NULL DEFAULT 0, last_error TEXT, progress_pct INTEGER NOT NULL DEFAULT 0, progress_msg TEXT NOT NULL DEFAULT '')");
+    try conn.exec("INSERT INTO \"_lyn_jobs\" (queue, name, payload) VALUES ('default', 'report', '{\"week\":1}')");
+
+    var web = Queue.init(allocator);
+    defer web.deinit();
+    try web.attachDb(&conn);
+    var worker = Queue.init(allocator);
+    defer worker.deinit();
+    try worker.attachDb(&conn);
+    try worker.on("report", reportJob);
+    try std.testing.expect(!try worker.workNext("default", 1000));
+    try std.testing.expectEqual(@as(usize, 1), web.stats(1000).failed);
+    try std.testing.expectEqual(@as(usize, 1), try web.forgetFailed(null));
+
+    const id = try web.dispatch("report", "{\"week\":13,\"title\":\"Sales\"}", .{ .unique_key = "r", .max_attempts = 2, .owner = "7" }, 1000);
+    try std.testing.expectEqual(id, try worker.dispatch("report", "{\"week\":13}", .{ .unique_key = "r" }, 1000));
+    try std.testing.expect(try worker.workNext("default", 1000));
+    try std.testing.expectEqual(@as(i64, 13), last_report);
+    try std.testing.expectEqual(@as(usize, 1), web.stats(1001).delayed);
+    try std.testing.expect(!try worker.workNext("default", 1001));
+    try std.testing.expect(try worker.workNext("default", 1002));
+    const done = (try web.jobProgressAlloc(arena, id)).?;
+    try std.testing.expectEqual(JobStatus.completed, done.status);
+    try std.testing.expectEqualStrings("{\"rows\":1}", done.result_json.?);
+    try std.testing.expectEqualStrings("7", (try web.ownerOf(arena, id)).?);
+
+    // The key is free again; a job nobody has a handler for fails at once
+    const again = try web.dispatch("nobody", "{}", .{ .unique_key = "r" }, 1003);
+    try std.testing.expect(again != id);
+    try std.testing.expect(try worker.workNext("default", 1003));
+    const failed = try web.failedJobs(arena, 10);
+    try std.testing.expectEqual(@as(usize, 1), failed.len);
+    try std.testing.expectEqualStrings("No handler registered", failed[0].last_error);
+    // Retrying it while a job with its key waits leaves it alone
+    _ = try web.dispatch("report", "{\"week\":2}", .{ .unique_key = "r" }, 1004);
+    try std.testing.expectEqual(@as(usize, 0), web.retryFailed(again, 1004));
+    try std.testing.expect(try worker.workNext("default", 1004));
+    try std.testing.expectEqual(@as(usize, 1), web.retryFailed(again, 1004));
+    try std.testing.expectEqual(@as(usize, 0), web.retryFailed(id, 1004)); // completed, not failed
+}
+
+const Stolen = struct {
+    other: *Queue,
+    progress_err: ?anyerror = null,
+    fn run(raw: ?*anyopaque, job: *JobContext) anyerror!void {
+        const self: *Stolen = @ptrCast(@alignCast(raw.?));
+        if (job.attempt > 1) return;
+        // This worker hangs past its lease and another one takes the job
+        _ = try self.other.workNext("default", 5000);
+        job.progress(90, "late", null) catch |err| {
+            self.progress_err = err;
+        };
+    }
+};
+
+test "a worker that lost its lease can't change the job, and a job that kills its workers ends as failed" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    var one = Queue.init(allocator);
+    defer one.deinit();
+    var two = Queue.init(allocator);
+    defer two.deinit();
+    try one.attachDb(&conn);
+    try two.attachDb(&conn);
+    var st = Stolen{ .other = &two };
+    try one.register("slow", Stolen.run, &st);
+    try two.register("slow", Stolen.run, &st);
+    const id = try one.dispatch("slow", "{}", .{}, 1000);
+    try std.testing.expect(try one.workNext("default", 1000));
+    try std.testing.expectEqual(@as(?anyerror, error.LeaseLost), st.progress_err);
+    var p = (try one.jobProgressAlloc(allocator, id)).?;
+    defer p.deinit(allocator);
+    try std.testing.expectEqual(JobStatus.completed, p.status);
+    try std.testing.expectEqualStrings("Completed", p.message);
+
+    // A renewed lease holds; one that runs out on the last attempt is the end of the job
+    const last = try one.dispatch("slow", "{}", .{ .max_attempts = 1 }, 1000);
+    _ = try conn.execute("UPDATE \"_lyn_jobs\" SET status = 'running', attempts = 1, claims = 1, reserved_until = 1300 WHERE id = ?", &.{.{ .int = @intCast(last) }});
+    try one.active.append(allocator, .{ .id = @intCast(last), .claim = 1, .until_sec = 2000 });
+    one.renewLeases(1250);
+    try std.testing.expect(!try two.workNext("default", 1400));
+    try std.testing.expectEqual(@as(usize, 1), two.stats(1400).running);
+    try std.testing.expect(!try two.workNext("default", 1600));
+    try std.testing.expectEqual(@as(usize, 1), two.stats(1600).failed);
+}
+
+test "a job's reference can't be made up, and an owner's job is the owner's" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var q = Queue.init(allocator);
+    defer q.deinit();
+    running.secret = "0123456789abcdef0123456789abcdef";
+    running.setQueue(&q);
+    defer {
+        running.secret = "";
+        running.setQueue(null);
+    }
+    const open = try dispatch(a, "report", .{ .week = 1 }, .{});
+    const owned = try dispatch(a, "report", .{ .week = 2 }, .{ .owner = "7" });
+    try std.testing.expectEqualStrings("Queued", (try view(a, open, null)).?.message);
+    try std.testing.expect((try view(a, owned, null)) == null);
+    try std.testing.expect((try view(a, owned, "8")) == null);
+    try std.testing.expect((try view(a, owned, "7")) != null);
+    for ([_][]const u8{ "1", "2", "1-", "-1", "1-00000000000000000000000000000000", "" }) |bad| try std.testing.expect(jobOfRef(bad) == null);
+    // The signature of job 1 is not that of job 2
+    const swapped = try std.fmt.allocPrint(a, "2{s}", .{open[1..]});
+    try std.testing.expect(jobOfRef(swapped) == null);
+}
+
+test "a worker runs every job with several threads and stops when there are none" {
+    const allocator = std.testing.allocator;
+    var q = Queue.init(std.heap.smp_allocator);
+    defer q.deinit();
+    try q.register("export_csv", exportCsvJob, null);
+    const now = running.secondsOf(std.testing.io);
+    for (0..20) |i| _ = try q.dispatch("export_csv", "{}", .{ .queue = if (i % 2 == 0) "high" else "default" }, now);
+    try std.testing.expectEqual(@as(usize, 20), try q.runWorker(std.testing.io, .{ .queues = &.{ "high", "default" }, .stop_when_empty = true, .threads = 4 }));
+    try std.testing.expectEqual(@as(usize, 20), q.stats(now).completed);
+    _ = allocator;
 }

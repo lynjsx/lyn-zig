@@ -32,7 +32,7 @@ zig build -Doptimize=ReleaseSafe
 Expected output:
 
 ```text
-lynz v0.4.1 (Zig 0.17.1)
+lynz v0.5.0 (Zig 0.17.1)
 ```
 
 If you are building in a freestanding environment without `libsqlite3`, pass `-Dsqlite=false`:
@@ -70,15 +70,15 @@ Here is a typical beginner workflow from zero to running app:
 cd study-tracker
 ../bin/lynz ui:add DataTable
 
-# Step 5: Generate a new interactive island component and a SQL migration
+# Step 5: Generate an interactive island, and a page that lists and edits the rows of a new table
 ../bin/lynz make components/PomodoroTimer --island
-../bin/lynz make:migration create_sessions
+../bin/lynz make:crud Note title:string body:text done:bool
 
-# Step 6: Run SQLite migrations against app.db
+# Step 6: Create the table in the database at DB_PATH (app.db)
 ../bin/lynz migrate
 
-# Step 7: Write the app into .lyn-cache/app/ (serve and build do it too)
-../bin/lynz cache
+# Step 7: Run the checks and the tests in tests/
+../bin/lynz test
 
 # Step 8: Start the live dev server + Lyn Studio + Lyn Admin
 ../bin/lynz serve --port 8080
@@ -99,7 +99,7 @@ Created ui/components/PomodoroTimer.lynz
 Expected output for `../bin/lynz migrate`:
 
 ```text
-Applied 1 migration(s) to ./app.db
+Applied 1 migration(s) to ./app.db.
 ```
 
 ---
@@ -110,42 +110,45 @@ Applied 1 migration(s) to ./app.db
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `ui/components/`, and `migrations/`. |
-| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or the setup file changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced: whoever is signed in to Lyn Admin (or works on the same machine in development) passes, everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
+| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `app/setup.zig`, `tests/app_test.zig`, `ui/components/`, and `migrations/`. |
+| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--work`, `--split`, `--replicas 1`, `--service name` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). With `--work` it also runs the jobs and the scheduled tasks, and with `--split` it runs each `//lyn:service` in processes of its own ([Microservices](microservices.md)). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or a `.zig` file of the setup folder changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced, for the [app's own users](auth-and-middleware.md#users-in-a-lynz-project) once the setup calls `s.useUsers`. Until then whoever is signed in to Lyn Admin (or works on the same machine in development) passes, and everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
 | `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ014`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
 | `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
 | `lynz cache [target]` | none | Alias for `lynz compile [target]`: writes `<cache>/app/`. |
 | `lynz clear [target]` | none | Deletes `<target>/<cache>` (`.lyn-cache` by default). |
 | `lynz build [target]` | `--out dist`, `--optimize ReleaseSafe` | Checks the project, builds its app and copies it to `<target>/<out>/app`: one program that serves the project (run it in the project folder: it reads `.env` and serves `public/`). `--static` is not supported and exits with an error. |
-| `lynz test [target]` | `--format=text`, `--format=github`, `--format=json` | Runs static `.lynz` checks and reminds you to run `zig build test` for Zig unit/integration suites. |
+| `lynz test [target]` | `--filter name` | Runs the static checks and then the tests in `tests/*.zig`, with the whole app and an empty database in memory ([Testing](testing.md)). |
 
 ### Database, Queue, Schedule & Microservices Commands
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz migrate [target]` | none | Applies pending `.sql` files in `<target>/migrations/` to `<target>/app.db` using `_lyn_migrations`. |
-| `lynz migrate:status [target]` | none | Reports how many `.sql` migration files exist in `<target>/migrations/`. |
-| `lynz migrate:rollback [target]` | `--steps N` (default `1`) | Rolls back the last `N` migration batches. |
-| `lynz queue:work [target]` | `--queue default`, `--stop-when-empty` | Starts a worker listening on the named queue. |
+| `lynz migrate [target]` | none | Applies the pending `.sql` files of `migrations/`, in the order of their names, to the database at `DB_PATH` (`app.db` without one). |
+| `lynz migrate:status [target]` | none | Lists the migrations, each applied (with its batch) or pending. |
+| `lynz migrate:rollback [target]` | `--steps N` (default `1`) | Undoes the last `N` batches (a batch is what one `migrate` applied) with the `-- down` part of each file. |
+| `lynz queue:work [target]` | `--queue a,b`, `--threads 1`, `--stop-when-empty` | Builds the app and runs its background jobs. |
 | `lynz queue:status [target]` | `--queue default` | Prints `pending`, `delayed`, `running`, `completed`, and `failed` counts. |
-| `lynz queue:failed [target]` | `--queue default` | Reports failed (dead-lettered) job count on the queue. |
-| `lynz queue:retry [target]` | `--queue default` | Re-queues failed jobs for another attempt. |
-| `lynz schedule:list [target]` | none | Lists registered scheduled tasks. |
-| `lynz schedule:run [target]` | none | Evaluates 5-field cron tasks due at the current minute. |
-| `lynz schedule:work [target]` | none | Starts the 60-second cron tick scheduler daemon. |
+| `lynz queue:failed [target]` | none | Lists the failed jobs, with their last error. |
+| `lynz queue:retry [target] <id>` | `--all` | Queues a failed job (or all of them) again. |
+| `lynz queue:forget [target] <id>` | `--all` | Deletes a failed job (or all of them). |
+| `lynz schedule:list [target]` | none | Lists the app's scheduled tasks and their cron rules. |
+| `lynz schedule:run [target] [name]` | none | Runs the tasks due this minute once, or the named one now. |
+| `lynz schedule:work [target]` | none | Runs the due tasks every minute, until it is stopped. |
 | `lynz split:plan [target]` | `--port 8080`, `--replicas 1`, `--json` | Scans `//lyn:service` directives and prints worker commands plus `LYN_SPLIT_SERVICES`. |
 
 ### Scaffolding, UI Kit & Editor Commands
 
+Field types are `string`, `text`, `int`, `float` and `bool`; without fields you get `name:string`. Existing files are kept unless you pass `--force`.
+
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
 | `lynz make <Folder/Name>` | `--island`, `--force` | Creates `ui/<Folder/Name>.lynz` (static by default; interactive with `lyn.state(false)` when `--island` is passed). |
-| `lynz make:migration <Name>` | `--force` | Creates `migrations/001_<Name>.sql`. |
-| `lynz make:model <Name>` | `--force` | Creates a starter Zig file at `src/<Name>.zig`. |
-| `lynz make:crud <Name>` | `--force` | Creates a starter CRUD Zig file at `src/<Name>.zig`. |
-| `lynz make:job <Name>` | `--force` | Creates a starter background job file at `src/<Name>.zig`. |
-| `lynz make:mail <Name>` | `--force` | Creates a starter mailer file at `src/<Name>.zig`. |
+| `lynz make:migration <name> [field:type ...]` | `--force` | Creates `migrations/<time>_<name>.sql` with an `-- up` and a `-- down` part. |
+| `lynz make:model <Name> [field:type ...]` | `--force` | Creates `app/models/<Name>.zig` (a row struct, `list`, `create`, `update`, `remove`) and its migration. |
+| `lynz make:crud <Name> [field:type ...]` | `--force` | The model, and a page in `ui/pages/` that lists, adds, edits and deletes rows, for signed-in users. |
+| `lynz make:job <Name>` | `--force` | Creates `app/jobs/<Name>.zig` and registers it in the setup file. |
+| `lynz make:mail <Name>` | `--force` | Creates `app/mail/<Name>.zig`, a mail with its markup. |
 | `lynz ui:list` | none | Lists the 5 built-in UI Kit components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`). |
 | `lynz ui:add <Name>` | `--force` | Copies a built-in UI Kit component into `ui/components/<Name>.lynz`. |
 | `lynz ui:export <path.lynz>` | none | Packages a `.lynz` component into a shareable `<stem>.lyn-ui.json` bundle (`lyn-ui-bundle/v1`). |
@@ -276,7 +279,7 @@ Fix the reported line and re-run `lynz check` until it prints `OK: 0 diagnostics
 
 1. Run `./bin/lynz compile examples/taskboard/ui/pages/about.lynz` and verify it prints `Browser JS: 0 bytes (no islands)`.
 2. Run `./bin/lynz list examples/taskboard --json` and inspect the JSON route list.
-3. Run `./bin/lynz split:plan examples/taskboard --replicas=2 --port=8080` to see the worker commands it plans for `//lyn:service analytics` (`lynz serve` doesn't run them split yet: see [Microservices](microservices.md)).
+3. Run `./bin/lynz split:plan examples/taskboard --replicas=2 --port=8080` to see the worker commands it plans for `//lyn:service analytics` ([Microservices](microservices.md)).
 
 ## Next Steps
 

@@ -19,8 +19,6 @@ pub const code_browser = "LYNZ012";
 pub const code_structure = "LYNZ013";
 /// A value or a return that depends on state, computed in a way the browser can't follow
 pub const code_flow = "LYNZ014";
-/// The LYNZ013 message for `lyn.call(...)`, which `lynz` doesn't support: `lynz check` and the editor's LSP say the same
-pub const call_unsupported = "lyn.call is not supported by lynz: call the server function in an event handler (saved = save(draft)), or keep a value fresh with lyn.live(\"channel\", load())";
 
 pub const Source = struct {
     /// The path diagnostics show
@@ -418,19 +416,19 @@ pub fn appendZigString(arena: std.mem.Allocator, out: *std.ArrayList(u8), s: []c
 }
 
 const entities = [_]struct { name: []const u8, cp: u21 }{
-    .{ .name = "amp", .cp = '&' },      .{ .name = "lt", .cp = '<' },         .{ .name = "gt", .cp = '>' },
-    .{ .name = "quot", .cp = '"' },     .{ .name = "apos", .cp = '\'' },      .{ .name = "nbsp", .cp = 0xA0 },
-    .{ .name = "copy", .cp = 0xA9 },    .{ .name = "reg", .cp = 0xAE },       .{ .name = "trade", .cp = 0x2122 },
-    .{ .name = "mdash", .cp = 0x2014 }, .{ .name = "ndash", .cp = 0x2013 },   .{ .name = "hellip", .cp = 0x2026 },
-    .{ .name = "middot", .cp = 0xB7 },  .{ .name = "bull", .cp = 0x2022 },    .{ .name = "rarr", .cp = 0x2192 },
-    .{ .name = "larr", .cp = 0x2190 },  .{ .name = "uarr", .cp = 0x2191 },    .{ .name = "darr", .cp = 0x2193 },
-    .{ .name = "times", .cp = 0xD7 },   .{ .name = "divide", .cp = 0xF7 },    .{ .name = "laquo", .cp = 0xAB },
-    .{ .name = "raquo", .cp = 0xBB },   .{ .name = "deg", .cp = 0xB0 },       .{ .name = "euro", .cp = 0x20AC },
-    .{ .name = "pound", .cp = 0xA3 },   .{ .name = "yen", .cp = 0xA5 },       .{ .name = "cent", .cp = 0xA2 },
-    .{ .name = "sect", .cp = 0xA7 },    .{ .name = "para", .cp = 0xB6 },      .{ .name = "lsquo", .cp = 0x2018 },
-    .{ .name = "rsquo", .cp = 0x2019 }, .{ .name = "ldquo", .cp = 0x201C },   .{ .name = "rdquo", .cp = 0x201D },
-    .{ .name = "check", .cp = 0x2713 }, .{ .name = "hearts", .cp = 0x2665 },  .{ .name = "star", .cp = 0x2606 },
-    .{ .name = "plusmn", .cp = 0xB1 },  .{ .name = "frac12", .cp = 0xBD },    .{ .name = "shy", .cp = 0xAD },
+    .{ .name = "amp", .cp = '&' },      .{ .name = "lt", .cp = '<' },        .{ .name = "gt", .cp = '>' },
+    .{ .name = "quot", .cp = '"' },     .{ .name = "apos", .cp = '\'' },     .{ .name = "nbsp", .cp = 0xA0 },
+    .{ .name = "copy", .cp = 0xA9 },    .{ .name = "reg", .cp = 0xAE },      .{ .name = "trade", .cp = 0x2122 },
+    .{ .name = "mdash", .cp = 0x2014 }, .{ .name = "ndash", .cp = 0x2013 },  .{ .name = "hellip", .cp = 0x2026 },
+    .{ .name = "middot", .cp = 0xB7 },  .{ .name = "bull", .cp = 0x2022 },   .{ .name = "rarr", .cp = 0x2192 },
+    .{ .name = "larr", .cp = 0x2190 },  .{ .name = "uarr", .cp = 0x2191 },   .{ .name = "darr", .cp = 0x2193 },
+    .{ .name = "times", .cp = 0xD7 },   .{ .name = "divide", .cp = 0xF7 },   .{ .name = "laquo", .cp = 0xAB },
+    .{ .name = "raquo", .cp = 0xBB },   .{ .name = "deg", .cp = 0xB0 },      .{ .name = "euro", .cp = 0x20AC },
+    .{ .name = "pound", .cp = 0xA3 },   .{ .name = "yen", .cp = 0xA5 },      .{ .name = "cent", .cp = 0xA2 },
+    .{ .name = "sect", .cp = 0xA7 },    .{ .name = "para", .cp = 0xB6 },     .{ .name = "lsquo", .cp = 0x2018 },
+    .{ .name = "rsquo", .cp = 0x2019 }, .{ .name = "ldquo", .cp = 0x201C },  .{ .name = "rdquo", .cp = 0x201D },
+    .{ .name = "check", .cp = 0x2713 }, .{ .name = "hearts", .cp = 0x2665 }, .{ .name = "star", .cp = 0x2606 },
+    .{ .name = "plusmn", .cp = 0xB1 },  .{ .name = "frac12", .cp = 0xBD },   .{ .name = "shy", .cp = 0xAD },
 };
 
 /// Markup text with its character references (`&amp;`, `&#169;`, `&#x2014;`) as the characters they stand for,
@@ -639,7 +637,7 @@ const FileGen = struct {
 // ---------------------------------------------------------------------------------------------------------------------
 // Functions and components
 
-const StateKind = enum { state, context, live, live_channel };
+const StateKind = enum { state, context, live, live_channel, live_job, call };
 
 const StateVar = struct {
     name: []const u8,
@@ -648,6 +646,24 @@ const StateVar = struct {
     live_channels: []const []const u8 = &.{},
     live_rpc: []const u8 = "",
     live_args: []const []const u8 = &.{},
+    /// lyn.liveJob: the job's reference
+    job_ref: ?*const zx.Expr = null,
+    /// lyn.call and lyn.fetch: the server function or the URL, the arguments, and the options
+    call_fn: []const u8 = "",
+    call_url: ?*const zx.Expr = null,
+    call_args: []const *zx.Expr = &.{},
+    call_opts: []const zx.Field = &.{},
+};
+
+/// What lyn.call and lyn.fetch keep, as Zig and runtime/call.js name it.
+const call_slots = [_]struct { zig: []const u8, js: []const u8 }{
+    .{ .zig = "data", .js = "data" },
+    .{ .zig = "status", .js = "status" },
+    .{ .zig = "err", .js = "error" },
+    .{ .zig = "loading", .js = "loading" },
+    .{ .zig = "progress", .js = "progress" },
+    .{ .zig = "err_data", .js = "errorData" },
+    .{ .zig = "code", .js = "code" },
 };
 
 const Mode = enum {
@@ -710,6 +726,8 @@ const CompGen = struct {
     texts: std.ArrayList(u8) = .empty,
     attrs: std.ArrayList(u8) = .empty,
     blocks: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(u8) = .empty,
+    page_js: std.ArrayList(u8) = .empty,
     returned: bool = false,
     /// An island's: what its body does
     body: *flow.Body = undefined,
@@ -814,7 +832,10 @@ const CompGen = struct {
             self.em.host = .{ .ctx = self, .ident = hostIdent, .field = hostField, .cond = hostCond, .pushGuards = pushGuards, .popGuards = popGuards, .assigned = hostAssigned, .truth = hostTruth, .needed = hostNeeded, .isBool = hostIsBool };
             self.el_seq = 0;
             self.slot_seq = 0;
-            for ([_]*std.ArrayList(u8){ &self.events, &self.texts, &self.attrs, &self.blocks, &self.derived_js }) |list| list.* = .empty;
+            for ([_]*std.ArrayList(u8){ &self.events, &self.texts, &self.attrs, &self.blocks, &self.derived_js, &self.calls, &self.page_js }) |list| list.* = .empty;
+            var call_names: std.ArrayList([]const u8) = .empty;
+            for (self.states.items) |s| if (s.kind == .call) try call_names.append(a, s.name);
+            self.em.calls = call_names.items;
             self.pieces = .empty;
             self.derived = .empty;
             self.returned = false;
@@ -928,7 +949,88 @@ const CompGen = struct {
             defer self.guards = .empty;
             self.renderValue(site, place) catch |err| if (err != error.Reported) return err;
         }
+        self.mask = self.allReturns();
+        for (self.states.items) |s| if (s.kind == .call) self.addCall(s) catch |err| if (err != error.Reported) return err;
+        self.addTitles() catch |err| if (err != error.Reported) return err;
+        for (self.states.items) |s| if (s.kind == .live_job) self.addJob(s) catch |err| if (err != error.Reported) return err;
         try self.useLocals();
+    }
+
+    /// The browser's side of lyn.call and lyn.fetch, for runtime/call.js.
+    fn addCall(self: *CompGen, s: StateVar) Err!void {
+        const a = self.alloc();
+        // (progress only when something shows it: the request is then made with XMLHttpRequest)
+        const js = try self.capture(callInto, .{ self, s });
+        if (self.calls.items.len > 0) try self.calls.append(a, ',');
+        try self.calls.append(a, '{');
+        try self.calls.appendSlice(a, "vars:{");
+        for (call_slots, 0..) |slot, i| {
+            if (std.mem.eql(u8, slot.js, "progress") and std.mem.indexOf(u8, self.source()[self.fd.?.body_start..self.fd.?.body_end], try std.fmt.allocPrint(a, "{s}.progress", .{s.name})) == null) continue;
+            if (i > 0) try self.calls.append(a, ',');
+            try self.calls.print(a, "{s}:\"{s}${s}\"", .{ slot.js, s.name, slot.zig });
+        }
+        try self.calls.print(a, "}},{s}}}", .{js});
+    }
+
+    fn callInto(self: *CompGen, s: StateVar) zx.Emitter.EmitError!void {
+        const em = &self.em;
+        if (s.call_fn.len > 0) {
+            try em.w("fn:(__s, __p, ...$a) => __lyn.callServer(");
+            try zx.appendJsString(self.alloc(), &em.out, s.call_fn);
+            try em.w(", $a.length > 0 ? $a : [");
+            for (s.call_args, 0..) |x, i| {
+                if (i > 0) try em.w(", ");
+                try em.expr(x);
+            }
+            try em.w("])");
+        } else {
+            try em.w("url:");
+            try self.exprInto(s.call_url.?);
+        }
+        for (s.call_opts) |o| {
+            try em.w(",");
+            try em.w(o.name);
+            try em.w(":");
+            try self.exprInto(o.value);
+        }
+    }
+
+    /// `lyn.title(...)` of a value that changes with state: the browser follows it.
+    fn addTitles(self: *CompGen) Err!void {
+        const a = self.alloc();
+        const fd = self.fd.?;
+        const src = self.source();
+        for (self.fg.info().hooks.items) |h| {
+            if (h.pos <= fd.body_start or h.pos >= fd.body_end or h.depth != 1 or !std.mem.startsWith(u8, src[h.pos..], "lyn.title(")) continue;
+            var parser = zx.Parser.init(a, src, h.pos, fd.body_end);
+            const call = parser.parseExpr() catch continue;
+            if (call.kind != .call or call.kind.call.args.len != 1) continue;
+            const x = call.kind.call.args[0];
+            if (!self.body.anyChanges(try self.body.namesOf(x), .code)) continue;
+            const js = try self.capture(exprInto, .{ self, x });
+            if (self.page_js.items.len > 0) try self.page_js.append(a, ',');
+            try self.page_js.print(a, "{{kind:\"title\",fn:{s}}}", .{js});
+        }
+    }
+
+    /// `lyn.liveJob(ref)` of a reference that changes with state, such as that of a job a click started: the browser
+    /// follows the job it names now (the server could only bind the one it rendered).
+    fn addJob(self: *CompGen, s: StateVar) Err!void {
+        const a = self.alloc();
+        const ref = s.job_ref.?;
+        if (!self.body.anyChanges(try self.body.namesOf(ref), .code)) return;
+        const js = try self.capture(jobInto, .{ self, s });
+        if (self.page_js.items.len > 0) try self.page_js.append(a, ',');
+        try self.page_js.print(a, "{{kind:\"job\",fn:(__s, __p) => {s}}}", .{js});
+    }
+
+    fn jobInto(self: *CompGen, s: StateVar) zx.Emitter.EmitError!void {
+        const em = &self.em;
+        try em.w("__lyn.live.follow(__s, ");
+        try zx.appendJsString(self.alloc(), &em.out, s.name);
+        try em.w(", \"job:\", ");
+        try em.expr(s.job_ref.?);
+        try em.w(", {status: \"pending\", percent: 0, message: \"\", result: \"\"})");
     }
 
     /// Markup the body has outside its returns.
@@ -1225,6 +1327,9 @@ const CompGen = struct {
             return true;
         };
         if (d.kind == .state) {
+            if (!em.call_member) for (em.calls) |c| if (std.mem.eql(u8, c, name)) {
+                return em.failFmt(e.start, "'{s}' is a call: show {s}.data, {s}.loading, {s}.err, {s}.status, {s}.progress or {s}.code, and start it with {s}.run()", .{ name, name, name, name, name, name, name, name });
+            };
             try self.addCap(name, .state);
             try em.w("__s.");
             try em.w(name);
@@ -2644,10 +2749,17 @@ const CompGen = struct {
                 }
                 if (!x.always) only_if = try self.anyWay(x.ways.items, r, &lets, &written);
             }
+            if (s.kind == .call) {
+                for (call_slots) |slot| {
+                    try data.print(a, "{s} .@\"{s}${s}\" = {s}.{s}", .{ if (n > 0) "," else ".{", s.name, slot.zig, s.name, slot.zig });
+                    n += 1;
+                }
+                continue;
+            }
             const text = if (only_if.len == 0) s.name else try std.fmt.allocPrint(a, "if ({s}) lyn.lynz.some({s}) else null", .{ only_if, s.name });
             try data.print(a, "{s} .{s} = {s}", .{ if (n > 0) "," else ".{", s.name, text });
             n += 1;
-            if (s.kind == .live or s.kind == .live_channel) try self.liveInto(&live, s, only_if);
+            if (s.kind == .live or s.kind == .live_channel or s.kind == .live_job) try self.liveInto(&live, s, only_if);
         }
         try data.appendSlice(a, if (n == 0) "lyn.lynz.empty" else " }");
 
@@ -2707,7 +2819,9 @@ const CompGen = struct {
         if (only_if.len > 0) try out.print(a, "if ({s}) lyn.lynz.some(", .{only_if});
         try out.appendSlice(a, ".{ .channels = .{");
         const chans: []const []const u8 = if (s.kind == .live) s.live_channels else &.{s.key};
-        for (chans, 0..) |c, i| {
+        if (s.kind == .live_job) {
+            try out.print(a, "lyn.lynz.jobChannel({s}, {s})", .{ s.key, s.name });
+        } else for (chans, 0..) |c, i| {
             if (i > 0) try out.appendSlice(a, ", ");
             try appendZigString(a, out, c);
         }
@@ -2854,12 +2968,12 @@ const CompGen = struct {
                 .live_channel
             else if (std.mem.startsWith(u8, after, "live("))
                 .live
+            else if (std.mem.startsWith(u8, after, "liveJob("))
+                .live_job
+            else if (std.mem.startsWith(u8, after, "call(") or std.mem.startsWith(u8, after, "fetch("))
+                .call
             else
                 null;
-            if (std.mem.startsWith(u8, after, "call(")) {
-                _ = self.fail(h.pos, code_structure, call_unsupported) catch {};
-                continue;
-            }
             const k = kind orelse continue;
             if (h.depth != 1) continue; // LYNZ003, reported by the compiler
             if (!fd.returnsNode()) {
@@ -2913,7 +3027,13 @@ const CompGen = struct {
                 const what = if (kind == .context) "lyn.context(\"key\", value)" else "lyn.liveChannel(\"channel\", value)";
                 if (args.len != 2 or args[0].kind != .string_lit) return self.failFmt(pos, code_structure, "write it as {s}", .{what});
                 sv.key = (try zx.decodeString(a, args[0].kind.string_lit)) orelse return self.fail(args[0].start, code_structure, "this string can't be read");
-                try self.fg.edits.append(a, .{ .start = pos, .end = args[1].start, .text = "lyn.lynz.state(" });
+                var text: std.ArrayList(u8) = .empty;
+                if (kind == .context) {
+                    try text.appendSlice(a, "lyn.lynz.context(");
+                    try appendZigString(a, &text, sv.key);
+                    try text.appendSlice(a, ", ");
+                } else try text.appendSlice(a, "lyn.lynz.state(");
+                try self.fg.edits.append(a, .{ .start = pos, .end = args[1].start, .text = text.items });
             },
             .live => {
                 const usage_live = "write it as lyn.live(\"channel\", load(args)): the channel first, then the server function that gives the value (called again in the browser when the channel changes)";
@@ -2934,12 +3054,63 @@ const CompGen = struct {
                 const fname = fetch.kind.call.callee.kind.ident;
                 if (self.fg.p.findServerFn(self.fg.file, fname) == null) return self.failFmt(fetch.start, code_structure, "'{s}' is not a server function of this project (a pub fn that doesn't return lyn.Node)", .{fname});
                 try self.fg.p.expose(self.fg.file, fetch.start, fname);
+                _ = try self.fg.importName(self.fg.p.findServerFn(self.fg.file, fname).?.file, fname);
                 var live_args: std.ArrayList([]const u8) = .empty;
                 for (fetch.kind.call.args) |arg| try live_args.append(a, src[arg.start..arg.end]);
                 sv.live_channels = channels.items;
                 sv.live_rpc = fname;
                 sv.live_args = live_args.items;
                 try self.fg.edits.append(a, .{ .start = pos, .end = args[1].start, .text = "lyn.lynz.orNull(" });
+            },
+            .live_job => {
+                if (args.len != 1) return self.fail(pos, code_structure, "write it as lyn.liveJob(ref): the reference lyn.queue.dispatch gave");
+                sv.key = src[args[0].start..args[0].end];
+                sv.job_ref = args[0];
+                try self.fg.edits.append(a, .{ .start = pos, .end = pos + "lyn.liveJob".len, .text = "lyn.lynz.liveJob" });
+            },
+            .call => {
+                const fetches = std.mem.startsWith(u8, src[pos + 4 ..], "fetch(");
+                const usage_call = if (fetches)
+                    "write it as lyn.fetch(Type, \"/api/url\", .{ .method = \"POST\", .body = draft, .lazy = true }): the type of the answer's JSON, the URL, and the options method, body, headers, credentials and lazy"
+                else
+                    "write it as lyn.call(save, .{ draft }, .{ .lazy = true }): a server function, its arguments, and the option lazy (wait for run())";
+                if (args.len < 1 or args.len > 3 or (fetches and args.len < 2)) return self.fail(pos, code_structure, usage_call);
+                if (std.mem.indexOfScalar(u8, name, '$') != null or name[0] == '@') return self.fail(pos, code_structure, usage_call);
+                var lazy = false;
+                if (args.len == 3) {
+                    switch (args[2].kind) {
+                        .anon_struct => |fields| sv.call_opts = fields,
+                        .anon_list => |items| if (items.len > 0) return self.fail(args[2].start, code_structure, usage_call),
+                        else => return self.fail(args[2].start, code_structure, usage_call),
+                    }
+                    for (sv.call_opts) |o| {
+                        const known = if (std.mem.eql(u8, o.name, "lazy")) true else fetches and for ([_][]const u8{ "method", "body", "headers", "credentials" }) |k| {
+                            if (std.mem.eql(u8, o.name, k)) break true;
+                        } else false;
+                        if (!known) return self.fail(o.value.start, code_structure, usage_call);
+                        if (std.mem.eql(u8, o.name, "lazy")) {
+                            if (o.value.kind != .bool_lit) return self.fail(o.value.start, code_structure, "lazy is true or false");
+                            lazy = o.value.kind.bool_lit;
+                        }
+                    }
+                }
+                if (fetches) {
+                    sv.call_url = args[1];
+                } else {
+                    if (args[0].kind != .ident) return self.fail(args[0].start, code_structure, usage_call);
+                    sv.call_fn = args[0].kind.ident;
+                    if (self.fg.p.findServerFn(self.fg.file, sv.call_fn) == null) return self.failFmt(args[0].start, code_structure, "'{s}' is not a server function of this project (a pub fn that doesn't return lyn.Node)", .{sv.call_fn});
+                    try self.fg.p.expose(self.fg.file, args[0].start, sv.call_fn);
+                    _ = try self.fg.importName(self.fg.p.findServerFn(self.fg.file, sv.call_fn).?.file, sv.call_fn);
+                    if (args.len > 1) sv.call_args = switch (args[1].kind) {
+                        .anon_list => |items| items,
+                        .anon_struct => |f| if (f.len == 0) &.{} else return self.fail(args[1].start, code_structure, usage_call),
+                        else => return self.fail(args[1].start, code_structure, usage_call),
+                    };
+                }
+                // The server only needs the type: the browser makes the call
+                try self.fg.edits.append(a, .{ .start = pos, .end = args[0].start, .text = if (fetches) "lyn.lynz.callOf(" else "lyn.lynz.callState(" });
+                try self.fg.edits.append(a, .{ .start = args[0].end, .end = call.end, .text = if (lazy) ", false)" else ", true)" });
             },
         }
         // A state is changed by the browser, not by this code: Zig would say it is never mutated
@@ -3113,6 +3284,10 @@ const CompGen = struct {
         return e;
     }
 
+    fn isHandlerName(name: []const u8) bool {
+        return name.len > 2 and name[0] == 'o' and name[1] == 'n' and std.ascii.isUpper(name[2]);
+    }
+
     /// Markup is rendered on the server first: a browser helper (`lyn.sum(...)`, `formatNumber(...)`) isn't there.
     fn checkServerCode(self: *CompGen, start: usize, end: usize) Err!void {
         const src = self.source();
@@ -3128,7 +3303,23 @@ const CompGen = struct {
             }
             toks[n] = t;
             n += 1;
-            if (!(t.tag == .punct and std.mem.eql(u8, src[t.start..t.end], "("))) continue;
+            if (t.tag != .punct) continue;
+            // `onClick={...}`: that code runs in the browser
+            if (n >= 3 and std.mem.eql(u8, src[t.start..t.end], "{") and isHandlerName(src[toks[n - 3].start..toks[n - 3].end]) and
+                std.mem.eql(u8, src[toks[n - 2].start..toks[n - 2].end], "="))
+            {
+                var depth: usize = 1;
+                while (depth > 0) {
+                    const h = lex.next();
+                    if (h.tag == .eof) return;
+                    if (h.tag != .punct) continue;
+                    if (std.mem.eql(u8, src[h.start..h.end], "{") or std.mem.eql(u8, src[h.start..h.end], ".{")) depth += 1;
+                    if (std.mem.eql(u8, src[h.start..h.end], "}")) depth -= 1;
+                }
+                n = 0;
+                continue;
+            }
+            if (!std.mem.eql(u8, src[t.start..t.end], "(")) continue;
             if (n >= 2 and toks[n - 2].tag == .ident) {
                 const name = src[toks[n - 2].start..toks[n - 2].end];
                 const qualified = n >= 4 and toks[n - 4].tag == .ident and std.mem.eql(u8, src[toks[n - 4].start..toks[n - 4].end], "lyn") and
@@ -3548,6 +3739,8 @@ const CompGen = struct {
             .{ .name = "attrs", .open = "[", .close = "]", .body = self.attrs.items },
             .{ .name = "blocks", .open = "{", .close = "}", .body = self.blocks.items },
             .{ .name = "context", .open = "{", .close = "}", .body = contexts.items },
+            .{ .name = "calls", .open = "[", .close = "]", .body = self.calls.items },
+            .{ .name = "page", .open = "[", .close = "]", .body = self.page_js.items },
         }) |sec| {
             if (sec.body.len == 0) continue;
             if (sections > 0) try js.append(a, ',');
@@ -3557,14 +3750,18 @@ const CompGen = struct {
         try js.appendSlice(a, "});});");
 
         var has_live = false;
-        for (self.states.items) |s| {
-            if (s.kind == .live or s.kind == .live_channel) has_live = true;
-        }
-        const features = try std.fmt.allocPrint(a, ".{{ .blocks = {}, .context = {}, .server = {}, .live = {} }}", .{
+        var has_call = false;
+        for (self.states.items) |s| switch (s.kind) {
+            .live, .live_channel, .live_job => has_live = true,
+            .call => has_call = true,
+            .state, .context => {},
+        };
+        const features = try std.fmt.allocPrint(a, ".{{ .blocks = {}, .context = {}, .server = {}, .live = {}, .call = {} }}", .{
             self.blocks.items.len > 0,
             contexts.items.len > 0,
-            self.em.rpcs_used.count() > 0 or has_live,
+            self.em.rpcs_used.count() > 0 or has_live or has_call,
             has_live,
+            has_call,
         });
         var helpers: std.ArrayList(u8) = .empty;
         for (self.em.helpers_used.keys(), 0..) |h, i| {
@@ -3908,7 +4105,7 @@ test "what the browser can't do is an error with its line, never code that does 
     for ([_]struct { src: []const u8, line: usize, says: []const u8 }{
         .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    return (<button onClick={() => n = std.fs.cwd()}>x</button>);\n}\n", .line = 4, .says = "std.fs.cwd" },
         .{ .src = "const lyn = @import(\"lyn\");\nfn secret() i64 { return 1; }\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    return (<button onClick={() => n = secret()}>x</button>);\n}\n", .line = 3, .says = "pub fn" },
-        .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load);\n    return (<p>{v}</p>);\n}\n", .line = 3, .says = "lyn.call" },
+        .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load);\n    return (<p>{v}</p>);\n}\n", .line = 3, .says = "not a server function" },
         .{ .src = "const lyn = @import(\"lyn\");\npub fn load() i64 { return 1; }\npub fn P() lyn.Node {\n    var v = lyn.live(load());\n    return (<p>{v}</p>);\n}\n", .line = 4, .says = "channel first" },
         .{ .src = "const lyn = @import(\"lyn\");\npub fn Card(title: []const u8) lyn.Node { return (<h2>{title}</h2>); }\npub fn P() lyn.Node {\n    var t = lyn.state(\"x\");\n    return (<div><Card title={t} /></div>);\n}\n", .line = 5, .says = "can't depend on state" },
         .{ .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    return (<><p>{n}</p></>);\n}\n", .line = 4, .says = "one element" },
@@ -4066,4 +4263,93 @@ test "the server sends what only a branch reads when its own conditions let it: 
         if (n == 6 or n == 7) try std.testing.expect(std.mem.indexOf(u8, line, " = user.name") != null and std.mem.indexOf(u8, line, " = user,") == null and std.mem.indexOf(u8, line, " = user ") == null);
     }
     try std.testing.expect(n > 7);
+}
+
+test "a handler inside a list of server values may use browser helpers: it runs in the browser (F03)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const r = try genOne(a,
+        \\const lyn = @import("lyn");
+        \\pub fn P() lyn.Node {
+        \\    var picked = lyn.state(&[_]i64{});
+        \\    const xs = [_]i64{ 1, 2 };
+        \\    return (<ul>{lyn.map(&xs, (x) => <li onClick={() => { picked = lyn.append(picked, x); }}>{x}</li>)}{picked.len}</ul>);
+        \\}
+        \\
+    );
+    errdefer for (r.diagnostics) |d| std.debug.print("{d}: {s} {s}\n", .{ d.line, d.code, d.message });
+    try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+    // The markup around the handler is still the server's
+    const bad = try genOne(a, "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var n = lyn.state(0);\n    const xs = [_]i64{ 1, 2 };\n    return (<ul>{lyn.map(&xs, (x) => <li onClick={() => { n = 1; }}>{lyn.sum(&xs)}</li>)}{n}</ul>);\n}\n");
+    try std.testing.expect(bad.diagnostics.len >= 1);
+}
+
+test "lyn.call and lyn.live of a server function in another file import it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const res = try generate(a, &.{
+        .{ .path = "api/x.lynz", .rel = "api/x.lynz", .src = "const lyn = @import(\"lyn\");\npub fn load() !i64 { return 1; }\npub fn count() !i64 { return 1; }\n" },
+        .{ .path = "p.lynz", .rel = "pages/p.lynz", .src = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    var v = lyn.call(load, .{}, .{});\n    var n = lyn.live(\"c\", count());\n    return (<p>{v.data}{n}</p>);\n}\n" },
+    });
+    try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+    for ([_][]const u8{ "const load = @import(\"../api/x.zig\").load;", "const count = @import(\"../api/x.zig\").count;" }) |want|
+        try std.testing.expect(std.mem.indexOf(u8, res.files[1].code, want) != null);
+}
+
+test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\const lyn = @import("lyn");
+        \\pub fn save(title: []const u8, n: i64) !i64 { _ = title; return n; }
+        \\pub fn P(id: i64) lyn.Node {
+        \\    var draft = lyn.state("");
+        \\    var saved = lyn.call(save, .{ draft, id }, .{ .lazy = true });
+        \\    var up = lyn.fetch(i64, "/api/up", .{ .method = "POST", .lazy = true });
+        \\    var job = lyn.liveJob("x");
+        \\    var started = lyn.liveJob(draft);
+        \\    lyn.title(draft);
+        \\    return (<div><input value={draft} onInput={(e) => draft = e.target.value} />
+        \\        <button disabled={saved.loading} onClick={() => { saved.run(); lyn.navigate("/done", .{ .replace = true }); }}>Save</button>
+        \\        <input type="file" onChange={(e) => up.run(e.target.files[0])} />
+        \\        <p>{saved.err}</p><p>{up.progress}</p><p>{job.percent}{started.percent}</p></div>);
+        \\}
+        \\
+    ;
+    const res = try generate(a, &.{.{ .path = "p.lynz", .rel = "pages/p.lynz", .src = src }});
+    for (res.diagnostics) |d| std.debug.print("{d}:{d} {s}\n", .{ d.line, d.col, d.message });
+    try std.testing.expectEqual(@as(usize, 0), res.diagnostics.len);
+    const code = res.files[0].code;
+    for ([_][]const u8{
+        "var saved = lyn.lynz.callState(save, false); _ = &saved;",
+        "var up = lyn.lynz.callOf(i64, false);",
+        "__lyn.callServer(\\\"save\\\", $a.length > 0 ? $a : [__s.draft, __p.id]),lazy:",
+        "await __s.__call(0)",
+        "await __s.__call(1, e$.target.files[0])",
+        "__lyn.navigate(\\\"/done\\\", {replace: true, sameOrigin: true})",
+        "page:[{kind:\\\"title\\\",fn:(__s, __p) => (__s.draft)},{kind:\\\"job\\\",fn:(__s, __p) => __lyn.live.follow(__s, \\\"started\\\", \\\"job:\\\", __s.draft, ",
+        ".@\"saved$loading\" = saved.loading",
+        ".job = .{ .channels = .{lyn.lynz.jobChannel(\"x\", job)} }",
+        "progress:\\\"up$progress\\\"",
+        ".call = true",
+    }) |needle| if (std.mem.indexOf(u8, code, needle) == null) {
+        std.debug.print("missing: {s}\n{s}\n", .{ needle, code });
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, code, "saved$progress\\\"") == null);
+    try std.testing.expectEqual(@as(usize, 1), res.rpcs.len);
+    const wrong = [_][]const u8{
+        "var v = lyn.call(nothing);",
+        "var v = lyn.call(save, .{}, .{ .method = \"GET\" });",
+        "var v = lyn.fetch(i64);",
+    };
+    for (wrong) |line| {
+        const bad = try std.fmt.allocPrint(a, "const lyn = @import(\"lyn\");\npub fn save() !i64 {{ return 1; }}\npub fn P() lyn.Node {{\n    {s}\n    return (<p>{{v.data}}</p>);\n}}\n", .{line});
+        const r = try generate(a, &.{.{ .path = "p.lynz", .rel = "pages/p.lynz", .src = bad }});
+        try std.testing.expect(r.diagnostics.len > 0);
+        try std.testing.expectEqualStrings(code_structure, r.diagnostics[0].code);
+    }
 }

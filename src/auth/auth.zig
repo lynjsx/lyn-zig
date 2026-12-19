@@ -4,6 +4,25 @@ const std = @import("std");
 const perms_mod = @import("permissions.zig");
 const security = @import("../http/security.zig");
 const sync_mod = @import("../core/sync.zig");
+const db_mod = @import("../db/db.zig");
+const middleware = @import("../http/middleware.zig");
+const users_mod = @import("users.zig");
+
+/// The running app's users: sign-in, sign-out, who is asking (see users.zig).
+pub const UserTable = users_mod.UserTable;
+pub const attempt = users_mod.attempt;
+pub const login = users_mod.login;
+pub const logout = users_mod.logout;
+pub const id = users_mod.id;
+pub const user = users_mod.user;
+pub const check = users_mod.check;
+pub const hash = users_mod.hash;
+pub const session_cookie = users_mod.session_cookie;
+
+const oauth_mod = @import("oauth.zig");
+pub const OAuthUser = oauth_mod.OAuthUser;
+pub const oauthStart = oauth_mod.start;
+pub const oauthFinish = oauth_mod.finish;
 
 /// PBKDF2-HMAC-SHA256 iterations for new hashes (OWASP 2023 minimum for SHA-256) (H-15).
 pub const default_password_rounds: u32 = 600_000;
@@ -168,6 +187,14 @@ pub const AuthManager = struct {
     revoked_since_prune: u32 = 0,
     revoked_user_before: std.StringHashMapUnmanaged(i64) = .empty,
     gates: std.StringHashMapUnmanaged(struct { fn_ptr: GateFn, ctx: ?*anyopaque }) = .empty,
+    /// With a database, sessions and revoked tokens outlive the process and are shared by all servers (`attachDb`).
+    db: ?*db_mod.Connection = null,
+    /// The app's own users (`Setup.useUsers`): who may sign in, and from then on who `//lyn:auth` is about.
+    users: ?UserTable = null,
+    session_ttl_sec: i64 = 7 * 24 * 3600,
+    /// What a `Bearer` token must have been issued for, to sign a request in. Null: tokens without an audience.
+    bearer_audience: ?[]const u8 = null,
+    login_limiter: middleware.RateLimiter,
 
     /// `secret` must be at least 32 bytes (H-03): there is no default and no short key. In development generate
     /// one with `randomSecretHex`; in production set `APP_SECRET`.
@@ -176,7 +203,66 @@ pub const AuthManager = struct {
         return .{
             .allocator = allocator,
             .secret = try allocator.dupe(u8, secret),
+            .login_limiter = middleware.RateLimiter.init(allocator),
         };
+    }
+
+    /// Keeps sessions and revoked tokens in this database (`_lyn_sessions`, `_lyn_revoked`). Only a hash of a session's
+    /// id is stored: who reads the table can't sign in with it.
+    pub fn attachDb(self: *AuthManager, conn: *db_mod.Connection) !void {
+        try conn.exec("CREATE TABLE IF NOT EXISTS \"_lyn_sessions\" (id_hash TEXT PRIMARY KEY, user_id TEXT, acting_as TEXT, csrf TEXT NOT NULL, expires_at INTEGER NOT NULL);" ++
+            "CREATE INDEX IF NOT EXISTS \"_lyn_sessions_user\" ON \"_lyn_sessions\" (user_id);" ++
+            "CREATE TABLE IF NOT EXISTS \"_lyn_revoked\" (what TEXT PRIMARY KEY, until INTEGER NOT NULL)");
+        self.db = conn;
+    }
+
+    fn hashHex(text: []const u8) [64]u8 {
+        var digest: [32]u8 = undefined;
+        Sha256.hash(text, &digest, .{});
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    /// The row of a session that is still valid, as a session in memory. Null when the database has none (any more).
+    fn loadSession(self: *AuthManager, conn: *db_mod.Connection, sid: []const u8, now_sec: i64) !?*SessionData {
+        const key = hashHex(sid);
+        var res = try conn.query(self.allocator, "SELECT user_id, acting_as, csrf, expires_at FROM \"_lyn_sessions\" WHERE id_hash = ? AND expires_at >= ?", &.{ .{ .text = &key }, .{ .int = now_sec } });
+        defer res.deinit();
+        self.mu.lock();
+        defer self.mu.unlock();
+        const known = self.sessions.get(sid);
+        if (res.rows.items.len == 0) {
+            if (self.sessions.fetchRemove(sid)) |kv| self.retireLocked(.{ .session = kv.value });
+            return null;
+        }
+        const row = &res.rows.items[0];
+        const acting = row.getText("acting_as");
+        if (known) |sess| {
+            // Another server may have started or ended an impersonation
+            const same = if (sess.impersonating_user_id) |a| (acting != null and std.mem.eql(u8, a, acting.?)) else acting == null;
+            if (!same) {
+                const next = if (acting) |a| try self.allocator.dupe(u8, a) else null;
+                if (sess.impersonating_user_id) |old| self.retireLocked(.{ .text = old });
+                sess.impersonating_user_id = next;
+            }
+            return sess;
+        }
+        const sess = try self.allocator.create(SessionData);
+        errdefer self.allocator.destroy(sess);
+        sess.* = .{ .id = &.{}, .csrf_token = &.{}, .expires_at_sec = row.getInt("expires_at") orelse 0 };
+        errdefer sess.deinit(self.allocator);
+        sess.id = try self.allocator.dupe(u8, sid);
+        sess.csrf_token = try self.allocator.dupe(u8, row.getText("csrf") orelse "");
+        if (row.getText("user_id")) |u| sess.user_id = try self.allocator.dupe(u8, u);
+        if (acting) |a| sess.impersonating_user_id = try self.allocator.dupe(u8, a);
+        try self.sessions.put(self.allocator, sess.id, sess);
+        return sess;
+    }
+
+    fn saveImpersonation(self: *AuthManager, sess: *const SessionData, acting_as: ?[]const u8) void {
+        const conn = self.db orelse return;
+        const key = hashHex(sess.id);
+        _ = conn.execute("UPDATE \"_lyn_sessions\" SET acting_as = ? WHERE id_hash = ?", &.{ if (acting_as) |a| .{ .text = a } else .{ .null_val = {} }, .{ .text = &key } }) catch |err|
+            std.log.warn("auth: the session could not be saved: {s}", .{@errorName(err)});
     }
 
     pub fn deinit(self: *AuthManager) void {
@@ -196,6 +282,7 @@ pub const AuthManager = struct {
         self.revoked_user_before.deinit(self.allocator);
 
         self.gates.deinit(self.allocator);
+        self.login_limiter.deinit();
     }
 
     pub fn attachPermissions(self: *AuthManager, perms: *perms_mod.Permissions) void {
@@ -241,13 +328,25 @@ pub const AuthManager = struct {
         errdefer self.allocator.destroy(sess);
         sess.* = .{ .id = sid, .user_id = uid, .csrf_token = csrf, .expires_at_sec = now_sec + ttl_sec };
 
+        if (self.db) |conn| {
+            const key = hashHex(sid);
+            _ = try conn.execute("INSERT INTO \"_lyn_sessions\" (id_hash, user_id, csrf, expires_at) VALUES (?, ?, ?, ?)", &.{
+                .{ .text = &key }, if (user_id) |u| .{ .text = u } else .{ .null_val = {} }, .{ .text = csrf }, .{ .int = now_sec + ttl_sec },
+            });
+        }
         self.mu.lock();
-        defer self.mu.unlock();
         self.created_since_prune += 1;
-        if (self.created_since_prune >= prune_every) {
+        const prune = self.created_since_prune >= prune_every;
+        if (prune) {
             self.created_since_prune = 0;
             _ = self.removeSessionsLocked(.{ .expired_at = now_sec });
         }
+        self.mu.unlock();
+        if (prune) if (self.db) |conn| {
+            _ = conn.execute("DELETE FROM \"_lyn_sessions\" WHERE expires_at < ?", &.{.{ .int = now_sec }}) catch {};
+        };
+        self.mu.lock();
+        defer self.mu.unlock();
         try self.sessions.put(self.allocator, sid, sess);
         return signed;
     }
@@ -291,6 +390,10 @@ pub const AuthManager = struct {
     /// current request even when another one ends the session. `sessionUserId` gives a copy of just the user.
     pub fn lookupSession(self: *AuthManager, signed_cookie: []const u8, now_sec: i64) ?*SessionData {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return null;
+        if (self.db) |conn| return self.loadSession(conn, sid, now_sec) catch |err| {
+            std.log.warn("auth: a session could not be read: {s}", .{@errorName(err)});
+            return null;
+        };
         self.mu.lock();
         defer self.mu.unlock();
         const sess = self.sessions.get(sid) orelse return null;
@@ -309,9 +412,17 @@ pub const AuthManager = struct {
     /// Ends a session on the server (logout) (H-11). Returns whether it existed.
     pub fn destroySession(self: *AuthManager, signed_cookie: []const u8) bool {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return false;
+        var was_there = false;
+        if (self.db) |conn| {
+            const key = hashHex(sid);
+            was_there = (conn.execute("DELETE FROM \"_lyn_sessions\" WHERE id_hash = ?", &.{.{ .text = &key }}) catch |err| blk: {
+                std.log.err("auth: a session could not be ended in the database: {s}", .{@errorName(err)});
+                break :blk 0;
+            }) > 0;
+        }
         self.mu.lock();
         defer self.mu.unlock();
-        const kv = self.sessions.fetchRemove(sid) orelse return false;
+        const kv = self.sessions.fetchRemove(sid) orelse return was_there;
         self.retireLocked(.{ .session = kv.value });
         return true;
     }
@@ -320,9 +431,17 @@ pub const AuthManager = struct {
     /// `revokeUserTokens`. `except_cookie` keeps the session that made the change. Returns how many ended.
     pub fn destroyUserSessions(self: *AuthManager, user_id: []const u8, except_cookie: ?[]const u8) usize {
         const keep = if (except_cookie) |c| verifyHmac(self.secret, "lyn.session.v1", c) else null;
+        var in_db: usize = 0;
+        if (self.db) |conn| {
+            const kept: [64]u8 = if (keep) |k| hashHex(k) else @splat('-');
+            in_db = @intCast(conn.execute("DELETE FROM \"_lyn_sessions\" WHERE user_id = ? AND id_hash <> ?", &.{ .{ .text = user_id }, .{ .text = &kept } }) catch |err| blk: {
+                std.log.err("auth: the sessions of a user could not be ended in the database: {s}", .{@errorName(err)});
+                break :blk 0;
+            });
+        }
         self.mu.lock();
         defer self.mu.unlock();
-        return self.removeSessionsLocked(.{ .user_id = user_id, .except = keep });
+        return @max(in_db, self.removeSessionsLocked(.{ .user_id = user_id, .except = keep }));
     }
 
     /// Rotates the session id on login or privilege change (H-11): a new id (and CSRF token) for the same session
@@ -334,6 +453,7 @@ pub const AuthManager = struct {
 
     pub fn startImpersonation(self: *AuthManager, sess: *SessionData, target_user_id: []const u8) !void {
         const target = try self.allocator.dupe(u8, target_user_id);
+        self.saveImpersonation(sess, target_user_id);
         self.mu.lock();
         defer self.mu.unlock();
         if (sess.impersonating_user_id) |old| self.retireLocked(.{ .text = old });
@@ -341,6 +461,7 @@ pub const AuthManager = struct {
     }
 
     pub fn stopImpersonation(self: *AuthManager, sess: *SessionData) void {
+        self.saveImpersonation(sess, null);
         self.mu.lock();
         defer self.mu.unlock();
         if (sess.impersonating_user_id) |old| self.retireLocked(.{ .text = old });
@@ -349,9 +470,14 @@ pub const AuthManager = struct {
 
     /// Removes expired sessions (`createSession` also does, now and then). Returns how many.
     pub fn pruneExpired(self: *AuthManager, now_sec: i64) usize {
+        var in_db: usize = 0;
+        if (self.db) |conn| {
+            in_db = @intCast(conn.execute("DELETE FROM \"_lyn_sessions\" WHERE expires_at < ?", &.{.{ .int = now_sec }}) catch 0);
+            _ = conn.execute("DELETE FROM \"_lyn_revoked\" WHERE until < ?", &.{.{ .int = now_sec }}) catch {};
+        }
         self.mu.lock();
         defer self.mu.unlock();
-        return self.removeSessionsLocked(.{ .expired_at = now_sec });
+        return @max(in_db, self.removeSessionsLocked(.{ .expired_at = now_sec }));
     }
 
     /// Issues a stateless HMAC-SHA256 Bearer API token (`api:<user_id>:<iat>:<exp>.<sig>`).
@@ -362,6 +488,84 @@ pub const AuthManager = struct {
         defer self.allocator.free(payload);
         return signHmac(self.allocator, self.secret, "lyn.api.token.v1", payload);
     }
+
+    pub const TokenOptions = struct {
+        /// What the token is for: `"api"`, `"invite"`, `"download"`... It is refused where another type is asked for.
+        type: []const u8 = "api",
+        /// Which service it is for. A token with an audience is refused where none, or another one, is asked for.
+        audience: ?[]const u8 = null,
+        ttl_sec: i64 = 3600,
+    };
+
+    pub const TokenCheck = struct {
+        type: []const u8 = "api",
+        audience: ?[]const u8 = null,
+        /// How far the clocks of two servers may be apart.
+        leeway_sec: i64 = 0,
+    };
+
+    const Payload = struct { typ: []const u8, aud: ?[]const u8 = null, sub: []const u8, iat: i64, exp: i64, jti: []const u8 };
+    const token2_domain = "lyn.token.v2";
+    const b64 = std.base64.url_safe_no_pad;
+
+    /// A signed token of a type, for a user: check it with `verifyTokenOf`. Not encrypted: put no secrets in it.
+    pub fn issueTokenOf(self: *AuthManager, allocator: std.mem.Allocator, io: std.Io, user_id: []const u8, opts: TokenOptions, now_sec: i64) ![]u8 {
+        var raw: [12]u8 = undefined;
+        try io.randomSecure(&raw);
+        const jti = std.fmt.bytesToHex(raw, .lower);
+        const json = try std.json.Stringify.valueAlloc(allocator, Payload{ .typ = opts.type, .aud = opts.audience, .sub = user_id, .iat = now_sec, .exp = now_sec +| opts.ttl_sec, .jti = &jti }, .{});
+        defer allocator.free(json);
+        const text = try allocator.alloc(u8, b64.Encoder.calcSize(json.len));
+        defer allocator.free(text);
+        return signHmac(allocator, self.secret, token2_domain, b64.Encoder.encode(text, json));
+    }
+
+    /// The user of a token made by `issueTokenOf`, when its signature, type, audience and time are right and it wasn't
+    /// revoked. The result is a copy.
+    pub fn verifyTokenOf(self: *AuthManager, allocator: std.mem.Allocator, token: []const u8, want: TokenCheck, now_sec: i64) !?[]u8 {
+        if (token.len > 8192) return null;
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const c = (try self.payloadOf(arena_state.allocator(), token)) orelse return null;
+        if (!std.mem.eql(u8, c.typ, want.type)) return null;
+        if (want.audience) |a| {
+            if (c.aud == null or !std.mem.eql(u8, c.aud.?, a)) return null;
+        } else if (c.aud != null) return null;
+        const leeway = std.math.clamp(want.leeway_sec, 0, 300);
+        if (now_sec > c.exp +| leeway or now_sec < c.iat -| leeway) return null;
+        if (try self.isRevoked(token, c.sub, c.iat)) return null;
+        return try allocator.dupe(u8, c.sub);
+    }
+
+    fn payloadOf(self: *const AuthManager, arena: std.mem.Allocator, token: []const u8) !?Payload {
+        const text = verifyHmac(self.secret, token2_domain, token) orelse return null;
+        const json = try arena.alloc(u8, b64.Decoder.calcSizeForSlice(text) catch return null);
+        b64.Decoder.decode(json, text) catch return null;
+        return std.json.parseFromSliceLeaky(Payload, arena, json, .{ .ignore_unknown_fields = true }) catch null;
+    }
+
+    fn isRevoked(self: *AuthManager, token: []const u8, user_id: []const u8, iat: i64) !bool {
+        if (self.db) |conn| {
+            const t = hashHex(token);
+            const u = try std.fmt.allocPrint(self.allocator, "user:{s}", .{user_id});
+            defer self.allocator.free(u);
+            var res = try conn.query(self.allocator, "SELECT what, until FROM \"_lyn_revoked\" WHERE what = ? OR what = ?", &.{ .{ .text = &t }, .{ .text = u } });
+            defer res.deinit();
+            for (res.rows.items) |*r| {
+                const what = r.getText("what") orelse continue;
+                // A user's row has the moment of the revocation, kept for `user_revocation_sec`
+                if (!std.mem.startsWith(u8, what, "user:") or iat <= (r.getInt("until") orelse 0) - user_revocation_sec) return true;
+            }
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.revoked_tokens.contains(token)) return true;
+        if (self.revoked_user_before.get(user_id)) |cut| if (iat <= cut) return true;
+        return false;
+    }
+
+    /// Ten years: longer than any token should live.
+    const user_revocation_sec: i64 = 3650 * 86400;
 
     const TokenClaims = struct { user_id: []const u8, iat: i64, exp: i64 };
 
@@ -384,13 +588,12 @@ pub const AuthManager = struct {
     pub fn verifyToken(self: *AuthManager, token: []const u8, now_sec: i64) ?[]const u8 {
         const claims = self.tokenClaims(token) orelse return null;
         if (now_sec > claims.exp) return null;
-        self.mu.lock();
-        defer self.mu.unlock();
-        if (self.revoked_since_prune >= prune_every) self.pruneRevokedLocked(now_sec);
-        if (self.revoked_tokens.contains(token)) return null;
-        if (self.revoked_user_before.get(claims.user_id)) |cut| {
-            if (claims.iat <= cut) return null;
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
+            if (self.revoked_since_prune >= prune_every) self.pruneRevokedLocked(now_sec);
         }
+        if (self.isRevoked(token, claims.user_id, claims.iat) catch true) return null;
         return claims.user_id;
     }
 
@@ -408,17 +611,29 @@ pub const AuthManager = struct {
 
     /// Text that isn't one of our tokens is ignored: it is refused already, and would only fill memory.
     pub fn revokeToken(self: *AuthManager, token: []const u8) !void {
-        const claims = self.tokenClaims(token) orelse return;
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const exp = if (self.tokenClaims(token)) |c| c.exp else if (try self.payloadOf(arena_state.allocator(), token)) |c| c.exp else return;
+        if (self.db) |conn| {
+            const key = hashHex(token);
+            // (300: the most leeway a check may give)
+            _ = try conn.execute("INSERT INTO \"_lyn_revoked\" (what, until) VALUES (?, ?) ON CONFLICT DO NOTHING", &.{ .{ .text = &key }, .{ .int = exp +| 301 } });
+        }
         self.mu.lock();
         defer self.mu.unlock();
         if (self.revoked_tokens.contains(token)) return;
         const k = try self.allocator.dupe(u8, token);
         errdefer self.allocator.free(k);
-        try self.revoked_tokens.put(self.allocator, k, claims.exp);
+        try self.revoked_tokens.put(self.allocator, k, exp +| 301);
         self.revoked_since_prune += 1;
     }
 
     pub fn revokeUserTokens(self: *AuthManager, user_id: []const u8, now_sec: i64) !void {
+        if (self.db) |conn| {
+            const u = try std.fmt.allocPrint(self.allocator, "user:{s}", .{user_id});
+            defer self.allocator.free(u);
+            _ = try conn.execute("INSERT INTO \"_lyn_revoked\" (what, until) VALUES (?, ?) ON CONFLICT (what) DO UPDATE SET until = excluded.until", &.{ .{ .text = u }, .{ .int = now_sec + user_revocation_sec } });
+        }
         self.mu.lock();
         defer self.mu.unlock();
         if (self.revoked_user_before.getPtr(user_id)) |v| {
@@ -557,10 +772,10 @@ fn bytesToLowerHex(buf: []u8, bytes: []const u8) []const u8 {
 test "pbkdf2 password hashing, signed sessions, token revocation, and OAuth PKCE S256" {
     const allocator = std.testing.allocator;
 
-    const hash = try hashPassword(allocator, std.testing.io, "correct-horse-battery", 1000);
-    defer allocator.free(hash);
-    try std.testing.expect(verifyPassword("correct-horse-battery", hash));
-    try std.testing.expect(!verifyPassword("wrong-password", hash));
+    const hashed = try hashPassword(allocator, std.testing.io, "correct-horse-battery", 1000);
+    defer allocator.free(hashed);
+    try std.testing.expect(verifyPassword("correct-horse-battery", hashed));
+    try std.testing.expect(!verifyPassword("wrong-password", hashed));
 
     var mgr = try AuthManager.init(allocator, "super-secret-signing-key-0123456789abcdef");
     defer mgr.deinit();

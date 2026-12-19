@@ -148,7 +148,10 @@ pub fn validate(
                 }
             } else if (std.mem.eql(u8, rname, "alpha")) {
                 var ok = true;
-                for (val) |c| if (!std.ascii.isAlphabetic(c)) { ok = false; break; };
+                for (val) |c| if (!std.ascii.isAlphabetic(c)) {
+                    ok = false;
+                    break;
+                };
                 if (!ok) {
                     try addErr(&outcome, rs.field, "{s} may only contain letters", .{rs.field});
                     field_ok = false;
@@ -156,7 +159,10 @@ pub fn validate(
                 }
             } else if (std.mem.eql(u8, rname, "alpha_num")) {
                 var ok = true;
-                for (val) |c| if (!std.ascii.isAlphanumeric(c)) { ok = false; break; };
+                for (val) |c| if (!std.ascii.isAlphanumeric(c)) {
+                    ok = false;
+                    break;
+                };
                 if (!ok) {
                     try addErr(&outcome, rs.field, "{s} may only contain letters and digits", .{rs.field});
                     field_ok = false;

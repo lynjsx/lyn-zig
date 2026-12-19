@@ -1,0 +1,5 @@
+const lyn = @import("lyn");
+
+pub fn Users() lyn.Node {
+    return (<div><h1 id="users">Users</h1><a id="roles-link" href="/admin/roles">Roles</a></div>);
+}

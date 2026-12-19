@@ -5,12 +5,21 @@ const App = @import("../http/app.zig").App;
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
 const Header = @import("../http/request.zig").Header;
+const serve = @import("../lynz/serve.zig");
+const db_mod = @import("../db/db.zig");
+const queue_mod = @import("../queue/queue.zig");
 
 pub const TestResponse = struct {
     res: Response,
+    arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn deinit(self: *TestResponse) void {
         self.res.deinit();
+        if (self.arena) |a| {
+            const gpa = a.child_allocator;
+            a.deinit();
+            gpa.destroy(a);
+        }
     }
 
     pub fn assertStatus(self: *const TestResponse, expected: u16) !*const TestResponse {
@@ -63,6 +72,8 @@ pub const AppTester = struct {
     acting_user_id: ?[]const u8 = null,
     acting_user_role: ?[]const u8 = null,
     default_headers: std.ArrayList(Header) = .empty,
+    /// Handles each request with memory of its own, as the server does: what a handler doesn't free is no leak.
+    request_arena: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, app: *App) AppTester {
         return .{ .allocator = allocator, .app = app };
@@ -90,7 +101,16 @@ pub const AppTester = struct {
     }
 
     pub fn request(self: *AppTester, method: []const u8, target: []const u8, body: []const u8, extra_headers: []const Header) !TestResponse {
-        var req = try Request.init(self.allocator, method, target);
+        var arena: ?*std.heap.ArenaAllocator = null;
+        if (self.request_arena) {
+            arena = try self.allocator.create(std.heap.ArenaAllocator);
+            arena.?.* = .init(self.allocator);
+        }
+        errdefer if (arena) |a| {
+            a.deinit();
+            self.allocator.destroy(a);
+        };
+        var req = try Request.init(if (arena) |a| a.allocator() else self.allocator, method, target);
         defer req.deinit();
         req.body = body;
         req.user_id = self.acting_user_id;
@@ -99,7 +119,7 @@ pub const AppTester = struct {
         for (extra_headers) |h| try req.addHeader(h.name, h.value);
 
         const res = try self.app.handle(&req);
-        return .{ .res = res };
+        return .{ .res = res, .arena = arena };
     }
 
     pub fn get(self: *AppTester, target: []const u8) !TestResponse {
@@ -122,12 +142,78 @@ pub const AppTester = struct {
         });
     }
 
+    pub const File = struct { field: []const u8 = "file", name: []const u8, content_type: []const u8 = "application/octet-stream", data: []const u8 };
+    pub const Field = struct { name: []const u8, value: []const u8 };
+
+    /// Sends a form with files, as a browser does.
+    pub fn upload(self: *AppTester, target: []const u8, fields: []const Field, files: []const File) !TestResponse {
+        const boundary = "----lyn-test-form-boundary";
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(self.allocator);
+        for (fields) |f| try body.print(self.allocator, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"\r\n\r\n{s}\r\n", .{ boundary, f.name, f.value });
+        for (files) |f| {
+            try body.print(self.allocator, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"; filename=\"{s}\"\r\nContent-Type: {s}\r\n\r\n", .{ boundary, f.field, f.name, f.content_type });
+            try body.appendSlice(self.allocator, f.data);
+            try body.appendSlice(self.allocator, "\r\n");
+        }
+        try body.print(self.allocator, "--{s}--\r\n", .{boundary});
+        return self.request("POST", target, body.items, &.{.{ .name = "Content-Type", .value = "multipart/form-data; boundary=" ++ boundary }});
+    }
+
+    /// Sends an HTML form.
+    pub fn postForm(self: *AppTester, target: []const u8, urlencoded: []const u8) !TestResponse {
+        return self.request("POST", target, urlencoded, &.{.{ .name = "Content-Type", .value = "application/x-www-form-urlencoded" }});
+    }
+
     pub fn live(self: *AppTester, channels: []const u8) !TestResponse {
         const target = try std.fmt.allocPrint(self.allocator, "/_lyn/live?channels={s}", .{channels});
         defer self.allocator.free(target);
         return self.get(target);
     }
 };
+
+pub const StartOptions = struct {
+    /// Lines of a `.env` for the test, on top of `DB_PATH=:memory:`. The project's own `.env` isn't read.
+    env: []const u8 = "",
+    /// The folder of the project's migrations; "" to apply none.
+    migrations: []const u8 = "migrations",
+};
+
+/// A project's whole app, without a port: its pages, server functions, setup, and an empty database in memory with the
+/// project's migrations. One at a time.
+pub const TestApp = struct {
+    host: *serve.Host,
+    http: AppTester,
+
+    pub fn deinit(self: *TestApp) void {
+        self.http.deinit();
+        self.host.destroy();
+    }
+
+    pub fn db(self: *const TestApp) *db_mod.Connection {
+        return self.host.db.?;
+    }
+
+    /// Runs the jobs that wait in these queues, and those they dispatch, and returns how many ran.
+    pub fn runJobs(self: *TestApp, queues: []const []const u8) !usize {
+        return self.host.queue.runWorker(self.host.io, .{ .queues = queues, .stop_when_empty = true });
+    }
+};
+
+/// Starts the app for a test: `var t = try lyn.testing.start(&@import("app").spec, .{}); defer t.deinit();`
+pub fn start(spec: *const serve.Spec, opts: StartOptions) !TestApp {
+    const a = std.testing.allocator;
+    const env = try std.mem.concat(a, u8, &.{ "DB_PATH=:memory:\n", opts.env, "\n" });
+    defer a.free(env);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    const host = try serve.Host.create(a, std.testing.io, spec, .{ .env_text = env, .migrate = if (opts.migrations.len > 0) opts.migrations else null }, &out.writer);
+    if (out.written().len > 0) std.debug.print("{s}", .{out.written()});
+    const h = host orelse return error.AppDidNotStart;
+    var http = AppTester.init(a, &h.app);
+    http.request_arena = true;
+    return .{ .host = h, .http = http };
+}
 
 /// Headless Chrome CDP E2E Session definition (`BrowserSession`) for click, type, drag-and-drop,
 /// history `back()`, and zero-console-error assertions.

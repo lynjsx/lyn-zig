@@ -171,7 +171,7 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
 
     const headers = .{ .@"Content-Type" = "text/html; charset=utf-8" };
     var pages: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice" }) |path| {
+    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice", "/save", "/admin/users", "/admin/roles" }) |path| {
         const html = try f.body(a, path);
         try pages.put(a, path, try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .status = 200, .headers = headers, .body = html }, .{}), .{}));
     }
@@ -209,7 +209,7 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
     }
     // The server functions' answers, from the app, for the calls the scenarios make
     var answers: std.json.ObjectMap = .empty;
-    for ([_][2][]const u8{.{ "saveNote", "[\"hello\"]" }}) |c| {
+    for ([_][2][]const u8{ .{ "saveNote", "[\"hello\"]" }, .{ "saveDraft", "[\"Trip\"]" }, .{ "visits", "[]" } }) |c| {
         const r = try f.rpc(a, c[0], c[1]);
         try std.testing.expectEqual(@as(u16, 200), r.status);
         try answers.put(a, try std.fmt.allocPrint(a, "{s} {s}", .{ c[0], c[1] }), .{ .string = r.body });
@@ -237,4 +237,27 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
         std.debug.print("{s}{s}\n", .{ run.stdout, run.stderr });
         return error.NodeFailed;
     }
+}
+
+test "nested layouts, the page's title and meta, and what lyn.call starts with" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var f: Fixture = undefined;
+    try f.init(std.testing.allocator);
+    defer f.deinit();
+
+    const users = try f.body(a, "/admin/users");
+    try std.testing.expect(has(users, "<title>Admin</title>")); // the layout's, as the page has none
+    try std.testing.expect(has(users, "name=\"lyn-layouts\" content=\"Layout,admin/Layout\""));
+    const outer = std.mem.indexOf(u8, users, "data-pe-slot=\"Layout\"").?;
+    const inner = std.mem.indexOf(u8, users, "data-pe-slot=\"admin/Layout\"").?;
+    try std.testing.expect(outer < inner and inner < std.mem.indexOf(u8, users, "id=\"users\"").?);
+    try std.testing.expect(has(try f.body(a, "/admin/roles"), "<title>Roles</title>"));
+    try std.testing.expect(has(try f.body(a, "/counter"), "content=\"Layout\""));
+
+    const save = try f.body(a, "/save");
+    try std.testing.expect(has(save, "<title>Plan</title>"));
+    try std.testing.expect(has(save, "<meta name=\"description\" content=\"Saves &quot;a&quot; draft\">"));
+    try std.testing.expect(has(save, "\"saved$status\":\"idle\"") and has(save, "\"count$status\":\"loading\""));
 }

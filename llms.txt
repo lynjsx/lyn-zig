@@ -1,6 +1,6 @@
-# Lyn Zig (.lynz · v0.4.1)
+# Lyn Zig (.lynz · v0.5.0)
 
-> Version: v0.4.1 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.5.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Systems-grade speed meets full-stack JSX ergonomics. Lyn-Zig is a zero-dependency full-stack Zig 0.17+ framework for interactive web apps: components are typed Zig functions returning `lyn.Node` with JSX in `.lynz` files. Static components ship 0 bytes of JS; the compiler translates the Zig of interactive islands to minimal JavaScript on top of an embedded runtime (`@embedFile`); Zig server functions called from event handlers become typed RPC endpoints at `POST /_lyn/rpc` automatically. `lynz serve` turns a project into one Zig program (`.lyn-cache/app/`: one generated `.zig` per `.lynz`, built with `zig build` against the lyn-zig checkout or `LYN_ZIG_ROOT`) and rebuilds it on save; `lynz build` writes it to `dist/app`. Zero external Zig package dependencies; Node.js is not required.
 
 ## Verification Loop
@@ -37,7 +37,7 @@ zig build && zig build test
 }
 ```
 
-Pages are `<sources>/pages/` (the `pages` key is read but not used). `bootstrap` names a Zig file with `pub fn setup(s: *lyn.lynz.serve.Setup) !void` (`s.app`, `s.live`, `s.permissions`, `s.admin`, `s.env`, `s.io`, `s.allocator`): a database, `s.app.rpc.setGuard`, middlewares, live channels. `.lynz` files import it as `@import("bootstrap")`; relative imports of other `.zig` files from a `.lynz` file don't build.
+Pages are `<sources>/pages/` (the `pages` key is read but not used). `bootstrap` names a Zig file with `pub fn setup(s: *lyn.lynz.serve.Setup) !void` (`s.app`, `s.db`, `s.queue`, `s.scheduler`, `s.live`, `s.permissions`, `s.auth`, `s.mailer`, `s.cache`, `s.admin`, `s.env`, `s.io`, `s.allocator`); `lynz new` writes it. It runs in every process of the app. `DB_PATH` in `.env` opens the database (`s.db`, `lyn.db.default()`). `.lynz` files import it as `@import("bootstrap")`; relative imports of other `.zig` files from a `.lynz` file don't build.
 
 ## Writing `.lynz` Files
 
@@ -64,13 +64,35 @@ pub fn Index() lyn.Node {
 }
 ```
 
+## The App Around the Pages
+
+```zig
+// app/setup.zig
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    try s.useUsers(.{}); // table users (id, email, password): guards and isAllowed follow them
+    try s.queue.on("export", @import("jobs/export.zig").run); // fn (job: *lyn.queue.JobContext, args: Args) !void
+    _ = (try s.scheduler.call("prune", "", prune, s.auth)).dailyAt("03:30").noOverlap(); // UTC
+    try s.app.contexts.provide("theme", .allow, theme); // lyn.context("theme", ...) starts with it
+}
+```
+
+- **Jobs**: `lyn.queue.dispatch(a, "export", .{ .month = 12 }, .{ .owner = req.user_id, .unique_key = "x" })` gives a signed reference; `var job = lyn.liveJob(ref)` shows `status`, `percent`, `message`, `result`. Workers: `lynz queue:work` (`--queue a,b --threads N --stop-when-empty`), `lynz schedule:work`, or `lynz serve --work`; in production `./dist/app queue:work`.
+- **Users**: `lyn.auth.attempt(req, login, password)`, `login(req, id)`, `logout(req)`, `user(T, req)`, `check(req, permission)`, `hash(a, password)`; tokens `issueTokenOf`/`verifyTokenOf` with type, audience, leeway; OAuth `oauthStart(req, provider)`/`oauthFinish(req, provider)`.
+- **Calls with state**: `var saved = lyn.call(save, .{draft}, .{ .lazy = true })` and `lyn.fetch(T, url, .{ .method = "POST" })` give `data`, `status`, `loading`, `err`, `err_data`, `code`, `progress`, `run(...)`. In handlers: `lyn.navigate("/path", .{ .replace = true })`.
+- **Page**: `lyn.title(text)`, `lyn.meta(name, content)`; `ui/pages/admin/layout.lynz` wraps that folder's pages inside `ui/pages/layout.lynz`; `lyn.serverContext(T, name)` reads a context on the server.
+- **Outside**: `lyn.http.get/postJson/request(a, lyn.running.io.?, url, .{})` (no private addresses unless `.allow_private = true`); `lyn.mail.render/send/queue` (`MAIL_DRIVER`=log|smtp|resend|postmark|mailgun); `lyn.cache.remember(T, a, key, ttl, f, .{args})` (`CACHE_STORE`=memory|file|database|redis); `lyn.storage.S3Disk.fromSettings()` with `put/get/exists/delete/temporaryUrl` (`S3_*`).
+- **Database**: `lyn.db.default()`, `join/whereIn/groupBy/pluck/paginate`, `res.as(T, a)`, `ModelRepo` with `relations` and `load(a, &res, &.{"author"})`; migrations are `migrations/<time>_<name>.sql` with `-- up` and `-- down`.
+- **Generators**: `lynz make:crud|model|migration|job|mail Name title:string done:bool`.
+- **Tests**: `lynz test` runs `tests/*.zig`: `var t = try lyn.testing.start(&@import("app").spec, .{}); defer t.deinit();` then `t.http.get/rpc/upload/actingAs`, `t.db()`, `t.runJobs(&.{"default"})`.
+- **Services**: `lynz serve --split [--replicas N]` runs each `//lyn:service` in its own processes; guards run in the app first, and the function gets the user's id but no cookies or address.
+
 ## Rules That Matter
 
 - **Components vs Server Functions**: Top-level `pub fn` returning `lyn.Node` is a Component (rendered as `<Name prop={...} />`). Any other `pub fn` is plain/server Zig — calling it from a browser event handler automatically compiles to `(await __lyn.callServer("fnName", [...]))` with zero `async`/`await` boilerplate. Only functions browser code (or `lyn.live`) uses are exposed. Components and server functions of other files work without imports. Page parameters come from the route or query by name (missing or invalid: 400).
 - **0 Bytes JS on Static Components**: Components with no `lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, or event handlers emit zero browser JavaScript.
-- **Browser code is checked**: what the compiler can't translate to JavaScript (wrapping ops, pointers, unknown calls, `switch` prongs with a capture) is `LYNZ012`; unsupported combinations (`lyn.call`, `lyn.live` without a channel, a state-dependent prop, a component inside a browser-rendered block) are `LYNZ013`. Not supported yet: `lyn.call`, nested layouts, `//lyn:service` forwarding in the app.
+- **Browser code is checked**: what the compiler can't translate to JavaScript (wrapping ops, pointers, unknown calls, `switch` prongs with a capture) is `LYNZ012`; unsupported combinations (`lyn.live` without a channel, a state-dependent prop, a component inside a browser-rendered block) are `LYNZ013`.
 - **Conditions**: locals computed from state (directly, through other locals, assigned in `if`/`else`/`switch`/loops, markup too) and early `return`s that depend on state are recomputed in the browser. What it can't follow (a local from a server function, changed by a call or pointer, a `return` in a loop, `return error.X`, a local or state after a state-dependent return that only the server can compute) is `LYNZ014`. A condition (or operand of `and`/`or`) that reads no state is decided by the server, and values only the ruled-out branch reads are not sent; literal text and code of every branch is in the page's JavaScript, so never write a secret as a literal.
-- **Top-Level Reactive Declarations Only**: `lyn.state(...)`, `lyn.context("key", ...)`, `lyn.live("ch", load())` and `lyn.liveChannel("ch", initial)` must appear at the top level of a component function (nesting inside `if`/`for`/`while` emits `LYNZ003`).
+- **Top-Level Reactive Declarations Only**: `lyn.state(...)`, `lyn.context("key", ...)`, `lyn.live("ch", load())`, `lyn.liveChannel("ch", initial)`, `lyn.liveJob(ref)`, `lyn.call(...)` and `lyn.fetch(...)` must appear at the top level of a component function (nesting inside `if`/`for`/`while` emits `LYNZ003`).
 - **Trusted HTML**: `{text}` is always HTML-escaped. For trusted raw HTML use `<div html={trusted}></div>` with no children (children with `html=` emits `LYNZ002`).
 - **Directives** (both `//lyn:...` and `/// @...` supported):
   - `//lyn:route [METHOD] /path/{param}`
@@ -88,8 +110,8 @@ pub fn Index() lyn.Node {
   - `lyn.env`, `lyn.validator`: `.env` parser with `${VAR:-default}` & secret redaction; fail-closed `validate()` returning HTTP 422 JSON errors.
   - `lyn.db`: Native SQLite3 C-ABI driver (WAL mode, prepared statements), multi-dialect SQL (`sqlite`/`postgres`/`mysql`/`sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT` transactions, `lockForUpdate()`, `upsert()`, `TableBuilder`, `Migrator`, `ModelRepo` (`fillable`, `soft_deletes`), read/write hooks & SQL profiler.
   - `lyn.auth`, `lyn.permissions`: PBKDF2-HMAC-SHA256, signed `HttpOnly` sessions + impersonation, revocable Bearer tokens, `hashPasswordDefault` (600k rounds) / `needsRehash` / `verifyDummy`, `regenerateSession` / `destroySession`, OAuth 2.0 PKCE S256 (GitHub/Google/Discord/Microsoft/OIDC), Granular RBAC.
-  - `lyn.cache`, `lyn.storage`, `lyn.mail`: Memory/DB/TCP RESP2 Redis cache; path- and symlink-hardened `LocalDisk` (HMAC temp URLs, required 32+ byte `signing_secret`) + pure-Zig AWS SigV4 `S3Disk` (S3/R2/MinIO); `.lynz` Node HTML emails, MIME/attachments, CRLF guard, TCP SMTP via `sendSmtp` (dot-stuffed, replies checked, no TLS yet, AUTH only to loopback), Resend/Postmark/Mailgun payloads only (`send` returns `error.TransportNotImplemented`; `.smtp` with `send` returns `error.UseSendSmtp`).
-  - `lyn.queue`, `lyn.schedule`: Durable job queue with priority, delay, `unique_key` dedup, leases, exponential backoff, dead-letter retry, and live `job_ctx.progress()`; 5-field `CronExpression` + `Scheduler` with `noOverlap()`.
+  - `lyn.cache`, `lyn.storage`, `lyn.mail`: memory, file, database and Redis (TLS) cache with `remember`; path- and symlink-hardened `LocalDisk` (HMAC temp URLs, required 32+ byte `signing_secret`) + pure-Zig AWS SigV4 `S3Disk` (S3/R2/MinIO); `.lynz` Node HTML emails, MIME/attachments, CRLF guard, SMTP with STARTTLS/TLS (refused without TLS except on this machine or with `SMTP_TLS=none`), Resend, Postmark and Mailgun over HTTPS.
+  - `lyn.queue`, `lyn.schedule`: Durable job queue with priority, delay, `unique_key` dedup, renewed leases, exponential backoff, failed jobs, and live `job.progress()`; 5-field `CronExpression` + `Scheduler` with `noOverlap()`.
   - `lyn.live`, `lyn.events`, `lyn.service`: Realtime `LiveHub` (deny-by-default `channel()`, DB `watch()`, ETag `304`, SSE `?stream=1`), `EventBus`, deny-by-default `BroadcastHub` (`/_lyn/events`, `channel()`), and microservice `Mesh` (`ServiceAuth` bound to method/path/body, max 300 s TTL, `ReplayCache`, `X-Lyn-Hops` 508, round-robin failover, `SplitPlan`).
   - `lyn.admin`, `lyn.studio`, `lyn.lsp`, `lyn.uikit`, `lyn.testing`: Application Admin Console (`/_lyn/admin` — fail-closed in prod, 9 typed renderers, RFC-4180 CSV import/export, RBAC UI, 9-guide Docs dock), dev-only Lyn Studio (`/_lyn/studio`), HMR (`/_lyn/hmr`), LSP 3.17 stdio server (`lynz lsp`), 5 built-in UI Kit `.lynz` components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`), and `AppTester` + `BrowserSession` CDP.
 

@@ -163,9 +163,7 @@ pub const ServiceEndpoint = struct {
 
     pub fn nextUrl(self: *ServiceEndpoint) ?[]const u8 {
         if (self.urls.items.len == 0) return null;
-        const url = self.urls.items[self.rr_index % self.urls.items.len];
-        self.rr_index +%= 1;
-        return url;
+        return self.urls.items[@atomicRmw(usize, &self.rr_index, .Add, 1, .monotonic) % self.urls.items.len];
     }
 };
 
@@ -277,8 +275,8 @@ pub const Mesh = struct {
 
                 const cmd = try std.fmt.allocPrint(
                     allocator,
-                    "LYN_SERVICE={s} INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service {s} --port {d}\n",
-                    .{ svc, svc, port },
+                    "INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service {s} --port {d}\n",
+                    .{ svc, port },
                 );
                 defer allocator.free(cmd);
                 try out.appendSlice(allocator, cmd);

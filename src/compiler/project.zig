@@ -272,7 +272,7 @@ pub const ProjectScan = struct {
 
             // Routes: //lyn:route, and the page of each file in pages/
             const is_in_pages = std.mem.startsWith(u8, file.rel, "pages/") or std.mem.startsWith(u8, file.rel, "Pages/");
-            const is_special = is_in_pages and (std.mem.eql(u8, file.rel[6..], "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
+            const is_special = is_in_pages and (std.mem.eql(u8, std.fs.path.basename(file.rel), "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
             // The page of a page file: the one component with //lyn:route marks the file's pages itself; else its
             // one pub component (DC-08: a helper component never takes the page's route)
             var routed = false;
@@ -347,20 +347,6 @@ pub const ProjectScan = struct {
             }
         }
 
-        // A guard runs for calls from outside. The compiler can't see functions registered by hand, so this is a warning.
-        for (result.files.items) |file| for (file.functions.items) |f| {
-            if (f.is_component or f.directives.route != null or f.directives.admin != null or !guarded(&f.directives)) continue;
-            if (result.calledFromBrowser(f.name)) continue;
-            try result.diagnostics.append(allocator, .{
-                .file = file.source_path,
-                .line = f.line,
-                .col = 1,
-                .severity = .warning,
-                .code = compiler.directive_code,
-                .message = "no page calls this function from the browser and it has no route: its //lyn: guards do not run when your own code calls it, only for calls that come in through app.rpc",
-            });
-        };
-
         // The Zig and JavaScript of the whole project, and what can't be made of it
         if (generate) {
             var sources: std.ArrayList(codegen.Source) = .empty;
@@ -380,6 +366,20 @@ pub const ProjectScan = struct {
             result.gen = gen;
         }
 
+        // A guard runs for calls from outside. The compiler can't see functions registered by hand, so this is a warning.
+        for (result.files.items) |file| for (file.functions.items) |f| {
+            if (f.is_component or f.directives.route != null or f.directives.admin != null or !guarded(&f.directives)) continue;
+            if (result.calledFromBrowser(f.name)) continue;
+            try result.diagnostics.append(allocator, .{
+                .file = file.source_path,
+                .line = f.line,
+                .col = 1,
+                .severity = .warning,
+                .code = compiler.directive_code,
+                .message = "no page calls this function from the browser and it has no route: its //lyn: guards do not run when your own code calls it, only for calls that come in through app.rpc",
+            });
+        };
+
         return result;
     }
 
@@ -394,6 +394,8 @@ pub const ProjectScan = struct {
     }
 
     fn calledFromBrowser(self: *const ProjectScan, name: []const u8) bool {
+        // (the generated code knows the calls made from another file than the function's own)
+        if (self.gen) |gen| for (gen.rpcs) |r| if (std.mem.eql(u8, r.name, name)) return true;
         for (self.files.items) |file| {
             for (file.server_rpcs.items) |r| if (std.mem.eql(u8, r, name)) return true;
             // `lyn.live(orders())` and `lyn.call(save)` fetch it from the browser too
@@ -481,9 +483,22 @@ pub const ProjectScan = struct {
         try build.appendSlice(a,
             \\    const exe = b.addExecutable(.{ .name = "app", .root_module = root });
             \\    b.installArtifact(exe);
-            \\}
+            \\
+            \\    // lynz test: each tests/*.zig of the project, with the app to test as @import("app").spec
+            \\    const test_step = b.step("test", "Run the project's tests");
+            \\    const filter = b.option([]const u8, "test-filter", "Only the tests with this in their name");
             \\
         );
+        for (try self.testFiles(io, a)) |t| {
+            try build.appendSlice(a, "    {\n        const t = b.addTest(.{ .filters = if (filter) |f| &.{f} else &.{}, .root_module = b.createModule(.{ .root_source_file = .{ .cwd_relative = ");
+            try codegen.appendZigString(a, &build, t);
+            try build.appendSlice(a, " }, .target = target, .optimize = optimize, .imports = &.{ .{ .name = \"lyn\", .module = lyn }, .{ .name = \"app\", .module = root }");
+            if (bootstrap_abs != null) try build.appendSlice(a, ", .{ .name = \"bootstrap\", .module = bootstrap }");
+            try build.appendSlice(a, " } }) });\n        const run = b.addRunArtifact(t);\n        run.setCwd(.{ .cwd_relative = ");
+            try codegen.appendZigString(a, &build, try cwd.realPathFileAlloc(io, self.root, a));
+            try build.appendSlice(a, " });\n        run.has_side_effects = true;\n        test_step.dependOn(&run.step);\n    }\n");
+        }
+        try build.appendSlice(a, "    _ = .{ &test_step, &filter };\n}\n");
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig" }), .data = build.items });
 
         // The fingerprint belongs to the package name (.lyn_app): its upper half is the name's CRC-32
@@ -498,6 +513,24 @@ pub const ProjectScan = struct {
         try zon.appendSlice(a, " },\n    },\n    .paths = .{\"\"},\n}\n");
         try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ app_dir, "build.zig.zon" }), .data = zon.items });
         return app_dir;
+    }
+
+    /// The absolute paths of `<project>/tests/*.zig`, in order.
+    fn testFiles(self: *const ProjectScan, io: std.Io, a: std.mem.Allocator) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        const dir = try std.fs.path.join(a, &.{ self.root, "tests" });
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return &.{};
+        defer d.close(io);
+        var it = d.iterate();
+        while (try it.next(io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.name, ".zig")) {
+            try out.append(a, try std.Io.Dir.cwd().realPathFileAlloc(io, try std.fs.path.join(a, &.{ dir, e.name }), a));
+        };
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn f(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.f);
+        return out.items;
     }
 
     fn fnDecl(self: *const ProjectScan, file: usize, name: []const u8) ?codegen.FnDecl {
@@ -555,6 +588,26 @@ pub const ProjectScan = struct {
         var pages: std.ArrayList(u8) = .empty;
         var endpoints: std.ArrayList(u8) = .empty;
         var n: usize = 0;
+        // The layouts: pages/layout.lynz around every page, pages/admin/layout.lynz around those of pages/admin/
+        const FoundLayout = struct { dir: []const u8, name: []const u8, file: usize };
+        var layouts: std.ArrayList(FoundLayout) = .empty;
+        var nested = false;
+        for (self.rels.items, 0..) |rel, fi| {
+            if (!std.mem.startsWith(u8, rel, "pages/") or !std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
+            const d = self.fnDecl(fi, "Layout") orelse continue;
+            const dir = rel[0 .. rel.len - "layout.lynz".len];
+            const root = std.mem.eql(u8, dir, "pages/");
+            if (!root) nested = true;
+            try layouts.append(a, .{ .dir = dir, .file = fi, .name = if (root) "Layout" else try std.fmt.allocPrint(a, "{s}Layout", .{dir["pages/".len..]}) });
+            try body.print(a, "fn layout{d}(children: lyn.Node) lyn.Node {{\n    return file{d}.Layout(children)", .{ fi, fi });
+            if (d.returnsError()) try body.appendSlice(a, " catch |err| lyn.lynz.failed(\"Layout\", err)");
+            try body.appendSlice(a, ";\n}\n");
+        }
+        std.mem.sort(FoundLayout, layouts.items, {}, struct {
+            fn f(_: void, x: FoundLayout, y: FoundLayout) bool {
+                return x.dir.len < y.dir.len;
+            }
+        }.f);
         for (self.routes.items) |r| {
             const fi = self.fileIndex(r.source_file) orelse continue;
             const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
@@ -564,7 +617,19 @@ pub const ProjectScan = struct {
                 try body.print(a, "fn page{d}(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.{s}, req, {s});\n}}\n", .{ n, fi, r.symbol, names });
                 try pages.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
                 try codegen.appendZigString(a, &pages, file_path);
-                try pages.print(a, ", .render = page{d} }},\n", .{n});
+                try pages.print(a, ", .render = page{d}", .{n});
+                if (nested) {
+                    try pages.appendSlice(a, ", .layouts = &.{");
+                    var many = false;
+                    for (layouts.items) |l| if (std.mem.startsWith(u8, self.rels.items[fi], l.dir)) {
+                        try pages.print(a, "{s}.{{ .name = ", .{if (many) ", " else " "});
+                        try codegen.appendZigString(a, &pages, l.name);
+                        try pages.print(a, ", .render = layout{d} }}", .{l.file});
+                        many = true;
+                    };
+                    try pages.appendSlice(a, " }");
+                }
+                try pages.appendSlice(a, " },\n");
             } else {
                 try body.print(a, "fn endpoint{d}(req: *lyn.Request) anyerror!lyn.Response {{\n    return lyn.lynz.endpointResult(req, try lyn.lynz.callWithRequest(file{d}.{s}, req, {s}));\n}}\n", .{ n, fi, r.symbol, names });
                 try endpoints.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
@@ -597,14 +662,7 @@ pub const ProjectScan = struct {
 
         // Layout and NotFound of the pages folder
         for (self.rels.items, 0..) |rel, fi| {
-            if (std.mem.eql(u8, rel, "pages/layout.lynz")) if (self.fnDecl(fi, "Layout")) |d| {
-                try body.appendSlice(a, "fn layout(children: lyn.Node) lyn.Node {\n    return ");
-                if (d.returnsError()) {
-                    try body.print(a, "file{d}.Layout(children) catch |err| lyn.lynz.failed(\"Layout\", err)", .{fi});
-                } else try body.print(a, "file{d}.Layout(children)", .{fi});
-                try body.appendSlice(a, ";\n}\n");
-                try spec.appendSlice(a, "    .layout = layout,\n");
-            };
+            if (std.mem.eql(u8, rel, "pages/layout.lynz") and self.fnDecl(fi, "Layout") != null) try spec.print(a, "    .layout = layout{d},\n", .{fi});
             if (std.mem.eql(u8, rel, "pages/not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
                 try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
                 try spec.appendSlice(a, "    .not_found = notFound,\n");
@@ -825,6 +883,32 @@ test "a guard on a function that only the app itself calls is reported (H-13)" {
     try std.testing.expectEqual(@as(usize, 1), scan.diagnostics.items.len);
     try std.testing.expectEqual(@as(usize, 2), scan.diagnostics.items[0].line);
     try std.testing.expectEqual(jsx.DiagnosticSeverity.warning, scan.diagnostics.items[0].severity);
+}
+
+test "a guarded function that a click in another file calls is not reported as unreached" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ui/pages");
+    try tmp.dir.createDirPath(io, "ui/data");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/data/pay.lynz", .data =
+        \\//lyn:auth
+        \\pub fn charge(id: i64) !i64 { return id; }
+        \\//lyn:auth
+        \\pub fn unused() !i64 { return 1; }
+        \\
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ui/pages/index.lynz", .data =
+        \\pub fn Index() lyn.Node { return (<button onClick={() => charge(1)}>x</button>); }
+        \\
+    });
+    const root = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer allocator.free(root);
+    var scan = try ProjectScan.scan(allocator, io, root);
+    defer scan.deinit();
+    try std.testing.expectEqual(@as(usize, 1), scan.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 4), scan.diagnostics.items[0].line);
 }
 
 fn expectDirectiveErrors(io: std.Io, sub_path: []const u8, expected: bool) !void {

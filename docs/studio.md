@@ -45,8 +45,8 @@ Open `http://127.0.0.1:8080/_lyn/studio` in your browser.
 | **Middleware Matrix** | `GET /_lyn/studio/api/middlewares` | Shows global `Pipeline` entries, built-in security directives, and per-route protection status. |
 | **Dev Impersonation** | `GET /_lyn/studio/api/impersonation`, `POST .../start`, `POST .../stop` | Switch active test personas in development to verify RBAC views without logging out. |
 | **SQLite Browser & SQL Runner** | `GET .../db/tables`, `GET .../db/rows`, `POST .../db/query` | Lists tables with row counts and column schemas (`PRAGMA table_info`), browses paginated rows, and runs `SELECT`/`PRAGMA`/`EXPLAIN` queries (`INSERT`/`UPDATE`/`DELETE` blocked unless `allowWrite: true` is explicitly toggled). |
-| **Migrations** | `GET .../migrations`, `POST .../run`, `POST .../rollback` | Inspects `migrations/` status for your local SQLite database. |
-| **Queue Monitor** | `GET /_lyn/studio/api/queue` | Displays `pending`, `delayed`, `reserved`, and `failed` job counters. |
+| **Migrations** | `GET .../migrations`, `POST .../run`, `POST .../rollback` | Lists the migrations of `migrations/`, and runs them or rolls the last batch back, in the app's database. |
+| **Queue Monitor** | `GET /_lyn/studio/api/queue`, `POST .../work`, `POST .../retry`, `POST .../forget` | The app's jobs with their progress and errors. Runs waiting jobs (up to 50), and retries or forgets failed ones. |
 | **Live Hub Inspector** | `GET /_lyn/studio/api/live` | Lists active channel keys tracked in `LiveHub`. |
 | **Request Profiler** | `GET /_lyn/studio/api/profiler`, `POST .../clear` | Newest-first timeline of the last 200 requests showing method, path, HTTP status, duration in milliseconds, and route kind (`page`, `endpoint`, `rpc`, `runtime`, `static`, `admin`). |
 | **UI Component Catalog** | `GET /_lyn/studio/api/ui/catalog`, `POST /_lyn/studio/api/ui/add` | Browse the 5 built-in UI Kit components and install them into `ui/components/` with one click. |

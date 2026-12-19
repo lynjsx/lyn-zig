@@ -13,6 +13,78 @@ In this guide you will learn:
 5. How to version your schema with `TableBuilder`, `Migrator`, `_lyn_migrations`, and `lynz migrate`.
 6. How to use `ModelRepo` for `fillable` mass-assignment protection and `soft_deletes`.
 
+## The Database of a `lynz` Project
+
+`DB_PATH=app.db` in `.env` opens it, and `lyn.db.default()` gives it to server functions, jobs and tasks:
+
+```zig
+const Post = struct { id: i64, title: []const u8, author: []const u8 };
+
+pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
+    const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
+    for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
+    var q = (try lyn.db.default()).table("posts");
+    defer q.deinit();
+    _ = q.select("posts.id, posts.title, users.email AS author");
+    _ = try q.join("users", "users.id", "=", "posts.user_id");
+    _ = try q.whereIn("posts.tag_id", ids);
+    const res = try q.orderBy("posts.id", "DESC").limit(20).get(allocator);
+    return res.as(Post, allocator);
+}
+
+pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
+    const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
+    for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
+    var q = (try lyn.db.default()).table("posts");
+    defer q.deinit();
+    _ = q.select("posts.id, posts.title, users.email AS author");
+    _ = try q.join("users", "users.id", "=", "posts.user_id");
+    _ = try q.whereIn("posts.tag_id", ids);
+    const res = try q.orderBy("posts.id", "DESC").limit(20).get(allocator);
+    return res.as(Post, allocator);
+}
+```
+
+`res.as(T, allocator)` makes structs of the rows; a column that is missing or has another type is an error. Column names and operators are checked and quoted, values are always bound: only `select(...)` is raw SQL.
+
+### Models and Relations
+
+```zig
+const users: lyn.db.ModelRepo = .{ .table_name = "users", .hidden = &.{"password"} };
+const posts: lyn.db.ModelRepo = .{
+    .table_name = "posts",
+    .fillable = &.{ "title", "user_id" },
+    .relations = &.{.{ .name = "author", .kind = .belongs_to, .repo = &users, .foreign_key = "user_id" }},
+};
+
+//lyn:route GET /api/posts
+pub fn postsJson(allocator: std.mem.Allocator) !lyn.Response {
+    var res = try posts.all(allocator);
+    try posts.load(allocator, &res, &.{"author"}); // one query for all the authors
+    return lyn.Response.jsonValue(allocator, 200, res);
+}
+```
+
+`load` takes one query per relation, however many rows there are; `"comments.author"` goes deeper. The kinds are `belongs_to`, `has_one`, `has_many` and `belongs_to_many` (with `pivot_table` and `pivot_other_key`). `hidden` columns are never in the JSON.
+
+### Migrations
+
+```sql
+-- migrations/20261219_090000_create_posts.sql
+-- up
+CREATE TABLE posts (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    tag_id INTEGER NOT NULL DEFAULT 0,
+    user_id INTEGER NOT NULL REFERENCES users (id) ON DELETE CASCADE
+);
+
+-- down
+DROP TABLE posts;
+```
+
+`lynz make:migration create_posts title:string` writes such a file, `lynz migrate` applies the new ones and `lynz migrate:rollback` runs the `-- down` part of the last batch. A migration without a `-- down` part can't be rolled back, and the command says so.
+
 ### Plain-English Mental Model: Why WAL Mode and Prepared Statements Matter
 
 - **WAL (Write-Ahead Logging)**: By default, SQLite locks the entire database file while writing. Turning on WAL (`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;`) lets many HTTP reader threads read your database concurrently while a writer commits — dramatically improving web app throughput.
@@ -53,7 +125,7 @@ defer conn.deinit();
 
 ## Step 2: Schema DDL (`TableBuilder`) & Migrations (`Migrator`)
 
-You can define schemas either with SQL files in `migrations/` (applied via `./bin/lynz migrate`) or programmatically in Zig with `TableBuilder` + `Migrator`:
+You can define schemas either with SQL files in `migrations/` (above) or in Zig with `TableBuilder` + `Migrator`:
 
 ```zig
 const std = @import("std");
@@ -89,14 +161,16 @@ pub fn setupSchema(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !void
 
 ### CLI Migration Workflow
 
-Generate and apply numbered `.sql` files in `migrations/`:
+Generate and apply the `.sql` files in `migrations/`, in the order of their names:
 
 ```bash
-./bin/lynz make:migration create_courses
+./bin/lynz make:migration create_courses code:string credits:int
 ./bin/lynz migrate:status
 ./bin/lynz migrate
 ./bin/lynz migrate:rollback --steps 1
 ```
+
+A column takes options after it: `stringMax(col, 80)`, `.nullable()`, `.unique()`, `.default(.{ .int = 0 })`, `foreignId("user_id", "users")` with `.onDelete(.cascade)`. `index(&.{"a", "b"})` and `uniqueIndex(...)` add indexes, and `toAlterSql` adds the columns to a table that exists.
 
 `Migrator` automatically creates the `_lyn_migrations` table (`id`, `name`, `batch`, `applied_at`) and wraps every migration in `BEGIN IMMEDIATE` / `COMMIT` (rolling back automatically if any SQL error occurs).
 
@@ -172,7 +246,7 @@ pub fn queryExamples(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !vo
 
 ### Raw Parameterized Queries
 
-When you need `JOIN`s, CTEs, or aggregates, use `conn.query` and `conn.execute` with `lyn.db.Value` bindings:
+The builder also has `join`, `leftJoin`, `whereIn`, `whereNotIn`, `groupBy`, `havingOp`, `thenBy`, `sum`, `avg`, `min`, `max`, `exists`, `pluck(T, allocator, col)`, `increment` and `paginate(allocator, page, per_page)`. For CTEs and the rest of SQL, use `conn.query` and `conn.execute` with `lyn.db.Value` bindings:
 
 ```zig
 var res = try conn.query(

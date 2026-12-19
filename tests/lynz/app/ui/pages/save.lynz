@@ -1,0 +1,32 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub fn saveDraft(title: []const u8) ![]const u8 {
+    if (title.len == 0) return error.Empty;
+    return title;
+}
+
+pub fn visits() !i64 {
+    return 12;
+}
+
+//lyn:route GET /save
+pub fn SavePage() lyn.Node {
+    var draft = lyn.state("Plan");
+    var saved = lyn.call(saveDraft, .{draft}, .{ .lazy = true });
+    var count = lyn.call(visits, .{}, .{});
+    lyn.title(draft);
+    lyn.meta("description", "Saves \"a\" draft");
+    return (
+        <main>
+            <input id="draft" value={draft} onInput={(e) => draft = e.target.value} />
+            <button id="save" disabled={saved.loading} onClick={() => saved.run()}>Save</button>
+            <button id="go" onClick={() => lyn.navigate("/admin/users", .{ .replace = true })}>Go</button>
+            <button id="away" onClick={() => lyn.navigate("https://evil.example/")}>Away</button>
+            <p id="status">{saved.status}</p>
+            <p id="data">{saved.data}</p>
+            <p id="count">{count.data}</p>
+            <p id="counting">{count.status}</p>
+        </main>
+    );
+}

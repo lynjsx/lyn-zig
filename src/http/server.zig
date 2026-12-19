@@ -321,7 +321,7 @@ pub const HttpServer = struct {
                 extra_headers.append(arena, .{ .name = h.name, .value = h.value }) catch {};
             }
 
-            const status_enum: std.http.Status = @enumFromInt(res.status);
+            const status_enum: std.http.Status = @fromBackingInt(@intCast(res.status));
             const keep_alive = http_req.head.keep_alive and !too_large;
             conn.startPhase(@as(i64, self.opts.transfer_timeout_ms) + @as(i64, @intCast(res.body.len)));
             http_req.respond(res.body, .{

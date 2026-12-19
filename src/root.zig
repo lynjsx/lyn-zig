@@ -8,6 +8,7 @@ pub const sync = @import("core/sync.zig");
 pub const node = @import("core/node.zig");
 pub const page = @import("core/page.zig");
 pub const context = @import("core/context.zig");
+pub const running = @import("core/running.zig");
 pub const zindex = @import("ui/zindex.zig");
 
 pub const request = @import("http/request.zig");
@@ -17,6 +18,8 @@ pub const middleware = @import("http/middleware.zig");
 pub const rpc = @import("http/rpc.zig");
 pub const app = @import("http/app.zig");
 pub const server = @import("http/server.zig");
+pub const http = @import("http/client.zig");
+pub const outbound = @import("core/outbound.zig");
 pub const wire = @import("http/wire.zig");
 pub const security = @import("http/security.zig");
 
@@ -42,6 +45,7 @@ pub const schedule = @import("schedule/schedule.zig");
 pub const live = @import("live/live.zig");
 pub const events = @import("events/events.zig");
 pub const service = @import("service/mesh.zig");
+pub const split = @import("service/split.zig");
 
 pub const admin = @import("admin/admin.zig");
 pub const hmr = @import("dev/hmr.zig");
@@ -51,6 +55,12 @@ pub const uikit = @import("ui/uikit.zig");
 pub const demo = @import("demo/demo_runtime.zig");
 pub const testing = @import("testing/tester.zig");
 pub const cli = @import("cli/cli.zig");
+
+/// The page a component is rendered for (see docs/pages.md)
+pub const title = lynz.title;
+pub const meta = lynz.meta;
+pub const currentRequest = lynz.currentRequest;
+pub const serverContext = lynz.serverContext;
 
 pub const Node = node.Node;
 pub const Attr = node.Attr;

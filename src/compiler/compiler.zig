@@ -9,7 +9,7 @@ const codegen = @import("codegen.zig");
 
 pub const StateVar = struct {
     name: []const u8,
-    kind: enum { state, context, live, live_channel, call },
+    kind: enum { state, context, live, live_channel, live_job, call },
     init_expr: []const u8,
     channel_or_key: ?[]const u8 = null,
 };
@@ -406,7 +406,9 @@ fn analyzeFunctionBody(
             .{ .needle = "lyn.context(", .kind = .context },
             .{ .needle = "lyn.liveChannel(", .kind = .live_channel },
             .{ .needle = "lyn.live(", .kind = .live },
+            .{ .needle = "lyn.liveJob(", .kind = .live_job },
             .{ .needle = "lyn.call(", .kind = .call },
+            .{ .needle = "lyn.fetch(", .kind = .call },
         };
         for (hooks) |h| {
             if (std.mem.startsWith(u8, body[i..], h.needle)) {
@@ -420,19 +422,6 @@ fn analyzeFunctionBody(
                         .code = "LYNZ003",
                         .message = "Reactive declarations (lyn.state/context/live/call) must be at the top level of a component",
                         .hint = "Move this declaration outside of if/for/while blocks to the top of the component function",
-                    });
-                }
-                if (h.kind == .call) {
-                    // Not supported (codegen reports the same for `lynz check`; the project keeps one): reported here
-                    // too so an editor's LSP, which only runs this scan, shows it as you type
-                    const loc = jsx.JsxParser.locAt(full_source, body_offset + i);
-                    try result.diagnostics.append(allocator, .{
-                        .file = path,
-                        .line = loc.line,
-                        .col = loc.col,
-                        .severity = .err,
-                        .code = codegen.code_structure,
-                        .message = codegen.call_unsupported,
                     });
                 }
                 const var_name = findAssignedVarName(body, i) orelse "state_var";
@@ -455,11 +444,14 @@ fn analyzeFunctionBody(
 
                 switch (h.kind) {
                     .context => result.features.context = true,
-                    .live, .live_channel => {
+                    .live, .live_channel, .live_job => {
                         result.features.live = true;
                         result.features.server = true;
                     },
-                    .call => result.features.call = true,
+                    .call => {
+                        result.features.call = true;
+                        result.features.server = true;
+                    },
                     .state => {},
                 }
                 break;

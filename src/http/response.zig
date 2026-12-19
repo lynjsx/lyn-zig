@@ -171,6 +171,14 @@ pub const Response = struct {
         return res;
     }
 
+    /// What a visitor gets after too many tries to sign in (`error.TooManyAttempts`).
+    pub fn tooManyAttempts(allocator: std.mem.Allocator) !Response {
+        var res = try jsonRaw(allocator, 429, "{\"error\":\"Too many attempts. Try again in a minute.\"}");
+        errdefer res.deinit();
+        try res.setHeader("Retry-After", "60");
+        return res;
+    }
+
     pub fn jsonRaw(allocator: std.mem.Allocator, status: u16, raw_json: []const u8) !Response {
         var res = Response.init(allocator, status);
         errdefer res.deinit();

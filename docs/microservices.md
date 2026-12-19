@@ -31,7 +31,13 @@ Browser --(POST /_lyn/rpc)--> Primary Gateway (port 8080)
 
 In development (without `--split`), `billing` runs directly inside the same Zig process with zero network overhead. In production (with `LYN_SPLIT_SERVICES`), the primary gateway transparently forwards `billing` RPC calls over the internal mesh — your `.lynz` frontend does not change by a single character!
 
-> **Not wired into `lynz serve` yet.** The app that `lynz serve` and `lynz build` make runs every `//lyn:service` function in its own process: it doesn't read `LYN_SPLIT_SERVICES` and has no `--service` flag, so the commands `split:plan` prints don't split anything today. The directive, `split:plan`, `Mesh` and `ServiceAuth` work as described here; to forward calls now, wire `Mesh` yourself (Step 3) in a hand-written app ([Standalone](standalone.md)) or in the project's setup ([Projects](projects.md#the-apps-setup-bootstrap)).
+## Try It: `lynz serve --split`
+
+```bash
+lynz serve --split --replicas 2
+```
+
+This starts the app, and two processes for each `//lyn:service`, on the ports after the app's. The browser still talks to the app only; stopping `lynz` stops them all.
 
 ---
 
@@ -72,12 +78,26 @@ Run `split:plan` on your project (or test it right now on `examples/taskboard`):
 Expected terminal output:
 
 ```text
-LYN_SERVICE=analytics INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service analytics --port 8081
-LYN_SERVICE=analytics INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service analytics --port 8082
+INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service analytics --port 8081
+INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service analytics --port 8082
 
 # Primary gateway:
 LYN_SPLIT_SERVICES="analytics=http://127.0.0.1:8081,http://127.0.0.1:8082" INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --port 8080
 ```
+
+On a server, run the program of `lynz build` the same way: `./dist/app --service analytics --port 8081`. The three settings are read from the environment or `.env`:
+
+- `INTERNAL_SERVICE_KEY` signs the calls between the processes. It must be the same everywhere and at least 32 bytes; without it the app does not start split.
+- `LYN_SERVICE` is the same as `--service`.
+- `LYN_SPLIT_SERVICES` tells the app where the services are. A service that is not in it runs in the app itself.
+
+How a call goes:
+
+- The app checks `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` first, then signs the call for one use. A service process answers signed calls of its own functions and nothing else: no pages, no Studio, no Admin.
+- The function sees the arguments and the user's id (`req.user_id`), not the visitor's cookies, headers or address.
+- A replica that can't be reached is skipped for the next one. A call that did reach one is never sent twice. With none left the answer is `502`.
+
+All processes open the same `DB_PATH`, so they run on one machine ([Known Limits](limits.md)).
 
 Notice the exact `LYN_SPLIT_SERVICES` syntax:
 
@@ -88,9 +108,9 @@ Notice the exact `LYN_SPLIT_SERVICES` syntax:
 
 ---
 
-## Step 3: Wiring `Mesh`, `ServiceAuth` & Hop Loop Protection in Zig
+## Step 3: The Library: `Mesh` & `ServiceAuth` in Your Own Binary
 
-Here is how to configure `lyn.service.Mesh` and `lyn.service.ServiceAuth` in your standalone Zig binary (`src/service/mesh.zig`):
+A `lynz` project needs none of this. Here is how to configure `lyn.service.Mesh` and `lyn.service.ServiceAuth` in your standalone Zig binary (`src/service/mesh.zig`):
 
 ```zig
 const std = @import("std");

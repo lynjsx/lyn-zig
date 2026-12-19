@@ -86,7 +86,51 @@ With this layout, the `Add to Shared Cart` button of `ProductPage` above updates
 
 ---
 
-## Step 2: Defining Server Context & Access Policies in Zig
+## Step 2: A Context That Starts with a Value from the Server
+
+```zig
+// app/setup.zig
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    try s.app.contexts.provide("theme", .allow, theme);
+    try s.app.contexts.provide("plan", .server_only, plan);
+}
+
+fn theme(_: std.mem.Allocator, req: *lyn.Request) []const u8 {
+    return if (std.mem.eql(u8, req.cookie("theme") orelse "", "dark")) "dark" else "light";
+}
+
+fn plan(_: std.mem.Allocator, req: *lyn.Request) []const u8 {
+    return if (req.user_id == null) "free" else "pro";
+}
+```
+
+`.allow` lets the value go to the browser: `lyn.context("theme", "light")` then starts with it on every page. `.server_only` keeps it on the server, where `lyn.serverContext(T, name)` reads it.
+
+```zig
+// ui/pages/theme.lynz
+const lyn = @import("lyn");
+
+pub fn myPlan() ![]const u8 {
+    return (try lyn.serverContext([]const u8, "plan")) orelse "free";
+}
+
+pub fn ThemePage() lyn.Node {
+    var theme = lyn.context("theme", "light");
+    var plan = lyn.call(myPlan, .{}, .{});
+    return (
+        <main class={theme}>
+            <button onClick={() => theme = "dark"}>Dark</button>
+            <p>Your plan: {plan.data}</p>
+        </main>
+    );
+}
+```
+
+The function runs for each request that reads the context. A component that asks for a context whose policy keeps it on the server gets its own first value, and the log says why.
+
+---
+
+## Step 3: The Library: `ContextRegistry` & Access Policies in Your Own Binary
 
 Every `lyn.App` includes `app.contexts` (`lyn.context.ContextRegistry` from `src/core/context.zig`). You can also create a per-request `ContextRegistry` in a handler.
 
@@ -182,6 +226,7 @@ window.__lyn_context={"theme":"dark","cart":[{"sku":"uji-matcha","qty":2}]};
 | --- | --- | --- |
 | `init(allocator)` / `deinit()` | constructor / cleanup | Creates and frees all owned keys and JSON value strings. |
 | `strict_mode` | `bool = false` | When `false`, ad-hoc `set()` keys without a `define()` are exported; when `true`, undefined keys are **blocked** from client export. |
+| `provide(name, policy, f)` | `!void` | The value of `name` on every request, from `f(allocator, req)`. |
 | `define(def)` | `!void` | Registers a `ContextDef` (`name`, `policy`, `default_json`, `guard_fn`, `guard_ctx`). |
 | `set(name, value_json)` | `!void` | Stores a valid JSON string value for `name` (replaces previous value cleanly without leaking). |
 | `get(name)` | `?[]const u8` | Returns the stored JSON value, falling back to `def.default_json`, or `null`. |

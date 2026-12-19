@@ -22,19 +22,20 @@ lyn-zig/
 ├── src/
 │   ├── root.zig            # Public module exports & test refAllDecls
 │   ├── main.zig            # CLI entrypoint (std.process.Init)
-│   ├── core/               # node.zig, page.zig, context.zig, sync.zig
+│   ├── core/               # node.zig, page.zig, context.zig, sync.zig, outbound.zig (checked outgoing connections), running.zig (the running app)
 │   ├── compiler/           # jsx_parser.zig, directives.zig, compiler.zig, project.zig
-│   ├── http/               # request.zig, response.zig, router.zig, middleware.zig, rpc.zig, app.zig, server.zig
+│   ├── http/               # request.zig, response.zig, router.zig, middleware.zig, rpc.zig, app.zig, server.zig, client.zig (lyn.http)
+│   ├── lynz/               # lynz.zig (what generated code calls), serve.zig (the app lynz builds: setup, commands, host)
 │   ├── db/                 # Native SQLite3 C-ABI, QueryBuilder, Migrator, ModelRepo
-│   ├── auth/               # auth.zig (PBKDF2/Sessions/Tokens/OAuth PKCE), permissions.zig (RBAC)
-│   ├── cache/              # MemoryCache, DatabaseCache, RedisResp2
+│   ├── auth/               # auth.zig (PBKDF2/Sessions/Tokens), users.zig (sign-in), oauth.zig, permissions.zig (RBAC)
+│   ├── cache/              # remember(), and the memory, file, database and Redis stores
 │   ├── storage/            # LocalDisk, MemoryDisk, S3Disk (AWS SigV4)
-│   ├── mail/               # Mailer, Message MIME, SMTP, API payloads
+│   ├── mail/               # Mailer, Message MIME, SMTP, HTTP APIs
 │   ├── queue/              # Durable Queue, backoff, leases, progress
 │   ├── schedule/           # 5-field CronExpression & Scheduler
 │   ├── live/               # LiveHub (ETag 304, SSE, DB auto-watch)
 │   ├── events/             # EventBus & BroadcastHub
-│   ├── service/            # Microservices Mesh & ServiceAuth
+│   ├── service/            # Mesh & ServiceAuth, split.zig (--split)
 │   ├── admin/              # AdminPanel + embedded admin.html & login.html
 │   ├── dev/                # HmrHub + Lyn Studio + embedded studio.html
 │   ├── lsp/                # Built-in LSP 3.17 stdio server
@@ -43,7 +44,7 @@ lyn-zig/
 │   ├── config/             # env.zig (.env parser + secret redaction)
 │   ├── validation/         # validator.zig (fail-closed rules)
 │   ├── demo/               # Live SQLite demo runtime for showcase apps
-│   └── cli/                # cli.zig (all lynz subcommands)
+│   └── cli/                # cli.zig (all lynz subcommands), make.zig (make:crud, make:model...)
 ├── runtime/                # Browser runtime JS sources & build.mjs -> runtime/dist/* (@embedFile)
 ├── examples/               # 4 standard showcase apps (site, taskboard, roster, coop) + kanban
 ├── tests/e2e_test.zig      # Full-stack integration & multi-threaded tests
@@ -101,6 +102,8 @@ Keep terser pinned to an exact version (no `^` or `~`). A different terser produ
 `runtime/assets.zig` embeds `runtime/dist/*` via `@embedFile`, so `zig build test` immediately validates the updated embedded scripts and tree-shaking graph (`src/runtime/embed.zig`).
 
 `zig build test` also runs the server/browser parity test (`tests/parity_test.zig`; `zig build parity` runs it alone). It sends Zig-built JSON (`std.json.ObjectMap`, `std.json.ArrayHashMap`, structs, every integer width and float) to the embedded runtime running in Node, runs each `runtime/zig.js` helper on it, and compares the result with what the server's Zig gives, listing every value's type and every map's key order. When you change a helper, add a case there. The test is skipped when `node` is not installed.
+
+`zig build outbound` checks `lyn.http`, mail, S3, OAuth and Redis against local fakes with a throwaway certificate (`tests/outbound/`; it needs `node` and `openssl`, and is skipped without them). `zig build unit -Dtest-filter=name` runs the tests of `src/` with that name.
 
 `tests/runtime_test.zig` runs the embedded runtime on pages rendered by Zig, with the security scenarios in `tests/js/runtime_security.js` (also skipped without `node`).
 

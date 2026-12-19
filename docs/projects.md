@@ -39,7 +39,7 @@ Think of `lyn.json` as the project map read by `lynz check`, `lynz list`, `lynz 
 | `pages` | `"ui/pages"` | string | Read but not used yet: file-based pages are always the `pages/` folder inside `sources` (`ui/pages/` by default), including `pages/layout.lynz` and `pages/not_found.lynz`. |
 | `public` | `"public"` | string | Static assets served directly by `lyn.App` (CSS, images, fonts) and watched by HMR for CSS hot swaps. |
 | `navigation` | `"spa"` | `"spa"` or `"ssr"` | Controls whether pages enable SPA `<lyn-slot>` transitions (`"spa"`) or traditional full-page loads (`"ssr"`). |
-| `bootstrap` | `null` | optional string | A Zig file with the app's setup, run before the server starts ([below](#the-apps-setup-bootstrap)). |
+| `bootstrap` | `null` (`lynz new` writes `"app/setup.zig"`) | optional string | A Zig file with the app's setup, run before the server starts ([below](#the-apps-setup-bootstrap)). |
 
 ---
 
@@ -53,13 +53,13 @@ my-app/
 ├── .env                       # Local secrets & settings, incl. a random APP_SECRET (NEVER commit to Git!)
 ├── .gitignore                 # Written by lynz new: .env, .env.*, .lyn-cache/, dist/, *.db, *.sqlite*, storage/
 ├── migrations/                # Numbered .sql files tracked in SQLite _lyn_migrations
-│   └── 001_create_items.sql
+│   └── 20261219_081840_create_notes.sql
 ├── public/                    # Public static assets (path-traversal hardened)
 │   ├── app.css                # Auto-detected stylesheet (/site.css, /style.css, or /app.css)
 │   └── logo.svg
 ├── ui/
 │   ├── pages/                 # File-based routes & special layout/404 templates
-│   │   ├── layout.lynz        # Wraps pages in <lyn-slot data-pe-slot="Layout">
+│   │   ├── layout.lynz        # Wraps pages in <lyn-slot data-pe-slot="Layout">; a layout.lynz in a subfolder wraps that folder's pages too
 │   │   ├── index.lynz         # GET /
 │   │   ├── about.lynz         # GET /about (0 bytes JS when static)
 │   │   ├── not_found.lynz     # Custom HTTP 404 page
@@ -71,7 +71,12 @@ my-app/
 │       ├── health.lynz
 │       └── admin.lynz
 ├── app/
-│   └── setup.zig              # Optional: the app's setup ("bootstrap" in lyn.json)
+│   ├── setup.zig              # The app's setup ("bootstrap" in lyn.json)
+│   ├── models/                # lynz make:model
+│   ├── jobs/                  # lynz make:job
+│   └── mail/                  # lynz make:mail
+├── tests/
+│   └── app_test.zig           # Run by lynz test
 └── .lyn-cache/
     └── app/                   # The app lynz writes and builds (see Step 3)
 ```
@@ -109,7 +114,7 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/app/ (gen/ has the Zig of each file; 
 
 ## The App's Setup (`bootstrap`)
 
-`lynz` writes the app's `main` for you, so anything the `.lynz` files can't say (a database, your own RPC guard, a middleware, more live channels, roles) goes in a setup function. Name its file in `lyn.json` and give it a `pub fn setup`:
+`lynz` writes the app's `main` for you, so anything the `.lynz` files can't say (users, jobs, scheduled tasks, a middleware, more live channels, roles) goes in a setup function. Name its file in `lyn.json` and give it a `pub fn setup`:
 
 ```json
 {
@@ -122,9 +127,6 @@ Compiled 6 .lynz file(s) into ./.lyn-cache/app/ (gen/ has the Zig of each file; 
 // app/setup.zig
 const lyn = @import("lyn");
 
-/// The app's database: .lynz files reach it with @import("bootstrap").db
-pub var db: *lyn.db.Connection = undefined;
-
 fn poweredBy(_: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, next_ctx: ?*anyopaque) anyerror!lyn.Response {
     var res = try next(next_ctx, req);
     try res.setHeader("X-Powered-By", "lyn-zig");
@@ -132,19 +134,18 @@ fn poweredBy(_: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, nex
 }
 
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
-    db = try s.allocator.create(lyn.db.Connection);
-    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
-    try s.live.watch("orders");
-    s.live.bindDb(db);
+    try s.useUsers(.{}); // the app's users are the rows of `users`
+    try s.live.watch("orders"); // a write to `orders` refreshes lyn.live("orders", ...)
     try s.app.use("powered-by", poweredBy, null);
 }
 ```
 
-- `setup` runs once, after the routes, server functions, Lyn Admin and the live hub are in place and before the server listens. If it returns an error, the app prints `the project's setup failed: <error>` and exits.
-- `s` holds `allocator`, `io`, `app` (the `lyn.App`: `use`, `defineMiddleware`, `rpc.setGuard`, `routes.add`), `env` (`.env`), `live` (the `LiveHub`), `permissions` (already holding the `//lyn:permission` keys), `admin` (Lyn Admin) and `production`.
+- `setup` runs once in every process of the app (the server, `queue:work`, `schedule:work`, a test), before it starts its work. If it returns an error, the app prints `the project's setup failed: <error>` and exits.
+- The database at `DB_PATH` (`.env`) is open by then: `s.db` here, `try lyn.db.default()` in server functions, jobs and tasks. Jobs, sessions, schedules and live channels are kept in it, in tables that start with `_lyn_`.
+- `s` holds `app` (the `lyn.App`: `use`, `defineMiddleware`, `rpc.setGuard`, `routes.add`, `contexts.provide`), `db`, `queue`, `scheduler`, `live` (the `LiveHub`), `permissions` (already holding the `//lyn:permission` keys), `auth`, `mailer`, `cache`, `admin` (Lyn Admin), `env` (`.env`), `allocator`, `io` and `production`. `s.useDb(conn)` gives the app another database than the one at `DB_PATH`, and `s.useUsers(...)` its own [users](auth-and-middleware.md#users-in-a-lynz-project).
 - Allocate what must outlive `setup` (a connection, a guard's context) with `s.allocator`, never on `setup`'s stack.
 - `.lynz` files import the setup file as `@import("bootstrap")`, and other Zig files through it (`pub const billing = @import("billing/price.zig");` in the setup file). A relative `@import("../../src/x.zig")` in a `.lynz` file passes `lynz check` but doesn't build: the generated file lives in `.lyn-cache/app/gen/`, where that path leads nowhere.
-- `lynz serve` watches the setup file (saving it rebuilds and restarts the app) but not the files it imports: after changing one of those, save the setup file or restart `lynz serve`.
+- `lynz serve` watches every `.zig` file in the setup file's folder and below: saving one rebuilds and restarts the app.
 
 ---
 
@@ -167,7 +168,7 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 
 | Path | Committed to Git? | Served Publicly to Browsers? |
 | --- | --- | --- |
-| `lyn.json`, `ui/`, `migrations/`, `src/` | Yes | Never served raw; compiled on server |
+| `lyn.json`, `ui/`, `app/`, `migrations/`, `tests/` | Yes | Never served raw; compiled on server |
 | `public/` | Yes | Yes (GET/HEAD only, path-traversal hardened by `isSafeRelativePath`) |
 | `.env`, `*.db`, `*.db-wal`, `*.db-shm` | **No** | Never |
 | `.lyn-cache/`, `dist/`, `.zig-cache/`, `zig-out/` | **No** | Never |

@@ -1,12 +1,15 @@
 //! Realtime `live()` Subscription Hub (`LiveHub`).
 //! Features deny-by-default `channel(pattern, guard)` authorization, automatic DB table/row watch
 //! tracking (`watch(table)`), multiplexed `GET /_lyn/live` with ETag `304 Not Modified`,
-//! native SSE push (`/_lyn/live?stream=1`), and Redis RESP2 / Mercure scale-out transport hooks.
+//! and native SSE push (`/_lyn/live?stream=1`). With `useDb`, what changed is kept in the app's database, so changes
+//! made by another process (a queue worker, a second server) reach the browsers too.
 const std = @import("std");
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
+const queue_mod = @import("../queue/queue.zig");
+const running = @import("../core/running.zig");
 
 pub const ChannelGuardFn = *const fn (ctx: ?*anyopaque, req: *const Request, channel: []const u8) bool;
 
@@ -16,17 +19,12 @@ pub const ChannelRule = struct {
     ctx: ?*anyopaque = null,
 };
 
-pub const TransportKind = enum {
-    memory,
-    database,
-    redis,
-    mercure,
-};
-
 pub const LiveHub = struct {
     allocator: std.mem.Allocator,
     mu: sync_mod.Mutex = .{},
-    transport: TransportKind = .memory,
+    /// Where channel versions are kept, when not in this process's memory (see `useDb`).
+    shared: ?*db_mod.Connection = null,
+    shared_writes: std.atomic.Value(u32) = .init(0),
     rules: std.ArrayList(ChannelRule) = .empty,
     watched_tables: std.StringHashMapUnmanaged(void) = .empty,
     versions: std.StringArrayHashMapUnmanaged(u64) = .empty,
@@ -91,7 +89,67 @@ pub const LiveHub = struct {
         }
     }
 
+    /// Keeps the channels' versions in table `_lyn_live` of this database. Every process that does so with the same
+    /// database shares them.
+    pub fn useDb(self: *LiveHub, conn: *db_mod.Connection) !void {
+        try conn.exec("CREATE TABLE IF NOT EXISTS \"_lyn_live\" (channel TEXT PRIMARY KEY, seq INTEGER NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS \"_lyn_live_seq\" ON \"_lyn_live\" (seq)");
+        self.shared = conn;
+    }
+
+    fn notifyShared(self: *LiveHub, conn: *db_mod.Connection, ch_name: []const u8, payload_json: []const u8) !void {
+        _ = try conn.execute(
+            "INSERT INTO \"_lyn_live\" (channel, seq, payload, at) VALUES (?, (SELECT COALESCE(MAX(seq), 1) + 1 FROM \"_lyn_live\"), ?, CAST(strftime('%s','now') AS INTEGER)) " ++
+                "ON CONFLICT (channel) DO UPDATE SET seq = excluded.seq, payload = excluded.payload, at = excluded.at",
+            &.{ .{ .text = ch_name }, .{ .text = payload_json } },
+        );
+        // Never the newest: the numbers must not start again
+        if (self.shared_writes.fetchAdd(1, .monotonic) % 1000 == 999)
+            _ = try conn.execute("DELETE FROM \"_lyn_live\" WHERE at < CAST(strftime('%s','now') AS INTEGER) - 86400 AND seq < (SELECT MAX(seq) FROM \"_lyn_live\") - ?", &.{.{ .int = @intCast(self.max_channels) }});
+    }
+
+    const Change = struct { version: u64 = 0, payload: ?[]const u8 = null };
+
+    /// The version and last payload of a channel; the payload is a copy made with `allocator`.
+    fn changeOf(self: *LiveHub, allocator: std.mem.Allocator, ch_name: []const u8) !Change {
+        if (self.shared) |conn| {
+            var res = try conn.query(allocator, "SELECT seq, payload FROM \"_lyn_live\" WHERE channel = ?", &.{.{ .text = ch_name }});
+            defer res.deinit();
+            if (res.rows.items.len == 0) return .{};
+            const row = &res.rows.items[0];
+            return .{ .version = @intCast(row.getInt("seq") orelse 0), .payload = try allocator.dupe(u8, row.getText("payload") orelse "null") };
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        const p = self.last_payloads.get(ch_name);
+        return .{ .version = self.versions.get(ch_name) orelse 0, .payload = if (p) |x| try allocator.dupe(u8, x) else null };
+    }
+
+    /// Shows a job's progress to the pages that follow it: a `Queue.setProgressListener` callback.
+    pub fn jobProgress(raw: ?*anyopaque, job_id: u64, _: u8, _: []const u8) void {
+        const self: *LiveHub = @ptrCast(@alignCast(raw.?));
+        const ref = queue_mod.jobRef(self.allocator, job_id) catch return;
+        defer self.allocator.free(ref);
+        const ch = std.fmt.allocPrint(self.allocator, "job:{s}", .{ref}) catch return;
+        defer self.allocator.free(ch);
+        // Nothing but the fact: the poll reads the job itself, as the user who asks
+        self.notify(ch, "null") catch {};
+    }
+
+    /// The guard of the channels `job:<reference>`: only for who has the signed reference, and for a job with an owner
+    /// only the owner.
+    pub fn jobGuard(_: ?*anyopaque, req: *const Request, ch: []const u8) bool {
+        const ref = jobChannel(ch) orelse return false;
+        var arena_state = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena_state.deinit();
+        return (queue_mod.view(arena_state.allocator(), ref, req.user_id) catch null) != null;
+    }
+
+    fn jobChannel(ch: []const u8) ?[]const u8 {
+        return if (std.mem.startsWith(u8, ch, "job:")) ch[4..] else null;
+    }
+
     pub fn notify(self: *LiveHub, ch_name: []const u8, payload_json: []const u8) !void {
+        if (self.shared) |conn| return self.notifyShared(conn, ch_name, payload_json);
         self.mu.lock();
         defer self.mu.unlock();
         self.global_seq += 1;
@@ -134,6 +192,11 @@ pub const LiveHub = struct {
     }
 
     pub fn versionOf(self: *LiveHub, ch_name: []const u8) u64 {
+        if (self.shared != null) {
+            const c = self.changeOf(self.allocator, ch_name) catch return 0;
+            if (c.payload) |p| self.allocator.free(p);
+            return c.version;
+        }
         self.mu.lock();
         defer self.mu.unlock();
         return self.versions.get(ch_name) orelse 0;
@@ -168,17 +231,30 @@ pub const LiveHub = struct {
             if (!self.authorize(req, clean)) {
                 return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Forbidden live channel\"}");
             }
+            if (ch_list.items.len >= max_poll_channels) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Too many channels\"}");
             try ch_list.append(req.allocator, clean);
+        }
+        // Each channel read once: its version and its payload belong together
+        var arena_state = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const changes = try arena.alloc(Change, ch_list.items.len);
+        for (ch_list.items, changes) |ch, *c| {
+            c.* = try self.changeOf(arena, ch);
+            // What a job's page shows is read now, as this user, whatever the last notice said
+            if (c.version > 0) if (jobChannel(ch)) |ref| if (queue_mod.jobOfRef(ref) != null) {
+                if (try queue_mod.view(arena, ref, req.user_id)) |v| c.payload = try std.json.Stringify.valueAlloc(arena, v, .{});
+            };
         }
 
         // Compute deterministic ETag across requested channel versions
         var etag_buf: std.ArrayList(u8) = .empty;
         defer etag_buf.deinit(req.allocator);
         try etag_buf.appendSlice(req.allocator, "\"lyn-live-");
-        for (ch_list.items, 0..) |ch, idx| {
+        for (changes, 0..) |c, idx| {
             if (idx > 0) try etag_buf.append(req.allocator, '-');
             var nbuf: [32]u8 = undefined;
-            const vs = std.fmt.bufPrint(&nbuf, "{d}", .{self.versionOf(ch)}) catch "0";
+            const vs = std.fmt.bufPrint(&nbuf, "{d}", .{c.version}) catch "0";
             try etag_buf.appendSlice(req.allocator, vs);
         }
         try etag_buf.append(req.allocator, '"');
@@ -201,8 +277,8 @@ pub const LiveHub = struct {
         try jw.objectField("versions");
         try jw.beginObject();
         var cursor: u64 = since;
-        for (ch_list.items) |ch| {
-            const v = self.versionOf(ch);
+        for (ch_list.items, changes) |ch, c| {
+            const v = c.version;
             if (v > cursor) cursor = v;
             try jw.objectField(ch);
             try jw.write(v);
@@ -212,8 +288,8 @@ pub const LiveHub = struct {
         try jw.write(cursor);
         try jw.objectField("events");
         try jw.beginArray();
-        for (ch_list.items) |ch| {
-            const v = self.versionOf(ch);
+        for (ch_list.items, changes) |ch, c| {
+            const v = c.version;
             if (v <= since) continue;
             try jw.beginObject();
             try jw.objectField("id");
@@ -221,14 +297,7 @@ pub const LiveHub = struct {
             try jw.objectField("channel");
             try jw.write(ch);
             try jw.objectField("payload");
-            const payload = blk: {
-                self.mu.lock();
-                defer self.mu.unlock();
-                const p = self.last_payloads.get(ch) orelse break :blk null;
-                break :blk try req.allocator.dupe(u8, p);
-            };
-            defer if (payload) |p| req.allocator.free(p);
-            if (payload) |p| {
+            if (c.payload) |p| {
                 if (std.json.validate(req.allocator, p) catch false) {
                     try jw.beginWriteRaw();
                     try jw.writer.writeAll(p);
@@ -254,6 +323,16 @@ pub const LiveHub = struct {
         return res;
     }
 };
+
+/// A page follows a handful of channels; the limit keeps one request from asking for thousands.
+const max_poll_channels = 100;
+
+/// Tells the pages of the running app that follow `channel` that it changed: `try lyn.live.notify("orders", "{}");`.
+/// The payload (JSON) becomes the value of a `lyn.liveChannel`; `lyn.live` calls its function again.
+pub fn notify(channel: []const u8, payload_json: []const u8) !void {
+    const hub = running.live() orelse return error.NoLiveHub;
+    return hub.notify(channel, payload_json);
+}
 
 pub fn patternMatches(pattern: []const u8, channel: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, channel)) return true;
@@ -358,4 +437,58 @@ test "the live hub forgets the channels that changed longest ago (H-36)" {
     try std.testing.expectEqual(hub.versions.count(), hub.last_payloads.count());
     try std.testing.expect(hub.versionOf("orders") > 0);
     try std.testing.expect(hub.versionOf("orders:999") > 0);
+}
+
+test "with useDb a change made by one process reaches the pages of another; job channels need the signed reference" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    var web = LiveHub.init(allocator);
+    defer web.deinit();
+    var worker = LiveHub.init(allocator);
+    defer worker.deinit();
+    try web.useDb(&conn);
+    try worker.useDb(&conn);
+    try web.channel("orders", null, null);
+    try web.channel("job:*", LiveHub.jobGuard, null);
+    try worker.notify("orders", "{\"n\":1}");
+    const v = web.versionOf("orders");
+    try std.testing.expect(v > 0);
+    try worker.notify("stock", "{}");
+    try worker.notify("orders", "{\"n\":2}");
+    try std.testing.expect(web.versionOf("orders") > v + 1);
+
+    var q = queue_mod.Queue.init(allocator);
+    defer q.deinit();
+    try q.attachDb(&conn);
+    q.setProgressListener(LiveHub.jobProgress, &worker);
+    running.secret = "0123456789abcdef0123456789abcdef";
+    running.setQueue(&q);
+    defer {
+        running.secret = "";
+        running.setQueue(null);
+    }
+    const ref = try queue_mod.dispatch(allocator, "nobody", .{ .secret = "payload" }, .{ .owner = "7" });
+    defer allocator.free(ref);
+    const poll = struct {
+        fn f(hub: *LiveHub, ch: []const u8, user: ?[]const u8, expect: u16, has: []const u8) !void {
+            const url = try std.fmt.allocPrint(std.testing.allocator, "/_lyn/live?channels=job:{s}", .{ch});
+            defer std.testing.allocator.free(url);
+            var req = try Request.init(std.testing.allocator, "GET", url);
+            defer req.deinit();
+            req.user_id = user;
+            var res = try LiveHub.handleHttp(hub, &req);
+            defer res.deinit();
+            try std.testing.expectEqual(expect, res.status);
+            try std.testing.expect(std.mem.indexOf(u8, res.body, has) != null);
+            try std.testing.expect(std.mem.indexOf(u8, res.body, "secret") == null);
+        }
+    }.f;
+    try poll(&web, ref, "7", 200, "\"message\":\"Queued\"");
+    try poll(&web, ref, "8", 403, "Forbidden");
+    try poll(&web, ref, null, 403, "Forbidden");
+    try poll(&web, "1", "7", 403, "Forbidden");
+    _ = try q.workNext("default", running.nowSec());
+    try poll(&web, ref, "7", 200, "\"status\":\"failed\"");
 }

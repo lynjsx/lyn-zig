@@ -248,6 +248,57 @@ pub const Request = struct {
     user_role: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     impersonated_by: ?[]const u8 = null,
+    /// `Set-Cookie` values for the response, whatever the handler answers with: see `setCookie`.
+    out_cookies: std.ArrayList([]u8) = .empty,
+    /// `user_id` when this request owns the text.
+    owned_user_id: ?[]const u8 = null,
+    bound_body: ?std.json.Value = null,
+    bound_arena: ?*std.heap.ArenaAllocator = null,
+
+    /// The fields of the body by name, for endpoint parameters: a JSON object, or a form's fields as strings. Null for
+    /// a body of another kind.
+    pub fn bodyFields(self: *Request) !?std.json.Value {
+        if (self.bound_body) |v| return if (v == .null) null else v;
+        if (self.body.len == 0 or self.isSafeMethod()) return null;
+        const arena = try self.allocator.create(std.heap.ArenaAllocator);
+        arena.* = .init(self.allocator);
+        self.bound_arena = arena;
+        const a = arena.allocator();
+        const ct = self.contentType();
+        var out: std.json.Value = .null;
+        if (std.ascii.startsWithIgnoreCase(ct, "application/json")) {
+            out = (try self.parseJsonBody(a)).value;
+        } else if (std.ascii.startsWithIgnoreCase(ct, "application/x-www-form-urlencoded")) {
+            out = .{ .object = .empty };
+            var pairs = std.mem.splitScalar(u8, self.body, '&');
+            var n: usize = 0;
+            while (pairs.next()) |pair| {
+                if (pair.len == 0) continue;
+                n += 1;
+                if (n > max_multipart_fields) return error.JsonTooManyKeys;
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse pair.len;
+                const k = try urlDecode(a, pair[0..eq]);
+                try out.object.put(a, k, .{ .string = try urlDecode(a, pair[@min(eq + 1, pair.len)..]) });
+            }
+        } else if (std.ascii.startsWithIgnoreCase(ct, "multipart/form-data")) {
+            out = .{ .object = .empty };
+            const mp = try self.parseMultipart(a);
+            var it = mp.fields.iterator();
+            while (it.next()) |e| try out.object.put(a, e.key_ptr.*, .{ .string = e.value_ptr.* });
+        }
+        self.bound_body = out;
+        return if (out == .null) null else out;
+    }
+
+    /// Sets a cookie on the response to this request. For server functions, whose result has no headers of its own.
+    pub fn setCookie(self: *Request, name: []const u8, value: []const u8, opts: @import("response.zig").CookieOptions) !void {
+        var tmp = @import("response.zig").Response.init(self.allocator, 200);
+        defer tmp.deinit();
+        try tmp.setCookie(name, value, opts);
+        const line = try self.allocator.dupe(u8, tmp.getHeader("Set-Cookie").?);
+        errdefer self.allocator.free(line);
+        try self.out_cookies.append(self.allocator, line);
+    }
 
     pub fn init(allocator: std.mem.Allocator, method: []const u8, target: []const u8) !Request {
         var req: Request = .{
@@ -275,6 +326,13 @@ pub const Request = struct {
         self.query_pairs.deinit(self.allocator);
         self.query_params.deinit(self.allocator);
         self.cookies.deinit(self.allocator);
+        for (self.out_cookies.items) |c| self.allocator.free(c);
+        self.out_cookies.deinit(self.allocator);
+        if (self.owned_user_id) |u| self.allocator.free(u);
+        if (self.bound_arena) |a| {
+            a.deinit();
+            self.allocator.destroy(a);
+        }
     }
 
     pub fn addHeader(self: *Request, name: []const u8, value: []const u8) !void {

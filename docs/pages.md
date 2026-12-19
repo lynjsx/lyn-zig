@@ -36,7 +36,8 @@ When a visitor types `https://yourapp.com/products/uji-matcha` into their browse
 | `ui/pages/about.lynz` | `/about` | Lowercased path segment. |
 | `ui/pages/products/index.lynz` | `/products` | Nested index page. |
 | `ui/pages/products/[slug].lynz` | `/products/{slug}` | Bracketed `[param]` becomes `{param}`. |
-| `ui/pages/layout.lynz` | Layout wrapper (no route) | Its `Layout` wraps every page via `<lyn-slot data-pe-slot="Layout">`. One layout for the app: other `layout.lynz` files are not layouts. |
+| `ui/pages/layout.lynz` | Layout wrapper (no route) | Its `Layout` wraps every page via `<lyn-slot data-pe-slot="Layout">`. |
+| `ui/pages/admin/layout.lynz` | Layout of a folder | Its `Layout` wraps the pages of `ui/pages/admin/` and below, inside the layout above. |
 | `ui/pages/not_found.lynz` | Custom HTTP `404` page | Its `NotFound` is registered on `app.routes.setNotFound(...)`. |
 
 Example folder tree from `examples/site/`:
@@ -159,6 +160,26 @@ pub fn Layout(children: lyn.Node) lyn.Node {
 
 When rendered, the page given as `children` is wrapped inside `<lyn-slot data-pe-slot="Layout">...</lyn-slot>` and `<meta name="lyn-layouts" content="Layout">` is emitted in `<head>`, enabling SPA slot swaps without re-rendering the header or footer. The layout may have state of its own, or a `lyn.context` it shares with the pages (a cart badge, see [Shared Context](context.md)).
 
+### A layout for a folder
+
+```zig
+// ui/pages/admin/layout.lynz
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    return (
+        <section>
+            <nav><a href="/admin">Overview</a> <a href="/admin/users">Users</a></nav>
+            {children}
+        </section>
+    );
+}
+```
+
+It wraps the pages of its folder, inside the app's layout. Navigation between two of those pages replaces only the innermost part.
+
+### A custom 404
+
 Create `ui/pages/not_found.lynz` to serve a friendly, branded HTTP `404` page:
 
 ```zig
@@ -175,6 +196,18 @@ pub fn NotFound() lyn.Node {
     );
 }
 ```
+
+### The page's title and description
+
+```zig
+pub fn ProductPage(slug: []const u8) lyn.Node {
+    lyn.title(slug);
+    lyn.meta("description", "Single-origin tea, shipped fresh");
+    return (<h1>{slug}</h1>);
+}
+```
+
+A title made from state changes with it in the browser. A page's title wins over its layout's; with none, it is `APP_NAME`.
 
 ---
 
@@ -239,7 +272,13 @@ fn productPage(ctx: ?*anyopaque, req: *lyn.Request) !lyn.Response {
 
 ## Step 5: Programmatic & Shallow SPA Navigation
 
-When `spa` navigation is enabled, `/_lyn/nav.js` exposes `__lyn.navigate(url, options)` for browser event handlers:
+```zig
+<button onClick={() => lyn.navigate("/products", .{ .replace = true })}>Products</button>
+```
+
+`lyn.navigate(path, options)` works in event handlers. The options are `replace`, `shallow`, `reload`, `title` and `external`; another site is refused unless you say `.external = true`.
+
+In hand-written JavaScript it is `__lyn.navigate(url, options)`, from `/_lyn/nav.js`:
 
 | Call | Behavior |
 | --- | --- |

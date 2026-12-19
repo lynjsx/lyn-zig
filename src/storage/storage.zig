@@ -3,6 +3,8 @@
 const std = @import("std");
 const auth = @import("../auth/auth.zig");
 const security = @import("../http/security.zig");
+const client = @import("../http/client.zig");
+const running = @import("../core/running.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -163,6 +165,94 @@ pub const S3Disk = struct {
     bucket: []const u8,
     access_key: []const u8,
     secret_key: []const u8,
+    timeout_ms: u32 = 60_000,
+    /// Largest object `get` reads into memory
+    max_bytes: usize = max_read_bytes,
+
+    /// The disk of the app's settings: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`.
+    pub fn fromSettings() !S3Disk {
+        return .{
+            .endpoint = running.setting("S3_ENDPOINT") orelse return error.MissingS3Endpoint,
+            .bucket = running.setting("S3_BUCKET") orelse return error.MissingS3Bucket,
+            .region = running.setting("S3_REGION") orelse "us-east-1",
+            .access_key = running.setting("S3_ACCESS_KEY_ID") orelse return error.MissingS3Key,
+            .secret_key = running.setting("S3_SECRET_ACCESS_KEY") orelse return error.MissingS3Key,
+        };
+    }
+
+    /// Stores `data`, over what is there.
+    pub fn put(self: S3Disk, allocator: std.mem.Allocator, io: std.Io, key: []const u8, data: []const u8, content_type: []const u8) !void {
+        var res = try self.call(allocator, io, "PUT", key, data, content_type);
+        res.deinit();
+    }
+
+    /// The object, owned by the caller. `error.NotFound` when there is none.
+    pub fn get(self: S3Disk, allocator: std.mem.Allocator, io: std.Io, key: []const u8) ![]u8 {
+        var res = try self.call(allocator, io, "GET", key, "", "");
+        defer res.deinit();
+        return allocator.dupe(u8, res.body);
+    }
+
+    pub fn exists(self: S3Disk, allocator: std.mem.Allocator, io: std.Io, key: []const u8) !bool {
+        var res = self.call(allocator, io, "HEAD", key, "", "") catch |err| return if (err == error.NotFound) false else err;
+        res.deinit();
+        return true;
+    }
+
+    /// Deleting what isn't there is fine.
+    pub fn delete(self: S3Disk, allocator: std.mem.Allocator, io: std.Io, key: []const u8) !void {
+        var res = self.call(allocator, io, "DELETE", key, "", "") catch |err| return if (err == error.NotFound) {} else err;
+        res.deinit();
+    }
+
+    /// A link to download the object without signing in, for `expires_sec` seconds (at most 7 days).
+    pub fn temporaryUrl(self: S3Disk, allocator: std.mem.Allocator, key: []const u8, expires_sec: u32) ![]u8 {
+        return self.presignedUrl(allocator, "GET", key, expires_sec, amzDate(running.nowSec()));
+    }
+
+    fn call(self: S3Disk, allocator: std.mem.Allocator, io: std.Io, method: []const u8, key: []const u8, data: []const u8, content_type: []const u8) !client.Response {
+        var signed = try self.signRequest(allocator, method, key, data, amzDate(running.secondsOf(io)));
+        defer signed.deinit(allocator);
+        const headers = [_]client.Header{
+            .{ .name = "Authorization", .value = signed.authorization },
+            .{ .name = "x-amz-date", .value = &signed.amz_date },
+            .{ .name = "x-amz-content-sha256", .value = &signed.payload_sha256 },
+            .{ .name = "Content-Type", .value = content_type },
+        };
+        // (the endpoint is the app's own setting, so it may be a MinIO on this machine)
+        var res = try client.request(allocator, io, signed.url, .{
+            .method = method,
+            .headers = headers[0..if (content_type.len > 0) 4 else 3],
+            .body = data,
+            .timeout_ms = self.timeout_ms,
+            .max_response = self.max_bytes,
+            .allow_private = true,
+        });
+        if (res.ok()) return res;
+        defer res.deinit();
+        if (res.status == 404) return error.NotFound;
+        std.log.warn("S3 {s} answered {d}: {s}", .{ method, res.status, errorCode(res.body) });
+        return if (res.status == 403) error.AccessDenied else error.S3Failed;
+    }
+
+    /// `<Code>NoSuchBucket</Code>` of an error answer.
+    fn errorCode(xml: []const u8) []const u8 {
+        const i = (std.mem.indexOf(u8, xml, "<Code>") orelse return "(no code)") + 6;
+        const code = xml[i .. std.mem.indexOfScalarPos(u8, xml, i, '<') orelse return "(no code)"];
+        for (code) |c| if (!std.ascii.isAlphanumeric(c)) return "(no code)";
+        return code[0..@min(code.len, 60)];
+    }
+
+    /// The time as S3 signatures want it: `20261219T100000Z`.
+    pub fn amzDate(sec: i64) [16]u8 {
+        const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, sec)) };
+        const yd = es.getEpochDay().calculateYearDay();
+        const md = yd.calculateMonthDay();
+        const ds = es.getDaySeconds();
+        var out: [16]u8 = undefined;
+        _ = std.fmt.bufPrint(&out, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", .{ yd.year, md.month.numeric(), @as(u32, md.day_index) + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() }) catch unreachable;
+        return out;
+    }
 
     pub const SignedHeaders = struct {
         authorization: []u8,
@@ -349,6 +439,10 @@ fn extractHost(endpoint: []const u8) []const u8 {
     const after = if (std.mem.indexOf(u8, endpoint, "://")) |i| endpoint[i + 3 ..] else endpoint;
     const end = std.mem.indexOfScalar(u8, after, '/') orelse after.len;
     return after[0..end];
+}
+
+test "the date of S3 signatures" {
+    try std.testing.expectEqualStrings("20261219T100000Z", &S3Disk.amzDate(1_797_674_400));
 }
 
 test "storage path hardening, signed temporary URLs, and AWS SigV4 signing" {

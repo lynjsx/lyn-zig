@@ -167,6 +167,45 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  /** lyn.liveJob follows a job that a click started, also when its events are older than the page's cursor */
+  async liveJob() {
+    const p = open('/live');
+    const asked = [];
+    const events = [
+      { id: 5, channel: 'job:1-a', payload: { status: 'completed', percent: 100, message: '', result: '', found: true } },
+      { id: 9, channel: 'job:daily-export', payload: 'Exported' },
+    ];
+    const pageFetch = global.fetch;
+    global.fetch = async (u, opts) => {
+      const url = new URL(String(u), 'http://localhost');
+      if (url.pathname !== '/_lyn/live') return pageFetch(u, opts);
+      const channels = url.searchParams.get('channels').split(',');
+      const since = Number(url.searchParams.get('since'));
+      asked.push(channels);
+      const body = JSON.stringify({ cursor: 9, events: events.filter((e) => channels.includes(e.channel) && e.id > since) });
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => body };
+    };
+    const until = async (sel, want) => {
+      for (let i = 0; i < 100 && p.text(sel) !== want; i++) await p.settle(20);
+      assert.strictEqual(p.text(sel), want);
+    };
+    window.__lyn.live.setIntervalMs(200);
+    assert.strictEqual(p.text('[id="job"]'), 'pending 0');
+    await window.__lyn.live.refresh();
+    await until('[id="status"]', 'Exported');
+    assert.ok(!asked[0].some((c) => c.startsWith('job:1')), 'no job is followed yet');
+    await p.click('[id="first"]');
+    await until('[id="job"]', 'completed 100');
+    await p.click('[id="second"]');
+    assert.strictEqual(p.text('[id="job"]'), 'pending 0', 'another job starts from the beginning');
+    const before = asked.length;
+    await window.__lyn.live.refresh();
+    const last = asked[asked.length - 1];
+    assert.ok(asked.length > before && last.includes('job:2-b') && !last.includes('job:1-a'), 'only the new job is followed');
+    assert.strictEqual(p.text('[id="job"]'), 'pending 0');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** A component whose script fails to load doesn't stop the others (one broken island never takes the page down) */
   async isolated() {
     const p = open('/isolated');
@@ -422,6 +461,40 @@ const scenarios = {
       await p.click('[id="' + id + '"]');
       assert.strictEqual(p.text('[id="' + id + '"]'), 'SECRET-' + id);
     }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
+  /** lyn.call with run() and at once, lyn.title from state, and lyn.navigate */
+  async save() {
+    const p = open('/save');
+    await p.settle(20);
+    assert.strictEqual(p.text('[id="count"]'), '12');
+    assert.strictEqual(p.text('[id="counting"]'), 'success');
+    assert.strictEqual(p.text('[id="status"]'), 'idle');
+    await p.type('[id="draft"]', 'Trip');
+    assert.strictEqual(p.document.title, 'Trip');
+    await p.click('[id="save"]');
+    assert.strictEqual(p.text('[id="status"]'), 'success');
+    assert.strictEqual(p.text('[id="data"]'), 'Trip');
+    assert.deepStrictEqual(p.calls.map((c) => c.fn), ['visits', 'saveDraft']);
+    await p.click('[id="away"]'); // another site, and not .external: nothing happens
+    assert.strictEqual(p.text('[id="status"]'), 'success');
+    await p.click('[id="go"]');
+    await p.settle(50);
+    assert.strictEqual(p.text('[id="users"]'), 'Users');
+    assert.strictEqual(p.document.title, 'Admin');
+    assert.strictEqual(new URL(global.location.href).pathname, '/admin/users');
+  },
+
+  /** Going between two pages of one nested layout keeps the layout, and its state */
+  async nestedLayouts() {
+    const p = open('/admin/users');
+    await p.click('[id="menu"]');
+    assert.strictEqual(p.text('[id="menu"]'), 'Menu open');
+    await p.click('[id="roles-link"]');
+    await p.settle(50);
+    assert.strictEqual(p.text('[id="roles"]'), 'Roles');
+    assert.strictEqual(p.text('[id="menu"]'), 'Menu open');
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 

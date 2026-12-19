@@ -263,12 +263,16 @@ const cases = [_]Case{
         }
     }.f },
 
-    .{ .name = "browser objects (DOM nodes, events, Dates) compare by identity", .js = "(() => { class El {} const a = new El(), b = new El(); return [Z.eql(a, b), Z.eql(a, a), Z.contains([a], b), Z.contains([a], a), Z.unique([a, b, a]).length, Z.eql(new Date(0), new Date(0)), Z.eql(a, {})]; })()", .server = struct {
-        fn f(a: Allocator, _: Value) !Value {
-            // Two elements are the same only when they are one element (e.target == e.currentTarget)
-            return list(a, &.{ .{ .bool = false }, .{ .bool = true }, .{ .bool = false }, .{ .bool = true }, int(2), .{ .bool = false }, .{ .bool = false } });
-        }
-    }.f },
+    .{
+        .name = "browser objects (DOM nodes, events, Dates) compare by identity",
+        .js = "(() => { class El {} const a = new El(), b = new El(); return [Z.eql(a, b), Z.eql(a, a), Z.contains([a], b), Z.contains([a], a), Z.unique([a, b, a]).length, Z.eql(new Date(0), new Date(0)), Z.eql(a, {})]; })()",
+        .server = struct {
+            fn f(a: Allocator, _: Value) !Value {
+                // Two elements are the same only when they are one element (e.target == e.currentTarget)
+                return list(a, &.{ .{ .bool = false }, .{ .bool = true }, .{ .bool = false }, .{ .bool = true }, int(2), .{ .bool = false }, .{ .bool = false } });
+            }
+        }.f,
+    },
     .{ .name = "a __proto__ key is a key: keys, eql, jsonStringify", .js = "(() => { const m = P('{\"__proto__\":{\"x\":1},\"2\":2}'); return [Z.keys(m), Z.eql(m, P('{\"2\":2,\"__proto__\":{\"x\":1}}')), Z.eql(m, P('{\"2\":2}')), Z.jsonStringify(m), Object.getPrototypeOf(m) === Object.prototype]; })()", .server = struct {
         fn f(a: Allocator, _: Value) !Value {
             return list(a, &.{ try list(a, &.{ str("__proto__"), str("2") }), .{ .bool = true }, .{ .bool = false }, str("{\"__proto__\":{\"x\":1},\"2\":2}"), .{ .bool = true } });
@@ -277,17 +281,23 @@ const cases = [_]Case{
 
     // What goes back to the server
     .{ .name = "state sent back as it came", .sends = sendNested, .js = "J(D)", .back = true, .server = same },
-    .{ .name = "state edited through the reactive proxy, sent back", .sends = sendMixed, .back = true, .js = "(() => { const s = S(D); s['7'] = 5; s.b = 9; delete s.a; s.a = 6; s['10'] = 0; return J(s); })()", .server = struct {
-        fn f(a: Allocator, d: Value) !Value {
-            var m = d.object;
-            try m.put(a, "7", int(5)); // a new key goes last
-            try m.put(a, "b", int(9)); // a key put again keeps its place
-            _ = m.orderedRemove("a");
-            try m.put(a, "a", int(6)); // removed, then put again: last
-            try m.put(a, "10", int(0));
-            return .{ .object = m };
-        }
-    }.f },
+    .{
+        .name = "state edited through the reactive proxy, sent back",
+        .sends = sendMixed,
+        .back = true,
+        .js = "(() => { const s = S(D); s['7'] = 5; s.b = 9; delete s.a; s.a = 6; s['10'] = 0; return J(s); })()",
+        .server = struct {
+            fn f(a: Allocator, d: Value) !Value {
+                var m = d.object;
+                try m.put(a, "7", int(5)); // a new key goes last
+                try m.put(a, "b", int(9)); // a key put again keeps its place
+                _ = m.orderedRemove("a");
+                try m.put(a, "a", int(6)); // removed, then put again: last
+                try m.put(a, "10", int(0));
+                return .{ .object = m };
+            }
+        }.f,
+    },
     .{ .name = "nested state edited, sent back", .sends = sendNested, .back = true, .js = "(() => { const s = S(D); s.x['3'] = 'three'; delete s.x['5']; s.x['5'] = 'again'; return J(s); })()", .server = struct {
         fn f(a: Allocator, d: Value) !Value {
             var root = d.object;
@@ -317,11 +327,17 @@ const cases = [_]Case{
     .{ .name = "integers within 2^53, any width, comptime_int", .sends = sendInts, .js = "D", .server = same },
     .{ .name = "integers past 2^53 (u64, i64, comptime_int)", .sends = sendBigInts, .js = "D", .server = same, .known = "docs/limits.md: integers past 2^53" },
     .{ .name = "floats with a fraction, f32, -0.0", .sends = sendFloats, .js = "D", .server = same },
-    .{ .name = "whole floats arrive as integers", .sends = sendWholeFloats, .js = "D", .known = "docs/limits.md: a whole float is an integer in the browser", .server = struct {
-        fn f(a: Allocator, _: Value) !Value {
-            return obj(a, &.{ .{ "two", flt(2.0) }, .{ "big", flt(1e21) }, .{ "comptime_float", flt(3.0) } }); // (std.json reads them back as integers too)
-        }
-    }.f },
+    .{
+        .name = "whole floats arrive as integers",
+        .sends = sendWholeFloats,
+        .js = "D",
+        .known = "docs/limits.md: a whole float is an integer in the browser",
+        .server = struct {
+            fn f(a: Allocator, _: Value) !Value {
+                return obj(a, &.{ .{ "two", flt(2.0) }, .{ "big", flt(1e21) }, .{ "comptime_float", flt(3.0) } }); // (std.json reads them back as integers too)
+            }
+        }.f,
+    },
     .{ .name = "@max/@min, lowered by the compiler", .js = ".{ @max(1, 2.5), @min(-3, 2) + @max(4, 9) }", .lowered = true, .server = struct {
         fn f(a: Allocator, _: Value) !Value {
             return list(a, &.{ flt(@max(1, 2.5)), int(@min(-3, 2) + @max(4, 9)) });
@@ -392,18 +408,22 @@ const cases = [_]Case{
             return list(a, &out);
         }
     }.f },
-    .{ .name = "parseFloat: std.fmt.parseFloat(f64, s) catch 0", .js = "[Z.parseFloat('1.5x'), Z.parseFloat('2.5'), Z.parseFloat('1_000.5'), Z.parseFloat('.5'), Z.parseFloat('abc')]", .server = struct {
-        fn f(a: Allocator, _: Value) !Value {
-            const ins = [_][]const u8{ "1.5x", "2.5", "1_000.5", ".5", "abc" };
-            var out: [ins.len]Value = undefined;
-            for (ins, 0..) |in, i| {
-                const x = std.fmt.parseFloat(f64, in) catch 0;
-                // (a whole float lists as the integer it arrives as)
-                out[i] = if (x == @trunc(x)) int(@intFromFloat(x)) else flt(x);
+    .{
+        .name = "parseFloat: std.fmt.parseFloat(f64, s) catch 0",
+        .js = "[Z.parseFloat('1.5x'), Z.parseFloat('2.5'), Z.parseFloat('1_000.5'), Z.parseFloat('.5'), Z.parseFloat('abc')]",
+        .server = struct {
+            fn f(a: Allocator, _: Value) !Value {
+                const ins = [_][]const u8{ "1.5x", "2.5", "1_000.5", ".5", "abc" };
+                var out: [ins.len]Value = undefined;
+                for (ins, 0..) |in, i| {
+                    const x = std.fmt.parseFloat(f64, in) catch 0;
+                    // (a whole float lists as the integer it arrives as)
+                    out[i] = if (x == @trunc(x)) int(@intFromFloat(x)) else flt(x);
+                }
+                return list(a, &out);
             }
-            return list(a, &out);
-        }
-    }.f },
+        }.f,
+    },
 
     // Strings: []const u8
     .{ .name = "len(string): UTF-8 bytes", .sends = sendUtf8, .js = "Z.len(D)", .server = struct {

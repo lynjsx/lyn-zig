@@ -1,0 +1,6 @@
+const lyn = @import("lyn");
+
+pub fn Roles() lyn.Node {
+    lyn.title("Roles");
+    return (<h1 id="roles">Roles</h1>);
+}

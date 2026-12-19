@@ -12,20 +12,54 @@ Lyn-Zig builds directly on `zig build test` with two testing tools in `src/testi
 
 ### Plain-English Mental Model: Fast In-Process Tests + Real Browser E2E
 
-- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), duplicate routes (`LYNZ010`), guards that would not run (`LYNZ011`), browser code the compiler can't translate (`LYNZ012`) and unsupported combinations such as `lyn.call` (`LYNZ013`). `lynz build` (or `lynz serve`) then has Zig compile the app, which catches type errors in your Zig.
+- **Layer 1 (Static `.lynz` check)**: `./bin/lynz check` catches JSX syntax errors (`LYNZ001`), `html=` with children (`LYNZ002`), nested state (`LYNZ003`), empty permissions (`LYNZ004`), duplicate routes (`LYNZ010`), guards that would not run (`LYNZ011`), browser code the compiler can't translate (`LYNZ012`) and unsupported combinations (`LYNZ013`). `lynz build` (or `lynz serve`) then has Zig compile the app, which catches type errors in your Zig.
 - **Layer 2 (Unit & Feature tests via `AppTester`)**: Sends real `lyn.Request` objects straight through `app.handle(&req)` — exercising your middleware pipeline, CSRF guards, rate limiters, SQLite queries, RBAC permissions, RPCs, LiveHub, and Admin Console in microseconds.
 - **Layer 3 (Headless Chrome E2E via `BrowserSession`)**: Navigates a real browser over Chrome DevTools Protocol (CDP) to verify client-side hydration, clicks, and zero JavaScript console errors.
 
 ---
 
-## Step 1: Running the Full Test Suite
+## Testing a `lynz` Project
+
+`lynz test` runs the static checks and then every `tests/*.zig`:
+
+```zig
+// tests/app_test.zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+test "only signed-in users export, and the job runs" {
+    var t = try lyn.testing.start(&@import("app").spec, .{});
+    defer t.deinit();
+
+    var denied = try t.http.rpc("startExport", "[]");
+    defer denied.deinit();
+    _ = try denied.assertRpcError(401);
+
+    var started = try t.http.actingAs("1", "").rpc("startExport", "[]");
+    defer started.deinit();
+    _ = try started.assertRpcOk();
+    try std.testing.expectEqual(@as(usize, 1), try t.runJobs(&.{"default"}));
+}
+```
+
+`lyn.testing.start` starts the whole app without a port: its pages, server functions and setup, and an empty database in memory with your migrations. It does not read `.env`; give settings as `.{ .env = "MAIL_FROM=me@x.test\n" }`.
+
+| | |
+| --- | --- |
+| `t.http.get`, `postJson`, `postForm`, `rpc(name, args_json)` | Requests, as below in Step 2 |
+| `t.http.upload("/api/upload", &.{}, &.{.{ .name = "a.txt", .data = "hello" }})` | A form with a file (its field is `file`, or your `.field`) |
+| `t.http.actingAs("1", "")` | The next requests come from user 1 |
+| `t.db()` | The database |
+| `t.runJobs(&.{"default"})` | Runs the waiting jobs and returns how many |
+| `t.host.mailer`, `t.host.perms` | The app's mailer and permissions |
+
+---
+
+## Step 1: Running Lyn-Zig's Own Test Suite
 
 From the repository root:
 
 ```bash
-# Run static .lynz checks
-./bin/lynz test
-
 # Run all Zig unit tests (src/) + full-stack E2E tests (tests/e2e_test.zig) with leak detection
 zig build test
 ```

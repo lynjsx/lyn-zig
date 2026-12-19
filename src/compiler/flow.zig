@@ -993,7 +993,7 @@ fn isHook(e: *const Expr) bool {
     if (e.kind != .call or e.kind.call.callee.kind != .member) return false;
     const m = e.kind.call.callee.kind.member;
     if (m.obj.kind != .ident or !std.mem.eql(u8, m.obj.kind.ident, "lyn")) return false;
-    for ([_][]const u8{ "state", "context", "live", "liveChannel" }) |h| if (std.mem.eql(u8, m.name, h)) return true;
+    for ([_][]const u8{ "state", "context", "live", "liveChannel", "liveJob", "call", "fetch" }) |h| if (std.mem.eql(u8, m.name, h)) return true;
     return false;
 }
 

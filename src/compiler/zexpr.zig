@@ -20,19 +20,20 @@ pub const Token = struct {
 };
 
 const keywords = [_][]const u8{
-    "and",      "or",       "orelse", "catch",   "if",        "else",   "for",    "while",     "break",  "continue",
-    "return",   "var",      "const",  "try",     "switch",    "defer",  "errdefer", "comptime", "inline", "fn",
-    "struct",   "enum",     "union",  "true",    "false",     "null",   "undefined", "unreachable", "pub", "error",
-    "anyframe", "await",    "async",  "suspend", "resume",    "nosuspend", "test", "asm",      "volatile", "allowzero",
-    "noalias",  "linksection", "threadlocal", "export", "extern", "packed", "opaque", "callconv", "usingnamespace",
+    "and",      "or",          "orelse",      "catch",   "if",     "else",      "for",       "while",       "break",          "continue",
+    "return",   "var",         "const",       "try",     "switch", "defer",     "errdefer",  "comptime",    "inline",         "fn",
+    "struct",   "enum",        "union",       "true",    "false",  "null",      "undefined", "unreachable", "pub",            "error",
+    "anyframe", "await",       "async",       "suspend", "resume", "nosuspend", "test",      "asm",         "volatile",       "allowzero",
+    "noalias",  "linksection", "threadlocal", "export",  "extern", "packed",    "opaque",    "callconv",    "usingnamespace",
 };
 
 const puncts = [_][]const u8{
     "<<|=", "<<=", ">>=", "...", "<<|", "+%=", "-%=", "*%=", "+|=", "-|=", "*|=",
-    "..",   "=>",  "==",  "!=",  "<=",  ">=",  "<<",  ">>",  "+=",  "-=",  "*=",  "/=",  "%=",  "&=",  "|=",
-    "^=",   "++",  "**",  ".*",  ".?",  "+%",  "-%",  "*%",  "+|",  "-|",  "*|",  "||",
-    "(",    ")",   "[",   "]",   "{",   "}",   ",",   ";",   ":",   ".",   "=",   "+",   "-",   "*",   "/",
-    "%",    "&",   "|",   "^",   "~",   "!",   "<",   ">",   "?",
+    "..",   "=>",  "==",  "!=",  "<=",  ">=",  "<<",  ">>",  "+=",  "-=",  "*=",
+    "/=",   "%=",  "&=",  "|=",  "^=",  "++",  "**",  ".*",  ".?",  "+%",  "-%",
+    "*%",   "+|",  "-|",  "*|",  "||",  "(",   ")",   "[",   "]",   "{",   "}",
+    ",",    ";",   ":",   ".",   "=",   "+",   "-",   "*",   "/",   "%",   "&",
+    "|",    "^",   "~",   "!",   "<",   ">",   "?",
 };
 
 pub fn isKeyword(s: []const u8) bool {
@@ -1390,7 +1391,7 @@ pub const Cond = struct {
     /// The same for every reading of one condition of the source.
     pub fn key(self: Cond) u64 {
         const e = if (self.kind == .prong) self.patterns[0].from else self.expr;
-        return (@as(u64, e.start) << 35) | (@as(u64, e.end) << 3) | @intFromEnum(self.kind);
+        return (@as(u64, e.start) << 35) | (@as(u64, e.end) << 3) | @backingInt(self.kind);
     }
 };
 
@@ -1422,16 +1423,16 @@ pub const Host = struct {
 
 /// Names the browser runtime and generated code use: a user name that is one of them gets a `$` added.
 const reserved_js = [_][]const u8{
-    "abstract", "arguments", "await",     "boolean",    "break",    "byte",     "case",    "catch",        "char",      "class",
-    "const",    "continue",  "debugger",  "default",    "delete",   "do",       "double",  "else",         "enum",      "eval",
-    "export",   "extends",   "false",     "final",      "finally",  "float",    "for",     "function",     "goto",      "if",
-    "implements", "import",  "in",        "instanceof", "int",      "interface", "let",    "long",         "native",    "new",
-    "null",     "package",   "private",   "protected",  "public",   "return",   "short",   "static",       "super",     "switch",
-    "synchronized", "this",  "throw",     "throws",     "transient", "true",    "try",     "typeof",       "var",       "void",
-    "volatile", "while",     "with",      "yield",      "let",      "undefined", "NaN",    "Infinity",     "globalThis", "window",
-    "document", "console",   "Math",      "JSON",       "Object",   "Array",    "String",  "Number",       "Boolean",   "Symbol",
-    "Promise",  "Error",     "Date",      "RegExp",     "Map",      "Set",      "async",   "of",           "get",       "set",
-    "s",        "p",         "e",         "h",          "t",        "l",        "el",      "ev",           "fn",
+    "abstract",     "arguments", "await",    "boolean",    "break",     "byte",      "case",   "catch",    "char",       "class",
+    "const",        "continue",  "debugger", "default",    "delete",    "do",        "double", "else",     "enum",       "eval",
+    "export",       "extends",   "false",    "final",      "finally",   "float",     "for",    "function", "goto",       "if",
+    "implements",   "import",    "in",       "instanceof", "int",       "interface", "let",    "long",     "native",     "new",
+    "null",         "package",   "private",  "protected",  "public",    "return",    "short",  "static",   "super",      "switch",
+    "synchronized", "this",      "throw",    "throws",     "transient", "true",      "try",    "typeof",   "var",        "void",
+    "volatile",     "while",     "with",     "yield",      "let",       "undefined", "NaN",    "Infinity", "globalThis", "window",
+    "document",     "console",   "Math",     "JSON",       "Object",    "Array",     "String", "Number",   "Boolean",    "Symbol",
+    "Promise",      "Error",     "Date",     "RegExp",     "Map",       "Set",       "async",  "of",       "get",        "set",
+    "s",            "p",         "e",        "h",          "t",         "l",         "el",     "ev",       "fn",
 };
 
 fn needsRename(name: []const u8) bool {
@@ -1476,6 +1477,9 @@ pub const Emitter = struct {
     rest: ?[]const Guard = null,
     /// What is being called
     callee: ?*const Expr = null,
+    /// The component's lyn.call and lyn.fetch variables: `saved.data` is `__s.saved$data`
+    calls: []const []const u8 = &.{},
+    call_member: bool = false,
 
     pub const JsxHook = struct {
         ctx: *anyopaque,
@@ -2351,7 +2355,23 @@ pub const Emitter = struct {
         };
     }
 
+    fn isCall(self: *const Emitter, e: *const Expr) bool {
+        if (e.kind != .ident or self.isLocal(e.kind.ident)) return false;
+        for (self.calls) |c| if (std.mem.eql(u8, c, e.kind.ident)) return true;
+        return false;
+    }
+
     fn member(self: *Emitter, e: *const Expr, obj: *const Expr, name: []const u8) EmitError!void {
+        if (self.isCall(obj)) {
+            for ([_][]const u8{ "data", "status", "err", "loading", "progress", "err_data", "code" }) |f| {
+                if (std.mem.eql(u8, f, name)) break;
+            } else return self.failFmt(e.start, "a call has data, status, err, loading, progress, err_data, code and run(), not '{s}'", .{name});
+            self.call_member = true;
+            defer self.call_member = false;
+            try self.expr(obj);
+            try self.w("$");
+            return self.w(name);
+        }
         // (`rows.get` in rows.get(1) is a function, not a value)
         if (self.callee != e) if (self.host) |h| if (try h.field(h.ctx, self, e)) return;
         if (rootName(obj)) |root| if (!self.isLocal(root)) {
@@ -2419,13 +2439,13 @@ pub const Emitter = struct {
     /// `lyn.<name>(...)` in browser code: the `__pe.zig` helper of that name. Bare names are the ones the docs show
     /// without `lyn.` (`formatNumber(...)`, `zIndexNext(...)`, `isAllowed(...)`).
     const lyn_helpers = [_][]const u8{
-        "len",     "eql",      "append",   "slice",   "concat",    "filter",    "map",      "find",       "any",          "all",
-        "count",   "sum",      "sumBy",    "sort",    "reverse",   "unique",    "range",    "keys",       "values",       "entries",
-        "removeAt", "trim",    "trimLeft", "trimRight", "toLower", "toUpper",   "capitalize", "startsWith", "endsWith",   "contains",
-        "indexOf", "split",    "join",     "replace", "repeat",    "substr",    "padLeft",  "padRight",   "slugify",      "fmt",
-        "formatNumber", "parseInt", "parseFloat", "str", "int",    "float",     "bool",     "min",        "max",          "abs",
-        "floor",   "ceil",     "round",    "sqrt",    "pow",       "clamp",     "jsonStringify", "jsonParse", "urlEncode", "urlDecode",
-        "zIndex",  "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "pagePath",
+        "len",          "eql",        "append",        "slice",         "concat",    "filter",   "map",           "find",       "any",       "all",
+        "count",        "sum",        "sumBy",         "sort",          "reverse",   "unique",   "range",         "keys",       "values",    "entries",
+        "removeAt",     "trim",       "trimLeft",      "trimRight",     "toLower",   "toUpper",  "capitalize",    "startsWith", "endsWith",  "contains",
+        "indexOf",      "split",      "join",          "replace",       "repeat",    "substr",   "padLeft",       "padRight",   "slugify",   "fmt",
+        "formatNumber", "parseInt",   "parseFloat",    "str",           "int",       "float",    "bool",          "min",        "max",       "abs",
+        "floor",        "ceil",       "round",         "sqrt",          "pow",       "clamp",    "jsonStringify", "jsonParse",  "urlEncode", "urlDecode",
+        "zIndex",       "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "pagePath",
     };
     const bare_helpers = [_][]const u8{ "formatNumber", "parseInt", "parseFloat", "zIndex", "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "is_allowed" };
 
@@ -2440,6 +2460,19 @@ pub const Emitter = struct {
     }
 
     fn call(self: *Emitter, e: *const Expr, callee: *const Expr, list: []const *Expr) EmitError!void {
+        if (callee.kind == .member and std.mem.eql(u8, callee.kind.member.name, "run") and self.isCall(callee.kind.member.obj)) {
+            if (!self.async_ok or self.lambda_depth > 0) return self.fail(e.start, "run() belongs in an event handler");
+            const name = callee.kind.member.obj.kind.ident;
+            const idx = for (self.calls, 0..) |c, i| {
+                if (std.mem.eql(u8, c, name)) break i;
+            } else unreachable;
+            try self.out.print(self.arena, "(await __s.__call({d}", .{idx});
+            for (list) |x| {
+                try self.w(", ");
+                try self.expr(x);
+            }
+            return self.w("))");
+        }
         const path = try self.dottedPath(callee);
         if (path) |p| {
             // Markup an if can return: nothing, and text
@@ -2450,6 +2483,37 @@ pub const Emitter = struct {
                 if (std.mem.startsWith(u8, p, "lyn.") and std.mem.indexOfScalarPos(u8, p, 4, '.') == null) {
                     const name = p[4..];
                     if (isLynHelper(name)) return self.helperCall(name, list);
+                    if (std.mem.eql(u8, name, "navigate")) {
+                        if (!self.async_ok) return self.fail(e.start, "lyn.navigate belongs in an event handler");
+                        if (list.len < 1 or list.len > 2) return self.fail(e.start, "write it as lyn.navigate(\"/path\") or lyn.navigate(\"/path\", .{ .replace = true })");
+                        if (list.len == 2) switch (list[1].kind) {
+                            .anon_struct => |fields| for (fields) |f| {
+                                const known = for ([_][]const u8{ "replace", "shallow", "reload", "title", "external" }) |k| {
+                                    if (std.mem.eql(u8, k, f.name)) break true;
+                                } else false;
+                                if (!known) return self.failFmt(f.value.start, "lyn.navigate has the options replace, shallow, reload, title and external, not '{s}'", .{f.name});
+                            },
+                            .anon_list => |items| if (items.len > 0) return self.fail(list[1].start, "the options of lyn.navigate are .{ .replace = true }"),
+                            else => return self.fail(list[1].start, "the options of lyn.navigate are .{ .replace = true }"),
+                        };
+                        // This site only, unless .external = true: the address is often from data
+                        try self.w("__lyn.navigate(");
+                        try self.expr(list[0]);
+                        try self.w(", {");
+                        var external = false;
+                        if (list.len == 2 and list[1].kind == .anon_struct) for (list[1].kind.anon_struct) |f| {
+                            if (std.mem.eql(u8, f.name, "external")) {
+                                if (f.value.kind != .bool_lit) return self.fail(f.value.start, ".external is true or false");
+                                external = f.value.kind.bool_lit;
+                                continue;
+                            }
+                            try self.w(f.name);
+                            try self.w(": ");
+                            try self.expr(f.value);
+                            try self.w(", ");
+                        };
+                        return self.w(if (external) "})" else "sameOrigin: true})");
+                    }
                     if (std.mem.eql(u8, name, "is_allowed")) return self.helperCall("isAllowed", list);
                     return self.failFmt(e.start, "lyn.{s} is not a browser helper (see docs/zig-in-the-browser.md)", .{name});
                 }

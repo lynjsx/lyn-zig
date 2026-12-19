@@ -432,7 +432,6 @@ pub const HmrHub = struct {
             return;
         }
 
-
         self.clearError();
     }
 
