@@ -45,7 +45,7 @@ Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection 
 `lynz new` makes an app that `lynz serve` runs and `lynz build` turns into `dist/app`, with no `build.zig` of its own. To write your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.4.1   # use the release tag you want
+zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.5.0   # use the release tag you want
 ```
 
 Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* package name: if it is missing or wrong, `zig build` stops and prints the value to use. For a local checkout, use `.path` instead of `.url` and `.hash`:
@@ -57,7 +57,7 @@ Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* 
     .fingerprint = 0x542b89b0369aa47b, // the value zig prints for .my_app
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.4.1", .hash = "..." },
+        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.5.0", .hash = "..." },
         // or: .lyn = .{ .path = "../lyn-zig" },
     },
     .paths = .{""},

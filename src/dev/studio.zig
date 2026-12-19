@@ -853,7 +853,7 @@ pub const Studio = struct {
         for (uikit_mod.BUILTINS) |b| {
             try jw.write(.{
                 .name = b.name,
-                .version = "0.4.1",
+                .version = "0.5.0",
                 .category = "Data & Layout",
                 .description = b.summary,
                 .tags = &[_][]const u8{ "lynz", "zero-dep" },
