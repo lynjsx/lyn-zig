@@ -517,6 +517,8 @@ pub const PageSetup = struct {
     permission_ctx_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?*anyopaque = null,
     setup_ctx: ?*anyopaque = null,
     csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
+    /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser
+    grants_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 = null,
 };
 
 /// Renders page component `render` into a whole document, with its layout, its islands' JavaScript and what of the
@@ -554,6 +556,7 @@ pub fn renderPage(setup: *const PageSetup, title: []const u8, status: u16, rende
     pg.spa = setup.spa;
     pg.status = status;
     if (setup.csp_nonce_for) |f| pg.csp_nonce = f(req);
+    if (setup.grants_for) |f| pg.permissions_json = f(setup.setup_ctx, req);
     if (setup.layout != null) pg.layout_name = "Layout";
     if (setup.stylesheet_href) |href| {
         const link = try std.fmt.allocPrint(a, "<link rel=\"stylesheet\" href=\"{s}\">", .{href});
