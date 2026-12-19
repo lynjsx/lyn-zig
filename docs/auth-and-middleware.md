@@ -168,7 +168,7 @@ pub fn LoginPage() lyn.Node {
 }
 ```
 
-`attempt` checks the password, starts a new session and sets its cookie. It allows ten tries a minute for an address and account (`error.TooManyAttempts`), and takes as long for an unknown account as for a wrong password. To sign in a user you identified in another way, call `lyn.auth.login(req, user_id)`.
+`attempt` checks the password, starts a new session and sets its cookie. It allows ten tries a minute for an address and account (then `error.TooManyAttempts`, which the visitor gets as a `429`), and takes as long for an unknown account as for a wrong password. To sign in a user you identified in another way, call `lyn.auth.login(req, user_id)`.
 
 ### The current user
 

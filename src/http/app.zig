@@ -433,8 +433,10 @@ pub const App = struct {
 };
 
 /// A request body that isn't JSON, or is too deep or too big for `parseJsonBody`, is the client's mistake: `400` with
-/// `{"error": ...}` when the handler returns the error (`try req.parseJsonBody(...)`), never a `500`. Other errors go on.
+/// `{"error": ...}` when the handler returns the error (`try req.parseJsonBody(...)`), never a `500`. Signing in too
+/// often (`error.TooManyAttempts` of `lyn.auth.attempt`) is a `429`. Other errors go on.
 pub fn badInput(req: *Request, err: anyerror) anyerror!Response {
+    if (err == error.TooManyAttempts) return Response.tooManyAttempts(req.allocator);
     const message = switch (err) {
         error.InvalidJson => "{\"error\":\"Invalid JSON body\"}",
         error.JsonTooDeep => "{\"error\":\"JSON body nested too deeply\"}",
@@ -754,6 +756,33 @@ test "a body that isn't JSON is a 400 with {\"error\"} on every path, never a 50
     var res = try app.handle(&ok);
     defer res.deinit();
     try std.testing.expectEqualStrings("{\"n\":2.5,\"s\":\"\u{e9}\"}", res.body);
+}
+
+fn tooOften(_: ?*anyopaque, _: *Request) anyerror!Response {
+    return error.TooManyAttempts;
+}
+
+fn tooOftenCalled(_: ?*anyopaque, _: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc_mod.RpcResult {
+    return error.TooManyAttempts;
+}
+
+test "signing in too often is a 429, not a 500, in an endpoint and in a server function" {
+    const a = std.testing.allocator;
+    var app = App.init(a);
+    defer app.deinit();
+    try app.routes.addEndpoint("POST", "/api/login", "login", tooOften, null);
+    try app.rpc.register(.{ .name = "signIn", .handler = tooOftenCalled });
+    for ([_][]const u8{ "/api/login", "/_lyn/rpc" }) |path| {
+        var req = try Request.init(a, "POST", path);
+        defer req.deinit();
+        try req.addHeader("X-Lyn-Rpc", "1");
+        try req.addHeader("Content-Type", "application/json");
+        req.body = "{\"fn\":\"signIn\",\"args\":[]}";
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(u16, 429), res.status);
+        try std.testing.expectEqualStrings("60", res.getHeader("Retry-After").?);
+    }
 }
 
 test "API clients get the JSON 404 even when the app has its own NotFound page (DC-22)" {
