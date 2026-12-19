@@ -39,7 +39,45 @@ Supported field syntax in `src/schedule/schedule.zig`:
 
 ---
 
-## Step 1: Registering Scheduled Tasks in Zig
+## Scheduled Tasks in a `lynz` Project
+
+Name the tasks in the setup file. Times are UTC.
+
+```zig
+// app/setup.zig
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    _ = (try s.scheduler.call("prune", "", prune, s.auth)).dailyAt("03:30").noOverlap();
+    _ = (try s.scheduler.call("digest", "0 9 * * 1-5", digest, null)).noOverlap();
+}
+
+fn prune(raw: ?*anyopaque) !void {
+    const auth: *lyn.auth.AuthManager = @ptrCast(@alignCast(raw.?));
+    _ = auth.pruneExpired(lyn.running.nowSec());
+}
+
+fn digest(_: ?*anyopaque) !void {
+    const a = std.heap.smp_allocator;
+    a.free(try lyn.queue.dispatch(a, "export_invoices", .{ .month = "2026-12" }, .{ .unique_key = "digest" }));
+}
+```
+
+```bash
+lynz schedule:list             # the tasks and their rules
+lynz schedule:work             # runs them every minute, until Ctrl-C
+lynz schedule:run              # once: what is due this minute (for a system crontab)
+lynz schedule:run digest       # one task, now
+```
+
+With a `DB_PATH`, a task runs once for each minute it is due, however many processes run the schedule. `noOverlap()` is a lock in the database: a run is skipped while the one before it is still going, also on another process.
+
+`lynz serve --work` runs the schedule inside the server; `./dist/app schedule:work` does it without `lynz`.
+
+---
+
+## The Library: Registering Scheduled Tasks in Your Own Binary
 
 Pair `Scheduler` with `lyn.auth.AuthManager` (session pruning) or `lyn.queue.Queue` (dispatching heavy work so each cron tick finishes in milliseconds):
 
@@ -86,28 +124,17 @@ pub fn runSchedulerTick(
 
 ### How `noOverlap()` Works
 
-When `.noOverlap()` sets `without_overlapping = true`, `Scheduler.runDue` checks `t.running` before executing the callback. While the task is running (`t.running = true; defer t.running = false;`), any overlapping tick skips that task cleanly instead of stacking up duplicate database or report jobs.
+A tick that comes while the task still runs skips it, instead of stacking up duplicate work. After `Scheduler.attachDb(conn)` the lock is a row of `_lyn_schedule` that the process renews while the task runs, so it holds between processes and ends if the process dies.
 
 ---
 
-## Step 2: Running Schedules from the CLI
-
-```bash
-# List registered scheduled tasks
-./bin/lynz schedule:list
-
-# Evaluate and run all due tasks once (suitable for a 1-minute OS cron or Kubernetes CronJob)
-./bin/lynz schedule:run
-
-# Run the built-in 60-second scheduler daemon
-./bin/lynz schedule:work
-```
-
-For production Linux servers using a single system `crontab` line, trigger your binary once per minute:
+## A System Crontab Instead of `schedule:work`
 
 ```cron
-* * * * * /usr/local/bin/lynz schedule:run /srv/my-app >> /var/log/lynz-schedule.log 2>&1
+* * * * * cd /srv/my-app && ./dist/app schedule:run >> /var/log/my-app-schedule.log 2>&1
 ```
+
+Use one or the other. If both run, a task still runs once a minute, as long as the app has a `DB_PATH`.
 
 ---
 
@@ -129,8 +156,9 @@ For production Linux servers using a single system `crontab` line, trigger your 
 | `everyFiveMinutes()` | `"*/5 * * * *"` | Minutes `0, 5, 10, ..., 55` |
 | `hourly()` | `"0 * * * *"` | Top of every hour (`:00`) |
 | `daily()` | `"0 0 * * *"` | Daily at `00:00` UTC |
+| `dailyAt("03:30")` | `"30 3 * * *"` | Daily at that time, UTC |
 | `weekdays()` | `"0 9 * * 1-5"` | Monday–Friday at `09:00` UTC |
-| `noOverlap()` | sets `without_overlapping = true` | Skips re-entry while a previous invocation is still active |
+| `noOverlap()` | sets `without_overlapping = true` | Skips a run while the one before it is still going |
 
 ### `Scheduler` Methods
 
@@ -138,7 +166,11 @@ For production Linux servers using a single system `crontab` line, trigger your 
 | --- | --- | --- |
 | `Scheduler.init(allocator)` / `deinit()` | constructor / cleanup | Initializes and frees the task list. |
 | `Scheduler.call(name, cron_expr, cb, ctx)` | `!*ScheduledTask` | Registers a `TaskFn` and returns a pointer for fluent chaining. |
-| `Scheduler.runDue(dt)` | `!usize` | Runs every due (and non-overlapping) task, incrementing `t.runs`, and returns how many executed. |
+| `Scheduler.attachDb(conn)` | `!void` | Shares the runs and the locks with every process that has this database. |
+| `Scheduler.tick(io, now_sec)` | `!usize` | Starts what is due this minute, once among all processes. |
+| `Scheduler.work(io, stop)` | `!void` | Ticks every minute until `stop` is set. |
+| `Scheduler.runNow(io, name, now_sec)` | `!bool` | Runs one task now; `false` without a task of that name, or while it is locked. |
+| `Scheduler.runDue(dt)` | `!usize` | Runs every due (and non-overlapping) task here and now, and returns how many executed. |
 
 ---
 

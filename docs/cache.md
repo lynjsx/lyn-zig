@@ -8,8 +8,46 @@ In this guide you will learn:
 
 1. How to use `MemoryCache` with TTL expiration, atomic integer counters, and **tag-based invalidation** (`putTagged` / `flushTag`).
 2. How to persist cached entries across restarts in SQLite with `DatabaseCache` (`_lyn_cache`).
-3. How to speak directly to Redis over TCP using Lyn-Zig's zero-dependency **RESP2** client (`RedisResp2`).
+3. How to keep the cache in files or in Redis, with TLS and a password, through settings in `.env`.
 4. How to implement the **cache-aside pattern** safely without leaking heap memory.
+
+## The Cache of a `lynz` Project
+
+`lyn.cache.remember` gives the kept value, or runs the function and keeps what it returns:
+
+```zig
+pub fn visits(allocator: std.mem.Allocator) !i64 {
+    return lyn.cache.remember(i64, allocator, "visits", 60, countVisits, .{});
+}
+
+fn countVisits() !i64 {
+    return 42; // a slow query
+}
+```
+
+The value can be anything that can be JSON; the last argument is a tuple with the function's arguments. An error is not kept.
+
+```zig
+try lyn.cache.put("motd", "Closed on Monday", 3600); // seconds; null keeps it
+const motd = try lyn.cache.get(allocator, "motd"); // ?[]u8
+try lyn.cache.forget("motd");
+const n = try lyn.cache.increment("hits", 1, 60);
+```
+
+`.env` says where it is kept:
+
+```bash
+CACHE_STORE=redis           # memory (default), file, database, redis
+CACHE_PREFIX=myapp:
+CACHE_PATH=storage/cache    # file
+REDIS_ADDR=127.0.0.1:6379   # redis
+REDIS_USERNAME=
+REDIS_PASSWORD=secret
+REDIS_DB=0
+REDIS_TLS=true
+```
+
+`memory` is one process's own: with `--split`, several servers or a worker, use `database` (one machine) or `redis`.
 
 ### Plain-English Mental Model: Choosing the Right Cache Store
 
@@ -17,7 +55,8 @@ In this guide you will learn:
 | --- | --- | --- | --- | --- |
 | `MemoryCache` | Process RAM (`StringHashMapUnmanaged`) | No | No | Single-binary apps, hot fragments, counters, tagged invalidation. |
 | `DatabaseCache` | SQLite `_lyn_cache` table | Yes | Within shared DB | Zero-infra persistent caching on a single server. |
-| `RedisResp2` | External Redis / Valkey server over TCP | Configurable | Yes | Multi-node deployments and `--split` microservices. |
+| `FileCache` | Files in a folder | Yes | Processes of one machine | A cache without a database. |
+| `RedisCache` | External Redis / Valkey server, also over TLS | Configurable | Yes | Multi-node deployments and `--split` microservices. |
 
 ---
 
@@ -103,7 +142,7 @@ pub fn cacheAsideUserSummary(
 
 ---
 
-## Step 3: Pure-Zig TCP Redis Client (`RedisResp2`)
+## Step 3: The Redis Protocol (`RedisResp2`)
 
 Redis uses a simple text protocol called **RESP2** (REdis Serialization Protocol). For example, `SET foo bar` on the wire is:
 
@@ -154,6 +193,9 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 | `DatabaseCache.ensureTable` | `()` | `!void` (creates `_lyn_cache` if missing). |
 | `DatabaseCache.put` | `(key, val, ttl_sec: ?i64, now_sec: i64)` | `!void` |
 | `DatabaseCache.get` | `(allocator, key, now_sec: i64)` | `!?[]u8` (owned slice — caller must free!). |
+| `lyn.cache.remember` | `(T, allocator, key, ttl_sec: ?i64, load, args)` | `!T` (the kept value, or that of `load`). |
+| `lyn.cache.get` / `put` / `forget` / `increment` | see above | The running app's store. |
+| `RedisCache.command` | `(allocator, args)` | `!Reply` (any other Redis command, with the store's address, password and TLS). |
 | `RedisResp2.encodeCommand` | `(allocator, args: []const []const u8)` | `![]u8` |
 | `RedisResp2.sendCommand` | `(allocator, io, host, port, args)` | `![]u8` (at most 10 s; `sendCommandTimeout` takes your own limit in ms). |
 
@@ -170,7 +212,8 @@ pub fn writeToRedis(allocator: std.mem.Allocator, io: std.Io) !void {
 
 - Never cache user-specific private data under a shared global key like `"dashboard:data"`. Always namespace private cache keys with the user or tenant ID, such as `"dashboard:user:42"`, so User B can never receive User A's cached HTML or JSON.
 - Protect Redis ports (`6379`) on a private VPC or loopback interface (`127.0.0.1`), never exposed directly to the public internet.
-- `RedisResp2` speaks plain TCP: there is no TLS. A server that stops answering gives an error after 10 seconds; only the time to connect is up to the operating system. Keep Redis on the same machine or a trusted private network, and use a local TLS tunnel (such as `stunnel`) for a managed Redis that requires TLS.
+- `RedisCache` speaks TLS with `REDIS_TLS=true`, and checks the certificate. The lower-level `RedisResp2.sendCommand` is plain TCP: only for Redis on the same machine or a private network.
+- `RedisCache` opens a connection for each command. `remember` has no lock: when a busy key runs out, several requests may compute it at once.
 
 ---
 

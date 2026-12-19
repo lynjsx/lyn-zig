@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the nine current architectural limits of Lyn-Zig `v0.4.1`, why each exists, and the cleanest workaround today.
+Honest engineering documentation tells you clearly what a framework does well **and** where its current boundaries lie — before you invest weeks into a project. This page explains the current limits of Lyn-Zig, why each exists, and the cleanest workaround today.
 
 ---
 
@@ -19,7 +19,7 @@ Honest engineering documentation tells you clearly what a framework does well **
 - **Current Limit**:
   - **SQLite3** runs natively out of the box via direct C ABI declarations (`src/db/db.zig`, linked via `-Dsqlite=true` default).
   - **PostgreSQL, MySQL, and SQL Server (`sqlsrv`)** are supported in the **SQL Dialect & QueryBuilder layer** (correct identifier quoting `"col"` / `` `col` `` / `[col]`, parameter placeholders `$1` / `?` / `@p1`, and `FOR UPDATE`), while direct pure-Zig TCP wire-protocol drivers for Postgres and MySQL are planned as optional future modules.
-- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. When scaling horizontally across multiple nodes, pair SQLite read-local services or `--split` workers with `RedisResp2` caching and `S3Disk` object storage — or wrap your preferred Postgres client inside a Zig server function.
+- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. The processes of one app (`--split`, `queue:work`, replicas) share one database file, so they must run on the same machine. `CACHE_STORE=redis` and `S3Disk` work across machines; jobs, sessions, schedules and live channels don't, until there is a driver for a database server.
 
 ---
 
@@ -43,22 +43,21 @@ Honest engineering documentation tells you clearly what a framework does well **
 
 - **Current Limit**:
   - `lyn.HttpServer` speaks native HTTP/1.1 over TCP; it does not terminate TLS/HTTPS directly.
-  - `LiveHub`'s default `.memory` transport broadcasts version increments within a single process.
+  - Live channels reach every process that uses the same `DB_PATH`, so the processes of one machine. Without a database they stay within one process. There is no Redis or Mercure transport.
 - **Workaround**:
   - Place **Caddy**, **Nginx**, or **Cloudflare Tunnel** in front of `lyn.HttpServer` for automatic TLS 1.3 + HTTP/2 + HTTP/3, list the proxy in `app.trusted_proxies`, and set `app.security_headers = .{ .hsts_max_age = 31536000 }` (HSTS is only sent on requests that arrived over HTTPS).
-  - For multi-replica real-time fan-out, use `RedisResp2` / Mercure transport hooks alongside `--split` microservices.
+  - Set `DB_PATH` when the app runs as more than one process.
 
 ---
 
-## 6. Outbound Connections: No TLS for SMTP and Redis; No HTTP Mail Drivers
+## 6. Outgoing Connections
 
 - **Current Limit**:
-  - `Mailer.sendSmtp` and `RedisResp2` connect over plain TCP. There is no TLS/STARTTLS. A server that stops answering gives an error after 30 seconds (SMTP) or 10 seconds (Redis), but the time to connect is up to the operating system.
-  - Because a password must not travel in clear text, `sendSmtp` refuses SMTP AUTH to any server that is not on loopback (`error.SmtpAuthRequiresTls`).
-  - The Resend, Postmark and Mailgun transports are not implemented: `mailer.send` returns `error.TransportNotImplemented`. Only the JSON body (`Mailer.buildApiPayload`) is provided.
+  - `lyn.http`, mail, S3, OAuth and Redis open a new connection for each call: nothing is kept alive, and there is no HTTP/2.
+  - `lyn.http` refuses this machine and private networks, unless the call says `.allow_private = true`.
+  - Certificates are checked against the system's list. `LYN_CA_FILE` names a file with more of them (a company's own CA).
   - Each open `/_lyn/hmr` SSE connection keeps one server thread (development only; local requests only, and counted in the 512-connection cap).
-- **Why**: Zig 0.17.1's `std.Io.Threaded` cannot yet connect with a timeout. Rather than pretend, Lyn-Zig reports these gaps as errors.
-- **Workaround**: Run a local mail relay (Postfix, or `stunnel` in front of your provider) and a local or private-network Redis; call them on `127.0.0.1`. Send through HTTP mail APIs with your own HTTPS client using `buildApiPayload`. Send mail from a queue job (see [Queue](queue.md)), so a slow mail server never blocks a web request.
+- **Workaround**: Make slow calls in a queue job (see [Queue](queue.md)), so another server never blocks a web request.
 
 ---
 
@@ -101,14 +100,14 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 | Not yet | What happens | Do this instead |
 | --- | --- | --- |
-| `lyn.call(...)` in a component | `LYNZ013` | Call the server function in an event handler (`saved = save(draft)`), or keep a value fresh with `lyn.live("channel", load())`. |
-| More than one layout (nested layouts) | Only `pages/layout.lynz` wraps pages | Put shared sections in components and use them in each page. |
 | A component tag inside markup the browser renders (a `lyn.map` or `if` that uses state, or the returns of a component whose state decides what it returns) | `LYNZ013` | Write the markup inline, or render the component outside the reactive block. |
 | Browser helpers such as `formatNumber(...)` or `lyn.sum(...)` directly in markup (`{formatNumber(total, 2)}`) | `lynz check` passes, but the build fails: `use of undeclared identifier 'formatNumber'` | Use them in event handlers and store the result in state. |
-| `//lyn:service` forwarding (`LYN_SPLIT_SERVICES`, `--service`) | The app runs every function itself | Wire `Mesh` yourself ([Microservices](microservices.md)). |
+| The visitor's cookies, address and headers in a `//lyn:service` function that runs in its own process | It gets only the user's id (`req.user_id`) and its arguments | Pass what it needs as arguments. |
+| `lyn.live(...)` with a server function that takes an allocator or a request | The build fails: it is called without arguments of that kind | Use `std.heap.smp_allocator` in it, or `lyn.call`. |
+| OpenID Connect discovery, WebAuthn | Only the four built-in OAuth providers, or an `OAuthProvider` whose addresses you fill in | |
 | The `pages` key of `lyn.json` | Ignored: pages are always `<sources>/pages/` | Keep pages in `ui/pages/`. |
 | Importing your own `.zig` files from a `.lynz` file by relative path | `lynz check` passes, the build fails with `unable to load` | Import them in the setup file and reach them as `@import("bootstrap")` ([Projects](projects.md#the-apps-setup-bootstrap)). |
-| `std.Io` in server functions and endpoints | Not passed in | Keep `s.io` from the project's setup. |
+| `std.Io` as a parameter of server functions and endpoints | Not passed in | Use `lyn.running.io.?`. |
 
 ---
 
@@ -116,12 +115,12 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 | Area | Available Today (`v0.4.1`) | Planned Roadmap |
 | --- | --- | --- |
-| Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | `lyn.call`, nested layouts, more of Zig in the browser (section 9) |
+| Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | More of Zig in the browser (section 9) |
 | SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |
 | Auth, PBKDF2, Sessions, OAuth PKCE, RBAC | Complete (7 `lyn_*` SQL tables) | WebAuthn / Passkey helpers |
 | Admin Console (`/_lyn/admin`) & Studio | Complete (9 renderers, CSV, RBAC) | Custom chart themes & audit export |
-| Microservices (`Mesh`, `split:plan`), Queue, Cron, S3 SigV4 | Libraries complete, zero-dependency; `lynz serve` doesn't forward `//lyn:service` yet | Forwarding in the app `lynz` builds; HTTP/2 client pool for the mesh |
-| Mail (SMTP) & Redis clients | Plain TCP, loopback AUTH only | TLS/STARTTLS, connect timeouts, HTTP mail API drivers |
+| Microservices (`serve --split`), Queue, Cron, S3 | Work in the app `lynz` builds, on one machine | Several machines (needs a database server); HTTP/2 client pool for the mesh |
+| Mail (SMTP, Resend, Postmark, Mailgun), Redis, outgoing HTTPS | TLS with checked certificates, time and size limits | Kept-alive connections |
 | LSP 3.17 (`lynz lsp`) & VS Code Extension | Diagnostics, hover, completion, symbols | Cross-file go-to-definition & rename |
 
 ---
@@ -131,14 +130,14 @@ Recursion and big inputs fail the one request, never the server. These are the l
 | Boundary | Applies During SSR (Zig Server)? | Applies in Browser JS? | Recommended Pattern |
 | --- | --- | --- | --- |
 | Zig `0.17.1+` `std.Io` | Yes | No | Pin Zig `0.17.1+` locally and in CI (`mlugg/setup-zig@v2`). |
-| Native SQLite3 vs. Postgres/MySQL wire drivers | Yes | No | Use WAL SQLite3 natively; scale out with `--split` + `RedisResp2` + `S3Disk`. |
+| Native SQLite3 vs. Postgres/MySQL wire drivers | Yes | No | Use WAL SQLite3 natively, with every process on one machine. |
 | JSON-serializable state (`lyn.state` / `lyn.context`) | Initial serialization | Hydration & updates | Keep handles in server `ctx`; pass scalar IDs and display structs across JSON. |
 | Browser expression lowering (`__pe.zig.*`) | No (full Zig works in SSR & RPCs) | Yes | Keep UI formatting in handlers; call a top-level `pub fn` RPC for systems Zig. |
 | Integers past 2^53, whole floats, unordered hash maps | Serialization | Hydration & updates | Send big integers as strings; use `ArrayHashMap`/`ObjectMap` and `orderedRemove` for ordered maps. |
 | NaN/inf, bytes that aren't UTF-8 | Serialization (`encodeValue`) | Reads `null` and U+FFFD | Write JSON with `lyn.rpc.encodeValue` / `Response.jsonValue`, not `std.json` directly. |
 | Render depth, JSON depth, header count | Yes | No | See [section 8](#8-depth-and-size-limits). |
 | HTTPS / TLS termination | Yes (`lyn.HttpServer` is HTTP/1.1) | Browser sees HTTPS | Put Caddy, Nginx, or Cloudflare Tunnel in front, set `app.trusted_proxies`, and enable HSTS. |
-| Outbound SMTP / Redis (no TLS) | Yes | No | Use a local relay or TLS tunnel on `127.0.0.1`; send mail from queue jobs. |
+| A new outgoing connection for every call | Yes | No | Send mail and call other servers from queue jobs. |
 
 ### What Reaches the Browser (Security)
 

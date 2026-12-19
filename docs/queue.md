@@ -9,19 +9,88 @@ Lyn-Zig's built-in **Durable Job Queue (`src/queue/queue.zig`)** moves slow task
 1. How `Queue` stores jobs in memory or durably in SQLite (`_lyn_jobs`).
 2. How priority queues, delayed execution (`delay_sec`), and `unique_key` deduplication work.
 3. How **crash-safe 5-minute worker leases**, **exponential backoff retries** (`2^attempts` seconds), and **dead-letter recovery** (`retryFailed`) keep jobs reliable.
-4. How to report live `0`–`100%` job progress (`JobContext.progress`) and push updates to the browser via `LiveHub`.
-5. How to operate queues from the CLI (`queue:status`, `queue:work`, `queue:failed`, `queue:retry`).
+4. How a component shows the live `0`–`100%` progress of a job (`lyn.liveJob`).
+5. How to run and look after the jobs from the CLI (`queue:work`, `queue:status`, `queue:failed`, `queue:retry`, `queue:forget`).
 
 ### Plain-English Mental Model: Why Leases & Backoff Matter
 
-- **Worker Lease (`reserved_until_sec = now + 300`)**: When a worker starts processing a job, it claims a 5-minute lease. If the worker crashes or loses power halfway through, another worker sees the expired lease after 5 minutes and safely picks the job up again.
+- **Worker Lease**: A worker holds a job under a 5-minute lease, which it renews while the handler runs, so a long job stays its own. If the worker dies, the lease runs out and another worker takes the job: a job may run twice, so make its work safe to repeat.
 - **Exponential Backoff**: If a third-party email API is temporarily down, retrying 10 times in 1 millisecond just hammers a broken server. Instead, `Queue` waits `2^1 = 2s`, `2^2 = 4s`, `2^3 = 8s`, ... (capped at `2^10 = 1024s`) between attempts.
 - **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`.
 - **Jobs Wait for `COMMIT`**: If you `dispatch` while a database transaction is open on the attached connection (`conn.begin(...)` or a raw `BEGIN`), the job row is written in that transaction and the job is **held**: no worker runs it until the transaction commits, and it disappears if the transaction rolls back. So a "send receipt" job never runs for an order that was never saved.
 
 ---
 
-## Step 1: Registering Handlers, Dispatching Jobs & Reporting Live Progress
+## Jobs in a `lynz` Project
+
+A job is a function that gets its arguments as a struct. `lynz make:job ExportInvoices` writes one and registers it.
+
+```zig
+// app/jobs/invoices.zig
+const lyn = @import("lyn");
+
+pub const Args = struct { month: []const u8 };
+
+pub fn run(job: *lyn.queue.JobContext, args: Args) !void {
+    try job.progress(10, "Reading invoices", null);
+    // ... the slow work for args.month ...
+    _ = args;
+    try job.progress(100, "Ready", "{\"rows\":412}");
+}
+```
+
+```zig
+// app/setup.zig
+const lyn = @import("lyn");
+pub const invoices = @import("jobs/invoices.zig");
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    try s.queue.on("export_invoices", invoices.run);
+}
+```
+
+`lyn.queue.dispatch` queues it and returns a signed reference. `lyn.liveJob(ref)` shows that job: `status` (`pending`, `running`, `completed`, `failed`), `percent`, `message`, `result` (JSON text) and `found`.
+
+```zig
+// ui/pages/export.lynz
+const std = @import("std");
+const lyn = @import("lyn");
+
+//lyn:auth
+pub fn startExport(allocator: std.mem.Allocator, req: *lyn.Request) ![]const u8 {
+    return lyn.queue.dispatch(allocator, "export_invoices", .{ .month = "2026-12" }, .{
+        .owner = req.user_id, // only this user may follow it
+        .unique_key = "export:2026-12", // a second click gets the same job
+    });
+}
+
+pub fn ExportPage() lyn.Node {
+    var ref = lyn.state("");
+    var job = lyn.liveJob(ref);
+    return (
+        <main>
+            <button onClick={() => ref = startExport()}>Export</button>
+            <p>{job.status} {job.percent}% {job.message}</p>
+        </main>
+    );
+}
+```
+
+With an `.owner`, only that signed-in user can follow the job; without one, anybody who has the reference can.
+
+Jobs run in a worker, which is the same app in another process. They are kept in the database at `DB_PATH`, so they survive a restart.
+
+```bash
+lynz queue:work                          # development: next to lynz serve
+lynz serve --work                        # or in the server itself
+./dist/app queue:work --threads 4        # production, with the program of lynz build
+```
+
+Without a `DB_PATH` jobs are in memory, and the server always runs them itself.
+
+---
+
+## The Library: Handlers, Dispatching & Progress in Your Own Binary
 
 Here is a complete, runnable example connecting `Queue` to SQLite (`_lyn_jobs`) and `LiveHub` for real-time browser progress updates:
 
@@ -91,7 +160,7 @@ pub fn runQueueDemo(
 
 ---
 
-## Step 2: Retrying Dead-Lettered Jobs & Handling Delays
+## Retrying Failed Jobs & Handling Delays
 
 ```zig
 // Dispatch a delayed reminder to run 1 hour from now
@@ -113,24 +182,20 @@ _ = .{ requeued_one, requeued_all };
 
 ---
 
-## Step 3: CLI Queue Operations
+## CLI Queue Operations
 
-Inspect and run queues from your terminal:
+These commands build the app and run it on its own database, so they see its real jobs:
 
 ```bash
-./bin/lynz queue:status --queue default
-./bin/lynz queue:work --queue default --stop-when-empty
-./bin/lynz queue:failed --queue default
-./bin/lynz queue:retry --queue default
+lynz queue:work --queue default,mail --threads 2   # Ctrl-C: the jobs at work end first
+lynz queue:work --stop-when-empty                  # for a cron job or CI
+lynz queue:status
+lynz queue:failed                                  # number, name, tries and last error
+lynz queue:retry 42                                # or --all
+lynz queue:forget 42                               # or --all
 ```
 
-Expected output from `queue:status`:
-
-```text
-Queue 'default': pending=0 delayed=0 running=0 completed=0 failed=0
-```
-
-You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)** on the Queue tab (`GET /_lyn/studio/api/queue`).
+On a server without `lynz`, `./dist/app` takes the same commands. The Queue tab of **Lyn Studio** shows the jobs, and runs, retries and forgets them.
 
 ---
 
@@ -145,13 +210,15 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 | `delay_sec` | `i64 = 0` | Seconds to wait before the job becomes eligible (`available_at_sec = now_sec + delay_sec`). |
 | `max_attempts` | `u32 = 3` | Maximum executions before dead-lettering to `.failed`. |
 | `unique_key` | `?[]const u8 = null` | If a `.pending` or `.running` job shares this key, `dispatch` returns its existing `job_id`. |
+| `owner` | `?[]const u8 = null` | The user the job belongs to. Only that user may follow it with `lyn.liveJob`. |
 
 ### `Queue` & `JobContext` Methods
 
 | Method | Signature | Purpose |
 | --- | --- | --- |
 | `Queue.init(allocator)` / `deinit()` | constructor / cleanup | Allocates and cleans up jobs, handlers, and progress records. |
-| `Queue.attachDb(conn)` | `!void` | Creates `"_lyn_jobs"` table in SQLite and persists dispatched jobs. |
+| `Queue.attachDb(conn)` | `!void` | Keeps the jobs in the `"_lyn_jobs"` table from now on: every process with this database sees them. |
+| `Queue.on(name, f)` | `!void` | Maps a job name to `fn (job: *JobContext, args: Args) !void`; the payload is parsed as `Args`. |
 | `Queue.register(name, fn_ptr, ctx)` | `!void` | Maps a job name to a `JobHandlerFn`. |
 | `Queue.setProgressListener(fn_ptr, ctx)` | `void` | Registers a callback fired on every `reportProgress` / `jctx.progress` update. |
 | `Queue.dispatch(name, payload_json, opts, now_sec)` | `!u64` | Enqueues (or deduplicates) a job and returns its `job_id`. Writes the `_lyn_jobs` row first; inside an open transaction the job is held until `COMMIT` and dropped on `ROLLBACK`. |
@@ -160,7 +227,9 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 | `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: use it on the worker's thread only. |
 | `Queue.jobProgressAlloc(allocator, job_id)` | `!?JobProgress` | The same, with copies of the strings that you own. Use this one in request handlers. |
 | `Queue.retryFailed(job_id: ?u64, now_sec)` | `usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. |
-| `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) stay in memory. Failed jobs stay until you retry them. |
+| `Queue.forgetFailed(job_id: ?u64)` | `!usize` | Deletes failed job(s). |
+| `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. |
+| `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) are kept. Failed jobs stay until you retry or forget them. |
 | `Queue.stats(now_sec)` | `QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed`. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |
 
@@ -171,12 +240,12 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 | Piece | Runs On | Purpose |
 | --- | --- | --- |
 | `Queue`, `workNext`, `_lyn_jobs` | Native Zig Server / Worker | Executes jobs safely off the HTTP request path. |
-| `lyn.liveChannel("job:42", ...)` | Browser JS (`live.js`) | Subscribes to progress notifications pushed by `onProgressPushToLive`. |
+| `lyn.liveJob(ref)` | Browser JS (`live.js`) | Follows one job; the server checks the reference and the owner on every poll. |
 
 ### What Reaches the Browser (Security)
 
 - Job payloads (which may contain user emails, billing IDs, or file keys) stay inside `_lyn_jobs` on the server.
-- Only the explicit `message` and `percent` you pass into `jctx.progress(...)` and push to `LiveHub` reach the browser — never embed stack traces or secrets in `progress` messages.
+- A component that follows a job gets its status and the `percent`, `message` and result you give to `progress(...)`: put no secrets there. The text of an error is never sent.
 
 ---
 
@@ -184,7 +253,7 @@ You can also inspect queue counts visually inside **Lyn Studio (`/_lyn/studio`)*
 
 ### 1. Job fails immediately with `"No handler registered"`
 
-The string passed to `q.dispatch("send_mail", ...)` must exactly match `q.register("send_mail", ...)`. Register all job handlers during app bootstrap before starting workers.
+The string passed to `dispatch("send_mail", ...)` must exactly match the name given to `s.queue.on("send_mail", ...)`. Register every job in the setup file: the worker runs the same setup.
 
 ### 2. Double-clicked UI button creates duplicate exports
 

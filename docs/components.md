@@ -373,8 +373,53 @@ Every reactive primitive is declared as `var name = lyn.<primitive>(...);` at th
 | `var c = lyn.context("key", init);` | `context.js` | Shared state synchronized across every island on the page, the layout's included (see [Shared Context](context.md)). |
 | `var rows = lyn.live("orders", listOrders());` | `live.js` + `server.js` | The value of a server function, fetched again in the browser whenever channel `"orders"` changes (see [Realtime `live()`](live.md)). |
 | `var job = lyn.liveChannel("job:1", init);` | `live.js` + `server.js` | Explicit subscription to a named live channel on `LiveHub`, starting at `init`. |
+| `var job = lyn.liveJob(ref);` | `live.js` + `server.js` | The progress of a background job (see [Queue](queue.md)). |
+| `var saved = lyn.call(save, .{draft}, .{ .lazy = true });` | `call.js` + `server.js` | A server function with its state: `data`, `loading`, `err`... |
+| `var up = lyn.fetch(T, "/api/up", .{ .method = "POST" });` | `call.js` + `server.js` | The same for a URL whose answer is JSON of type `T`. |
 
-`lyn.call(...)` is not supported by `lynz` (`LYNZ013`): call a server function in an event handler instead, or keep a value fresh with `lyn.live`.
+### `lyn.call` and `lyn.fetch`
+
+```zig
+// ui/pages/save.lynz
+const std = @import("std");
+const lyn = @import("lyn");
+
+pub fn saveDraft(text: []const u8) ![]const u8 {
+    if (text.len == 0) return error.Empty;
+    return text;
+}
+
+pub fn visits(allocator: std.mem.Allocator) !i64 {
+    return lyn.cache.remember(i64, allocator, "visits", 60, countVisits, .{});
+}
+
+fn countVisits() !i64 {
+    return 42; // a slow query
+}
+
+pub fn SavePage() lyn.Node {
+    var draft = lyn.state("");
+    var saved = lyn.call(saveDraft, .{draft}, .{ .lazy = true });
+    var count = lyn.call(visits, .{}, .{});
+    var sent = lyn.fetch(usize, "/api/upload", .{ .method = "POST", .lazy = true });
+    lyn.title(draft);
+    lyn.meta("description", "Write and save a draft");
+    return (
+        <main>
+            <input value={draft} onInput={(e) => draft = e.target.value} />
+            <button disabled={saved.loading} onClick={() => saved.run()}>Save</button>
+            <p>{saved.data}{saved.err}</p>
+            <p>{count.data} visits</p>
+            <input type="file" onChange={(e) => sent.run(e.target.files[0])} />
+            <p>{sent.progress}%</p>
+        </main>
+    );
+}
+```
+
+It runs when the page loads, or with `.lazy = true` when a handler says `saved.run()`. `saved` has `data` (null until it answers), `status` (`"idle"`, `"loading"`, `"success"`, `"error"`), `loading`, `err`, `err_data`, `code` (the HTTP status) and `progress` (of an upload, 0 to 100).
+
+`run()` uses the current state, and `run(x)` replaces the arguments of `lyn.call`, or the body of `lyn.fetch`. Only the answer of the last run counts. `lyn.fetch` has the options `method`, `body`, `headers`, `credentials` and `lazy`.
 
 ---
 
@@ -480,7 +525,7 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 | `LYNZ010` | Error | Two routes with the same `METHOD + path` (a `//lyn:route` or a file's route), or a page file with several `pub` components and no `//lyn:route`, so the page isn't clear. | Remove or rename one of the conflicting routes (`lynz list` shows both files); give the page `//lyn:route`, or move the other components to `ui/components/` or make them not `pub`. |
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
 | `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
-| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.call`, `lyn.live` without a channel, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
+| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.live` without a channel, a `lyn.call` of something that isn't a server function, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
 | `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Or a condition in a local that may keep a value from some visitors, in a way the server can't follow. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
 
 ---

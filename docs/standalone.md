@@ -369,7 +369,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **`BroadcastHub` is deny by default.** `/_lyn/events` without `?channel=` is `400`; an unregistered channel is `403`. | `try hub.channel("public", null, null);` or register a guard. ([Live](live.md)) |
 | **SQL.** `whereOp`/`orWhere` accept only `= != <> < <= > >= LIKE NOT LIKE` (`error.InvalidOperator`). `quoteIdent` refuses empty names and NUL (`error.InvalidIdentifier`). Bound text with NUL gets `error.InvalidText`. | Use the allowed operators; use `selectColumns` for column names that come from a request. ([Database](database.md)) |
 | **Write hooks and queued jobs wait for COMMIT.** Live notifications and in-memory jobs from inside a transaction arrive after COMMIT, never after ROLLBACK. A nested `rollback()` also releases its savepoint. | Nothing, unless a test expected a notification in the middle of a transaction. ([Database](database.md), [Queue](queue.md)) |
-| **Mail.** `Mailer.send` with `.smtp` returns `error.UseSendSmtp`. `.resend`, `.postmark` and `.mailgun` return `error.TransportNotImplemented` (they never sent anything). `sendSmtp` refuses AUTH to a non-loopback server (no TLS yet). | Call `mailer.sendSmtp(io, msg)` and send through a local relay. ([Mail](mail.md)) |
+| **Mail.** `.resend`, `.postmark` and `.mailgun` no longer pretend to send, and a password is never sent to another machine without TLS. | They send since [the version below](#jobs-users-mail-and-split-apps-december-2026). ([Mail](mail.md)) |
 | **Passwords.** New hashes should use 600,000 rounds. Stored hashes below 1,000 or above 10,000,000 rounds no longer verify. | Use `hashPasswordDefault`, check `needsRehash` after a successful login, and call `verifyDummy` for unknown users. ([Auth & Middleware](auth-and-middleware.md)) |
 | **Validation.** `numeric`, `min`, `max` and `between` accept plain decimals only (no `nan`, `inf`, hex or `_`). | Nothing, unless you relied on those forms. ([Auth & Middleware](auth-and-middleware.md)) |
 | **SSR.** `on*` attributes, `srcdoc` and odd attribute names are never rendered from data. `data:` URLs are kept only on `src`, `poster` and `srcset`. | Use `lyn.node.safeUrlFor(allocator, url, attr)` for your own attribute-aware URL checks. ([Components](components.md)) |
@@ -421,7 +421,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **A keyed row that moves keeps the focus** and the caret of its input. | Give reorderable `lyn.map` rows a `key={...}`. |
 | **On the first load, numbers keep the server's text** when the browser would write them another way, for example an `i64` past 2^53. The text changes when the value does. A browser setting, `__lyn.keepServerText = true` (set before the components' code), keeps all of the server's text until it changes. | Nothing. |
 | **`__pe.h` never makes a `<script>` or `<base>`** (any case, SVG too), nor an element whose tag isn't a tag name. Such an element renders nothing and is reported once. Compiled `.lynz` markup always names its tags, so it isn't affected. The server's `lyn.node` writer already refuses tag names that aren't names. | Nothing. |
-| **`call()` in the shared runtime** exposes `errorData` and the HTTP status `code`. | Nothing: `lynz` doesn't support `lyn.call` (`LYNZ013`), so no Zig page uses it. |
+| **`call()` in the shared runtime** exposes `errorData` and the HTTP status `code`. | Nothing. |
 
 ### Conditions and Computed Locals (December 2026)
 
@@ -431,6 +431,22 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **New error `LYNZ014`** where the browser can't follow such a local or return, and `LYNZ013` for a component tag or `{children}` in a return that depends on state. The page was wrong after a state change before. | Run `lynz check` and follow the messages. |
 | **The page carries less.** Values that only a branch the server ruled out reads (or markup with a `permission` the visitor doesn't have) aren't sent, and of a struct (not of a list's items) only the fields browser code reads. | Nothing, unless your own JavaScript read the `data-pe-state` JSON. |
 | **A state-dependent component is in a `<div style="display:contents">`** when its state decides what it returns. | Check CSS that selects it as a direct child (`main > article`). |
+
+### Jobs, Users, Mail and Split Apps (December 2026)
+
+| What changed | What you do |
+| --- | --- |
+| **`DB_PATH` opens the app's database** in a `lynz` project, and Lyn makes its tables (`_lyn_...`) there. | Nothing. A setup that opens its own connection can use `s.db` instead, or pass its own to `s.useDb(conn)`. |
+| **Jobs run from the `_lyn_jobs` table.** Rows that an older version left waiting are marked failed, because they may have run already. | Look at `lynz queue:failed`, then `queue:retry` or `queue:forget`. |
+| **`lynz queue:*`, `schedule:*` and `test` build and run the app.** They did nothing real before. | A CI step with `lynz test` now needs Zig, and runs `tests/*.zig`. |
+| **A `layout.lynz` in a subfolder of `pages/` is a layout** of that folder. It was ignored before. | Rename the file if it isn't one. |
+| **Endpoint parameters also come from a JSON or form body**, after the path and the query. | Nothing, unless you relied on a `400` for a value that was only in the body. |
+| **Mail is really sent** with `.smtp`, `.resend`, `.postmark` and `.mailgun` in `Mailer.send`. A mail server on another machine without TLS is refused. | Use a TLS port, or `SMTP_TLS=none` for a private relay. |
+| **`LYN_SERVICE` and `LYN_SPLIT_SERVICES` take effect**, and need `INTERNAL_SERVICE_KEY` (32+ bytes). | Remove them if the app should not be split. A hand-written `ServiceForwardFn` has one more parameter, the parsed arguments. |
+| **Migrations run in the order of their names**, in the database at `DB_PATH`. A rollback of a file without a `-- down` part is refused. | Add `-- down` parts. |
+| **`count()` ignores `limit` and `offset`**, JSON of a `QueryResult` leaves out `hidden` columns, and `ModelRepo.create` without a fillable column is an error. | Check code that counted a page of rows. |
+| **`make:model`, `make:crud`, `make:job` and `make:mail` write to `app/` and `ui/pages/`**, not `src/`. Migrations are named by time. | Nothing. |
+| **`lyn.live.TransportKind` is gone.** It had no effect. | Remove `hub.transport = ...`. |
 
 ---
 

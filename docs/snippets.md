@@ -280,15 +280,15 @@ pub fn uploadAvatar(
 }
 ```
 
-For Amazon S3, Cloudflare R2, or MinIO, generate a pure-Zig AWS SigV4 presigned URL:
+For Amazon S3, Cloudflare R2, or MinIO, `S3Disk` has `put`, `get`, `delete` and presigned URLs ([Storage](uploads-and-storage.md)):
 
 ```zig
 const s3 = lyn.storage.S3Disk{
     .endpoint = "https://s3.us-east-1.amazonaws.com",
     .region = "us-east-1",
     .bucket = "lyn-uploads",
-    .access_key = env.getOr("S3_ACCESS_KEY", ""),
-    .secret_key = env.getOr("S3_SECRET_KEY", ""),
+    .access_key = env.getOr("S3_ACCESS_KEY_ID", ""),
+    .secret_key = env.getOr("S3_SECRET_ACCESS_KEY", ""),
 };
 const download_url = try s3.presignedUrl(allocator, "GET", "avatars/pic.png", 300, "20261216T093000Z".*);
 defer allocator.free(download_url);
@@ -298,7 +298,7 @@ defer allocator.free(download_url);
 
 ## 7. Durable Background Job Queue + Live Progress Reporting
 
-Move slow work (CSV exports, PDF generation, emails) off the HTTP request thread and report progress from `0` to `100`:
+Move slow work (CSV exports, PDF generation, emails) off the HTTP request thread and report progress from `0` to `100`. This is a binary of your own; a `lynz` project needs less ([Queue](queue.md)):
 
 ```zig
 const std = @import("std");
@@ -454,7 +454,7 @@ Generate the exact worker commands and `LYN_SPLIT_SERVICES` string:
 ./bin/lynz split:plan --replicas=2 --port=8080
 ```
 
-The app `lynz serve` runs doesn't forward these functions yet: it runs them in its own process (see [Microservices](microservices.md)).
+`lynz serve --split --replicas 2` runs all of them on this machine (see [Microservices](microservices.md)).
 
 ---
 

@@ -125,7 +125,126 @@ if (!outcome.ok()) {
 
 ---
 
+## Users in a `lynz` Project
+
+Say in the setup which table has the users. From then on `//lyn:auth`, `//lyn:permission`, `permission="..."` and `isAllowed(...)` are about the signed-in user.
+
+```zig
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    try s.useUsers(.{}); // table `users`, with the columns id, email and password
+    try s.permissions.createRole("editor", "Editor", "");
+    try s.permissions.setRolePermissions("editor", &.{"notes.*"});
+}
+```
+
+Other names are options: `.{ .table = "members", .login = "username", .password = "password_hash", .active = "enabled" }`. The password column holds `try lyn.auth.hash(allocator, password)`. Give a user a role with `s.permissions.assignRoleToUser(user_id, "editor")` or on the Access Control tab of Lyn Admin.
+
+### Sign in and out
+
+```zig
+// ui/pages/login.lynz
+const lyn = @import("lyn");
+
+pub fn signIn(req: *lyn.Request, email: []const u8, password: []const u8) !bool {
+    return lyn.auth.attempt(req, email, password);
+}
+
+pub fn signOut(req: *lyn.Request) !void {
+    try lyn.auth.logout(req);
+}
+
+pub fn LoginPage() lyn.Node {
+    var email = lyn.state("");
+    var password = lyn.state("");
+    var wrong = lyn.state(false);
+    return (
+        <form onSubmit={(e) => { e.preventDefault(); if (signIn(email, password)) lyn.navigate("/account") else wrong = true; }}>
+            <input type="email" value={email} onInput={(e) => email = e.target.value} />
+            <input type="password" value={password} onInput={(e) => password = e.target.value} />
+            <button>Sign in</button>
+            {if (wrong) <p>Wrong email or password</p> else null}
+        </form>
+    );
+}
+```
+
+`attempt` checks the password, starts a new session and sets its cookie. It allows ten tries a minute for an address and account (`error.TooManyAttempts`), and takes as long for an unknown account as for a wrong password. To sign in a user you identified in another way, call `lyn.auth.login(req, user_id)`.
+
+### The current user
+
+```zig
+// ui/pages/account.lynz
+const lyn = @import("lyn");
+
+const User = struct { id: i64, email: []const u8 };
+
+//lyn:auth redirect=/login
+pub fn AccountPage(req: *lyn.Request) !lyn.Node {
+    const me = try lyn.auth.user(User, req) orelse return error.SignedOut;
+    return (
+        <main>
+            <h1>{me.email}</h1>
+            <a href="/notes" permission="notes.edit">Notes</a>
+        </main>
+    );
+}
+```
+
+`lyn.auth.user(T, req)` reads the user's row into your struct: leave the password out of it. `req.user_id` is the id alone, and `lyn.auth.check(req, "notes.edit")` asks for a permission in server code.
+
+Sessions are in the database: they survive a restart and work in every process of the app.
+
+### Tokens for an API
+
+```zig
+//lyn:auth
+pub fn apiToken(allocator: std.mem.Allocator, req: *lyn.Request) ![]u8 {
+    const auth = lyn.running.auth() orelse return error.NoUsers;
+    return auth.issueTokenOf(allocator, lyn.running.io.?, req.user_id.?, .{ .type = "api", .ttl_sec = 30 * 86400 }, lyn.running.nowSec());
+}
+```
+
+A request with `Authorization: Bearer <token>` of type `"api"` is signed in as that user. A token of another type (`"invite"`, `"download"`) or for an `.audience` is not; check it yourself with `auth.verifyTokenOf(allocator, token, .{ .type = "invite", .leeway_sec = 30 }, now)`.
+
+### Sign in with GitHub, Google, Discord or Microsoft
+
+```zig
+// ui/api/oauth.lynz
+const lyn = @import("lyn");
+
+fn github() lyn.auth.OAuthProvider {
+    return .github(
+        lyn.running.setting("GITHUB_CLIENT_ID") orelse "",
+        lyn.running.setting("GITHUB_CLIENT_SECRET") orelse "",
+        "https://myapp.example/auth/github/callback",
+    );
+}
+
+//lyn:route GET /auth/github
+pub fn githubStart(req: *lyn.Request) !lyn.Response {
+    return lyn.auth.oauthStart(req, github());
+}
+
+//lyn:route GET /auth/github/callback
+pub fn githubBack(req: *lyn.Request) !lyn.Response {
+    const who = try lyn.auth.oauthFinish(req, github());
+    if (!who.email_verified) return error.EmailNotVerified;
+    const conn = try lyn.db.default();
+    const found = try conn.query(req.allocator, "SELECT id FROM users WHERE email = ?", &.{.{ .text = who.email }});
+    const User = struct { id: i64 };
+    const user = try found.firstAs(User, req.allocator) orelse return error.NoAccount;
+    try lyn.auth.login(req, try @import("std").fmt.allocPrint(req.allocator, "{d}", .{user.id}));
+    return lyn.Response.redirect(req.allocator, "/account", 303);
+}
+```
+
+`oauthStart` sends the visitor to the provider, with PKCE and a state that only this browser can answer. `oauthFinish` checks it, exchanges the code and reads who it is. Match an account by `who.email` only when `who.email_verified`; better, store `who.id`.
+
+---
+
 ## Step 3: Password Hashing, Signed Sessions, Bearer Tokens & Gates (`lyn.auth`)
+
+The parts below are what the sections above use. Use them directly in a binary of your own.
 
 Never store plaintext passwords or use fast hashes like MD5/SHA-256 directly. Lyn-Zig uses **PBKDF2-HMAC-SHA256** with a random 16-byte salt and constant-time comparison (`std.crypto.timing_safe.eql`). `hashPasswordDefault` uses 600,000 rounds (`lyn.auth.default_password_rounds`); a stored hash with fewer than 1,000 or more than 10,000,000 rounds never verifies, so a tampered hash can't make a login run for minutes.
 
@@ -203,9 +322,11 @@ pub fn authWalkthrough(
 
 ---
 
-## Step 4: OAuth 2.0 with PKCE S256 (`OAuthProvider`)
+## Step 4: The OAuth Redirect by Hand (`OAuthProvider`)
 
-PKCE (Proof Key for Code Exchange, RFC 7636) prevents authorization-code interception attacks even on public or mobile clients. Lyn-Zig includes built-in constructors for **GitHub**, **Google**, **Discord**, and **Microsoft** (and you can instantiate `OAuthProvider` directly for any custom OIDC provider):
+In a `lynz` project, `oauthStart` and `oauthFinish` (above) do all of this.
+
+PKCE (Proof Key for Code Exchange, RFC 7636) prevents authorization-code interception attacks even on public or mobile clients. Lyn-Zig includes built-in constructors for **GitHub**, **Google**, **Discord**, and **Microsoft** (and you can fill in an `OAuthProvider` for another one; there is no OpenID Connect discovery):
 
 ```zig
 const gh = lyn.auth.OAuthProvider.github(
@@ -276,7 +397,7 @@ fn (ctx: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, next_ctx: 
 
 #### A session middleware that sets `req.user_id`
 
-`.auth_required` routes, `//lyn:auth`, and RPC guards check `req.user_id`. Nothing sets it for you: a middleware reads your session cookie and sets it. This example is compiled and tested in `src/http/docs_examples.zig` (a request without the cookie gets `401`, `POST /login` sets it, and then `/secret` answers `secret for ada`):
+`.auth_required` routes, `//lyn:auth`, and RPC guards check `req.user_id`. In a `lynz` project `s.useUsers` sets it. In a binary of your own, a middleware reads your session cookie and sets it. This example is compiled and tested in `src/http/docs_examples.zig` (a request without the cookie gets `401`, `POST /login` sets it, and then `/secret` answers `secret for ada`):
 
 ```zig
 /// What the session middleware needs: the AuthManager that made the cookies, and the Io for the clock.
@@ -415,7 +536,7 @@ Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET
 
 ### 4. Every protected RPC returns `403` (log: `no guard is registered`)
 
-You used `//lyn:auth <ability>` or `//lyn:permission` but never called `app.rpc.setGuard(...)`. Register the guard shown in Step 5.
+You used `//lyn:auth <ability>` or `//lyn:permission` in a binary of your own but never called `app.rpc.setGuard(...)`. Register the guard shown in Step 5. In a `lynz` project, call `s.useUsers(.{})`.
 
 ### 5. `error.UnsafeRedirect` from `Response.redirect`
 

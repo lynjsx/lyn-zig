@@ -62,6 +62,7 @@ pub fn OrderMonitor() lyn.Node {
 ```
 
 - `lyn.live("orders", openOrderCount())` gives the value of server function `openOrderCount` (rendered by the server first). Whenever channel `"orders"` changes, the browser calls `openOrderCount` again over `POST /_lyn/rpc` and shows the new value: open the page in two tabs and place an order in one. The channel comes first; `lyn.live(&.{ "orders", "stock" }, load())` follows several. The arguments of the call are computed by the server and sent again with each refresh. The one-argument form `lyn.live(load())` is an error (`LYNZ013`).
+- To follow a job of the queue, use `lyn.liveJob(ref)` ([Queue](queue.md)).
 - `lyn.liveChannel("job:daily-export", "Idle")` starts at `"Idle"` and takes the payload of each `hub.notify("job:daily-export", payload_json)`.
 - A server function changes a channel with `lyn.lynz.serve.live()`, the running app's `LiveHub` (`null` outside `lynz serve` and `lynz build` apps). A watched SQLite table does it on its own (Step 2).
 
@@ -107,7 +108,7 @@ pub fn wireLiveHub(app: *lyn.App, hub: *lyn.live.LiveHub, conn: *lyn.db.Connecti
 //   try wireLiveHub(&app, &hub, &conn);
 ```
 
-In a `lynz` project the hub already exists and is mounted: do steps 1 and 2 in the project's setup on `s.live` (`try s.live.channel("user:*", guardOwnUserChannel, null);`, `try s.live.watch("orders");`, `s.live.bindDb(db);`) and skip step 3.
+In a `lynz` project the hub already exists and is mounted: do steps 1 and 2 in the project's setup on `s.live` (`try s.live.channel("user:*", guardOwnUserChannel, null);`, `try s.live.watch("orders");`) and skip the rest: it is bound to the database at `DB_PATH`.
 
 ### Triggering Notifications Manually
 
@@ -117,16 +118,9 @@ When something changes outside a `QueryBuilder` call (like a background job upda
 try hub.notify("job:daily-export", "{\"percent\":75,\"message\":\"Writing CSV\"}");
 ```
 
-### Scale-Out Transport Kinds (`lyn.live.TransportKind`)
+### More Than One Process
 
-Set `hub.transport` to document and select the backing sync transport for multi-node deployments:
-
-| `TransportKind` | Best For |
-| --- | --- |
-| `.memory` (default) | Single-binary deployments (sub-microsecond in-process mutex map). |
-| `.database` | Shared SQLite/SQL backing store across local processes. |
-| `.redis` | Horizontal scale-out paired with `lyn.cache.RedisResp2`. |
-| `.mercure` | Edge SSE fan-out behind a Mercure hub. |
+With a `DB_PATH` the channels are kept in the app's database (`_lyn_live`), so a change made by a worker or a replica reaches the pages of every other process on the machine. In your own binary, call `hub.useDb(conn)` for this.
 
 ---
 

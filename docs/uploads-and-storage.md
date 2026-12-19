@@ -147,7 +147,29 @@ const stored = mem_disk.get("avatars/u1.png").?;
 
 ---
 
-## Step 3: Pure-Zig AWS SigV4 Cloud Storage (`S3Disk`)
+## Step 3: Amazon S3, Cloudflare R2 and MinIO (`S3Disk`)
+
+```zig
+//lyn:auth
+pub fn storeAvatar(allocator: std.mem.Allocator, req: *lyn.Request, png: []const u8) ![]u8 {
+    const disk = try lyn.storage.S3Disk.fromSettings();
+    const key = try std.fmt.allocPrint(allocator, "avatars/{s}.png", .{req.user_id.?});
+    try disk.put(allocator, lyn.running.io.?, key, png, "image/png");
+    return disk.temporaryUrl(allocator, key, 600); // a link for ten minutes
+}
+```
+
+`put`, `get`, `exists`, `delete` and `temporaryUrl` talk to the store over HTTPS. `fromSettings` reads these from `.env`:
+
+```bash
+S3_ENDPOINT=https://s3.eu-central-1.amazonaws.com   # R2: https://<account>.r2.cloudflarestorage.com
+S3_REGION=eu-central-1                              # R2: auto
+S3_BUCKET=uploads
+S3_ACCESS_KEY_ID=...
+S3_SECRET_ACCESS_KEY=...
+```
+
+### Signing Requests Yourself
 
 `S3Disk` implements the full **AWS Signature Version 4 (`AWS4-HMAC-SHA256`)** signing algorithm in pure Zig (`std.crypto.hash.sha2.Sha256` + `HmacSha256`) — zero AWS SDKs, zero C libraries, and compatible with **Amazon S3**, **Cloudflare R2**, and **MinIO**:
 
@@ -193,7 +215,7 @@ pub fn s3Example(allocator: std.mem.Allocator) !void {
 
 ## Step 4: An Upload Page and Endpoint in a `lynz` Project
 
-An endpoint parameter of type `lyn.UploadedFile` receives the file of the form field with that name (or the only file); a request without one gets `400`. Endpoints get no `std.Io`, so keep the one the app's setup receives ([Projects](projects.md#the-apps-setup-bootstrap)), together with the disk:
+An endpoint parameter of type `lyn.UploadedFile` receives the file of the form field with that name (or the only file); a request without one gets `400`. Make the disk in the app's setup, with the `std.Io` it receives ([Projects](projects.md#the-apps-setup-bootstrap)), together with the disk:
 
 ```zig
 // app/setup.zig ("bootstrap": "app/setup.zig" in lyn.json)
@@ -245,7 +267,16 @@ pub fn UploadPage(saved: ?[]const u8) lyn.Node {
 }
 ```
 
-The browser posts the form from the same origin, so the endpoint's cross-site check passes. A live `0`–`100%` progress bar needs `lyn.call`, which `lynz` projects don't support (`LYNZ013`); until it does, show progress with a hand-written script on the page or use the plain form.
+The browser posts the form from the same origin, so the endpoint's cross-site check passes. To show the progress of the upload, send the file with `lyn.fetch` instead:
+
+```zig
+var sent = lyn.fetch(usize, "/api/upload", .{ .method = "POST", .lazy = true });
+// ...
+<input type="file" onChange={(e) => sent.run(e.target.files[0])} />
+<p>{sent.progress}%</p>
+```
+
+The file arrives as the field `file`. The endpoint answers with JSON of the type you gave (here a `usize`).
 
 ---
 
@@ -273,7 +304,7 @@ The browser posts the form from the same origin, so the endpoint's cross-site ch
 | `validateStorageKey(key)` | Rejects empty keys, leading `/` or `\`, `.`, `..`, `\`, `?`, `#`, and ASCII control bytes with `error.InvalidPath`. |
 | `LocalDisk` (`put`, `get`, `exists`, `delete`, `temporaryUrl`, `verifyTemporaryUrl`) | Local filesystem disk with HMAC temporary URLs (required 32+ byte `signing_secret`), `0600` files, symlink refusal, and a 64 MiB read cap (`lyn.storage.max_read_bytes`). |
 | `MemoryDisk` (`init`, `deinit`, `put`, `get`) | In-memory map enforcing `validateStorageKey` for tests. |
-| `S3Disk` (`signRequest`, `presignedUrl`) | Pure-Zig AWS SigV4 request signing and presigned URLs for S3, R2, and MinIO. Bucket and key are URI-encoded, and presigned URLs last at most 7 days (604,800 s). |
+| `S3Disk` (`fromSettings`, `put`, `get`, `exists`, `delete`, `temporaryUrl`, `signRequest`, `presignedUrl`) | Objects in S3, R2 and MinIO, with AWS SigV4 in pure Zig. `get` reads at most `max_bytes` (64 MiB). Bucket and key are URI-encoded, and presigned URLs last at most 7 days (604,800 s). |
 
 ---
 
@@ -314,9 +345,9 @@ A multipart body with more than 100 files or 1000 fields makes `req.parseMultipa
 
 `LocalDisk.signing_secret` is missing, empty or shorter than 32 bytes. Set it from `APP_SECRET` (`try env.require("APP_SECRET")`), which must hold at least 32 random bytes.
 
-### 4. `lyn.call(...)` in a component (`LYNZ013`)
+### 4. `error.MissingS3Endpoint`, `error.MissingS3Bucket` or `error.MissingS3Key`
 
-`lynz` projects don't support `lyn.call` yet: `lynz check` reports it. Post the file with a form (Step 4), or call the endpoint with `fetch` from a hand-written script.
+The setting is neither in the environment nor in `.env` (Step 3).
 
 ---
 

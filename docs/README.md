@@ -63,7 +63,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 
 ## Frontend & UI
 
-- [Components, State & Server Functions](components.md) — Writing `.lynz` components, zero-JS static rendering, reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`), zero-`async`/`await` RPCs, components from other files, drag-and-drop, XSS escaping, and `LYNZ001`–`LYNZ013`.
+- [Components, State & Server Functions](components.md) — Writing `.lynz` components, zero-JS static rendering, reactive primitives (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.call`, `lyn.fetch`), zero-`async`/`await` RPCs, components from other files, drag-and-drop, XSS escaping, and `LYNZ001`–`LYNZ013`.
 - [Pages, Layouts & SPA Navigation](pages.md) — File-based routing (`ui/pages/`), `[slug].lynz`, `//lyn:route`, nested `Layout` + `<lyn-slot>`, reactive `lyn.Page`, and shallow History API navigation.
 - [Shared Context & Access Policies](context.md) — Sharing reactive state across islands with `lyn.context()` and protecting server-only secrets via `server_only`, `allow`, `guard`, and `strict` policies.
 - [Zig in the Browser (`__pe.zig.*`)](zig-in-the-browser.md) — How Zig expressions compile to JavaScript, `@embedFile` runtime assets, per-page tree-shaking, and all 60+ browser stdlib helpers.
@@ -73,17 +73,17 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 
 - [JSON & Multipart Endpoints](endpoints.md) — Building REST APIs with `//lyn:route`, `lyn.Request`, `lyn.Response`, `UploadedFile`, HTTP 422 validation, and same-origin CSRF defenses.
 - [Database, Migrations & ORM](database.md) — Native SQLite3 C-ABI (WAL mode), multi-dialect SQL (`sqlite`, `postgres`, `mysql`, `sqlsrv`), `QueryBuilder`, `BEGIN IMMEDIATE` + nested `SAVEPOINT`s, `TableBuilder`, `Migrator`, and `ModelRepo`.
-- [Cache & Redis RESP2](cache.md) — `MemoryCache` (TTL and tags), `DatabaseCache` (`_lyn_cache`), and pure-Zig TCP RESP2 `RedisResp2`.
+- [Cache & Redis RESP2](cache.md) — `lyn.cache.remember` over memory, files, the database or Redis, and `MemoryCache` with tags.
 - [File Uploads & Local / S3 Storage](uploads-and-storage.md) — `UploadedFile` validation and magic-byte image sniffing, path-hardened `LocalDisk` signed URLs, `MemoryDisk`, and pure-Zig AWS SigV4 `S3Disk` (S3, R2, MinIO).
-- [Mail & Component HTML Emails](mail.md) — `Mailer`, `.lynz` `lyn.Node` HTML emails, MIME attachments, CRLF header-injection guards, `ArrayTransport`, pure-Zig TCP `SmtpTransport`, and Resend/Postmark/Mailgun payloads.
+- [Mail & Component HTML Emails](mail.md) — Component emails, queued mail, SMTP over TLS, Resend/Postmark/Mailgun, attachments, header-injection guards, and a fake for tests.
 - [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — `.env` secret masking, fail-closed `validate()`, PBKDF2-HMAC-SHA256, signed cookie sessions, Bearer tokens, OAuth 2.0 PKCE S256, `Pipeline`, `SecurityHeaders`, `Cors`, and `RateLimiter`.
 - [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — Production-ready `/_lyn/admin` console, 9 typed renderers, RFC-4180 CSV Import & Export, fail-closed security, Permission Objects (`permission="..."`, `//lyn:permission`, `isAllowed` / `is_allowed`), Roles, and User Groups.
 
 ## Realtime & Scale
 
 - [Realtime `live()` Subscriptions, Broadcast & Events](live.md) — `LiveHub` deny-by-default channels, automatic SQLite table/row `watch()`, ETag `304`, native SSE (`?stream=1`), `EventBus`, and `BroadcastHub` (`/_lyn/events`).
-- [Durable Job Queue & Live Progress](queue.md) — Priority queues, delayed jobs, `unique_key` deduplication, 5-minute leases, exponential backoff retries, dead-letter recovery, and live `job_ctx.progress()` updates.
-- [Scheduled Tasks & Cron](schedule.md) — 5-field `CronExpression`, fluent `Scheduler` helpers, `noOverlap()` locks, and `lynz schedule:*` commands.
+- [Durable Job Queue & Live Progress](queue.md) — Jobs in the database, workers, priorities, delays, `unique_key`, renewed leases, retries with backoff, failed jobs, and progress in a component with `lyn.liveJob`.
+- [Scheduled Tasks & Cron](schedule.md) — 5-field `CronExpression`, fluent `Scheduler` helpers, `noOverlap()` locks shared by all processes, and `lynz schedule:*` commands.
 - [Microservices & `--split` Mode](microservices.md) — Splitting heavy functions with `//lyn:service`, `lynz split:plan`, HMAC-SHA256 `ServiceAuth`, `X-Lyn-Hops` HTTP `508` loop protection, and multi-replica round-robin `Mesh`.
 
 ## Developer Experience

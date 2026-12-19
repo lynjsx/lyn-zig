@@ -56,8 +56,8 @@ Optional runtime modules are injected inline **only** when a page actually uses 
 | `components` | `components.js` | Hand-written pages only: `.lynz` component tags are rendered by the server. |
 | `context` | `context.js` | Component calls `lyn.context("key", init)`. |
 | `server` | `server.js` | Event handler calls a server function, or the component uses `lyn.live(...)`. |
-| `call` | `call.js` | Hand-written pages only (`lynz` doesn't support `lyn.call`). |
-| `live` | `live.js` | Component calls `lyn.live(...)` or `lyn.liveChannel(...)`. |
+| `call` | `call.js` | Component calls `lyn.call(...)` or `lyn.fetch(...)`. |
+| `live` | `live.js` | Component calls `lyn.live(...)`, `lyn.liveChannel(...)` or `lyn.liveJob(...)`. |
 | `nav` | `nav.js` | `Page.spa = true` or `Page.hot = true`. |
 | `hmr` | `hmr.js` | `Page.hot = true` (development mode only). |
 
@@ -112,6 +112,7 @@ Calls, from the handler or the markup:
 
 | Zig call | Becomes |
 | --- | --- |
+| `lyn.navigate("/done", .{ .replace = true })`, `saved.run()` | Navigation, and the run of a `lyn.call` or `lyn.fetch`; in event handlers only |
 | a server function of the project (`saveNote(draft)`) | `(await __lyn.callServer("saveNote", [...]))`, in event handlers only |
 | `std.mem.eql(u8, a, b)`, `std.mem.trim`/`trimLeft`/`trimStart`/`trimRight`/`trimEnd`, `std.mem.startsWith`, `std.mem.endsWith`, `std.mem.indexOf`, `std.mem.containsAtLeast`, `std.mem.concat(alloc, u8, .{ a, b })` | `eql`, `trim`, `trimLeft`, `trimRight`, `startsWith`, `endsWith`, `indexOf`, `contains`, `concatAll` |
 | `std.ascii.eqlIgnoreCase`, `std.ascii.lowerString`/`upperString`/`allocLowerString`/`allocUpperString` | `eqlIgnoreCase`, `toLower`, `toUpper` |

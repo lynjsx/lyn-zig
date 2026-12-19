@@ -53,6 +53,18 @@ pub fn uploadAttachment(file: lyn.UploadedFile) ![]const u8 {
 }
 ```
 
+### Parameters of an Endpoint
+
+```zig
+//lyn:route POST /api/notes
+pub fn addNote(title: []const u8, done: ?bool) !struct { title: []const u8, done: bool } {
+    if (title.len == 0) return error.TitleMissing;
+    return .{ .title = title, .done = done orelse false };
+}
+```
+
+A parameter gets the path parameter of its name, else the query value, else the field of that name in a JSON or form body. A missing or wrong value answers `400`; an optional one (`?bool`) is `null`.
+
 Verify your routes from the terminal:
 
 ```bash
