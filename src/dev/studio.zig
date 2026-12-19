@@ -131,7 +131,7 @@ pub const Studio = struct {
             }
             // Whatever changes something takes a POST, and so the check above
             for ([_][]const u8{
-                "impersonation/start", "impersonation/stop", "db/query",    "migrations/run", "migrations/rollback",
+                "impersonation/start", "impersonation/stop", "db/query",     "migrations/run", "migrations/rollback",
                 "queue/work",          "queue/retry",        "queue/forget", "profiler/clear", "ui/add",
             }) |change| {
                 if (std.mem.eql(u8, action, change) and !std.ascii.eqlIgnoreCase(req.method, "POST")) {

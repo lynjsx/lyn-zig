@@ -374,11 +374,11 @@ pub const Connection = struct {
     /// `tx_pending.items.len` at each SAVEPOINT, so ROLLBACK TO drops only what came after it.
     tx_marks: std.ArrayList(usize) = .empty,
 
-fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
-    const buf = try allocator.allocSentinel(u8, s.len, 0);
-    @memcpy(buf, s);
-    return buf;
-}
+    fn allocZ(allocator: std.mem.Allocator, s: []const u8) ![:0]u8 {
+        const buf = try allocator.allocSentinel(u8, s.len, 0);
+        @memcpy(buf, s);
+        return buf;
+    }
 
     pub fn openSqlite(allocator: std.mem.Allocator, path: []const u8, wal: bool) !Connection {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;

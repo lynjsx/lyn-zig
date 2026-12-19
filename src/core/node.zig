@@ -181,8 +181,8 @@ pub fn el(tag: []const u8, attrs: []const Attr, children: []const Node) Node {
 
 pub fn isVoidElement(tag: []const u8) bool {
     const voids = [_][]const u8{
-        "area", "base", "br",     "col",   "embed", "hr",    "img",
-        "input", "link", "meta",   "param", "source", "track", "wbr",
+        "area",  "base", "br",   "col",   "embed",  "hr",    "img",
+        "input", "link", "meta", "param", "source", "track", "wbr",
     };
     for (voids) |v| {
         if (std.ascii.eqlIgnoreCase(tag, v)) return true;
@@ -192,7 +192,7 @@ pub fn isVoidElement(tag: []const u8) bool {
 
 pub fn isBoolAttr(name: []const u8) bool {
     const bools = [_][]const u8{
-        "disabled", "checked", "selected", "readonly", "required",
+        "disabled", "checked", "selected", "readonly",  "required",
         "multiple", "hidden",  "open",     "autofocus", "novalidate",
     };
     for (bools) |b| {

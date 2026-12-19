@@ -19,6 +19,11 @@ pub const check = users_mod.check;
 pub const hash = users_mod.hash;
 pub const session_cookie = users_mod.session_cookie;
 
+const oauth_mod = @import("oauth.zig");
+pub const OAuthUser = oauth_mod.OAuthUser;
+pub const oauthStart = oauth_mod.start;
+pub const oauthFinish = oauth_mod.finish;
+
 /// PBKDF2-HMAC-SHA256 iterations for new hashes (OWASP 2023 minimum for SHA-256) (H-15).
 pub const default_password_rounds: u32 = 600_000;
 /// Iteration counts read from a stored hash are only accepted in this range, so a tampered or hostile hash

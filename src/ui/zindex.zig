@@ -56,18 +56,18 @@ pub const ZIndex = struct {
     }
 
     pub fn next(self: *ZIndex, layer: Layer) i32 {
-        const idx = @intFromEnum(layer);
+        const idx = @backingInt(layer);
         self.stacks[idx] += 1;
         return layer.baseValue() + self.stacks[idx];
     }
 
     pub fn current(self: *const ZIndex, layer: Layer) i32 {
-        const idx = @intFromEnum(layer);
+        const idx = @backingInt(layer);
         return layer.baseValue() + self.stacks[idx];
     }
 
     pub fn release(self: *ZIndex, layer: Layer) i32 {
-        const idx = @intFromEnum(layer);
+        const idx = @backingInt(layer);
         if (self.stacks[idx] > 0) self.stacks[idx] -= 1;
         return layer.baseValue() + self.stacks[idx];
     }

@@ -826,7 +826,11 @@ pub const Queue = struct {
         for (self.jobs.items) |j| {
             if (queue_name) |qn| if (!std.mem.eql(u8, qn, j.queue)) continue;
             switch (j.status) {
-                .pending => if (j.available_at_sec > now_sec) { st.delayed += 1; } else { st.pending += 1; },
+                .pending => if (j.available_at_sec > now_sec) {
+                    st.delayed += 1;
+                } else {
+                    st.pending += 1;
+                },
                 .running => st.running += 1,
                 .completed => st.completed += 1,
                 .failed => st.failed += 1,

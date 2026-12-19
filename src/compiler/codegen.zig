@@ -416,19 +416,19 @@ pub fn appendZigString(arena: std.mem.Allocator, out: *std.ArrayList(u8), s: []c
 }
 
 const entities = [_]struct { name: []const u8, cp: u21 }{
-    .{ .name = "amp", .cp = '&' },      .{ .name = "lt", .cp = '<' },         .{ .name = "gt", .cp = '>' },
-    .{ .name = "quot", .cp = '"' },     .{ .name = "apos", .cp = '\'' },      .{ .name = "nbsp", .cp = 0xA0 },
-    .{ .name = "copy", .cp = 0xA9 },    .{ .name = "reg", .cp = 0xAE },       .{ .name = "trade", .cp = 0x2122 },
-    .{ .name = "mdash", .cp = 0x2014 }, .{ .name = "ndash", .cp = 0x2013 },   .{ .name = "hellip", .cp = 0x2026 },
-    .{ .name = "middot", .cp = 0xB7 },  .{ .name = "bull", .cp = 0x2022 },    .{ .name = "rarr", .cp = 0x2192 },
-    .{ .name = "larr", .cp = 0x2190 },  .{ .name = "uarr", .cp = 0x2191 },    .{ .name = "darr", .cp = 0x2193 },
-    .{ .name = "times", .cp = 0xD7 },   .{ .name = "divide", .cp = 0xF7 },    .{ .name = "laquo", .cp = 0xAB },
-    .{ .name = "raquo", .cp = 0xBB },   .{ .name = "deg", .cp = 0xB0 },       .{ .name = "euro", .cp = 0x20AC },
-    .{ .name = "pound", .cp = 0xA3 },   .{ .name = "yen", .cp = 0xA5 },       .{ .name = "cent", .cp = 0xA2 },
-    .{ .name = "sect", .cp = 0xA7 },    .{ .name = "para", .cp = 0xB6 },      .{ .name = "lsquo", .cp = 0x2018 },
-    .{ .name = "rsquo", .cp = 0x2019 }, .{ .name = "ldquo", .cp = 0x201C },   .{ .name = "rdquo", .cp = 0x201D },
-    .{ .name = "check", .cp = 0x2713 }, .{ .name = "hearts", .cp = 0x2665 },  .{ .name = "star", .cp = 0x2606 },
-    .{ .name = "plusmn", .cp = 0xB1 },  .{ .name = "frac12", .cp = 0xBD },    .{ .name = "shy", .cp = 0xAD },
+    .{ .name = "amp", .cp = '&' },      .{ .name = "lt", .cp = '<' },        .{ .name = "gt", .cp = '>' },
+    .{ .name = "quot", .cp = '"' },     .{ .name = "apos", .cp = '\'' },     .{ .name = "nbsp", .cp = 0xA0 },
+    .{ .name = "copy", .cp = 0xA9 },    .{ .name = "reg", .cp = 0xAE },      .{ .name = "trade", .cp = 0x2122 },
+    .{ .name = "mdash", .cp = 0x2014 }, .{ .name = "ndash", .cp = 0x2013 },  .{ .name = "hellip", .cp = 0x2026 },
+    .{ .name = "middot", .cp = 0xB7 },  .{ .name = "bull", .cp = 0x2022 },   .{ .name = "rarr", .cp = 0x2192 },
+    .{ .name = "larr", .cp = 0x2190 },  .{ .name = "uarr", .cp = 0x2191 },   .{ .name = "darr", .cp = 0x2193 },
+    .{ .name = "times", .cp = 0xD7 },   .{ .name = "divide", .cp = 0xF7 },   .{ .name = "laquo", .cp = 0xAB },
+    .{ .name = "raquo", .cp = 0xBB },   .{ .name = "deg", .cp = 0xB0 },      .{ .name = "euro", .cp = 0x20AC },
+    .{ .name = "pound", .cp = 0xA3 },   .{ .name = "yen", .cp = 0xA5 },      .{ .name = "cent", .cp = 0xA2 },
+    .{ .name = "sect", .cp = 0xA7 },    .{ .name = "para", .cp = 0xB6 },     .{ .name = "lsquo", .cp = 0x2018 },
+    .{ .name = "rsquo", .cp = 0x2019 }, .{ .name = "ldquo", .cp = 0x201C },  .{ .name = "rdquo", .cp = 0x201D },
+    .{ .name = "check", .cp = 0x2713 }, .{ .name = "hearts", .cp = 0x2665 }, .{ .name = "star", .cp = 0x2606 },
+    .{ .name = "plusmn", .cp = 0xB1 },  .{ .name = "frac12", .cp = 0xBD },   .{ .name = "shy", .cp = 0xAD },
 };
 
 /// Markup text with its character references (`&amp;`, `&#169;`, `&#x2014;`) as the characters they stand for,

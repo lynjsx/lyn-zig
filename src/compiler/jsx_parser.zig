@@ -397,7 +397,7 @@ fn isPureIndentation(s: []const u8) bool {
 
 fn isHtmlVoidTag(tag: []const u8) bool {
     const voids = [_][]const u8{
-        "area", "base", "br", "col", "embed", "hr", "img",
+        "area",  "base", "br",   "col",   "embed",  "hr",    "img",
         "input", "link", "meta", "param", "source", "track", "wbr",
     };
     for (voids) |v| {

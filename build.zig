@@ -174,6 +174,20 @@ pub fn build(b: *std.Build) void {
     if (enable_sqlite) lynz_tests.root_module.linkSystemLibrary("sqlite3", .{});
     const run_lynz_tests = b.addRunArtifact(lynz_tests);
 
+    // Outgoing TLS, HTTP, S3, mail, OAuth and Redis against fakes in Node (skipped without node)
+    const outbound_exe = b.addExecutable(.{ .name = "outbound-test", .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/outbound/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = enable_sqlite,
+        .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+    }) });
+    if (enable_sqlite) outbound_exe.root_module.linkSystemLibrary("sqlite3", .{});
+    const outbound_step = b.step("outbound", "Run only the tests of outgoing connections, against fakes on this machine (needs node and openssl)");
+    const run_outbound = b.addRunArtifact(outbound_exe);
+    run_outbound.addFileArg(b.path("tests/outbound/fakes.mjs"));
+    outbound_step.dependOn(&run_outbound.step);
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
     test_step.dependOn(examples_step);
     test_step.dependOn(&run_lynz_tests.step);
@@ -183,6 +197,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_parity_tests.step);
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
+    test_step.dependOn(outbound_step);
 
     const unit_step = b.step("unit", "Run only the unit tests of src/ (-Dtest-filter=... for some of them)");
     unit_step.dependOn(&run_mod_tests.step);

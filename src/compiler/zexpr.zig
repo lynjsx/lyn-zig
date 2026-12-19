@@ -20,19 +20,20 @@ pub const Token = struct {
 };
 
 const keywords = [_][]const u8{
-    "and",      "or",       "orelse", "catch",   "if",        "else",   "for",    "while",     "break",  "continue",
-    "return",   "var",      "const",  "try",     "switch",    "defer",  "errdefer", "comptime", "inline", "fn",
-    "struct",   "enum",     "union",  "true",    "false",     "null",   "undefined", "unreachable", "pub", "error",
-    "anyframe", "await",    "async",  "suspend", "resume",    "nosuspend", "test", "asm",      "volatile", "allowzero",
-    "noalias",  "linksection", "threadlocal", "export", "extern", "packed", "opaque", "callconv", "usingnamespace",
+    "and",      "or",          "orelse",      "catch",   "if",     "else",      "for",       "while",       "break",          "continue",
+    "return",   "var",         "const",       "try",     "switch", "defer",     "errdefer",  "comptime",    "inline",         "fn",
+    "struct",   "enum",        "union",       "true",    "false",  "null",      "undefined", "unreachable", "pub",            "error",
+    "anyframe", "await",       "async",       "suspend", "resume", "nosuspend", "test",      "asm",         "volatile",       "allowzero",
+    "noalias",  "linksection", "threadlocal", "export",  "extern", "packed",    "opaque",    "callconv",    "usingnamespace",
 };
 
 const puncts = [_][]const u8{
     "<<|=", "<<=", ">>=", "...", "<<|", "+%=", "-%=", "*%=", "+|=", "-|=", "*|=",
-    "..",   "=>",  "==",  "!=",  "<=",  ">=",  "<<",  ">>",  "+=",  "-=",  "*=",  "/=",  "%=",  "&=",  "|=",
-    "^=",   "++",  "**",  ".*",  ".?",  "+%",  "-%",  "*%",  "+|",  "-|",  "*|",  "||",
-    "(",    ")",   "[",   "]",   "{",   "}",   ",",   ";",   ":",   ".",   "=",   "+",   "-",   "*",   "/",
-    "%",    "&",   "|",   "^",   "~",   "!",   "<",   ">",   "?",
+    "..",   "=>",  "==",  "!=",  "<=",  ">=",  "<<",  ">>",  "+=",  "-=",  "*=",
+    "/=",   "%=",  "&=",  "|=",  "^=",  "++",  "**",  ".*",  ".?",  "+%",  "-%",
+    "*%",   "+|",  "-|",  "*|",  "||",  "(",   ")",   "[",   "]",   "{",   "}",
+    ",",    ";",   ":",   ".",   "=",   "+",   "-",   "*",   "/",   "%",   "&",
+    "|",    "^",   "~",   "!",   "<",   ">",   "?",
 };
 
 pub fn isKeyword(s: []const u8) bool {
@@ -1390,7 +1391,7 @@ pub const Cond = struct {
     /// The same for every reading of one condition of the source.
     pub fn key(self: Cond) u64 {
         const e = if (self.kind == .prong) self.patterns[0].from else self.expr;
-        return (@as(u64, e.start) << 35) | (@as(u64, e.end) << 3) | @intFromEnum(self.kind);
+        return (@as(u64, e.start) << 35) | (@as(u64, e.end) << 3) | @backingInt(self.kind);
     }
 };
 
@@ -1422,16 +1423,16 @@ pub const Host = struct {
 
 /// Names the browser runtime and generated code use: a user name that is one of them gets a `$` added.
 const reserved_js = [_][]const u8{
-    "abstract", "arguments", "await",     "boolean",    "break",    "byte",     "case",    "catch",        "char",      "class",
-    "const",    "continue",  "debugger",  "default",    "delete",   "do",       "double",  "else",         "enum",      "eval",
-    "export",   "extends",   "false",     "final",      "finally",  "float",    "for",     "function",     "goto",      "if",
-    "implements", "import",  "in",        "instanceof", "int",      "interface", "let",    "long",         "native",    "new",
-    "null",     "package",   "private",   "protected",  "public",   "return",   "short",   "static",       "super",     "switch",
-    "synchronized", "this",  "throw",     "throws",     "transient", "true",    "try",     "typeof",       "var",       "void",
-    "volatile", "while",     "with",      "yield",      "let",      "undefined", "NaN",    "Infinity",     "globalThis", "window",
-    "document", "console",   "Math",      "JSON",       "Object",   "Array",    "String",  "Number",       "Boolean",   "Symbol",
-    "Promise",  "Error",     "Date",      "RegExp",     "Map",      "Set",      "async",   "of",           "get",       "set",
-    "s",        "p",         "e",         "h",          "t",        "l",        "el",      "ev",           "fn",
+    "abstract",     "arguments", "await",    "boolean",    "break",     "byte",      "case",   "catch",    "char",       "class",
+    "const",        "continue",  "debugger", "default",    "delete",    "do",        "double", "else",     "enum",       "eval",
+    "export",       "extends",   "false",    "final",      "finally",   "float",     "for",    "function", "goto",       "if",
+    "implements",   "import",    "in",       "instanceof", "int",       "interface", "let",    "long",     "native",     "new",
+    "null",         "package",   "private",  "protected",  "public",    "return",    "short",  "static",   "super",      "switch",
+    "synchronized", "this",      "throw",    "throws",     "transient", "true",      "try",    "typeof",   "var",        "void",
+    "volatile",     "while",     "with",     "yield",      "let",       "undefined", "NaN",    "Infinity", "globalThis", "window",
+    "document",     "console",   "Math",     "JSON",       "Object",    "Array",     "String", "Number",   "Boolean",    "Symbol",
+    "Promise",      "Error",     "Date",     "RegExp",     "Map",       "Set",       "async",  "of",       "get",        "set",
+    "s",            "p",         "e",        "h",          "t",         "l",         "el",     "ev",       "fn",
 };
 
 fn needsRename(name: []const u8) bool {
@@ -2438,13 +2439,13 @@ pub const Emitter = struct {
     /// `lyn.<name>(...)` in browser code: the `__pe.zig` helper of that name. Bare names are the ones the docs show
     /// without `lyn.` (`formatNumber(...)`, `zIndexNext(...)`, `isAllowed(...)`).
     const lyn_helpers = [_][]const u8{
-        "len",     "eql",      "append",   "slice",   "concat",    "filter",    "map",      "find",       "any",          "all",
-        "count",   "sum",      "sumBy",    "sort",    "reverse",   "unique",    "range",    "keys",       "values",       "entries",
-        "removeAt", "trim",    "trimLeft", "trimRight", "toLower", "toUpper",   "capitalize", "startsWith", "endsWith",   "contains",
-        "indexOf", "split",    "join",     "replace", "repeat",    "substr",    "padLeft",  "padRight",   "slugify",      "fmt",
-        "formatNumber", "parseInt", "parseFloat", "str", "int",    "float",     "bool",     "min",        "max",          "abs",
-        "floor",   "ceil",     "round",    "sqrt",    "pow",       "clamp",     "jsonStringify", "jsonParse", "urlEncode", "urlDecode",
-        "zIndex",  "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "pagePath",
+        "len",          "eql",        "append",        "slice",         "concat",    "filter",   "map",           "find",       "any",       "all",
+        "count",        "sum",        "sumBy",         "sort",          "reverse",   "unique",   "range",         "keys",       "values",    "entries",
+        "removeAt",     "trim",       "trimLeft",      "trimRight",     "toLower",   "toUpper",  "capitalize",    "startsWith", "endsWith",  "contains",
+        "indexOf",      "split",      "join",          "replace",       "repeat",    "substr",   "padLeft",       "padRight",   "slugify",   "fmt",
+        "formatNumber", "parseInt",   "parseFloat",    "str",           "int",       "float",    "bool",          "min",        "max",       "abs",
+        "floor",        "ceil",       "round",         "sqrt",          "pow",       "clamp",    "jsonStringify", "jsonParse",  "urlEncode", "urlDecode",
+        "zIndex",       "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "pagePath",
     };
     const bare_helpers = [_][]const u8{ "formatNumber", "parseInt", "parseFloat", "zIndex", "zIndexNext", "zIndexCurrent", "zIndexRelease", "isAllowed", "is_allowed" };
 
