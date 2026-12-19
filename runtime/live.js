@@ -21,6 +21,8 @@ __lyn.extend('live', ({ lyn, php, report }) => {
   let visBound = false;
   let eventSource = null;
   let bc = null;
+  let replay = false; // a channel was added since the last poll: the next one reads from the start
+  const roots = new WeakMap(); // state -> its island's element
 
   function initBroadcast() {
     if (bc !== null || typeof BroadcastChannel !== 'function') return;
@@ -151,6 +153,12 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     if (subs.length === 0 || polling || eventSource) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     polling = true;
+    if (replay) {
+      // The new channel's events may be older than the cursor the other channels brought here
+      replay = false;
+      cursor = 0;
+      etag = '';
+    }
     try {
       const channels = Array.from(new Set(subs.map((s) => s.channel)));
       const url = '/_lyn/live?channels=' + encodeURIComponent(channels.join(',')) + '&since=' + encodeURIComponent(String(cursor));
@@ -200,6 +208,7 @@ __lyn.extend('live', ({ lyn, php, report }) => {
 
   function bindLive(state, spec, el) {
     if (!spec || typeof spec !== 'object') return;
+    roots.set(state, el);
     initBroadcast();
     for (const varName of Object.keys(spec)) {
       const cfg = spec[varName];
@@ -238,7 +247,26 @@ __lyn.extend('live', ({ lyn, php, report }) => {
     }
   }
 
+  /**
+   * Makes state[varName] follow channel prefix + name, for a name known only in the browser (a job that a click
+   * started), instead of the channel it had. While nothing has been published there it is first; name '' follows nothing.
+   */
+  function follow(state, varName, prefix, name, first) {
+    const el = roots.get(state);
+    const channel = name ? prefix + String(name) : '';
+    const at = subs.findIndex((s) => s.state === state && s.varName === varName);
+    if (!el || (at >= 0 ? subs[at].channel : '') === channel) return;
+    if (at >= 0) subs.splice(at, 1);
+    state[varName] = { ...first, found: channel !== '' };
+    if (!channel) return;
+    subs.push({ state, varName, channel, rpc: null, args: [], el, inflight: false });
+    replay = true;
+    stepIdx = 0;
+    if (!polling && !eventSource) scheduleNext();
+  }
+
   lyn.live = {
+    follow,
     refresh: pollOnce,
     setIntervalMs(ms) {
       customIntervalMs = Math.max(200, Number(ms) || 0);

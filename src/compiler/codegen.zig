@@ -646,6 +646,8 @@ const StateVar = struct {
     live_channels: []const []const u8 = &.{},
     live_rpc: []const u8 = "",
     live_args: []const []const u8 = &.{},
+    /// lyn.liveJob: the job's reference
+    job_ref: ?*const zx.Expr = null,
     /// lyn.call and lyn.fetch: the server function or the URL, the arguments, and the options
     call_fn: []const u8 = "",
     call_url: ?*const zx.Expr = null,
@@ -950,6 +952,7 @@ const CompGen = struct {
         self.mask = self.allReturns();
         for (self.states.items) |s| if (s.kind == .call) self.addCall(s) catch |err| if (err != error.Reported) return err;
         self.addTitles() catch |err| if (err != error.Reported) return err;
+        for (self.states.items) |s| if (s.kind == .live_job) self.addJob(s) catch |err| if (err != error.Reported) return err;
         try self.useLocals();
     }
 
@@ -1008,6 +1011,26 @@ const CompGen = struct {
             if (self.page_js.items.len > 0) try self.page_js.append(a, ',');
             try self.page_js.print(a, "{{kind:\"title\",fn:{s}}}", .{js});
         }
+    }
+
+    /// `lyn.liveJob(ref)` of a reference that changes with state, such as that of a job a click started: the browser
+    /// follows the job it names now (the server could only bind the one it rendered).
+    fn addJob(self: *CompGen, s: StateVar) Err!void {
+        const a = self.alloc();
+        const ref = s.job_ref.?;
+        if (!self.body.anyChanges(try self.body.namesOf(ref), .code)) return;
+        const js = try self.capture(jobInto, .{ self, s });
+        if (self.page_js.items.len > 0) try self.page_js.append(a, ',');
+        try self.page_js.print(a, "{{kind:\"job\",fn:(__s, __p) => {s}}}", .{js});
+    }
+
+    fn jobInto(self: *CompGen, s: StateVar) zx.Emitter.EmitError!void {
+        const em = &self.em;
+        try em.w("__lyn.live.follow(__s, ");
+        try zx.appendJsString(self.alloc(), &em.out, s.name);
+        try em.w(", \"job:\", ");
+        try em.expr(s.job_ref.?);
+        try em.w(", {status: \"pending\", percent: 0, message: \"\", result: \"\"})");
     }
 
     /// Markup the body has outside its returns.
@@ -3041,6 +3064,7 @@ const CompGen = struct {
             .live_job => {
                 if (args.len != 1) return self.fail(pos, code_structure, "write it as lyn.liveJob(ref): the reference lyn.queue.dispatch gave");
                 sv.key = src[args[0].start..args[0].end];
+                sv.job_ref = args[0];
                 try self.fg.edits.append(a, .{ .start = pos, .end = pos + "lyn.liveJob".len, .text = "lyn.lynz.liveJob" });
             },
             .call => {
@@ -4271,11 +4295,12 @@ test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
         \\    var saved = lyn.call(save, .{ draft, id }, .{ .lazy = true });
         \\    var up = lyn.fetch(i64, "/api/up", .{ .method = "POST", .lazy = true });
         \\    var job = lyn.liveJob("x");
+        \\    var started = lyn.liveJob(draft);
         \\    lyn.title(draft);
         \\    return (<div><input value={draft} onInput={(e) => draft = e.target.value} />
         \\        <button disabled={saved.loading} onClick={() => { saved.run(); lyn.navigate("/done", .{ .replace = true }); }}>Save</button>
         \\        <input type="file" onChange={(e) => up.run(e.target.files[0])} />
-        \\        <p>{saved.err}</p><p>{up.progress}</p><p>{job.percent}</p></div>);
+        \\        <p>{saved.err}</p><p>{up.progress}</p><p>{job.percent}{started.percent}</p></div>);
         \\}
         \\
     ;
@@ -4290,7 +4315,7 @@ test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
         "await __s.__call(0)",
         "await __s.__call(1, e$.target.files[0])",
         "__lyn.navigate(\\\"/done\\\", {replace: true, sameOrigin: true})",
-        "page:[{kind:\\\"title\\\",fn:(__s, __p) => (__s.draft)}]",
+        "page:[{kind:\\\"title\\\",fn:(__s, __p) => (__s.draft)},{kind:\\\"job\\\",fn:(__s, __p) => __lyn.live.follow(__s, \\\"started\\\", \\\"job:\\\", __s.draft, ",
         ".@\"saved$loading\" = saved.loading",
         ".job = .{ .channels = .{lyn.lynz.jobChannel(\"x\", job)} }",
         "progress:\\\"up$progress\\\"",

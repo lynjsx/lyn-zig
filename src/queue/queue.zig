@@ -21,7 +21,7 @@ pub const DispatchOptions = struct {
     delay_sec: i64 = 0,
     max_attempts: u32 = 3,
     unique_key: ?[]const u8 = null,
-    /// The user the job belongs to: with one, only that user may follow its progress (see `progressRef`).
+    /// The user the job belongs to: with one, only that user may follow its progress.
     owner: ?[]const u8 = null,
 };
 

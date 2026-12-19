@@ -9,10 +9,15 @@ pub fn stockLevel() !i64 {
 pub fn LivePage() lyn.Node {
     var exportStatus = lyn.liveChannel("job:daily-export", "Idle");
     var stock = lyn.live("stock", stockLevel());
+    var ref = lyn.state("");
+    var job = lyn.liveJob(ref);
     return (
         <main>
             <strong id="status">{exportStatus}</strong>
             <p id="stock">{stock}</p>
+            <button id="first" onClick={() => ref = "1-a"}>First</button>
+            <button id="second" onClick={() => ref = "2-b"}>Second</button>
+            <p id="job">{job.status} {job.percent}</p>
         </main>
     );
 }
