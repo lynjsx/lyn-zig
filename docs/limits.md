@@ -113,7 +113,7 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 ## Summary Comparison Table
 
-| Area | Available Today (`v0.5.0`) | Planned Roadmap |
+| Area | Available Today (`v0.5.1`) | Planned Roadmap |
 | --- | --- | --- |
 | Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | More of Zig in the browser (section 9) |
 | SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |
