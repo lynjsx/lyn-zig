@@ -1,10 +1,16 @@
 //! Mail & Notifications Engine: `.lynz` Node HTML emails, attachments, header-injection guard,
-//! `ArrayTransport` (`assertSent` for tests), `LogTransport`, pure-Zig TCP `SmtpTransport`,
-//! and HTTP API drivers (Resend, Postmark, Mailgun).
+//! SMTP with TLS, the HTTP APIs of Resend, Postmark and Mailgun, mail sent by the queue worker, and a fake for tests.
+//! In an app: `try lyn.mail.send(.{ .to = ..., .subject = ..., .text_body = ... })` (docs/mail.md).
 const std = @import("std");
 const node_mod = @import("../core/node.zig");
 const security = @import("../http/security.zig");
 const deadline_mod = @import("../core/deadline.zig");
+const outbound = @import("../core/outbound.zig");
+const client = @import("../http/client.zig");
+const running = @import("../core/running.zig");
+const queue_mod = @import("../queue/queue.zig");
+const sync_mod = @import("../core/sync.zig");
+const env_mod = @import("../config/env.zig");
 
 pub const Attachment = struct {
     filename: []const u8,
@@ -13,7 +19,8 @@ pub const Attachment = struct {
 };
 
 pub const Message = struct {
-    from: []const u8,
+    /// Empty for the mailer's own address (`MAIL_FROM`)
+    from: []const u8 = "",
     to: []const u8,
     subject: []const u8,
     text_body: []const u8 = "",
@@ -68,7 +75,7 @@ pub const Message = struct {
         try out.appendSlice(allocator, "\r\nTo: ");
         try out.appendSlice(allocator, self.to);
         try out.appendSlice(allocator, "\r\nSubject: ");
-        try out.appendSlice(allocator, self.subject);
+        try appendHeaderText(allocator, out, self.subject);
         try out.appendSlice(allocator, "\r\nMIME-Version: 1.0\r\n");
         if (self.reply_to) |rt| {
             try out.appendSlice(allocator, "Reply-To: ");
@@ -125,6 +132,22 @@ pub const Message = struct {
         }
     }
 };
+
+/// Header text with anything but plain ASCII as RFC 2047 words, each of at most 75 characters.
+fn appendHeaderText(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    for (text) |c| {
+        if (c >= 0x80) break;
+    } else return out.appendSlice(allocator, text);
+    var i: usize = 0;
+    while (i < text.len) {
+        var end = @min(i + 45, text.len);
+        while (end < text.len and end > i + 1 and text[end] & 0xc0 == 0x80) end -= 1;
+        if (i > 0) try out.appendSlice(allocator, "\r\n ");
+        var buf: [64]u8 = undefined;
+        try out.print(allocator, "=?utf-8?B?{s}?=", .{std.base64.standard.Encoder.encode(&buf, text[i..end])});
+        i = end;
+    }
+}
 
 /// The bare address for the SMTP envelope: `Name <a@b>` gives `a@b`. Refuses spaces, angle brackets and
 /// control characters in it, so an address can't add `MAIL FROM`/`RCPT TO` parameters or commands.
@@ -196,64 +219,105 @@ pub fn dotStuffAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// What the server offers, from its answer to EHLO.
+const Offers = struct { starttls: bool = false, plain: bool = false, login: bool = false };
+
 /// Reads one (possibly multi-line) SMTP reply and returns its code.
-fn readReply(r: *std.Io.Reader) !u16 {
+fn readReply(r: *std.Io.Reader, offers: ?*Offers) !u16 {
     var lines: usize = 0;
     while (true) : (lines += 1) {
         if (lines > 64) return error.SmtpProtocolError;
-        const line = r.takeDelimiterInclusive('\n') catch return error.SmtpProtocolError;
-        if (line.len < 4) return error.SmtpProtocolError;
+        const line = std.mem.trimEnd(u8, r.takeDelimiterInclusive('\n') catch return error.SmtpProtocolError, "\r\n");
+        if (line.len < 3) return error.SmtpProtocolError;
         const code = std.fmt.parseInt(u16, line[0..3], 10) catch return error.SmtpProtocolError;
-        if (line[3] == '-') continue;
+        if (line.len > 3 and line[3] != '-' and line[3] != ' ') return error.SmtpProtocolError;
+        if (offers) |o| if (line.len > 4) {
+            const text = line[4..];
+            if (std.ascii.eqlIgnoreCase(text, "STARTTLS")) o.starttls = true;
+            if (std.ascii.startsWithIgnoreCase(text, "AUTH ")) {
+                var it = std.mem.tokenizeScalar(u8, text[5..], ' ');
+                while (it.next()) |m| {
+                    if (std.ascii.eqlIgnoreCase(m, "PLAIN")) o.plain = true;
+                    if (std.ascii.eqlIgnoreCase(m, "LOGIN")) o.login = true;
+                }
+            }
+        };
+        if (line.len > 3 and line[3] == '-') continue;
         return code;
     }
 }
 
-fn expectReply(r: *std.Io.Reader, ok_min: u16, ok_max: u16) !void {
-    const code = try readReply(r);
-    if (code < ok_min or code > ok_max) return error.SmtpRejected;
-}
+const Wire = struct {
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    conn: ?*outbound.Conn = null,
+
+    fn ask(self: Wire, offers: ?*Offers, ok_min: u16, ok_max: u16) !void {
+        if (self.conn) |c| try c.flush() else try self.w.flush();
+        const code = try readReply(self.r, offers);
+        if (code < ok_min or code > ok_max) return error.SmtpRejected;
+    }
+};
 
 /// The SMTP conversation over any reader/writer: each reply is read and checked before the next command, and
-/// the body is dot-stuffed. AUTH is refused on a plaintext connection unless the server is on loopback
-/// (`allow_plaintext_auth`): STARTTLS is not implemented.
+/// the body is dot-stuffed. AUTH is refused on a plaintext connection unless `allow_plaintext_auth`.
 pub fn smtpDialog(allocator: std.mem.Allocator, r: *std.Io.Reader, w: *std.Io.Writer, cfg: SmtpConfig, msg: Message, mime: []const u8, allow_plaintext_auth: bool) !void {
+    const wire: Wire = .{ .r = r, .w = w };
+    const offers = try greet(wire, cfg, true);
+    return converse(allocator, wire, cfg, offers, msg, mime, allow_plaintext_auth);
+}
+
+fn greet(wire: Wire, cfg: SmtpConfig, greeting: bool) !Offers {
+    if (greeting) try wire.ask(null, 220, 220);
+    var offers: Offers = .{};
+    try wire.w.print("EHLO {s}\r\n", .{cfg.helo_name});
+    try wire.ask(&offers, 250, 250);
+    return offers;
+}
+
+fn writeBase64(allocator: std.mem.Allocator, w: *std.Io.Writer, s: []const u8) !void {
+    const enc = std.base64.standard.Encoder;
+    const b64 = try allocator.alloc(u8, enc.calcSize(s.len));
+    defer allocator.free(b64);
+    try w.writeAll(enc.encode(b64, s));
+    try w.writeAll("\r\n");
+}
+
+fn converse(allocator: std.mem.Allocator, wire: Wire, cfg: SmtpConfig, offers: Offers, msg: Message, mime: []const u8, may_log_in: bool) !void {
+    const w = wire.w;
     const from = try envelopeAddress(msg.from);
     const to = try envelopeAddress(msg.to);
-    try expectReply(r, 220, 220);
-    try w.print("EHLO {s}\r\n", .{cfg.helo_name});
-    try w.flush();
-    try expectReply(r, 250, 250);
     if (cfg.username.len > 0) {
-        if (!allow_plaintext_auth) return error.SmtpAuthRequiresTls;
+        if (!may_log_in) return error.SmtpAuthRequiresTls;
         if (std.mem.indexOfAny(u8, cfg.username, "\r\n\x00") != null or std.mem.indexOfAny(u8, cfg.password, "\r\n\x00") != null) return error.HeaderInjectionDetected;
-        const plain = try std.fmt.allocPrint(allocator, "\x00{s}\x00{s}", .{ cfg.username, cfg.password });
-        defer allocator.free(plain);
-        const enc = std.base64.standard.Encoder;
-        const b64 = try allocator.alloc(u8, enc.calcSize(plain.len));
-        defer allocator.free(b64);
-        _ = enc.encode(b64, plain);
-        try w.print("AUTH PLAIN {s}\r\n", .{b64});
-        try w.flush();
-        try expectReply(r, 235, 235);
+        if (offers.login and !offers.plain) {
+            try w.writeAll("AUTH LOGIN\r\n");
+            try wire.ask(null, 334, 334);
+            try writeBase64(allocator, w, cfg.username);
+            try wire.ask(null, 334, 334);
+            try writeBase64(allocator, w, cfg.password);
+        } else {
+            const plain = try std.fmt.allocPrint(allocator, "\x00{s}\x00{s}", .{ cfg.username, cfg.password });
+            defer allocator.free(plain);
+            try w.writeAll("AUTH PLAIN ");
+            try writeBase64(allocator, w, plain);
+        }
+        try wire.ask(null, 235, 235);
     }
     try w.print("MAIL FROM:<{s}>\r\n", .{from});
-    try w.flush();
-    try expectReply(r, 250, 250);
+    try wire.ask(null, 250, 250);
     try w.print("RCPT TO:<{s}>\r\n", .{to});
-    try w.flush();
-    try expectReply(r, 250, 251);
+    try wire.ask(null, 250, 251);
     try w.writeAll("DATA\r\n");
-    try w.flush();
-    try expectReply(r, 354, 354);
+    try wire.ask(null, 354, 354);
     const stuffed = try dotStuffAlloc(allocator, mime);
     defer allocator.free(stuffed);
     try w.writeAll(stuffed);
     try w.writeAll(".\r\n");
-    try w.flush();
-    try expectReply(r, 250, 250);
-    try w.writeAll("QUIT\r\n");
-    try w.flush();
+    try wire.ask(null, 250, 250);
+    // Accepted: what happens to QUIT doesn't matter any more
+    w.writeAll("QUIT\r\n") catch return;
+    if (wire.conn) |c| c.flush() catch {} else w.flush() catch {};
 }
 
 pub const TransportKind = enum {
@@ -289,6 +353,11 @@ pub const SmtpConfig = struct {
     helo_name: []const u8 = "lyn-zig.local",
     /// Time for the whole delivery, after which the connection is dropped.
     timeout_ms: u32 = 30_000,
+    tls: Tls = .auto,
+
+    /// `auto`: TLS from the start on port 465, else STARTTLS when the server offers it, and nothing is sent to another
+    /// machine without it. `starttls` and `implicit` insist. `none` sends in the clear (a relay on a private network).
+    pub const Tls = enum { auto, starttls, implicit, none };
 };
 
 pub const Mailer = struct {
@@ -296,7 +365,15 @@ pub const Mailer = struct {
     transport: TransportKind = .array,
     default_from: []const u8 = "noreply@lynjsx.com",
     smtp: SmtpConfig = .{},
+    /// The key of Resend, the server token of Postmark or the sending key of Mailgun
     api_key: []const u8 = "",
+    /// Mailgun's sending domain
+    api_domain: []const u8 = "",
+    /// Instead of the service's own address: Mailgun's EU region ("https://api.eu.mailgun.net"), a fake in a test
+    api_url: []const u8 = "",
+    /// For sending; the running app's when null
+    io: ?std.Io = null,
+    mu: sync_mod.Mutex = .{},
     sent: std.ArrayList(SentRecord) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, transport: TransportKind) Mailer {
@@ -312,6 +389,24 @@ pub const Mailer = struct {
         return init(allocator, .array);
     }
 
+    /// A mailer as the app's settings say: `MAIL_DRIVER` (log, smtp, resend, postmark, mailgun), `MAIL_FROM`, `SMTP_HOST`,
+    /// `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_TLS` (auto, starttls, implicit, none), `MAIL_API_KEY`,
+    /// `MAILGUN_DOMAIN`, `MAIL_API_URL`. `get` reads one of them.
+    pub fn fromSettings(allocator: std.mem.Allocator, ctx: anytype, comptime get: fn (@TypeOf(ctx), []const u8) ?[]const u8) !Mailer {
+        const driver = get(ctx, "MAIL_DRIVER") orelse "log";
+        var m = init(allocator, if (driver.len == 0) .log else std.meta.stringToEnum(TransportKind, driver) orelse return error.UnknownMailDriver);
+        if (get(ctx, "MAIL_FROM")) |v| m.default_from = v;
+        if (get(ctx, "SMTP_HOST")) |v| m.smtp.host = v;
+        if (get(ctx, "SMTP_PORT")) |v| m.smtp.port = std.fmt.parseInt(u16, v, 10) catch return error.InvalidSmtpPort;
+        if (get(ctx, "SMTP_USERNAME")) |v| m.smtp.username = v;
+        if (get(ctx, "SMTP_PASSWORD")) |v| m.smtp.password = v;
+        if (get(ctx, "SMTP_TLS")) |v| m.smtp.tls = std.meta.stringToEnum(SmtpConfig.Tls, v) orelse return error.InvalidSmtpTls;
+        if (get(ctx, "MAIL_API_KEY")) |v| m.api_key = v;
+        if (get(ctx, "MAIL_API_URL")) |v| m.api_url = v;
+        if (get(ctx, "MAILGUN_DOMAIN")) |v| m.api_domain = v;
+        return m;
+    }
+
     /// Renders a `.lynz` `Node` directly into an HTML email and sends it.
     pub fn sendNode(self: *Mailer, to: []const u8, subject: []const u8, view: node_mod.Node) !void {
         const html = try node_mod.render(self.allocator, view);
@@ -324,10 +419,14 @@ pub const Mailer = struct {
         });
     }
 
-    pub fn send(self: *Mailer, msg: Message) !void {
+    pub fn send(self: *Mailer, given: Message) !void {
+        var msg = given;
+        if (msg.from.len == 0) msg.from = self.default_from;
         try msg.validateHeaders();
         switch (self.transport) {
             .array => {
+                self.mu.lock();
+                defer self.mu.unlock();
                 try self.sent.append(self.allocator, .{
                     .from = try self.allocator.dupe(u8, msg.from),
                     .to = try self.allocator.dupe(u8, msg.to),
@@ -342,35 +441,118 @@ pub const Mailer = struct {
                 // A visitor can choose the subject: no line breaks or terminal escapes in the log (H-40)
                 std.log.info("[Lyn Mail] To={s} Subject={s}", .{ security.logSafe(arena.allocator(), msg.to), security.logSafe(arena.allocator(), msg.subject) });
             },
-            // These used to record the message and report success without sending it (H-28)
-            .smtp => return error.UseSendSmtp,
-            .resend, .postmark, .mailgun => return error.TransportNotImplemented,
+            .smtp => try self.sendSmtp(self.io orelse running.io orelse return error.NoIo, msg),
+            .resend, .postmark, .mailgun => try self.sendApi(self.io orelse running.io orelse return error.NoIo, msg),
         }
     }
 
-    /// Pure-Zig TCP SMTP delivery (EHLO, AUTH PLAIN on loopback only, MAIL FROM, RCPT TO, DATA), checking
-    /// every server reply. Plaintext only: use a local relay (or a loopback TLS tunnel) for remote servers.
-    pub fn sendSmtp(self: *const Mailer, io: std.Io, msg: Message) !void {
-        const mime = try msg.buildMime(self.allocator);
-        defer self.allocator.free(mime);
+    /// Delivers over SMTP, with TLS as `smtp.tls` says, checking every reply. A password only goes to this machine or
+    /// over TLS, whatever the setting.
+    pub fn sendSmtp(self: *const Mailer, io: std.Io, given: Message) !void {
+        var msg = given;
+        if (msg.from.len == 0) msg.from = self.default_from;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const body = try msg.buildMime(a);
+        var id: [16]u8 = undefined;
+        try io.randomSecure(&id);
+        const from = try envelopeAddress(msg.from);
+        const mime = try std.fmt.allocPrint(a, "Date: {s}\r\nMessage-ID: <{s}{s}>\r\n{s}", .{ try httpDate(a, running.secondsOf(io)), std.fmt.bytesToHex(id, .lower), from[std.mem.lastIndexOfScalar(u8, from, '@').?..], body });
 
-        const addr = try std.Io.net.IpAddress.parse(self.smtp.host, self.smtp.port);
-        const stream = try addr.connect(io, .{ .mode = .stream });
-        defer stream.close(io);
-        // A server that stops answering must not hold the thread (H-36)
-        var deadline: deadline_mod.SocketDeadline = .{ .io = io, .stream = stream, .ms = self.smtp.timeout_ms };
-        try deadline.start();
-        defer _ = deadline.stop();
-
-        var rbuf: [4096]u8 = undefined;
-        var r = stream.reader(io, &rbuf);
-        var wbuf: [4096]u8 = undefined;
-        var w = stream.writer(io, &wbuf);
-        const loopback = std.mem.startsWith(u8, self.smtp.host, "127.") or std.mem.eql(u8, self.smtp.host, "::1");
-        try smtpDialog(self.allocator, &r.interface, &w.interface, self.smtp, msg, mime, loopback);
+        const conn = try outbound.Conn.open(a, io, .{ .host = self.smtp.host, .port = self.smtp.port, .allow_private = true, .timeout_ms = self.smtp.timeout_ms });
+        defer conn.close();
+        self.deliver(a, conn, msg, mime) catch |err| return if (conn.timedOut()) error.Timeout else err;
     }
 
-    /// Builds JSON payload compatible with Resend / Postmark HTTP APIs.
+    fn deliver(self: *const Mailer, a: std.mem.Allocator, conn: *outbound.Conn, msg: Message, mime: []const u8) !void {
+        const cfg = self.smtp;
+        const here = outbound.isLoopback(conn.peer);
+        const implicit = cfg.tls == .implicit or (cfg.tls == .auto and cfg.port == 465);
+        if (implicit) try conn.startTls(cfg.host);
+        var wire: Wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn };
+        var offers = try greet(wire, cfg, true);
+        if (!implicit and cfg.tls != .none) {
+            if (offers.starttls) {
+                try wire.w.writeAll("STARTTLS\r\n");
+                try wire.ask(null, 220, 220);
+                try conn.startTls(cfg.host);
+                wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn };
+                // What was said before TLS may have been said by someone on the way
+                offers = try greet(wire, cfg, false);
+            } else if (cfg.tls == .starttls or !here) return error.SmtpTlsNotOffered;
+        }
+        return converse(a, wire, cfg, offers, msg, mime, here or conn.tls_client != null);
+    }
+
+    /// Sends with the HTTP API of Resend, Postmark or Mailgun.
+    pub fn sendApi(self: *const Mailer, io: std.Io, given: Message) !void {
+        var msg = given;
+        if (msg.from.len == 0) msg.from = self.default_from;
+        try msg.validateHeaders();
+        if (self.api_key.len == 0) return error.MissingMailApiKey;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const base = std.mem.trimEnd(u8, if (self.api_url.len > 0) self.api_url else switch (self.transport) {
+            .resend => "https://api.resend.com",
+            .postmark => "https://api.postmarkapp.com",
+            .mailgun => "https://api.mailgun.net",
+            else => return error.NotAnApiTransport,
+        }, "/");
+        // (an address of the app's own settings may be a private one: a proxy, a fake in a test)
+        var opts: client.Options = .{ .method = "POST", .allow_private = self.api_url.len > 0, .max_response = 64 * 1024 };
+        var url: []const u8 = undefined;
+        switch (self.transport) {
+            .resend => {
+                url = try std.fmt.allocPrint(a, "{s}/emails", .{base});
+                opts.body = try buildApiPayload(a, msg);
+                opts.headers = try a.dupe(client.Header, &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{self.api_key}) } });
+            },
+            .postmark => {
+                url = try std.fmt.allocPrint(a, "{s}/email", .{base});
+                const Att = struct { Name: []const u8, Content: []const u8, ContentType: []const u8 };
+                const atts = try a.alloc(Att, msg.attachments.len);
+                for (atts, msg.attachments) |*o, att| o.* = .{ .Name = att.filename, .Content = try base64Of(a, att.data), .ContentType = att.content_type };
+                opts.body = try std.json.Stringify.valueAlloc(a, .{
+                    .From = msg.from,
+                    .To = msg.to,
+                    .Subject = msg.subject,
+                    .HtmlBody = if (msg.html_body.len > 0) msg.html_body else null,
+                    .TextBody = if (msg.text_body.len > 0) msg.text_body else null,
+                    .ReplyTo = msg.reply_to,
+                    .Attachments = atts,
+                }, .{ .emit_null_optional_fields = false });
+                opts.headers = try a.dupe(client.Header, &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Accept", .value = "application/json" }, .{ .name = "X-Postmark-Server-Token", .value = self.api_key } });
+            },
+            .mailgun => {
+                for (self.api_domain) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return error.InvalidMailgunDomain;
+                if (self.api_domain.len == 0) return error.InvalidMailgunDomain;
+                url = try std.fmt.allocPrint(a, "{s}/v3/{s}/messages", .{ base, self.api_domain });
+                var raw: [16]u8 = undefined;
+                try io.randomSecure(&raw);
+                const boundary = try std.fmt.allocPrint(a, "lyn-{s}", .{std.fmt.bytesToHex(raw, .lower)});
+                var out: std.ArrayList(u8) = .empty;
+                const fields = [_][2][]const u8{ .{ "from", msg.from }, .{ "to", msg.to }, .{ "subject", msg.subject }, .{ "text", msg.text_body }, .{ "html", msg.html_body }, .{ "h:Reply-To", msg.reply_to orelse "" } };
+                for (fields) |f| if (f[1].len > 0) try out.print(a, "--{s}\r\nContent-Disposition: form-data; name=\"{s}\"\r\n\r\n{s}\r\n", .{ boundary, f[0], f[1] });
+                for (msg.attachments) |att| try out.print(a, "--{s}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{s}\"\r\nContent-Type: {s}\r\n\r\n{s}\r\n", .{ boundary, att.filename, att.content_type, att.data });
+                try out.print(a, "--{s}--\r\n", .{boundary});
+                opts.body = out.items;
+                opts.headers = try a.dupe(client.Header, &.{
+                    .{ .name = "Content-Type", .value = try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{boundary}) },
+                    .{ .name = "Authorization", .value = try std.fmt.allocPrint(a, "Basic {s}", .{try base64Of(a, try std.fmt.allocPrint(a, "api:{s}", .{self.api_key}))}) },
+                });
+            },
+            else => unreachable,
+        }
+        var res = try client.request(a, io, url, opts);
+        if (!res.ok()) {
+            std.log.warn("{s} refused a message: {d} {s}", .{ @tagName(self.transport), res.status, security.logSafe(a, res.body[0..@min(res.body.len, 300)]) });
+            return error.MailRejected;
+        }
+    }
+
+    /// The JSON that Resend takes.
     pub fn buildApiPayload(allocator: std.mem.Allocator, msg: Message) ![]u8 {
         try msg.validateHeaders();
         var out: std.Io.Writer.Allocating = .init(allocator);
@@ -391,6 +573,20 @@ pub const Mailer = struct {
             try jw.objectField("text");
             try jw.write(msg.text_body);
         }
+        if (msg.reply_to) |r| {
+            try jw.objectField("reply_to");
+            try jw.write(r);
+        }
+        if (msg.attachments.len > 0) {
+            try jw.objectField("attachments");
+            try jw.beginArray();
+            for (msg.attachments) |att| {
+                const b64 = try base64Of(allocator, att.data);
+                defer allocator.free(b64);
+                try jw.write(.{ .filename = att.filename, .content = b64, .content_type = att.content_type });
+            }
+            try jw.endArray();
+        }
         try jw.endObject();
         return out.toOwnedSlice();
     }
@@ -404,6 +600,94 @@ pub const Mailer = struct {
         return false;
     }
 };
+
+fn base64Of(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    const enc = std.base64.standard.Encoder;
+    const out = try allocator.alloc(u8, enc.calcSize(data.len));
+    _ = enc.encode(out, data);
+    return out;
+}
+
+fn httpDate(a: std.mem.Allocator, sec: i64) ![]u8 {
+    const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(0, sec)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    const days = [_][]const u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" };
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    return std.fmt.allocPrint(a, "{s}, {d} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} +0000", .{ days[es.getEpochDay().day % 7], @as(u32, md.day_index) + 1, months[md.month.numeric() - 1], yd.year, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() });
+}
+
+// The running app's mail ------------------------------------------------------------------------------------------
+
+/// Sends with the app's mailer (`MAIL_DRIVER` in .env; the log by default). `from` may be left out.
+pub fn send(msg: Message) !void {
+    return (running.mailer() orelse return error.NoMailer).send(msg);
+}
+
+/// The job that sends queued mail; the app's server and workers know it.
+pub const job_name = "lyn.mail";
+
+const Queued = struct {
+    from: []const u8,
+    to: []const u8,
+    subject: []const u8,
+    text: []const u8,
+    html: []const u8,
+    reply_to: ?[]const u8 = null,
+    attachments: []const struct { filename: []const u8, content_type: []const u8, data: []const u8 } = &.{},
+};
+
+/// Hands `msg` to the queue worker, which tries again when the mail server can't be reached. Bad addresses are an error
+/// here already. `opts` as for any job: `.{ .delay_sec = 60, .unique_key = "welcome:7" }`.
+pub fn queue(allocator: std.mem.Allocator, given: Message, opts: queue_mod.DispatchOptions) !void {
+    var msg = given;
+    if (msg.from.len == 0) msg.from = (running.mailer() orelse return error.NoMailer).default_from;
+    try msg.validateHeaders();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Att = @typeInfo(@FieldType(Queued, "attachments")).pointer.child;
+    const atts = try a.alloc(Att, msg.attachments.len);
+    for (atts, msg.attachments) |*o, att| o.* = .{ .filename = att.filename, .content_type = att.content_type, .data = try base64Of(a, att.data) };
+    _ = try queue_mod.dispatch(a, job_name, Queued{ .from = msg.from, .to = msg.to, .subject = msg.subject, .text = msg.text_body, .html = msg.html_body, .reply_to = msg.reply_to, .attachments = atts }, opts);
+}
+
+pub fn runQueued(job: *queue_mod.JobContext, q: Queued) !void {
+    const a = job.allocator;
+    const atts = try a.alloc(Attachment, q.attachments.len);
+    for (atts, q.attachments) |*o, att| {
+        const dec = std.base64.standard.Decoder;
+        const data = try a.alloc(u8, try dec.calcSizeForSlice(att.data));
+        try dec.decode(data, att.data);
+        o.* = .{ .filename = att.filename, .content_type = att.content_type, .data = data };
+    }
+    try send(.{ .from = q.from, .to = q.to, .subject = q.subject, .text_body = q.text, .html_body = q.html, .reply_to = q.reply_to, .attachments = atts });
+}
+
+test "subjects beyond ASCII, dates, and settings" {
+    const a = std.testing.allocator;
+    const mime = try (Message{ .from = "a@b.c", .to = "c@d.e", .subject = "Caf\u{e9} \u{2014} " ++ "\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}", .text_body = "x" }).buildMime(a);
+    defer a.free(mime);
+    var it = std.mem.splitSequence(u8, mime, "\r\n");
+    while (it.next()) |l| {
+        try std.testing.expect(l.len <= 100);
+        for (l) |c| try std.testing.expect(c < 0x80);
+    }
+    const d = try httpDate(a, 1_797_674_400);
+    defer a.free(d);
+    try std.testing.expectEqualStrings("Sat, 19 Dec 2026 10:00:00 +0000", d);
+    const env = struct {
+        fn get(_: void, key: []const u8) ?[]const u8 {
+            const all = [_][2][]const u8{ .{ "MAIL_DRIVER", "smtp" }, .{ "SMTP_HOST", "mail.example.com" }, .{ "SMTP_PORT", "587" } };
+            for (all) |kv| if (std.mem.eql(u8, kv[0], key)) return kv[1];
+            return null;
+        }
+    };
+    const m = try Mailer.fromSettings(a, {}, env.get);
+    try std.testing.expectEqual(TransportKind.smtp, m.transport);
+    try std.testing.expectEqual(@as(u16, 587), m.smtp.port);
+}
 
 test "mailer renders .lynz Node HTML email, rejects header injection, and builds MIME" {
     const allocator = std.testing.allocator;
@@ -462,8 +746,9 @@ test "SMTP: dot-stuffing, replies checked, no plaintext AUTH, envelope and attac
     try std.testing.expectError(error.InvalidAttachment, (Message{ .from = "a@b.c", .to = "c@d.e", .subject = "s", .attachments = &.{.{ .filename = "x.txt", .content_type = "text/plain\r\nX: 1", .data = "" }} }).validateHeaders());
 
     var m = Mailer.init(allocator, .resend);
+    m.io = std.testing.io;
     defer m.deinit();
-    try std.testing.expectError(error.TransportNotImplemented, m.send(.{ .from = "a@b.c", .to = "c@d.e", .subject = "s" }));
+    try std.testing.expectError(error.MissingMailApiKey, m.send(.{ .from = "a@b.c", .to = "c@d.e", .subject = "s" }));
     try std.testing.expectEqual(@as(usize, 0), m.sent.items.len);
 }
 

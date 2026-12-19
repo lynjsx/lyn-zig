@@ -89,14 +89,15 @@ pub const Target = struct {
     timeout_ms: u32 = 30_000,
 };
 
-const Dialed = anyerror!net.Stream;
+const Link = struct { stream: net.Stream, peer: net.IpAddress };
+const Dialed = anyerror!Link;
 
 fn dialNow(io: std.Io, t: Target, done: *std.atomic.Value(bool)) Dialed {
     defer done.store(true, .release);
     const host = std.mem.trim(u8, t.host, "[]");
     if (net.IpAddress.parse(host, t.port)) |addr| {
         if (!t.allow_private and !isPublic(addr)) return error.PrivateAddress;
-        return addr.connect(io, .{ .mode = .stream });
+        return .{ .stream = try addr.connect(io, .{ .mode = .stream }), .peer = addr };
     } else |_| {}
     const name = net.HostName.init(host) catch return error.InvalidHost;
     // `127.1`, `0x7f000001` and `2130706433` are addresses to some resolvers: the result is checked anyway
@@ -111,7 +112,7 @@ fn dialNow(io: std.Io, t: Target, done: *std.atomic.Value(bool)) Dialed {
                 last = error.PrivateAddress;
                 continue;
             }
-            if (addr.connect(io, .{ .mode = .stream })) |s| return s else |err| {
+            if (addr.connect(io, .{ .mode = .stream })) |s| return .{ .stream = s, .peer = addr } else |err| {
                 if (err == error.Canceled) return err;
                 last = err;
             }
@@ -121,13 +122,13 @@ fn dialNow(io: std.Io, t: Target, done: *std.atomic.Value(bool)) Dialed {
     return last;
 }
 
-fn dial(io: std.Io, t: Target, spent_ms: *u32) !net.Stream {
+fn dial(io: std.Io, t: Target, spent_ms: *u32) !Link {
     var done: std.atomic.Value(bool) = .init(false);
     // (no thread to spare: connect here, with only the system's own time limit)
     var f = io.concurrent(dialNow, .{ io, t, &done }) catch return dialNow(io, t, &done);
     while (!done.load(.acquire)) {
         if (spent_ms.* >= t.timeout_ms) {
-            if (f.cancel(io)) |s| s.close(io) else |_| {}
+            if (f.cancel(io)) |l| l.stream.close(io) else |_| {}
             return error.Timeout;
         }
         const step: u32 = if (spent_ms.* < 50) 1 else 10;
@@ -142,6 +143,8 @@ pub const Conn = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     stream: net.Stream,
+    /// The address it goes to
+    peer: net.IpAddress,
     deadline: deadline_mod.SocketDeadline,
     buf: []u8,
     sr: net.Stream.Reader,
@@ -152,7 +155,8 @@ pub const Conn = struct {
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, t: Target) !*Conn {
         var spent: u32 = 0;
-        const stream = try dial(io, t, &spent);
+        const link = try dial(io, t, &spent);
+        const stream = link.stream;
         errdefer stream.close(io);
         const self = try allocator.create(Conn);
         errdefer allocator.destroy(self);
@@ -162,6 +166,7 @@ pub const Conn = struct {
             .allocator = allocator,
             .io = io,
             .stream = stream,
+            .peer = link.peer,
             .deadline = .{ .io = io, .stream = stream, .ms = @max(t.timeout_ms -| spent, 1) },
             .buf = buf,
             .sr = stream.reader(io, buf[0..size]),

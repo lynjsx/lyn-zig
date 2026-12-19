@@ -5,6 +5,9 @@ const std = @import("std");
 const db_mod = @import("../db/db.zig");
 const queue_mod = @import("../queue/queue.zig");
 const live_mod = @import("../live/live.zig");
+const mail_mod = @import("../mail/mail.zig");
+const cache_mod = @import("../cache/cache.zig");
+const env_mod = @import("../config/env.zig");
 const auth_mod = @import("../auth/auth.zig");
 
 pub var io: ?std.Io = null;
@@ -17,6 +20,25 @@ var db_ptr: std.atomic.Value(?*db_mod.Connection) = .init(null);
 var queue_ptr: std.atomic.Value(?*queue_mod.Queue) = .init(null);
 var live_ptr: std.atomic.Value(?*live_mod.LiveHub) = .init(null);
 var auth_ptr: std.atomic.Value(?*auth_mod.AuthManager) = .init(null);
+
+var mail_ptr: std.atomic.Value(?*mail_mod.Mailer) = .init(null);
+var cache_ptr: std.atomic.Value(?*cache_mod.Cache) = .init(null);
+
+pub fn mailer() ?*mail_mod.Mailer {
+    return mail_ptr.load(.acquire);
+}
+
+pub fn cache() ?*cache_mod.Cache {
+    return cache_ptr.load(.acquire);
+}
+
+pub fn setMailer(p: ?*mail_mod.Mailer) void {
+    mail_ptr.store(p, .release);
+}
+
+pub fn setCache(p: ?*cache_mod.Cache) void {
+    cache_ptr.store(p, .release);
+}
 
 pub fn db() ?*db_mod.Connection {
     return db_ptr.load(.acquire);
@@ -48,6 +70,18 @@ pub fn setLive(p: ?*live_mod.LiveHub) void {
 
 pub fn setAuth(p: ?*auth_mod.AuthManager) void {
     auth_ptr.store(p, .release);
+}
+
+pub var env: ?*const env_mod.Env = null;
+pub var environ: ?*const std.process.Environ.Map = null;
+
+/// A setting of the app: from the environment of the process, else from `.env`. Empty counts as not set.
+pub fn setting(key: []const u8) ?[]const u8 {
+    const v = blk: {
+        if (environ) |m| if (m.get(key)) |v| break :blk v;
+        break :blk (env orelse return null).get(key) orelse return null;
+    };
+    return if (v.len == 0) null else v;
 }
 
 /// Seconds since 1970, from the app's clock.

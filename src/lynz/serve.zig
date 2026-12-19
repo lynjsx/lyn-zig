@@ -25,6 +25,9 @@ const users_mod = @import("../auth/users.zig");
 const schedule_mod = @import("../schedule/schedule.zig");
 const running = @import("../core/running.zig");
 const sync_mod = @import("../core/sync.zig");
+const mail_mod = @import("../mail/mail.zig");
+const cache_mod = @import("../cache/cache.zig");
+const outbound = @import("../core/outbound.zig");
 
 const Request = req_mod.Request;
 const Response = res_mod.Response;
@@ -53,6 +56,9 @@ pub const Setup = struct {
     permissions: *perms_mod.Permissions,
     auth: *auth_mod.AuthManager,
     admin: *admin_mod.AdminPanel,
+    /// What `lyn.mail.send` uses, as `MAIL_DRIVER` and the others say; change it here if you need to
+    mailer: *mail_mod.Mailer,
+    cache: *cache_mod.Cache,
     production: bool,
     host: *Host,
 
@@ -428,6 +434,8 @@ pub const Host = struct {
     adm: admin_mod.AdminPanel,
     queue: queue_mod.Queue,
     scheduler: schedule_mod.Scheduler,
+    mailer: mail_mod.Mailer,
+    cache: cache_mod.Cache,
     db: ?*db_mod.Connection = null,
     own_db: ?db_mod.Connection = null,
     stu: studio_mod.Studio,
@@ -509,6 +517,8 @@ pub const Host = struct {
             }),
             .queue = queue_mod.Queue.init(allocator),
             .scheduler = schedule_mod.Scheduler.init(allocator),
+            .mailer = .init(allocator, .log),
+            .cache = .{ .allocator = allocator, .store = .{ .memory = .init(allocator) } },
             .stu = undefined,
             .access = undefined,
             .pages = undefined,
@@ -522,6 +532,10 @@ pub const Host = struct {
         running.allocator = allocator;
         running.production = production;
         running.secret = h.auth.secret;
+        running.env = &h.env;
+        running.environ = opts.environ;
+        running.setMailer(&h.mailer);
+        running.setCache(&h.cache);
         running.setQueue(&h.queue);
         running.setLive(&h.live_hub);
         running.setAuth(&h.auth);
@@ -533,6 +547,10 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        running.env = null;
+        running.environ = null;
+        running.setMailer(null);
+        running.setCache(null);
         running.setQueue(null);
         running.setLive(null);
         running.setAuth(null);
@@ -540,6 +558,8 @@ pub const Host = struct {
         running.secret = "";
         self.stop.store(true, .release);
         self.scheduler.deinit();
+        self.mailer.deinit();
+        self.cache.deinit();
         self.queue.deinit();
         self.routes.deinit();
         if (self.pages.stylesheet_href) |x| self.allocator.free(x);
@@ -591,6 +611,26 @@ pub const Host = struct {
         app.production = self.production;
         app.on_request = studio_mod.Profiler.recordHook;
         app.on_request_ctx = &self.profiler;
+
+        if (running.setting("LYN_CA_FILE")) |p| if (outbound.extra_ca_file == null or !std.mem.eql(u8, outbound.extra_ca_file.?, p)) {
+            outbound.extra_ca_file = try std.heap.smp_allocator.dupe(u8, p);
+            outbound.reloadCertificates();
+        };
+        const settings = struct {
+            fn get(_: void, key: []const u8) ?[]const u8 {
+                return running.setting(key);
+            }
+        };
+        self.mailer = mail_mod.Mailer.fromSettings(allocator, {}, settings.get) catch |err| {
+            try out.print("the mail settings can't be used: {s} (MAIL_DRIVER, SMTP_PORT, SMTP_TLS: see docs/mail.md)\n", .{@errorName(err)});
+            return false;
+        };
+        self.mailer.io = io;
+        self.cache = cache_mod.Cache.fromSettings(allocator, io) catch |err| {
+            try out.print("the cache settings can't be used: {s} (CACHE_STORE, REDIS_ADDR: see docs/cache.md)\n", .{@errorName(err)});
+            return false;
+        };
+        try self.queue.on(mail_mod.job_name, mail_mod.runQueued);
 
         try allowLiveChannels(&self.live_hub, scan);
         app.mountLive(live_mod.LiveHub.handleHttp, &self.live_hub);
@@ -683,6 +723,8 @@ pub const Host = struct {
                 .permissions = &self.perms,
                 .auth = &self.auth,
                 .admin = &self.adm,
+                .mailer = &self.mailer,
+                .cache = &self.cache,
                 .production = self.production,
                 .host = self,
             };
@@ -786,7 +828,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
             while (it.next()) |q| try queues.append(a, std.mem.trim(u8, q, " "));
             const threads = std.fmt.parseInt(u16, flagValue(args, "--threads") orelse "1", 10) catch 1;
             const until_empty = hasFlag(args, "--stop-when-empty");
-            if (h.queue.handlers.count() == 0) try out.writeAll("warning: the app's setup registers no job handlers (s.queue.on(...)): every job will fail\n");
+            if (h.queue.handlers.count() <= 1) try out.writeAll("warning: the app's setup registers no job handlers (s.queue.on(...)): every job will fail\n");
             if (!until_empty) try out.print("Working on queue {s} ({d} job{s} at a time). Ctrl+C stops after the current one.\n", .{ of orelse "default", @max(1, threads), if (threads > 1) "s" else "" });
             try out.flush();
             stopOnSignal(&h.stop);
