@@ -18,6 +18,8 @@ pub const Options = struct {
     max_redirects: u8 = 0,
     /// Also this machine and private networks. Never for an address a visitor can choose.
     allow_private: bool = false,
+    /// Set to true once the server was reached: from then on it may have acted on the request, whatever error follows
+    reached: ?*bool = null,
 };
 
 pub const Response = struct {
@@ -192,6 +194,7 @@ fn isToken(s: []const u8) bool {
 fn exchange(a: std.mem.Allocator, io: std.Io, u: Url, method: []const u8, opts: Options, body: []const u8, timeout_ms: u32, same_origin: bool) !Response {
     const conn = try outbound.Conn.open(a, io, .{ .host = u.host, .port = u.port, .allow_private = opts.allow_private, .timeout_ms = timeout_ms });
     defer conn.close();
+    if (opts.reached) |r| r.* = true;
     if (u.tls) try conn.startTls(u.host);
     return talk(a, conn, u, method, opts, body, same_origin) catch |err| if (conn.timedOut()) error.Timeout else err;
 }

@@ -45,6 +45,7 @@ pub const schedule = @import("schedule/schedule.zig");
 pub const live = @import("live/live.zig");
 pub const events = @import("events/events.zig");
 pub const service = @import("service/mesh.zig");
+pub const split = @import("service/split.zig");
 
 pub const admin = @import("admin/admin.zig");
 pub const hmr = @import("dev/hmr.zig");

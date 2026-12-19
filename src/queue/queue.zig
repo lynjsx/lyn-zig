@@ -743,6 +743,67 @@ pub const Queue = struct {
         return count;
     }
 
+    pub const ListedJob = struct {
+        id: u64,
+        queue: []const u8,
+        name: []const u8,
+        status: JobStatus,
+        priority: i32,
+        attempts: u32,
+        max_attempts: u32,
+        available_at: i64,
+        payload_json: []const u8,
+        last_error: []const u8,
+        percent: u8,
+        message: []const u8,
+    };
+
+    /// The newest jobs of any status. Use an arena: the strings are copies.
+    pub fn recentJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]ListedJob {
+        var out: std.ArrayList(ListedJob) = .empty;
+        if (self.db) |conn| {
+            const res = try conn.query(arena, "SELECT * FROM \"_lyn_jobs\" ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
+            for (res.rows.items) |*r| try out.append(arena, .{
+                .id = @intCast(r.getInt("id") orelse 0),
+                .queue = r.getText("queue") orelse "",
+                .name = r.getText("name") orelse "",
+                .status = std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse .failed,
+                .priority = std.math.lossyCast(i32, r.getInt("priority") orelse 0),
+                .attempts = std.math.lossyCast(u32, r.getInt("attempts") orelse 0),
+                .max_attempts = std.math.lossyCast(u32, r.getInt("max_attempts") orelse 0),
+                .available_at = r.getInt("available_at") orelse 0,
+                .payload_json = r.getText("payload") orelse "",
+                .last_error = r.getText("last_error") orelse "",
+                .percent = std.math.lossyCast(u8, r.getInt("progress_pct") orelse 0),
+                .message = r.getText("progress_msg") orelse "",
+            });
+            return out.items;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        var i = self.jobs.items.len;
+        while (i > 0 and out.items.len < limit) {
+            i -= 1;
+            const j = &self.jobs.items[i];
+            const p = self.progress_map.get(j.id);
+            try out.append(arena, .{
+                .id = j.id,
+                .queue = try arena.dupe(u8, j.queue),
+                .name = try arena.dupe(u8, j.name),
+                .status = j.status,
+                .priority = j.priority,
+                .attempts = j.attempts,
+                .max_attempts = j.max_attempts,
+                .available_at = j.available_at_sec,
+                .payload_json = try arena.dupe(u8, j.payload_json),
+                .last_error = try arena.dupe(u8, j.last_error orelse ""),
+                .percent = if (p) |x| x.percent else 0,
+                .message = if (p) |x| try arena.dupe(u8, x.message) else "",
+            });
+        }
+        return out.items;
+    }
+
     /// The failed jobs, newest first. Use an arena: the strings are copies.
     pub fn failedJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]FailedJob {
         var out: std.ArrayList(FailedJob) = .empty;

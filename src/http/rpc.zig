@@ -40,6 +40,7 @@ pub const ServiceForwardFn = *const fn (
     service_name: []const u8,
     fn_name: []const u8,
     req: *const Request,
+    args: std.json.Value,
 ) anyerror!?Response;
 
 pub const RpcEntry = struct {
@@ -292,12 +293,18 @@ pub const ServerRegistry = struct {
         // Transparent microservice offload if function belongs to a remote split service
         if (entry.service_name) |svc| {
             if (self.forward_fn) |fwd| {
-                if (try fwd(self.forward_ctx, req.allocator, svc, entry.name, req)) |forwarded_res| {
+                if (try fwd(self.forward_ctx, req.allocator, svc, entry.name, req, args_val)) |forwarded_res| {
                     return forwarded_res;
                 }
             }
         }
 
+        return runHere(entry, req, args_val);
+    }
+
+    /// Runs the function in this process, without its guards: for a call whose caller has passed them (a service's
+    /// call from the app's main process).
+    pub fn runHere(entry: RpcEntry, req: *Request, args_val: std.json.Value) !Response {
         const result = try entry.handler(entry.ctx, req.allocator, req, args_val);
         switch (result) {
             .ok_json => |val_json| {

@@ -163,9 +163,7 @@ pub const ServiceEndpoint = struct {
 
     pub fn nextUrl(self: *ServiceEndpoint) ?[]const u8 {
         if (self.urls.items.len == 0) return null;
-        const url = self.urls.items[self.rr_index % self.urls.items.len];
-        self.rr_index +%= 1;
-        return url;
+        return self.urls.items[@atomicRmw(usize, &self.rr_index, .Add, 1, .monotonic) % self.urls.items.len];
     }
 };
 

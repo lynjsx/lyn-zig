@@ -60,6 +60,8 @@ pub const App = struct {
 
     routes: router_mod.RouteTable,
     rpc: rpc_mod.ServerRegistry,
+    /// Answers every request instead of the app: a process that runs one `//lyn:service` (service/split.zig)
+    service: ?struct { handler: *const fn (ctx: ?*anyopaque, req: *Request) anyerror!Response, ctx: ?*anyopaque } = null,
     pipeline: middleware.Pipeline,
     /// Middlewares for single routes, by the names in `RouteEntry.middlewares`.
     named: middleware.Pipeline,
@@ -182,6 +184,15 @@ pub const App = struct {
         defer nodes.deinit();
         const outer_scope = node_mod.enterScope(nodes.allocator());
         defer node_mod.leaveScope(outer_scope);
+
+        if (self.service) |sv| {
+            var res = try sv.handler(sv.ctx, req);
+            errdefer res.deinit();
+            for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
+            try defaultCacheControl(req, &res, "rpc");
+            self.recordProfile(req, res.status, "rpc", start_ns);
+            return res;
+        }
 
         if (self.authenticate) |f| if (req.user_id == null) f(self.authenticate_ctx, req);
 

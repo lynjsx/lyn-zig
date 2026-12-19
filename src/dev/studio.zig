@@ -149,12 +149,12 @@ pub const Studio = struct {
             if (std.mem.eql(u8, action, "db/rows")) return self.apiDbRows(req);
             if (std.mem.eql(u8, action, "db/query")) return self.apiDbQuery(req);
             if (std.mem.eql(u8, action, "migrations")) return self.apiMigrations(req);
-            if (std.mem.eql(u8, action, "migrations/run")) return self.apiMigrations(req);
-            if (std.mem.eql(u8, action, "migrations/rollback")) return self.apiMigrations(req);
+            if (std.mem.eql(u8, action, "migrations/run")) return self.apiMigrate(req, true);
+            if (std.mem.eql(u8, action, "migrations/rollback")) return self.apiMigrate(req, false);
             if (std.mem.eql(u8, action, "queue")) return self.apiQueue(req);
-            if (std.mem.eql(u8, action, "queue/work")) return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"processed\":0,\"stats\":{\"pending\":0,\"delayed\":0,\"reserved\":0,\"failed\":0,\"queues\":{}}}");
-            if (std.mem.eql(u8, action, "queue/retry")) return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"retried\":0,\"stats\":{\"pending\":0,\"delayed\":0,\"reserved\":0,\"failed\":0,\"queues\":{}}}");
-            if (std.mem.eql(u8, action, "queue/forget")) return Response.jsonRaw(req.allocator, 200, "{\"ok\":true,\"removed\":0,\"stats\":{\"pending\":0,\"delayed\":0,\"reserved\":0,\"failed\":0,\"queues\":{}}}");
+            if (std.mem.eql(u8, action, "queue/work")) return self.apiQueueChange(req, .work);
+            if (std.mem.eql(u8, action, "queue/retry")) return self.apiQueueChange(req, .retry);
+            if (std.mem.eql(u8, action, "queue/forget")) return self.apiQueueChange(req, .forget);
             if (std.mem.eql(u8, action, "live")) return self.apiLive(req);
             if (std.mem.eql(u8, action, "profiler")) return self.apiProfiler(req);
             if (std.mem.eql(u8, action, "profiler/clear")) {
@@ -661,33 +661,114 @@ pub const Studio = struct {
         }
     }
 
+    fn migrator(self: *const Studio, a: std.mem.Allocator, conn: *db_mod.Connection) !db_mod.Migrator {
+        var m = db_mod.Migrator.init(a, conn);
+        if (self.io) |io| try m.addDir(io, try std.fs.path.join(a, &.{ self.project_dir, "migrations" }));
+        return m;
+    }
+
     fn apiMigrations(self: *const Studio, req: *Request) !Response {
-        const connected = self.db != null;
-        return Response.jsonValue(req.allocator, 200, .{
-            .connected = connected,
-            .directory = "migrations",
-            .migrations = &[_]struct { name: []const u8, status: []const u8 }{
-                .{ .name = "001_demo_schema.sql", .status = "applied" },
-            },
-        });
+        const Row = struct { migration: []const u8, status: []const u8, batch: ?i64 };
+        const conn = self.db orelse return Response.jsonValue(req.allocator, 200, .{ .connected = false, .directory = "migrations", .migrations = &[_]Row{} });
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        self.lockDb();
+        defer self.unlockDb();
+        var m = try self.migrator(a, conn);
+        const states = try m.status();
+        const rows = try a.alloc(Row, states.len);
+        for (rows, states) |*r, st| r.* = .{ .migration = st.name, .status = if (st.batch != null) "ran" else "pending", .batch = st.batch };
+        return Response.jsonValue(req.allocator, 200, .{ .connected = true, .directory = "migrations", .migrations = rows });
+    }
+
+    fn apiMigrate(self: *const Studio, req: *Request, up: bool) !Response {
+        const conn = self.db orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"No database connected\"}");
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        self.lockDb();
+        defer self.unlockDb();
+        var m = try self.migrator(a, conn);
+        const n = (if (up) m.migrate() else m.rollback(1)) catch |err| {
+            const why = try std.fmt.allocPrint(a, "{s}: {s} {s}", .{ m.failed orelse "migrations", @errorName(err), conn.lastError() });
+            return Response.jsonValue(req.allocator, 400, .{ .@"error" = why });
+        };
+        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .count = n });
+    }
+
+    fn queueStats(self: *const Studio) struct { pending: usize, delayed: usize, reserved: usize, failed: usize, queues: struct {} } {
+        const st = if (self.queue) |q| q.stats(self.app.currentEpochSec()) else queue_mod.QueueStats{};
+        return .{ .pending = st.pending, .delayed = st.delayed, .reserved = st.running, .failed = st.failed, .queues = .{} };
     }
 
     fn apiQueue(self: *const Studio, req: *Request) !Response {
-        const st = if (self.queue) |q| q.stats(self.app.currentEpochSec()) else queue_mod.QueueStats{};
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const JobRow = struct { id: u64, queue: []const u8, name: []const u8, priority: i32, attempts: u32, maxAttempts: u32, availableAt: i64, reservedAt: ?i64, payload: std.json.Value, lastError: []const u8 };
+        const FailedRow = struct { id: u64, queue: []const u8, name: []const u8, exception_class: []const u8 = "", error_message: []const u8, payload: []const u8 };
+        const ProgressRow = struct { jobId: u64, queue: []const u8, name: []const u8, status: []const u8, progress: u8, message: []const u8, updatedAt: ?i64 = null };
+        var jobs: std.ArrayList(JobRow) = .empty;
+        var failed: std.ArrayList(FailedRow) = .empty;
+        var progress: std.ArrayList(ProgressRow) = .empty;
+        if (self.queue) |q| for (try q.recentJobs(a, 200)) |j| {
+            switch (j.status) {
+                .pending, .running => try jobs.append(a, .{
+                    .id = j.id,
+                    .queue = j.queue,
+                    .name = j.name,
+                    .priority = j.priority,
+                    .attempts = j.attempts,
+                    .maxAttempts = j.max_attempts,
+                    .availableAt = j.available_at,
+                    .reservedAt = if (j.status == .running) j.available_at else null,
+                    .payload = std.json.parseFromSliceLeaky(std.json.Value, a, j.payload_json, .{}) catch .null,
+                    .lastError = j.last_error,
+                }),
+                .failed => try failed.append(a, .{ .id = j.id, .queue = j.queue, .name = j.name, .error_message = j.last_error, .payload = j.payload_json }),
+                .completed => {},
+            }
+            if (j.message.len > 0 and (j.percent > 0 or j.status == .running)) try progress.append(a, .{ .jobId = j.id, .queue = j.queue, .name = j.name, .status = @tagName(j.status), .progress = j.percent, .message = j.message });
+        };
         return Response.jsonValue(req.allocator, 200, .{
             .connected = self.db != null,
-            .initialized = true,
-            .stats = .{
-                .pending = st.pending,
-                .delayed = st.delayed,
-                .reserved = st.running,
-                .failed = st.failed,
-                .queues = .{},
-            },
-            .jobs = &[_]u8{},
-            .failed = &[_]u8{},
-            .progress = &[_]u8{},
+            .initialized = self.queue != null,
+            .stats = self.queueStats(),
+            .jobs = jobs.items,
+            .failed = failed.items,
+            .progress = progress.items,
         });
+    }
+
+    /// The buttons of the queue tab. `work` runs the jobs that are ready here and now, at most 50.
+    fn apiQueueChange(self: *const Studio, req: *Request, what: enum { work, retry, forget }) !Response {
+        const q = self.queue orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"The app has no queue\"}");
+        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
+        defer parsed.deinit();
+        var id: ?u64 = null;
+        var all = false;
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("id")) |v| if (v == .integer and v.integer > 0) {
+                id = @intCast(v.integer);
+            };
+            if (parsed.value.object.get("all")) |v| all = v == .bool and v.bool;
+        }
+        if (what != .work and id == null and !all) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Which job?\"}");
+        const now = self.app.currentEpochSec();
+        switch (what) {
+            .work => {
+                var arena = std.heap.ArenaAllocator.init(req.allocator);
+                defer arena.deinit();
+                var n: usize = 0;
+                for (try q.recentJobs(arena.allocator(), 200)) |j| {
+                    while (j.status == .pending and n < 50 and try q.workNext(j.queue, now)) n += 1;
+                }
+                return Response.jsonValue(req.allocator, 200, .{ .ok = true, .processed = n, .stats = self.queueStats() });
+            },
+            .retry => return Response.jsonValue(req.allocator, 200, .{ .ok = true, .retried = q.retryFailed(id, now), .stats = self.queueStats() }),
+            .forget => return Response.jsonValue(req.allocator, 200, .{ .ok = true, .removed = try q.forgetFailed(id), .stats = self.queueStats() }),
+        }
     }
 
     fn apiLive(self: *const Studio, req: *Request) !Response {
@@ -1103,4 +1184,54 @@ test "Studio's read-only SQL can't change the database or its settings" {
     defer left.deinit();
     try std.testing.expectEqual(@as(?i64, 1), left.rows.items[0].getInt("fk"));
     try std.testing.expectEqual(@as(?i64, 0), left.rows.items[0].getInt("v"));
+}
+
+test "Studio shows and changes the app's own jobs and migrations" {
+    if (comptime !db_mod.sqlite_enabled) return;
+    const a = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(a, ":memory:", false);
+    defer conn.deinit();
+    var app = @import("../http/app.zig").App.init(a);
+    defer app.deinit();
+    var prof = Profiler.init(a);
+    defer prof.deinit();
+    var q = queue_mod.Queue.init(a);
+    defer q.deinit();
+    try q.attachDb(&conn);
+    const T = struct {
+        fn job(_: *queue_mod.JobContext) !void {
+            return error.Broken;
+        }
+        fn ask(s: *Studio, method: []const u8, path: []const u8, body: []const u8, want: []const u8) !void {
+            var req = try Request.init(std.testing.allocator, method, path);
+            defer req.deinit();
+            req.remote_ip = "127.0.0.1";
+            try req.addHeader("Host", "localhost");
+            try req.addHeader("X-Lyn-Studio", "1");
+            try req.addHeader("Content-Type", "application/json");
+            req.body = body;
+            var res = try Studio.handleHttp(s, &req);
+            defer res.deinit();
+            if (std.mem.indexOf(u8, res.body, want) == null) {
+                std.debug.print("{s}: no {s} in {s}\n", .{ path, want, res.body });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+    try q.on("report", T.job);
+    _ = try q.dispatch("report", "{\"week\":51}", .{ .max_attempts = 1 }, 0);
+    var s = Studio.init(a, &app, &prof);
+    defer s.deinit();
+    s.db = &conn;
+    s.queue = &q;
+    s.io = std.testing.io;
+    s.project_dir = "tests/nowhere";
+    try T.ask(&s, "GET", "/_lyn/studio/api/queue", "", "\"payload\":{\"week\":51}");
+    try T.ask(&s, "POST", "/_lyn/studio/api/queue/work", "{}", "\"processed\":1");
+    try T.ask(&s, "GET", "/_lyn/studio/api/queue", "", "\"error_message\":\"Broken\"");
+    try T.ask(&s, "POST", "/_lyn/studio/api/queue/retry", "{}", "Which job?");
+    try T.ask(&s, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":true}", "\"retried\":1");
+    try T.ask(&s, "POST", "/_lyn/studio/api/queue/work", "{}", "\"processed\":1");
+    try T.ask(&s, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":1}", "\"removed\":1");
+    try T.ask(&s, "GET", "/_lyn/studio/api/migrations", "", "\"migrations\":[]");
 }

@@ -27,6 +27,7 @@ const running = @import("../core/running.zig");
 const sync_mod = @import("../core/sync.zig");
 const mail_mod = @import("../mail/mail.zig");
 const cache_mod = @import("../cache/cache.zig");
+const split_mod = @import("../service/split.zig");
 const outbound = @import("../core/outbound.zig");
 
 const Request = req_mod.Request;
@@ -301,6 +302,7 @@ fn applyTo(entry: anytype, d: *const directives_mod.FunctionDirectives) void {
         entry.auth_required = true;
         entry.auth_ability = a.ability;
     }
+    if (comptime @hasField(@TypeOf(entry.*), "service_name")) entry.service_name = d.service;
     if (d.requiredPermission()) |key| entry.permission_key = key;
     if (d.rate_limit) |rl| {
         entry.rate_limit_max = rl.max;
@@ -438,6 +440,7 @@ pub const Host = struct {
     cache: cache_mod.Cache,
     db: ?*db_mod.Connection = null,
     own_db: ?db_mod.Connection = null,
+    split: ?split_mod.Split = null,
     stu: studio_mod.Studio,
     services: std.ArrayList([]const u8) = .empty,
     access: Access,
@@ -454,6 +457,8 @@ pub const Host = struct {
         status_path: []const u8 = status_file,
         /// The folder of migrations to apply to the database first (tests do).
         migrate: ?[]const u8 = null,
+        /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
+        service: ?[]const u8 = null,
     };
 
     /// Null when the app can't start: the reason is in `out`.
@@ -559,6 +564,7 @@ pub const Host = struct {
         self.stop.store(true, .release);
         self.scheduler.deinit();
         self.mailer.deinit();
+        if (self.split) |*s| s.deinit();
         self.cache.deinit();
         self.queue.deinit();
         self.routes.deinit();
@@ -689,6 +695,7 @@ pub const Host = struct {
         };
         self.routes = try mountRoutes(allocator, app, self.spec, scan, &self.pages, app_name);
         app.rpc.setGuard(Access.guard, &self.access);
+        if (!try self.joinSplit(opts.service orelse running.setting("LYN_SERVICE"), out)) return false;
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
         if (db_mod.sqlite_enabled) if (self.envValue(opts.environ, "DB_PATH")) |path| if (path.len > 0) {
@@ -737,6 +744,27 @@ pub const Host = struct {
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
         for (self.scheduler.tasks.items) |t| if (!(schedule_mod.CronExpression{ .expr = t.cron }).valid()) {
             try out.print("the scheduled task \"{s}\" has no valid cron expression: \"{s}\" (minute hour day month weekday)\n", .{ t.name, t.cron });
+            return false;
+        };
+        return true;
+    }
+
+    /// `--service` and `LYN_SPLIT_SERVICES`: this process is one of several (docs/microservices.md).
+    fn joinSplit(self: *Host, service: ?[]const u8, out: *std.Io.Writer) !bool {
+        const spec = running.setting("LYN_SPLIT_SERVICES");
+        if (service == null and spec == null) return true;
+        if (service) |name| for (self.services.items) |s| {
+            if (std.mem.eql(u8, s, name)) break;
+        } else {
+            try out.print("no function of this app is marked //lyn:service {s}\n", .{name});
+            return false;
+        };
+        self.split = split_mod.Split.init(self.allocator, &self.app, running.setting("INTERNAL_SERVICE_KEY") orelse "") catch {
+            try out.writeAll("INTERNAL_SERVICE_KEY must be set to the same 32 random bytes or more in every process of a split app (e.g. `openssl rand -hex 32`).\n");
+            return false;
+        };
+        self.split.?.attach(service, spec) catch |err| {
+            try out.print("LYN_SPLIT_SERVICES can't be used: {s} (it looks like billing=http://127.0.0.1:8081,http://127.0.0.1:8082;search=http://127.0.0.1:8083)\n", .{@errorName(err)});
             return false;
         };
         return true;
@@ -929,6 +957,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .hot = cmd == null and !hasFlag(args, "--no-hot"),
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
+        .service = flagValue(args, "--service"),
     }, out)) orelse return 1;
     defer h.destroy();
     if (cmd) |c| return command(h, c, args[1..], out);
@@ -944,9 +973,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
 
     // Jobs in memory can only be run here; jobs in the database by `lynz queue:work`, or here with --work
-    const work = hasFlag(args, "--work");
+    const work = hasFlag(args, "--work") and h.app.service == null;
     if (work or (h.db == null and h.queue.handlers.count() > 0)) (try std.Thread.spawn(.{}, Host.workInBackground, .{h})).detach();
     if (work and h.scheduler.tasks.items.len > 0) (try std.Thread.spawn(.{}, Host.scheduleInBackground, .{h})).detach();
+
+    if (h.app.service != null) {
+        try out.print("Service {s} listening on http://{s}:{d}: it answers the app's main process only\n", .{ h.split.?.mesh.self_service.?, host, port });
+        try out.flush();
+        var service_srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
+        try service_srv.listenAndServe();
+        return 0;
+    }
 
     const hmr_str = if (!h.hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
     if (h.production) try out.print(
