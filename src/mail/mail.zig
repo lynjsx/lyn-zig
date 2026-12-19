@@ -618,6 +618,17 @@ fn httpDate(a: std.mem.Allocator, sec: i64) ![]u8 {
     return std.fmt.allocPrint(a, "{s}, {d} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} +0000", .{ days[es.getEpochDay().day % 7], @as(u32, md.day_index) + 1, months[md.month.numeric() - 1], yd.year, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() });
 }
 
+/// The HTML of a mail's view: `lyn.mail.render(a, view, .{name})`. Outside a request (a job) a view needs this: its
+/// nodes live only as long as the call.
+pub fn render(allocator: std.mem.Allocator, comptime view: anytype, args: anytype) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const outer = node_mod.enterScope(arena.allocator());
+    defer node_mod.leaveScope(outer);
+    const r = @call(.auto, view, args);
+    return node_mod.render(allocator, if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r);
+}
+
 // The running app's mail ------------------------------------------------------------------------------------------
 
 /// Sends with the app's mailer (`MAIL_DRIVER` in .env; the log by default). `from` may be left out.

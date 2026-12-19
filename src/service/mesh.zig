@@ -275,8 +275,8 @@ pub const Mesh = struct {
 
                 const cmd = try std.fmt.allocPrint(
                     allocator,
-                    "LYN_SERVICE={s} INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service {s} --port {d}\n",
-                    .{ svc, svc, port },
+                    "INTERNAL_SERVICE_KEY=$INTERNAL_SERVICE_KEY lynz serve --service {s} --port {d}\n",
+                    .{ svc, port },
                 );
                 defer allocator.free(cmd);
                 try out.appendSlice(allocator, cmd);

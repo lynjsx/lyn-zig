@@ -27,6 +27,8 @@ const live_mod = @import("../live/live.zig");
 const queue_mod = @import("../queue/queue.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
+const make_mod = @import("make.zig");
+const auth_mod = @import("../auth/auth.zig");
 const security = @import("../http/security.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -65,7 +67,8 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.eql(u8, cmd, "ui:add")) return cmdUiAdd(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "ui:export")) return cmdUiExport(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "ui:install")) return cmdUiInstall(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "make") or std.mem.startsWith(u8, cmd, "make:")) return cmdMake(allocator, io, cmd, rest, out);
+    if (std.mem.startsWith(u8, cmd, "make:")) return make_mod.run(allocator, io, ".", cmd, rest, out);
+    if (std.mem.eql(u8, cmd, "make")) return cmdMake(allocator, io, cmd, rest, out);
     if (std.mem.startsWith(u8, cmd, "migrate")) return cmdMigrate(allocator, io, cmd, rest, out, environ);
     const app_commands = [_][]const u8{ "queue:work", "queue:status", "queue:failed", "queue:retry", "queue:forget", "schedule:list", "schedule:run", "schedule:work" };
     for (app_commands) |c| if (std.mem.eql(u8, cmd, c)) return runApp(allocator, io, cmd, rest, out, environ);
@@ -84,7 +87,8 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\
         \\Commands:
         \\  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Zig application
-        \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot]
+        \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--work]
+        \\        [--split [--replicas 1]] [--service name]
         \\                                                 Build the project's app, run it, rebuild on changes:
         \\                                                 Studio (/_lyn/studio) + Admin (/_lyn/admin)
         \\  check [target] [--format=text|github|json]     Static-check all .lynz files & routes
@@ -105,7 +109,8 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\                                                 Print microservice worker commands & LYN_SPLIT_SERVICES
         \\  lsp                                            Start built-in LSP 3.17 stdio Language Server
         \\  make <Folder/Name> [--island]                  Generate a .lynz component
-        \\  make:model|migration|crud|job|mail <Name>      Generate backend models, migrations, CRUD pages, jobs, mailers
+        \\  make:crud <Name> [title:string done:bool ...]  Generate a migration, a model and a page that edits its rows
+        \\  make:model|migration|job|mail <Name> [fields]  Generate one of them, a background job or a mail, and register it
         \\  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
         \\  cache [target] / clear [target]                Write the app into .lyn-cache/app, or delete .lyn-cache/
         \\  version / help                                 Print version or help
@@ -167,7 +172,7 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
     else
         "fullstack";
 
-    const dirs = [_][]const u8{ "ui/pages", "ui/components", "ui/api", "public", "migrations" };
+    const dirs = [_][]const u8{ "ui/pages", "ui/components", "ui/api", "public", "migrations", "app", "tests" };
     for (dirs) |sub| {
         const p = try std.fs.path.join(allocator, &.{ dir, sub });
         defer allocator.free(p);
@@ -177,6 +182,7 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
     try writeScaffoldFile(allocator, io, dir, "lyn.json",
         \\{
         \\  "sources": "ui",
+        \\  "bootstrap": "app/setup.zig",
         \\  "cache": ".lyn-cache",
         \\  "pages": "ui/pages",
         \\  "public": "public",
@@ -239,6 +245,22 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
         \\            <p>Server says: {greeting}</p>
         \\        </main>
         \\    );
+        \\}
+        \\
+    , force);
+
+    try writeScaffoldFile(allocator, io, dir, "app/setup.zig", make_mod.setup_template, force);
+    try writeScaffoldFile(allocator, io, dir, "tests/app_test.zig",
+        \\const std = @import("std");
+        \\const lyn = @import("lyn");
+        \\
+        \\// `lynz test` runs this: the whole app, with a database of its own in memory
+        \\test "the home page" {
+        \\    var t = try lyn.testing.start(&@import("app").spec, .{});
+        \\    defer t.deinit();
+        \\    var home = try t.http.get("/");
+        \\    defer home.deinit();
+        \\    _ = try (try home.assertOk()).assertSee("Welcome to Lyn-Zig!");
         \\}
         \\
     , force);
@@ -568,11 +590,13 @@ fn appendMappedErrors(allocator: std.mem.Allocator, io: std.Io, out: *std.ArrayL
 
 /// What the app is made from: the `.lynz` files, lyn.json, .env and the bootstrap file. A change to any of them
 /// rebuilds it.
-fn projectFingerprint(allocator: std.mem.Allocator, io: std.Io, watcher: *hmr_mod.Watcher, target: []const u8, cfg: *const project.ProjectConfig) !u64 {
+fn projectFingerprint(allocator: std.mem.Allocator, io: std.Io, watchers: []const *hmr_mod.Watcher, target: []const u8, cfg: *const project.ProjectConfig) !u64 {
     var h = std.hash.Wyhash.init(0);
-    var snap = try watcher.scan(io);
-    defer snap.deinit();
-    h.update(&snap.code);
+    for (watchers) |w| {
+        var snap = try w.scan(io);
+        defer snap.deinit();
+        h.update(&snap.code);
+    }
     const extra = [_]?[]const u8{ "lyn.json", ".env", cfg.bootstrap };
     for (extra) |maybe| {
         const rel = maybe orelse continue;
@@ -639,13 +663,24 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     defer allocator.free(sources);
     try watcher.addCodeDir(sources);
     watcher.code_exts = &.{".lynz"};
+    // The setup file's folder: models, jobs... (a setup file in the project's root: only that file)
+    var app_code = try hmr_mod.Watcher.init(allocator, target);
+    defer app_code.deinit();
+    app_code.code_exts = &.{".zig"};
+    const app_dir_path = if (cfg.bootstrap) |b| (if (std.fs.path.dirname(b)) |d| try std.fs.path.join(allocator, &.{ target, d }) else null) else null;
+    defer if (app_dir_path) |p| allocator.free(p);
+    if (app_dir_path) |p| try app_code.addCodeDir(p);
+
+    var split: Split = .{ .allocator = allocator, .io = io, .environ = environ };
+    defer split.deinit();
+    if (hasFlag(args, "--split")) if (!try split.plan(target, args, port_arg orelse env.get("APP_PORT") orelse "8080", mode.production, &env, out)) return 1;
 
     var child: ?std.process.Child = null;
     defer if (child) |*c| c.kill(io);
     var last: ?u64 = null;
     var built_once = false;
     while (true) {
-        const fp = try projectFingerprint(allocator, io, &watcher, target, &cfg);
+        const fp = try projectFingerprint(allocator, io, &.{ &watcher, &app_code }, target, &cfg);
         if (last == null or last.? != fp) {
             last = fp;
             try out.print("[lynz] building {s}{s}\n", .{ target, if (built_once) "" else " (the first build compiles lyn-zig too: it takes a while)" });
@@ -658,6 +693,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
                     c.kill(io);
                     child = null;
                 }
+                split.stop();
                 const ok = try std.fmt.allocPrint(allocator, "ok {x}\n", .{fp});
                 defer allocator.free(ok);
                 writeStatus(io, status_path, ok);
@@ -669,7 +705,13 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
                 if (port_arg) |p| try argv.appendSlice(allocator, &.{ "--port", p });
                 if (!hot) try argv.append(allocator, "--no-hot");
                 if (hasFlag(args, "--poll")) try argv.append(allocator, "--poll");
-                child = std.process.spawn(io, .{ .argv = argv.items, .cwd = .{ .path = target }, .stdin = .pipe }) catch |err| {
+                if (hasFlag(args, "--work")) try argv.append(allocator, "--work");
+                if (flagValue(args, "--service")) |n| try argv.appendSlice(allocator, &.{ "--service", n });
+                split.start(exe, target, status_path) catch |err| {
+                    try out.print("[lynz] could not start the services: {s}\n", .{@errorName(err)});
+                    return 1;
+                };
+                child = std.process.spawn(io, .{ .argv = argv.items, .cwd = .{ .path = target }, .stdin = .pipe, .environ_map = if (split.env) |*e| e else null }) catch |err| {
                     try out.print("[lynz] could not start {s}: {s}\n", .{ exe, @errorName(err) });
                     return 1;
                 };
@@ -697,21 +739,111 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     }
 }
 
+/// The service processes of `lynz serve --split`: one for each `//lyn:service` (or `--replicas`), on the ports after the
+/// app's own, and the environment in which they and the main process find each other.
+const Split = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: ?*const std.process.Environ.Map,
+    env: ?std.process.Environ.Map = null,
+    workers: std.ArrayList(Worker) = .empty,
+    children: std.ArrayList(std.process.Child) = .empty,
+
+    const Worker = struct { service: []u8, port: u16 };
+
+    fn deinit(self: *Split) void {
+        self.stop();
+        self.children.deinit(self.allocator);
+        for (self.workers.items) |w| self.allocator.free(w.service);
+        self.workers.deinit(self.allocator);
+        if (self.env) |*e| e.deinit();
+    }
+
+    fn plan(self: *Split, target: []const u8, args: []const []const u8, port_text: []const u8, production: bool, dotenv: *const env_mod.Env, out: *std.Io.Writer) !bool {
+        const base = std.fmt.parseInt(u16, port_text, 10) catch 0;
+        const replicas = std.fmt.parseInt(u16, flagValue(args, "--replicas") orelse "1", 10) catch 0;
+        if (base == 0 or replicas == 0 or replicas > 32) {
+            try out.writeAll("--port is a port, and --replicas a number from 1 to 32\n");
+            return false;
+        }
+        var svcs = try servicesOf(self.allocator, self.io, target);
+        defer svcs.deinit();
+        if (svcs.map.count() == 0) {
+            try out.writeAll("No //lyn:service functions in this project: there is nothing to split off.\n");
+            return false;
+        }
+        var spec: std.ArrayList(u8) = .empty;
+        defer spec.deinit(self.allocator);
+        var port = base;
+        for (svcs.map.keys(), 0..) |name, i| {
+            try spec.print(self.allocator, "{s}{s}=", .{ if (i > 0) ";" else "", name });
+            for (0..replicas) |r| {
+                port = std.math.add(u16, port, 1) catch return error.NoPortsLeft;
+                try spec.print(self.allocator, "{s}http://127.0.0.1:{d}", .{ if (r > 0) "," else "", port });
+                try self.workers.append(self.allocator, .{ .service = try self.allocator.dupe(u8, name), .port = port });
+            }
+        }
+        self.env = if (self.environ) |e| try e.clone(self.allocator) else .init(self.allocator);
+        try self.env.?.put("LYN_SPLIT_SERVICES", spec.items);
+        const given = self.env.?.get("INTERNAL_SERVICE_KEY") orelse dotenv.get("INTERNAL_SERVICE_KEY") orelse "";
+        if (security.requireSecret(given)) |_| {} else |_| {
+            if (production or given.len > 0) {
+                try out.writeAll("INTERNAL_SERVICE_KEY must be at least 32 random bytes (e.g. `openssl rand -hex 32`).\n");
+                return false;
+            }
+            // In development, one for this run: the processes get it in their environment, which `ps` doesn't show others
+            const key = try auth_mod.randomSecretHex(self.io);
+            try self.env.?.put("INTERNAL_SERVICE_KEY", &key);
+        }
+        return true;
+    }
+
+    fn start(self: *Split, exe: []const u8, target: []const u8, status_path: []const u8) !void {
+        for (self.workers.items) |w| {
+            var buf: [8]u8 = undefined;
+            const port = try std.fmt.bufPrint(&buf, "{d}", .{w.port});
+            try self.children.append(self.allocator, try std.process.spawn(self.io, .{
+                .argv = &.{ exe, "--service", w.service, "--port", port, "--status", status_path, "--supervised", "--no-hot" },
+                .cwd = .{ .path = target },
+                .stdin = .pipe,
+                .environ_map = &self.env.?,
+            }));
+        }
+    }
+
+    fn stop(self: *Split) void {
+        for (self.children.items) |*c| c.kill(self.io);
+        self.children.clearRetainingCapacity();
+    }
+};
+
+const Services = struct {
+    scan: project.ProjectScan,
+    map: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    fn deinit(self: *Services) void {
+        self.map.deinit(self.scan.allocator);
+        self.scan.deinit();
+    }
+};
+
+fn servicesOf(allocator: std.mem.Allocator, io: std.Io, target: []const u8) !Services {
+    var out: Services = .{ .scan = try project.ProjectScan.scan(allocator, io, target) };
+    errdefer out.deinit();
+    for (out.scan.files.items) |f| {
+        for (f.functions.items) |fnm| if (fnm.directives.service) |s| try out.map.put(out.scan.allocator, s, {});
+    }
+    return out;
+}
+
 fn cmdSplitPlan(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const target = firstPositional(args, ".");
     const base_port = std.fmt.parseInt(u16, flagValue(args, "--port") orelse "8080", 10) catch 8080;
     const replicas = std.fmt.parseInt(u16, flagValue(args, "--replicas") orelse "1", 10) catch 1;
 
-    var scan = try project.ProjectScan.scan(allocator, io, target);
-    defer scan.deinit();
-
-    var svcs: std.StringArrayHashMapUnmanaged(void) = .empty;
-    defer svcs.deinit(allocator);
-    for (scan.files.items) |f| {
-        for (f.functions.items) |fnm| {
-            if (fnm.directives.service) |s| try svcs.put(allocator, s, {});
-        }
-    }
+    var found = try servicesOf(allocator, io, target);
+    defer found.deinit();
+    const svcs = &found.map;
 
     if (svcs.count() == 0) {
         try out.writeAll("No //lyn:service directives found in project.\n");
@@ -721,7 +853,7 @@ fn cmdSplitPlan(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     const plan = try mesh_mod.Mesh.generateSplitPlan(allocator, svcs.keys(), base_port, replicas);
     defer allocator.free(plan);
     try out.writeAll(plan);
-    try out.writeAll("\nnote: the app lynz serve and lynz build make doesn't split yet: it runs every //lyn:service function itself and\nhas no --service flag (docs/microservices.md). This plan is for wiring lyn.service.Mesh in your own setup.\n");
+    try out.writeAll("\nThe program of `lynz build` takes the same: ./dist/app --service <name> --port <port>. All of it on this machine: lynz serve --split.\n");
     return 0;
 }
 
@@ -831,21 +963,7 @@ fn cmdMake(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []co
         return 0;
     }
 
-    if (std.mem.eql(u8, cmd, "make:migration")) {
-        try std.Io.Dir.cwd().createDirPath(io, "migrations");
-        const path = try std.fmt.allocPrint(allocator, "migrations/001_{s}.sql", .{name});
-        defer allocator.free(path);
-        try writeScaffoldFile(allocator, io, ".", path, "-- Migration: up\nCREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);\n", force);
-        try out.print("Created {s}\n", .{path});
-        return 0;
-    }
-
-    const gen_path = try std.fmt.allocPrint(allocator, "src/{s}.zig", .{name});
-    defer allocator.free(gen_path);
-    try std.Io.Dir.cwd().createDirPath(io, "src");
-    try writeScaffoldFile(allocator, io, ".", gen_path, "const lyn = @import(\"lyn\");\n// Generated by lynz\n", force);
-    try out.print("Created {s} ({s})\n", .{ gen_path, cmd });
-    return 0;
+    return 1;
 }
 
 /// Starts the project's own program with a command of its own (`queue:work`, `schedule:run`...): builds the app first,
