@@ -69,6 +69,8 @@ jobs:
 
       - run: npm audit --audit-level=high
 
+      - name: live() in several tabs
+        run: node tests/js/live_tabs.mjs
       - name: runtime/dist matches runtime/*.js
         run: |
           node runtime/build.mjs
