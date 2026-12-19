@@ -120,6 +120,40 @@ pub const Permissions = struct {
         try self.ensureTables();
     }
 
+    /// Reads the roles, groups and assignments that the database has (after `attachDb`), so that what was set in the
+    /// Admin Console is there after a restart. What was set in code before stays.
+    pub fn loadDb(self: *Permissions) !void {
+        const conn = self.db orelse return error.NoDatabase;
+        try self.ensureTables();
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const roles = try conn.query(a, "SELECT id, name, description FROM " ++ TABLE_ROLES, &.{});
+        const role_perms = try conn.query(a, "SELECT role_id, perm_key FROM " ++ TABLE_ROLE_PERMISSIONS, &.{});
+        const groups = try conn.query(a, "SELECT id, name, description FROM " ++ TABLE_GROUPS, &.{});
+        const group_roles = try conn.query(a, "SELECT group_id, role_id FROM " ++ TABLE_GROUP_ROLES, &.{});
+        const members = try conn.query(a, "SELECT group_id, user_id FROM " ++ TABLE_GROUP_MEMBERS, &.{});
+        const user_roles = try conn.query(a, "SELECT user_id, role_id FROM " ++ TABLE_USER_ROLES, &.{});
+        // Into memory only: it is in the database already
+        self.db = null;
+        defer self.db = conn;
+        for (roles.rows.items) |*r| {
+            const role = text(r, "id");
+            try self.createRole(role, text(r, "name"), text(r, "description"));
+            var keys: std.ArrayList([]const u8) = .empty;
+            for (role_perms.rows.items) |*p| if (std.mem.eql(u8, text(p, "role_id"), role)) try keys.append(a, text(p, "perm_key"));
+            try self.setRolePermissions(role, keys.items);
+        }
+        for (groups.rows.items) |*g| try self.createUserGroup(text(g, "id"), text(g, "name"), text(g, "description"));
+        for (group_roles.rows.items) |*g| self.assignRoleToGroup(text(g, "group_id"), text(g, "role_id")) catch |err| if (err != error.GroupNotFound) return err;
+        for (members.rows.items) |*m| self.addUserToGroup(text(m, "group_id"), text(m, "user_id")) catch |err| if (err != error.GroupNotFound) return err;
+        for (user_roles.rows.items) |*u| try self.assignRoleToUser(text(u, "user_id"), text(u, "role_id"));
+    }
+
+    fn text(row: *const db_mod.Row, col: []const u8) []const u8 {
+        return row.getText(col) orelse "";
+    }
+
     pub fn ensureTables(self: *Permissions) !void {
         const conn = self.db orelse return;
         if (self.tables_ready) return;
@@ -647,4 +681,32 @@ test "permissions can be edited while requests check them (H-47)" {
     stop.store(true, .release);
     t.join();
     try std.testing.expectEqual(@as(usize, 0), denied);
+}
+
+test "roles, groups and assignments come back from the database" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
+    defer conn.deinit();
+    {
+        var p = Permissions.init(allocator);
+        defer p.deinit();
+        try p.attachDb(&conn);
+        try p.createRole("editor", "Editor", "");
+        try p.setRolePermissions("editor", &.{ "notes.*", "tags.view" });
+        try p.assignRoleToUser("7", "editor");
+        try p.createUserGroup("staff", "Staff", "");
+        try p.setGroupRoles("staff", &.{"editor"});
+        try p.setGroupMembers("staff", &.{"8"});
+    }
+    var p = Permissions.init(allocator);
+    defer p.deinit();
+    try p.attachDb(&conn);
+    try p.loadDb();
+    try std.testing.expect(p.allowed("7", "notes.delete") and p.allowed("8", "tags.view"));
+    try std.testing.expect(!p.allowed("9", "tags.view") and !p.allowed("7", "tags.delete"));
+    try p.removeRoleFromUser("7", "editor"); // and changes are saved again
+    var left = try conn.query(allocator, "SELECT 1 FROM lyn_user_roles", &.{});
+    defer left.deinit();
+    try std.testing.expectEqual(@as(usize, 0), left.rows.items.len);
 }

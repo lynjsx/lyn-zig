@@ -73,6 +73,10 @@ pub const App = struct {
     hmr_stream: ?StreamHandler = null,
     broadcast: ?SubHandler = null,
 
+    /// Finds out who asks (sets `req.user_id`) before anything else looks at the request.
+    authenticate: ?*const fn (ctx: ?*anyopaque, req: *Request) void = null,
+    authenticate_ctx: ?*anyopaque = null,
+
     on_request: ?ProfilerFn = null,
     on_request_ctx: ?*anyopaque = null,
 
@@ -179,8 +183,11 @@ pub const App = struct {
         const outer_scope = node_mod.enterScope(nodes.allocator());
         defer node_mod.leaveScope(outer_scope);
 
+        if (self.authenticate) |f| if (req.user_id == null) f(self.authenticate_ctx, req);
+
         var res = try self.handleInner(req, start_ns, &kind);
         errdefer res.deinit();
+        for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
         try defaultCacheControl(req, &res, kind);
         if (self.security_headers) |*sh| try sh.apply(req, &res);
         return res;

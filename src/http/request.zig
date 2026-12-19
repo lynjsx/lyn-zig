@@ -248,6 +248,20 @@ pub const Request = struct {
     user_role: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     impersonated_by: ?[]const u8 = null,
+    /// `Set-Cookie` values for the response, whatever the handler answers with: see `setCookie`.
+    out_cookies: std.ArrayList([]u8) = .empty,
+    /// `user_id` when this request owns the text.
+    owned_user_id: ?[]const u8 = null,
+
+    /// Sets a cookie on the response to this request. For server functions, whose result has no headers of its own.
+    pub fn setCookie(self: *Request, name: []const u8, value: []const u8, opts: @import("response.zig").CookieOptions) !void {
+        var tmp = @import("response.zig").Response.init(self.allocator, 200);
+        defer tmp.deinit();
+        try tmp.setCookie(name, value, opts);
+        const line = try self.allocator.dupe(u8, tmp.getHeader("Set-Cookie").?);
+        errdefer self.allocator.free(line);
+        try self.out_cookies.append(self.allocator, line);
+    }
 
     pub fn init(allocator: std.mem.Allocator, method: []const u8, target: []const u8) !Request {
         var req: Request = .{
@@ -275,6 +289,9 @@ pub const Request = struct {
         self.query_pairs.deinit(self.allocator);
         self.query_params.deinit(self.allocator);
         self.cookies.deinit(self.allocator);
+        for (self.out_cookies.items) |c| self.allocator.free(c);
+        self.out_cookies.deinit(self.allocator);
+        if (self.owned_user_id) |u| self.allocator.free(u);
     }
 
     pub fn addHeader(self: *Request, name: []const u8, value: []const u8) !void {
