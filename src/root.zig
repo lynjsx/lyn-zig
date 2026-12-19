@@ -53,6 +53,11 @@ pub const demo = @import("demo/demo_runtime.zig");
 pub const testing = @import("testing/tester.zig");
 pub const cli = @import("cli/cli.zig");
 
+/// The page a component is rendered for (see docs/pages.md)
+pub const title = lynz.title;
+pub const meta = lynz.meta;
+pub const currentRequest = lynz.currentRequest;
+
 pub const Node = node.Node;
 pub const Attr = node.Attr;
 pub const Page = page.Page;

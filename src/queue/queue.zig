@@ -885,6 +885,8 @@ pub const JobView = struct {
     message: []const u8 = "",
     /// What the handler gave `progress` as its result, as JSON text ("" without one).
     result: []const u8 = "",
+    /// False for a job that is gone, or isn't this user's.
+    found: bool = true,
 };
 
 /// The progress of the job of `ref`, for `user_id` (the signed-in user, if any). Null when the reference is wrong, the

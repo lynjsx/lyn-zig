@@ -29,7 +29,7 @@ const sync_mod = @import("../core/sync.zig");
 const Request = req_mod.Request;
 const Response = res_mod.Response;
 
-pub const Page = struct { symbol: []const u8, file: []const u8, render: lynz.PageFn };
+pub const Page = struct { symbol: []const u8, file: []const u8, render: lynz.PageFn, layouts: ?[]const lynz.Layout = null };
 pub const EndpointFn = *const fn (req: *Request) anyerror!Response;
 pub const Endpoint = struct { symbol: []const u8, file: []const u8, handler: EndpointFn };
 pub const Rpc = struct { name: []const u8, handler: rpc_mod.RpcHandlerFn };
@@ -233,11 +233,11 @@ fn grantsOf(setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 {
     return p.effectivePermissionsJson(req.allocator, req.user_id) catch "[]";
 }
 
-pub const PageCtx = struct { setup: *const lynz.PageSetup, title: []const u8, render: lynz.PageFn, status: u16 = 200 };
+pub const PageCtx = struct { setup: *const lynz.PageSetup, title: []const u8, render: lynz.PageFn, status: u16 = 200, layouts: ?[]const lynz.Layout = null };
 
 fn pageHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
     const ctx: *const PageCtx = @ptrCast(@alignCast(raw.?));
-    return lynz.renderPage(ctx.setup, ctx.title, ctx.status, ctx.render, req) catch |err| switch (err) {
+    return (if (ctx.layouts) |l| lynz.renderPageIn(ctx.setup, ctx.title, ctx.status, l, ctx.render, req) else lynz.renderPage(ctx.setup, ctx.title, ctx.status, ctx.render, req)) catch |err| switch (err) {
         error.MissingParam, error.InvalidParam => Response.html(req.allocator, 400, "<!DOCTYPE html>\n<title>Bad request</title><h1>400 Bad request</h1><p>A parameter of this page is missing or not valid.</p>\n"),
         else => err,
     };
@@ -357,7 +357,7 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
             const pg = for (spec.pages) |p| {
                 if (std.mem.eql(u8, p.symbol, route.symbol) and std.mem.eql(u8, p.file, route.source_file)) break p;
             } else continue;
-            r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = pg.render });
+            r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = pg.render, .layouts = pg.layouts });
             try app.routes.add(.{
                 .method = route.method,
                 .pattern = route.path,

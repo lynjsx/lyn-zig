@@ -272,7 +272,7 @@ pub const ProjectScan = struct {
 
             // Routes: //lyn:route, and the page of each file in pages/
             const is_in_pages = std.mem.startsWith(u8, file.rel, "pages/") or std.mem.startsWith(u8, file.rel, "Pages/");
-            const is_special = is_in_pages and (std.mem.eql(u8, file.rel[6..], "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
+            const is_special = is_in_pages and (std.mem.eql(u8, std.fs.path.basename(file.rel), "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
             // The page of a page file: the one component with //lyn:route marks the file's pages itself; else its
             // one pub component (DC-08: a helper component never takes the page's route)
             var routed = false;
@@ -586,6 +586,26 @@ pub const ProjectScan = struct {
         var pages: std.ArrayList(u8) = .empty;
         var endpoints: std.ArrayList(u8) = .empty;
         var n: usize = 0;
+        // The layouts: pages/layout.lynz around every page, pages/admin/layout.lynz around those of pages/admin/
+        const FoundLayout = struct { dir: []const u8, name: []const u8, file: usize };
+        var layouts: std.ArrayList(FoundLayout) = .empty;
+        var nested = false;
+        for (self.rels.items, 0..) |rel, fi| {
+            if (!std.mem.startsWith(u8, rel, "pages/") or !std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
+            const d = self.fnDecl(fi, "Layout") orelse continue;
+            const dir = rel[0 .. rel.len - "layout.lynz".len];
+            const root = std.mem.eql(u8, dir, "pages/");
+            if (!root) nested = true;
+            try layouts.append(a, .{ .dir = dir, .file = fi, .name = if (root) "Layout" else try std.fmt.allocPrint(a, "{s}Layout", .{dir["pages/".len..]}) });
+            try body.print(a, "fn layout{d}(children: lyn.Node) lyn.Node {{\n    return file{d}.Layout(children)", .{ fi, fi });
+            if (d.returnsError()) try body.appendSlice(a, " catch |err| lyn.lynz.failed(\"Layout\", err)");
+            try body.appendSlice(a, ";\n}\n");
+        }
+        std.mem.sort(FoundLayout, layouts.items, {}, struct {
+            fn f(_: void, x: FoundLayout, y: FoundLayout) bool {
+                return x.dir.len < y.dir.len;
+            }
+        }.f);
         for (self.routes.items) |r| {
             const fi = self.fileIndex(r.source_file) orelse continue;
             const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
@@ -595,7 +615,19 @@ pub const ProjectScan = struct {
                 try body.print(a, "fn page{d}(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.{s}, req, {s});\n}}\n", .{ n, fi, r.symbol, names });
                 try pages.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
                 try codegen.appendZigString(a, &pages, file_path);
-                try pages.print(a, ", .render = page{d} }},\n", .{n});
+                try pages.print(a, ", .render = page{d}", .{n});
+                if (nested) {
+                    try pages.appendSlice(a, ", .layouts = &.{");
+                    var many = false;
+                    for (layouts.items) |l| if (std.mem.startsWith(u8, self.rels.items[fi], l.dir)) {
+                        try pages.print(a, "{s}.{{ .name = ", .{if (many) ", " else " "});
+                        try codegen.appendZigString(a, &pages, l.name);
+                        try pages.print(a, ", .render = layout{d} }}", .{l.file});
+                        many = true;
+                    };
+                    try pages.appendSlice(a, " }");
+                }
+                try pages.appendSlice(a, " },\n");
             } else {
                 try body.print(a, "fn endpoint{d}(req: *lyn.Request) anyerror!lyn.Response {{\n    return lyn.lynz.endpointResult(req, try lyn.lynz.callWithRequest(file{d}.{s}, req, {s}));\n}}\n", .{ n, fi, r.symbol, names });
                 try endpoints.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{r.symbol});
@@ -628,14 +660,7 @@ pub const ProjectScan = struct {
 
         // Layout and NotFound of the pages folder
         for (self.rels.items, 0..) |rel, fi| {
-            if (std.mem.eql(u8, rel, "pages/layout.lynz")) if (self.fnDecl(fi, "Layout")) |d| {
-                try body.appendSlice(a, "fn layout(children: lyn.Node) lyn.Node {\n    return ");
-                if (d.returnsError()) {
-                    try body.print(a, "file{d}.Layout(children) catch |err| lyn.lynz.failed(\"Layout\", err)", .{fi});
-                } else try body.print(a, "file{d}.Layout(children)", .{fi});
-                try body.appendSlice(a, ";\n}\n");
-                try spec.appendSlice(a, "    .layout = layout,\n");
-            };
+            if (std.mem.eql(u8, rel, "pages/layout.lynz") and self.fnDecl(fi, "Layout") != null) try spec.print(a, "    .layout = layout{d},\n", .{fi});
             if (std.mem.eql(u8, rel, "pages/not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
                 try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
                 try spec.appendSlice(a, "    .not_found = notFound,\n");

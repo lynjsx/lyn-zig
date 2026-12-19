@@ -425,6 +425,40 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  /** lyn.call with run() and at once, lyn.title from state, and lyn.navigate */
+  async save() {
+    const p = open('/save');
+    await p.settle(20);
+    assert.strictEqual(p.text('[id="count"]'), '12');
+    assert.strictEqual(p.text('[id="counting"]'), 'success');
+    assert.strictEqual(p.text('[id="status"]'), 'idle');
+    await p.type('[id="draft"]', 'Trip');
+    assert.strictEqual(p.document.title, 'Trip');
+    await p.click('[id="save"]');
+    assert.strictEqual(p.text('[id="status"]'), 'success');
+    assert.strictEqual(p.text('[id="data"]'), 'Trip');
+    assert.deepStrictEqual(p.calls.map((c) => c.fn), ['visits', 'saveDraft']);
+    await p.click('[id="away"]'); // another site, and not .external: nothing happens
+    assert.strictEqual(p.text('[id="status"]'), 'success');
+    await p.click('[id="go"]');
+    await p.settle(50);
+    assert.strictEqual(p.text('[id="users"]'), 'Users');
+    assert.strictEqual(p.document.title, 'Admin');
+    assert.strictEqual(new URL(global.location.href).pathname, '/admin/users');
+  },
+
+  /** Going between two pages of one nested layout keeps the layout, and its state */
+  async nestedLayouts() {
+    const p = open('/admin/users');
+    await p.click('[id="menu"]');
+    assert.strictEqual(p.text('[id="menu"]'), 'Menu open');
+    await p.click('[id="roles-link"]');
+    await p.settle(50);
+    assert.strictEqual(p.text('[id="roles"]'), 'Roles');
+    assert.strictEqual(p.text('[id="menu"]'), 'Menu open');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** Components of other files and the UI Kit's DataTable (DC-07, DC-08) */
   async shop() {
     const p = open('/shop');

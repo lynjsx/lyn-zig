@@ -9,6 +9,7 @@ const security = @import("../http/security.zig");
 const req_mod = @import("../http/request.zig");
 const res_mod = @import("../http/response.zig");
 const runtime = @import("../runtime/embed.zig");
+const queue_mod = @import("../queue/queue.zig");
 
 pub const serve = @import("serve.zig");
 
@@ -62,6 +63,69 @@ pub fn orNull(v: anytype) ?Payload(@TypeOf(v)) {
         return x;
     }
     return v;
+}
+
+/// What `lyn.call` and `lyn.fetch` keep of a call the browser makes: `saved.loading`, `saved.data`...
+pub fn Call(comptime T: type) type {
+    return struct {
+        data: ?T = null,
+        /// "idle" before the first run, then "loading", "success" or "error"
+        status: []const u8 = "idle",
+        err: ?[]const u8 = null,
+        loading: bool = false,
+        /// Percent of an upload
+        progress: i64 = 0,
+        /// What the server said beyond the message of an error, such as a field's errors
+        err_data: ?std.json.Value = null,
+        /// The HTTP status
+        code: i64 = 0,
+    };
+}
+
+pub fn callOf(comptime T: type, starts: bool) Call(T) {
+    return if (starts) .{ .status = "loading", .loading = true } else .{};
+}
+
+pub fn callState(comptime f: anytype, starts: bool) Call(Payload(fnInfo(f).return_type.?)) {
+    return callOf(Payload(fnInfo(f).return_type.?), starts);
+}
+
+/// `lyn.liveJob(ref)`: the progress of a job, for the visitor of this page.
+pub fn liveJob(ref: []const u8) queue_mod.JobView {
+    const gone: queue_mod.JobView = .{ .found = false };
+    if (ref.len == 0) return gone;
+    const user = if (currentRequest()) |r| r.user_id else null;
+    return (queue_mod.view(node.scratchAllocator(), ref, user) catch null) orelse gone;
+}
+
+/// The channel of a job, or none (the browser follows nothing) for one this visitor may not see.
+pub fn jobChannel(ref: []const u8, view: queue_mod.JobView) []const u8 {
+    if (!view.found) return "";
+    return std.fmt.allocPrint(node.scratchAllocator(), "job:{s}", .{ref}) catch "";
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The page a component is rendered for
+
+/// The title of the page being rendered. A layout's is used when neither the page nor a layout inside it has one.
+pub fn title(text: []const u8) void {
+    const ctx = current orelse return;
+    if (!ctx.in_layout or ctx.title == null) ctx.title = text;
+}
+
+/// A `<meta name="..." content="...">` of the page being rendered. One of each name: a page's wins over its layout's.
+pub fn meta(name: []const u8, content: []const u8) void {
+    const ctx = current orelse return;
+    for (ctx.metas.items) |*m| if (std.mem.eql(u8, m.name, name)) {
+        if (!ctx.in_layout) m.content = content;
+        return;
+    };
+    ctx.metas.append(ctx.allocator, .{ .name = name, .content = content }) catch {};
+}
+
+/// The request of the page being rendered, in a component or layout (a page can also take it as a parameter).
+pub fn currentRequest() ?*Request {
+    return (current orelse return null).req;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -213,6 +277,10 @@ pub const RenderCtx = struct {
     allocator: std.mem.Allocator,
     seq: u32 = 0,
     defs: std.ArrayList(*const IslandDef) = .empty,
+    req: ?*Request = null,
+    title: ?[]const u8 = null,
+    metas: std.ArrayList(page_mod.MetaTag) = .empty,
+    in_layout: bool = false,
 };
 
 threadlocal var current: ?*RenderCtx = null;
@@ -528,6 +596,8 @@ pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Reques
 
 pub const PageFn = *const fn (req: *Request) anyerror!Node;
 pub const LayoutFn = *const fn (children: Node) Node;
+/// A layout of a page: `name` tells the browser which part stays when it goes from one page to another.
+pub const Layout = struct { name: []const u8, render: LayoutFn };
 
 /// How pages of an app are put together (see serve.zig, which fills it in from the project).
 pub const PageSetup = struct {
@@ -549,20 +619,34 @@ pub const PageSetup = struct {
 
 /// Renders page component `render` into a whole document, with its layout, its islands' JavaScript and what of the
 /// runtime they need.
-pub fn renderPage(setup: *const PageSetup, title: []const u8, status: u16, render: PageFn, req: *Request) !Response {
+pub fn renderPage(setup: *const PageSetup, app_title: []const u8, status: u16, render: PageFn, req: *Request) !Response {
+    return renderPageIn(setup, app_title, status, if (setup.layout) |l| &.{.{ .name = "Layout", .render = l }} else &.{}, render, req);
+}
+
+/// `renderPage` with the page's own layouts, the outermost first.
+pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16, layouts: []const Layout, render: PageFn, req: *Request) !Response {
     const a = req.allocator;
     if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
         return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 
-    var ctx: RenderCtx = .{ .allocator = a };
+    var ctx: RenderCtx = .{ .allocator = a, .req = req };
     defer ctx.defs.deinit(a);
+    defer ctx.metas.deinit(a);
     const prev = beginRender(&ctx);
     defer endRender(prev);
 
     var body = try render(req);
     // SPA navigation swaps what is inside the layout's slot
-    if (setup.layout) |layout| body = layout(node.el("lyn-slot", &.{Attr.str("data-pe-slot", "Layout")}, &.{body}));
+    ctx.in_layout = true;
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    var i = layouts.len;
+    while (i > 0) {
+        i -= 1;
+        body = layouts[i].render(node.el("lyn-slot", &.{Attr.str("data-pe-slot", layouts[i].name)}, &.{body}));
+    }
+    for (layouts, 0..) |l, k| try names.print(a, "{s}{s}", .{ if (k > 0) "," else "", l.name });
 
     var perms: node.PermissionContext = .{};
     if (setup.permission_check) |check| perms = .{
@@ -577,13 +661,15 @@ pub fn renderPage(setup: *const PageSetup, title: []const u8, status: u16, rende
 
     var pg = page_mod.Page.init(a);
     defer pg.deinit();
-    pg.setTitle(if (setup.title_prefix.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ setup.title_prefix, title }) else title);
+    const page_title = ctx.title orelse app_title;
+    pg.setTitle(if (setup.title_prefix.len > 0) try std.fmt.allocPrint(a, "{s}{s}", .{ setup.title_prefix, page_title }) else page_title);
+    for (ctx.metas.items) |m| try pg.addMeta(m.name, m.content);
     pg.hot = setup.hot;
     pg.spa = setup.spa;
     pg.status = status;
     if (setup.csp_nonce_for) |f| pg.csp_nonce = f(req);
     if (setup.grants_for) |f| pg.permissions_json = f(setup.setup_ctx, req);
-    if (setup.layout != null) pg.layout_name = "Layout";
+    if (layouts.len > 0) pg.layout_name = names.items;
     if (setup.stylesheet_href) |href| {
         const link = try std.fmt.allocPrint(a, "<link rel=\"stylesheet\" href=\"{s}\">", .{href});
         try pg.addHead(link);
@@ -650,8 +736,8 @@ test "endpoint parameters come from the route, the query, a JSON body or a form"
             try std.testing.expectEqualStrings("Oslo", to.city);
             return id * qty + @as(i64, if (memo) |n| @intCast(n.len) else 0);
         }
-        fn g(title: []const u8, n: i64) !i64 {
-            return n + @as(i64, @intCast(title.len));
+        fn g(name: []const u8, n: i64) !i64 {
+            return n + @as(i64, @intCast(name.len));
         }
     };
     const call = struct {

@@ -1,0 +1,12 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    lyn.title("Admin");
+    var open = lyn.state(false);
+    return (
+        <div class="admin">
+            <button id="menu" onClick={() => open = !open}>Menu {if (open) "open" else "closed"}</button>
+            <section>{children}</section>
+        </div>
+    );
+}
