@@ -158,7 +158,11 @@ pub const AdminPanel = struct {
     pub fn isConfiguredForProduction(self: *const AdminPanel) bool {
         return self.opts.guard != null or
             self.opts.ability != null or
-            (self.opts.admin_password != null and self.opts.admin_password.?.len > 0) or
+            self.hasPassword();
+    }
+
+    fn hasPassword(self: *const AdminPanel) bool {
+        return (self.opts.admin_password != null and self.opts.admin_password.?.len > 0) or
             (self.opts.admin_password_hash != null and self.opts.admin_password_hash.?.len > 0);
     }
 
@@ -252,6 +256,12 @@ pub const AdminPanel = struct {
 
         // Main HTML shell (exact Lyn PHP Admin UI via @embedFile)
         if (sub.len == 0 or std.mem.eql(u8, sub, "/")) {
+            // With an admin password there is a page to sign in at: a guest goes there instead of to an empty console
+            if (self.hasPassword() and self.accessOf(req) == .none) {
+                const login = try std.fmt.allocPrint(req.allocator, "{s}/login", .{self.opts.prefix});
+                defer req.allocator.free(login);
+                return Response.redirect(req.allocator, login, 302);
+            }
             const page_html = try renderAdminHtml(req.allocator, self.opts.title, self.opts.prefix);
             return Response.htmlOwned(req.allocator, 200, page_html);
         }
@@ -1650,6 +1660,44 @@ test "a limited admin can't grant, change or hand out more than they hold (H-45)
     defer pw.deinit();
     pw.attachAuth(&mgr, &perms);
     try std.testing.expectEqual(@as(u16, 401), try adminCall(&pw, "GET", "/_lyn/admin/api/schema", "vera", ""));
+}
+
+test "a guest is sent from the console to its sign-in page" {
+    const allocator = std.testing.allocator;
+    var adm = AdminPanel.init(allocator, .{ .production = true, .admin_password = "correct horse battery staple" });
+    defer adm.deinit();
+    adm.io = std.testing.io;
+    var guest = try Request.init(allocator, "GET", "/_lyn/admin");
+    defer guest.deinit();
+    var sent = try AdminPanel.handleHttp(&adm, &guest);
+    defer sent.deinit();
+    try std.testing.expectEqual(@as(u16, 302), sent.status);
+    try std.testing.expectEqualStrings("/_lyn/admin/login", sent.getHeader("Location").?);
+
+    var login = try Request.init(allocator, "POST", "/_lyn/admin/api/login");
+    defer login.deinit();
+    login.body = "{\"password\":\"correct horse battery staple\"}";
+    var in = try AdminPanel.handleHttp(&adm, &login);
+    defer in.deinit();
+    try std.testing.expectEqual(@as(u16, 200), in.status);
+    const set = in.getHeader("Set-Cookie").?;
+    var again = try Request.init(allocator, "GET", "/_lyn/admin");
+    defer again.deinit();
+    try again.addHeader("Cookie", set[0..std.mem.indexOfScalar(u8, set, ';').?]);
+    var console = try AdminPanel.handleHttp(&adm, &again);
+    defer console.deinit();
+    try std.testing.expectEqual(@as(u16, 200), console.status);
+
+    // A guard of the app has a sign-in page of its own, which the console doesn't know
+    var guarded = AdminPanel.init(allocator, .{ .production = true, .guard = struct {
+        fn no(_: ?*anyopaque, _: *const Request) bool {
+            return false;
+        }
+    }.no });
+    defer guarded.deinit();
+    var other = try AdminPanel.handleHttp(&guarded, &guest);
+    defer other.deinit();
+    try std.testing.expectEqual(@as(u16, 200), other.status);
 }
 
 test "admin logins are limited by the real address, by IPv6 network and for the account (H-45)" {
