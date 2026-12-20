@@ -1567,6 +1567,8 @@ pub const Emitter = struct {
     }
 
     pub fn stmt(self: *Emitter, s: *const Stmt) EmitError!void {
+        // (see sourcemap.zig)
+        if (s.kind != .block) try self.out.print(self.arena, "\x01{d}\x02", .{s.start});
         switch (s.kind) {
             .var_decl => |d| {
                 try self.w(if (d.is_const) "const " else "let ");
@@ -2799,7 +2801,7 @@ fn translateHandlerForTest(arena: std.mem.Allocator, src: []const u8) ![]const u
     var em = Emitter.init(arena, src, .{ .ctx = &dummy, .lookup = testResolver });
     em.async_ok = true;
     try em.stmts(stmts);
-    return em.out.items;
+    return @import("sourcemap.zig").strip(arena, em.out.items);
 }
 
 test "Zig statements become JavaScript: loops, typed locals, captures, labels, destructuring (DC-04)" {

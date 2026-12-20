@@ -84,6 +84,7 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 - **Database**: `lyn.db.default()`, `join/whereIn/groupBy/pluck/paginate`, `res.as(T, a)`, `ModelRepo` with `relations` and `load(a, &res, &.{"author"})`; migrations are `migrations/<time>_<name>.sql` with `-- up` and `-- down`.
 - **Generators**: `lynz make:crud|model|migration|job|mail Name title:string done:bool`.
 - **Tests**: `lynz test` runs `tests/*.zig`: `var t = try lyn.testing.start(&@import("app").spec, .{}); defer t.deinit();` then `t.http.get/rpc/upload/actingAs`, `t.db()`, `t.runJobs(&.{"default"})`.
+- **Debugging**: `lynz new` writes `.vscode/` with the option *Lyn: browser only*: breakpoints in handlers of `.lynz` files. Pages of `lynz serve` carry a source map, production pages none. `lynz serve --reuse` exits 0 when this project's dev server already has the port. See docs/editors.md.
 - **Services**: `lynz serve --split [--replicas N]` runs each `//lyn:service` in its own processes; guards run in the app first, and the function gets the user's id but no cookies or address.
 
 ## Rules That Matter

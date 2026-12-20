@@ -103,7 +103,7 @@ Keep terser pinned to an exact version (no `^` or `~`). A different terser produ
 
 `zig build test` also runs the server/browser parity test (`tests/parity_test.zig`; `zig build parity` runs it alone). It sends Zig-built JSON (`std.json.ObjectMap`, `std.json.ArrayHashMap`, structs, every integer width and float) to the embedded runtime running in Node, runs each `runtime/zig.js` helper on it, and compares the result with what the server's Zig gives, listing every value's type and every map's key order. When you change a helper, add a case there. The test is skipped when `node` is not installed.
 
-`zig build outbound` checks `lyn.http`, mail, S3, OAuth and Redis against local fakes with a throwaway certificate (`tests/outbound/`; it needs `node` and `openssl`, and is skipped without them). `zig build unit -Dtest-filter=name` runs the tests of `src/` with that name.
+`zig build outbound` checks `lyn.http`, mail, S3, OAuth and Redis against local fakes with a throwaway certificate (`tests/outbound/`; it needs `node` and `openssl`, and is skipped without them). `zig build debug` runs `lynz new` and `lynz serve` for real and checks the source maps, `--reuse` and the files for VS Code (it needs `node`, and isn't part of `zig build test`). `zig build unit -Dtest-filter=name` runs the tests of `src/` with that name.
 
 `tests/runtime_test.zig` runs the embedded runtime on pages rendered by Zig, with the security scenarios in `tests/js/runtime_security.js` (also skipped without `node`).
 

@@ -13,6 +13,7 @@ const lsp_mod = @import("../lsp/server.zig");
 const mesh_mod = @import("../service/mesh.zig");
 const app_mod = @import("../http/app.zig");
 const server_mod = @import("../http/server.zig");
+const client_mod = @import("../http/client.zig");
 const req_mod = @import("../http/request.zig");
 const res_mod = @import("../http/response.zig");
 const rpc_mod = @import("../http/rpc.zig");
@@ -88,9 +89,10 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\Commands:
         \\  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Zig application
         \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--work]
-        \\        [--split [--replicas 1]] [--service name]
+        \\        [--split [--replicas 1]] [--service name] [--reuse]
         \\                                                 Build the project's app, run it, rebuild on changes:
         \\                                                 Studio (/_lyn/studio) + Admin (/_lyn/admin)
+        \\                                                 --reuse: fine, too, when it is already served there
         \\  check [target] [--format=text|github|json]     Static-check all .lynz files & routes
         \\  list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
         \\  compile <file|dir> [--out-zig=...] [--app-out=...]
@@ -172,7 +174,7 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
     else
         "fullstack";
 
-    const dirs = [_][]const u8{ "ui/pages", "ui/components", "ui/api", "public", "migrations", "app", "tests" };
+    const dirs = [_][]const u8{ "ui/pages", "ui/components", "ui/api", "public", "migrations", "app", "tests", ".vscode" };
     for (dirs) |sub| {
         const p = try std.fs.path.join(allocator, &.{ dir, sub });
         defer allocator.free(p);
@@ -215,6 +217,11 @@ fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, ou
         \\storage/
         \\
     , force);
+
+    // Breakpoints in handlers (docs/editors.md); an editor's files are kept, even with --force
+    try writeScaffoldFile(allocator, io, dir, ".vscode/launch.json", @embedFile("vscode/launch.json"), false);
+    try writeScaffoldFile(allocator, io, dir, ".vscode/tasks.json", @embedFile("vscode/tasks.json"), false);
+    try writeScaffoldFile(allocator, io, dir, ".vscode/settings.json", @embedFile("vscode/settings.json"), false);
 
     try writeScaffoldFile(allocator, io, dir, "public/app.css",
         \\:root{--bg:#0f172a;--fg:#f8fafc;--accent:#f59e0b}
@@ -501,6 +508,8 @@ const AppBuild = struct {
     /// "test" also builds and runs the project's tests/
     step: []const u8 = "install",
     filter: ?[]const u8 = null,
+    /// Breakpoints in handlers: for the pages of a development server only
+    source_maps: bool = false,
 
     /// The folder of the built app (the caller frees it); null when the project doesn't compile, with what went wrong
     /// in `failure` (the generated files' paths turned back into the `.lynz` files' paths).
@@ -514,6 +523,7 @@ const AppBuild = struct {
             try failure.appendSlice(allocator, report);
             return null;
         }
+        if (self.source_maps) try scan.withSourceMaps(self.io);
         const app_dir = scan.emitApp(self.io, .{ .lyn_root = self.lyn_root, .sqlite = build_options.enable_sqlite }) catch |err| {
             try failure.print(allocator, "could not write the app: {s}{s}\n", .{ @errorName(err), if (err == error.BootstrapNotFound) " (the \"bootstrap\" file of lyn.json)" else "" });
             return null;
@@ -655,7 +665,23 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     const status_path = try std.fs.path.join(allocator, &.{ abs_target, cfg.cache_dir, "app", "status", "build.txt" });
     defer allocator.free(status_path);
 
-    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = if (mode.production) "ReleaseSafe" else "Debug" };
+    const port_text = port_arg orelse (if (environ) |e| e.get("APP_PORT") else null) orelse env.get("APP_PORT") orelse "8080";
+    const port = std.fmt.parseInt(u16, port_text, 10) catch {
+        try out.print("not a port: {s}\n", .{port_text});
+        return 1;
+    };
+    const project_id = projectId(abs_target);
+    // Before the build, which may take a while
+    if (port != 0 and server_mod.portTaken(io, host, port)) {
+        if (hasFlag(args, "--reuse") and try servesProject(allocator, io, host, port, &project_id)) {
+            try out.print("Already running at http://{s}:{d}\n", .{ host, port });
+            return 0;
+        }
+        try out.print("http://{s}:{d} is already in use by another server: stop it, or choose a port with --port\n", .{ host, port });
+        return 1;
+    }
+
+    const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = if (mode.production) "ReleaseSafe" else "Debug", .source_maps = hot };
 
     var watcher = try hmr_mod.Watcher.init(allocator, target);
     defer watcher.deinit();
@@ -701,7 +727,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
                 defer allocator.free(exe);
                 var argv: std.ArrayList([]const u8) = .empty;
                 defer argv.deinit(allocator);
-                try argv.appendSlice(allocator, &.{ exe, "--host", host, "--status", status_path, "--supervised" });
+                try argv.appendSlice(allocator, &.{ exe, "--host", host, "--status", status_path, "--supervised", "--project", &project_id });
                 if (port_arg) |p| try argv.appendSlice(allocator, &.{ "--port", p });
                 if (!hot) try argv.append(allocator, "--no-hot");
                 if (hasFlag(args, "--poll")) try argv.append(allocator, "--poll");
@@ -736,7 +762,43 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
             return 0;
         }
         io.sleep(.fromMilliseconds(300), .awake) catch {};
+        if (child) |*c| if (endedWith(c)) |code| {
+            if (c.stdin) |pipe| pipe.close(io);
+            child = null;
+            // (the app said so)
+            if (code == serve_mod.no_port) return 1;
+        };
     }
+}
+
+/// The exit code of an app that ended by itself (another program may have taken its port during the build); 255 for a
+/// crash, null while it runs.
+fn endedWith(child: *const std.process.Child) ?u8 {
+    if (@import("builtin").os.tag == .windows) return null;
+    const pid = child.id orelse return null;
+    var status: c_int = 0;
+    const got = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+    const st: u32 = @bitCast(status);
+    if (got != pid) return null;
+    return if (std.posix.W.IFEXITED(st)) std.posix.W.EXITSTATUS(st) else 255;
+}
+
+/// Names a project on its development server without telling where its folder is.
+fn projectId(abs_target: []const u8) [16]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(abs_target, &digest, .{});
+    return std.fmt.bytesToHex(digest[0..8].*, .lower);
+}
+
+/// Whether the development server at this address is this project's own.
+fn servesProject(allocator: std.mem.Allocator, io: std.Io, host: []const u8, port: u16, id: []const u8) !bool {
+    const at = server_mod.reachable(host);
+    const v6 = std.mem.indexOfScalar(u8, at, ':') != null;
+    const url = try std.fmt.allocPrint(allocator, "http://{s}{s}{s}:{d}/_lyn/hmr", .{ if (v6) "[" else "", at, if (v6) "]" else "", port });
+    defer allocator.free(url);
+    var res = client_mod.get(allocator, io, url, .{ .timeout_ms = 5000, .max_response = 64 * 1024, .allow_private = true }) catch return false;
+    defer res.deinit();
+    return std.mem.eql(u8, res.header("X-Lyn-Project") orelse "", id);
 }
 
 /// The service processes of `lynz serve --split`: one for each `//lyn:service` (or `--replicas`), on the ports after the

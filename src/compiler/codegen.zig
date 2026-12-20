@@ -10,6 +10,7 @@ const std = @import("std");
 const jsx = @import("jsx_parser.zig");
 const zx = @import("zexpr.zig");
 const flow = @import("flow.zig");
+const sourcemap = @import("sourcemap.zig");
 
 pub const Diagnostic = jsx.Diagnostic;
 
@@ -26,6 +27,8 @@ pub const Source = struct {
     /// The file relative to the sources folder, with '/': "pages/index.lynz"
     rel: []const u8,
     src: []const u8,
+    /// The file's absolute path, when its islands also get browser code with a source map (`IslandDef.debug_js`)
+    map_path: ?[]const u8 = null,
 };
 
 pub const Param = struct { name: []const u8, type_src: []const u8 };
@@ -181,7 +184,7 @@ pub fn exprToJs(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
     const e = parser.parseExpr() catch return error.Unsupported;
     if (!parser.atEnd()) return error.Unsupported;
     try em.expr(e);
-    return em.out.items;
+    return sourcemap.strip(arena, em.out.items);
 }
 
 /// `pages/index.lynz` as the generated file: `pages/index.zig`.
@@ -2555,7 +2558,7 @@ const CompGen = struct {
         const list = try steps.collect();
         try em.w("(__s, __p) => {");
         try em.stmtsOpen(list);
-        try em.w("return ");
+        try em.w(sourcemap.none ++ "return ");
         try em.localName(d.name);
         try em.w(";}");
     }
@@ -3625,7 +3628,7 @@ const CompGen = struct {
         } else try em.w("$ev");
         try em.w(") => {");
         try em.stmts(h.stmts);
-        try em.w("}");
+        try em.w(sourcemap.none ++ "}");
     }
 
     fn addEvent(self: *CompGen, id: u32, at: jsx.JsxAttr) Err!void {
@@ -3765,7 +3768,7 @@ const CompGen = struct {
         try zx.appendJsString(a, &js, fd.name);
         try js.appendSlice(a, ",()=>{");
         try js.appendSlice(a, self.derived_js.items);
-        try js.appendSlice(a, "__lyn.register(");
+        try js.appendSlice(a, sourcemap.none ++ "__lyn.register(");
         try zx.appendJsString(a, &js, fd.name);
         try js.appendSlice(a, ",{");
         var sections: usize = 0;
@@ -3813,7 +3816,11 @@ const CompGen = struct {
             try appendZigString(a, &helpers, h);
         }
         try self.fg.tail.print(a, "const __lynz_isl_{s} = lyn.lynz.IslandDef{{ .name = \"{s}\", .features = {s}, .helpers = &.{{{s}}}, .js = ", .{ fd.name, fd.name, features, helpers.items });
-        try appendZigString(a, &self.fg.tail, js.items);
+        try appendZigString(a, &self.fg.tail, try sourcemap.strip(a, js.items));
+        if (self.fg.info().source.map_path) |path| {
+            try self.fg.tail.appendSlice(a, ", .debug_js = ");
+            try appendZigString(a, &self.fg.tail, try sourcemap.debug(a, js.items, path, self.source(), fd.name));
+        }
         try self.fg.tail.appendSlice(a, " };\n");
         self.fg.islands += 1;
 

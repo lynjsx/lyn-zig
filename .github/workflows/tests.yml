@@ -46,6 +46,10 @@ jobs:
       - name: Unit and end-to-end tests
         run: zig build test -Dsqlite=${{ matrix.sqlite }} --summary all
 
+      - name: Breakpoints, serve --reuse and the files for VS Code
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: zig build debug -Dsqlite=${{ matrix.sqlite }}
+
       - name: Release build smoke test
         run: |
           zig build -Doptimize=ReleaseSafe -Dsqlite=${{ matrix.sqlite }}
