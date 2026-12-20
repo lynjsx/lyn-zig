@@ -72,7 +72,7 @@ fn placeOf(source: []const u8, offset: usize) Place {
 }
 
 fn vlq(a: std.mem.Allocator, out: *std.ArrayList(u8), n: i64) !void {
-    var v: u64 = @as(u64, @abs(n)) << 1 | @intFromBool(n < 0);
+    var v: u64 = (@as(u64, @abs(n)) << 1) | @intFromBool(n < 0);
     while (true) {
         const digit: u8 = @intCast(v & 31);
         v >>= 5;
