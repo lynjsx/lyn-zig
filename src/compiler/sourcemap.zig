@@ -15,7 +15,7 @@ pub fn strip(a: std.mem.Allocator, marked: []const u8) error{OutOfMemory}![]cons
     var rest = marked;
     while (std.mem.indexOfScalar(u8, rest, 1)) |at| {
         try out.appendSlice(a, rest[0..at]);
-        rest = rest[at + (std.mem.indexOfScalar(u8, rest[at..], 2) orelse rest.len - at - 1) + 1 ..];
+        rest = rest[at + (std.mem.indexOfScalar(u8, rest[at..], 2) orelse (rest.len - at - 1)) + 1 ..];
     }
     try out.appendSlice(a, rest);
     return out.items;
