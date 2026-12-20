@@ -717,6 +717,8 @@ const CompGen = struct {
     fg: *FileGen,
     fd: ?*const FnDecl,
     states: std.ArrayList(StateVar) = .empty,
+    /// The states the body itself gives a value, which are locals to everything else
+    computed_states: []const []const u8 = &.{},
     locals: std.StringArrayHashMapUnmanaged(void) = .empty,
     interactive: bool = false,
     em: zx.Emitter = undefined,
@@ -808,15 +810,28 @@ const CompGen = struct {
         const a = self.alloc();
         const fd = self.fd.?;
         const fi = self.fg.info();
-        const body = try a.create(flow.Body);
+        var body = try a.create(flow.Body);
         const markup = try a.alloc([2]usize, fi.sites.items.len);
         for (fi.sites.items, markup) |site, *m| m.* = .{ site.start, site.end };
         const names = try a.alloc([]const u8, self.states.items.len);
         for (self.states.items, names) |st, *n| n.* = st.name;
         body.* = .{ .arena = a, .src = self.source(), .markup = markup, .states = names };
-        self.body = body;
         for (fd.params) |prm| try body.param(prm.name, prm.type_src);
         try body.read(fd.body_start + 1, fd.body_end - 1);
+        for (body.decls.items) |d| if (d.kind == .state and self.stateNamed(d.name).?.kind != .state) for (d.assigns.items, 0..) |x, n| {
+            if (n == 0 or x.kind == .call) continue;
+            _ = self.failFmt(x.pos, code_flow, "'{s}' comes from outside this component (lyn.context, lyn.live and the like), so only event handlers change it: compute a lyn.state or a local from it", .{d.name}) catch {};
+            return;
+        };
+        if (try self.findComputed(body)) {
+            const left = try a.alloc([]const u8, self.states.items.len);
+            for (self.states.items, left) |st, *n| n.* = st.name;
+            body = try a.create(flow.Body);
+            body.* = .{ .arena = a, .src = self.source(), .markup = markup, .states = left, .computed = self.computed_states };
+            for (fd.params) |prm| try body.param(prm.name, prm.type_src);
+            try body.read(fd.body_start + 1, fd.body_end - 1);
+        }
+        self.body = body;
         if (body.too_many) {
             _ = self.fail(fd.start, code_flow, "this component returns in more than 64 places: split it into smaller ones") catch {};
             return;
@@ -829,7 +844,7 @@ const CompGen = struct {
             self.again = false;
             self.em = zx.Emitter.init(a, self.source(), .{ .ctx = self, .lookup = lookup });
             self.em.jsx_hook = .{ .ctx = self, .emit = jsxHook };
-            self.em.host = .{ .ctx = self, .ident = hostIdent, .field = hostField, .cond = hostCond, .pushGuards = pushGuards, .popGuards = popGuards, .assigned = hostAssigned, .truth = hostTruth, .needed = hostNeeded, .isBool = hostIsBool };
+            self.em.host = .{ .ctx = self, .ident = hostIdent, .field = hostField, .cond = hostCond, .pushGuards = pushGuards, .popGuards = popGuards, .assigned = hostAssigned, .computed = hostComputed, .truth = hostTruth, .needed = hostNeeded, .isBool = hostIsBool };
             self.el_seq = 0;
             self.slot_seq = 0;
             for ([_]*std.ArrayList(u8){ &self.events, &self.texts, &self.attrs, &self.blocks, &self.derived_js, &self.calls, &self.page_js }) |list| list.* = .empty;
@@ -850,6 +865,35 @@ const CompGen = struct {
             return;
         }
         self.finishIsland(edit_mark) catch |err| if (err != error.Reported) return err;
+    }
+
+    /// `var level = lyn.state("low"); if (count > 2) level = "high";`: the body computes it, so it is a local.
+    /// (lyn.context, lyn.live and the others stay what they are: changed by handlers and by the server.)
+    fn findComputed(self: *CompGen, body: *const flow.Body) error{OutOfMemory}!bool {
+        var names: std.ArrayList([]const u8) = .empty;
+        var i: usize = 0;
+        while (i < self.states.items.len) {
+            const st = self.states.items[i];
+            const given = st.kind == .state and for (body.decls.items) |d| {
+                if (d.kind != .state or !std.mem.eql(u8, d.name, st.name)) continue;
+                // (the first is its declaration)
+                break for (d.assigns.items, 0..) |x, n| {
+                    if (n > 0 and x.kind != .call) break true;
+                } else false;
+            } else false;
+            if (given) {
+                try names.append(self.alloc(), st.name);
+                _ = self.states.orderedRemove(i);
+            } else i += 1;
+        }
+        self.computed_states = names.items;
+        return names.items.len > 0;
+    }
+
+    fn hostComputed(ctx: *anyopaque, name: []const u8) bool {
+        const self: *CompGen = @ptrCast(@alignCast(ctx));
+        for (self.computed_states) |n| if (std.mem.eql(u8, n, name)) return true;
+        return false;
     }
 
     fn allReturns(self: *const CompGen) u64 {
@@ -4133,6 +4177,51 @@ test "a comment line before a hook is not part of it" {
     errdefer for (r.diagnostics) |d| std.debug.print("{d}: {s}\n", .{ d.line, d.message });
     try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
     try std.testing.expect(std.mem.indexOf(u8, r.files[0].code, "lyn.lynz.state(0); _ = &n;") != null);
+}
+
+test "a state the body gives a value is a local: the same browser code, and nothing of it when it follows no state" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const head = "const lyn = @import(\"lyn\");\npub fn P(admin: bool) lyn.Node {\n    var n = lyn.state(0);\n";
+    const tail = "    return (<b onClick={() => n += 1}>{x}{n}</b>);\n}\n";
+    const island = struct {
+        fn of(r: Result) []const u8 {
+            const code = r.files[0].code;
+            return code[std.mem.indexOf(u8, code, "const __lynz_isl_P").?..];
+        }
+    }.of;
+    for ([_][3][]const u8{
+        .{ "    var x = lyn.state(\"low\");\n", "    var x: []const u8 = \"low\";\n", "    if (n > 2) {\n        x = \"high\";\n    } else {\n        x = \"low\";\n    }\n" },
+        .{ "    var x = lyn.state(0);\n", "    var x: i64 = 0;\n", "    for (0..3) |_| x += n;\n" },
+        .{ "    var x: ?i64 = lyn.state(@as(?i64, null));\n", "    var x: ?i64 = @as(?i64, null);\n", "    if (admin) x = n;\n" },
+        .{ "    var x = lyn.state(1);\n", "    var x: i64 = 1;\n", "    if (admin) x = 2;\n" },
+        .{ "    var y = lyn.state(0);\n    var x = lyn.state(0);\n", "    var y: i64 = 0;\n    var x: i64 = 0;\n", "    y = n + 1;\n    x = y * 2;\n" },
+    }, 0..) |case, i| {
+        const by_state = try genOne(a, try std.mem.concat(a, u8, &.{ head, case[0], case[2], tail }));
+        const by_local = try genOne(a, try std.mem.concat(a, u8, &.{ head, case[1], case[2], tail }));
+        errdefer std.debug.print("{s}\n{s}\n", .{ case[0], by_state.files[0].code });
+        try std.testing.expectEqual(@as(usize, 0), by_state.diagnostics.len);
+        try std.testing.expectEqualStrings(island(by_local), island(by_state));
+        try std.testing.expect(std.mem.indexOf(u8, by_state.files[0].code, ".state = .{ .n = n }") != null);
+        if (i == 3) try std.testing.expect(std.mem.indexOf(u8, island(by_state), "$d0") == null);
+    }
+    // Changed in a handler as well, or not the component's own: an error at its line
+    for ([_]struct { body: []const u8, line: usize, code: []const u8 = "LYNZ012", says: []const u8 }{
+        .{ .body = "    var x = lyn.state(0);\n    x = n * 2;\n    return (<b onClick={() => x = 1}>{x}</b>);\n", .line = 6, .says = "state variable \"x\" is computed in the component body and also changed in an event handler. Change it in one place" },
+        .{ .body = "    var x = lyn.state(0);\n    if (admin) x = 2;\n    return (<b onClick={() => {\n        n += 1;\n        x += 1;\n    }}>{x}</b>);\n", .line = 8, .says = "state variable \"x\" is computed" },
+        .{ .body = "    var x = lyn.state(&[_]i64{ 1, 2 });\n    if (n > 0) x = &.{3};\n    return (<input onInput={(e) => x[0] = 1} />);\n", .line = 6, .says = "state variable \"x\" is computed" },
+        .{ .body = "    var x = lyn.context(\"x\", 0);\n    x = n;\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 5, .code = code_flow, .says = "'x' comes from outside this component" },
+        .{ .body = "    var x = lyn.liveChannel(\"x\", 0);\n    if (admin) x = 1;\n    return (<b onClick={() => n += 1}>{x}</b>);\n", .line = 5, .code = code_flow, .says = "'x' comes from outside this component" },
+    }) |case| {
+        const r = try genOne(a, try std.mem.concat(a, u8, &.{ head, case.body, "}\n" }));
+        errdefer std.debug.print("{s}\n", .{case.body});
+        try std.testing.expectEqual(@as(usize, 1), r.diagnostics.len);
+        errdefer std.debug.print("got {d}: {s} {s}\n", .{ r.diagnostics[0].line, r.diagnostics[0].code, r.diagnostics[0].message });
+        try std.testing.expectEqual(case.line, r.diagnostics[0].line);
+        try std.testing.expectEqualStrings(case.code, r.diagnostics[0].code);
+        try std.testing.expect(std.mem.indexOf(u8, r.diagnostics[0].message, case.says) != null);
+    }
 }
 
 test "lists and ifs that read state are rendered by the browser, with their handlers; components are called with their props" {

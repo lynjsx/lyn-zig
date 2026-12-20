@@ -1419,6 +1419,8 @@ pub const Host = struct {
     needed: *const fn (ctx: *anyopaque, s: *const Stmt) error{OutOfMemory}!?Need,
     /// A state is assigned
     assigned: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!void,
+    /// Whether a name is a state that the body of the component gives a value
+    computed: *const fn (ctx: *anyopaque, name: []const u8) bool,
 };
 
 /// Names the browser runtime and generated code use: a user name that is one of them gets a `$` added.
@@ -1900,6 +1902,9 @@ pub const Emitter = struct {
     }
 
     fn assignTarget(self: *Emitter, target: *const Expr) EmitError!void {
+        if (self.host) |h| if (@import("flow.zig").rootName(target)) |n| if (!self.isLocal(n) and h.computed(h.ctx, n)) {
+            return self.failFmt(target.start, "state variable \"{s}\" is computed in the component body and also changed in an event handler. Change it in one place: compute it in the body, or let handlers change it and compute a second variable from it", .{n});
+        };
         switch (target.kind) {
             .ident => |name| {
                 if (std.mem.eql(u8, name, "_")) return self.fail(target.start, "_ can't be assigned here");

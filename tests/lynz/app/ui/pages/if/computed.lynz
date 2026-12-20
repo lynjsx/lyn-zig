@@ -1,0 +1,91 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+fn load(id: []const u8) []const u8 {
+    return std.fmt.allocPrint(lyn.node.scratchAllocator(), "SECRET-{s}", .{id}) catch "";
+}
+
+// State that the body gives a value is computed: as the local of the same name in Plain
+fn State(start: i64) lyn.Node {
+    var n = lyn.state(start);
+    var level = lyn.state("low");
+    if (n > 1) {
+        level = "high";
+    } else {
+        level = "low";
+    }
+    var double = lyn.state(0);
+    double = n * 2;
+    var size = lyn.state("small");
+    if (double > 5) size = "big";
+    var half: f64 = lyn.state(0.5);
+    half += 1;
+    var once = lyn.state(1);
+    once = once + 4;
+    once *= 2;
+    var list = lyn.state(&[_]i64{ 7, 8 });
+    if (n > 0) list = &.{n};
+    var maybe = lyn.state(@as(?i64, null));
+    if (n == 2) maybe = n;
+    var seen = lyn.state("");
+    return (<div><button id="a" onClick={() => { seen = level; n += 1; }}>{n}</button><p id="a-line">{level} {double} {size} {half} {once} {list} {if (maybe) |m| m else 0}</p><i id="a-seen">{seen}</i></div>);
+}
+
+fn Plain(start: i64) lyn.Node {
+    var n = lyn.state(start);
+    var level: []const u8 = "low";
+    if (n > 1) {
+        level = "high";
+    } else {
+        level = "low";
+    }
+    var double: i64 = 0;
+    double = n * 2;
+    var size: []const u8 = "small";
+    if (double > 5) size = "big";
+    var half: f64 = 0.5;
+    half += 1;
+    var once: i64 = 1;
+    once = once + 4;
+    once *= 2;
+    var list: []const i64 = &[_]i64{ 7, 8 };
+    if (n > 0) list = &.{n};
+    var maybe: ?i64 = null;
+    if (n == 2) maybe = n;
+    var seen = lyn.state("");
+    return (<div><button id="b" onClick={() => { seen = level; n += 1; }}>{n}</button><p id="b-line">{level} {double} {size} {half} {once} {list} {if (maybe) |m| m else 0}</p><i id="b-seen">{seen}</i></div>);
+}
+
+// What the server decides stays there
+fn Secret(admin: bool) lyn.Node {
+    var n = lyn.state(0);
+    const secret = load("a");
+    const other = load("b");
+    var line = lyn.state("no");
+    if (admin) line = secret;
+    var later = lyn.state("no");
+    if (n > 0 and admin) later = other;
+    return (<button id="c" onClick={() => n += 1}>{n} {line} {later}</button>);
+}
+
+// What the component returns follows it, too
+fn Returns() lyn.Node {
+    var n = lyn.state(0);
+    var open = lyn.state(false);
+    open = n == 1;
+    if (open) return (<p><button id="d" onClick={() => n += 1}>open</button></p>);
+    return (<button id="d" onClick={() => n += 1}>closed</button>);
+}
+
+pub fn Computed(admin: ?bool, start: ?i64) lyn.Node {
+    const is_admin = admin orelse false;
+    const from = start orelse 0;
+    return (
+        <main>
+            <State start={from} />
+            <Plain start={from} />
+            <Secret admin={is_admin} />
+            <Returns />
+        </main>
+    );
+}
