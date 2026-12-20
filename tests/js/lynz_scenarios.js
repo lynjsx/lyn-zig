@@ -326,6 +326,23 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  /** State that the body gives a value: computed again as a local is, and a handler reads what it is now */
+  async ifComputed() {
+    const p = open('/if/computed');
+    const line = (id) => p.text('[id="' + id + '-line"]') + '|' + p.text('[id="' + id + '-seen"]');
+    for (const want of ['low 0 small 1.5 10 78 0|', 'low 2 small 1.5 10 1 0|low', 'high 4 small 1.5 10 2 2|low', 'high 6 big 1.5 10 3 0|high']) {
+      assert.strictEqual(line('a'), want);
+      assert.strictEqual(line('b'), want, 'as with locals');
+      await p.click('[id="a"]');
+      await p.click('[id="b"]');
+    }
+    for (const want of ['closed', 'open', 'closed']) {
+      assert.strictEqual(p.text('[id="d"]'), want);
+      await p.click('[id="d"]');
+    }
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** Markup in locals: chosen by state, with handlers, shown twice, in a list */
   async ifMarkup() {
     const p = open('/if/markup');

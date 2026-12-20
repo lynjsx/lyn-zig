@@ -49,6 +49,22 @@ const Conn = struct {
     }
 };
 
+/// Whether a server answers at this address already. (Binding can't tell: a port that one server listens on with
+/// `reuse_address` can be opened by a second one, and each gets some of the visitors.)
+pub fn portTaken(io: std.Io, host: []const u8, port: u16) bool {
+    const addr = std.Io.net.IpAddress.parse(reachable(host), port) catch return false;
+    var stream = addr.connect(io, .{ .mode = .stream }) catch return false;
+    stream.close(io);
+    return true;
+}
+
+/// Where this machine reaches a server that listens on `host`.
+pub fn reachable(host: []const u8) []const u8 {
+    if (std.mem.eql(u8, host, "0.0.0.0")) return "127.0.0.1";
+    if (std.mem.eql(u8, host, "::")) return "::1";
+    return host;
+}
+
 fn nowMs(io: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
 }
@@ -58,6 +74,7 @@ pub const HttpServer = struct {
     io: std.Io,
     app: *App,
     opts: ListenOptions,
+    listener: ?std.Io.net.Server = null,
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// The port actually bound (useful with `port = 0`); 0 until listening.
@@ -81,12 +98,21 @@ pub const HttpServer = struct {
         self.stop_flag.store(true, .release);
     }
 
+    /// Takes the port, so that a message about the address is true: connections wait until `listenAndServe`.
+    pub fn open(self: *HttpServer) !void {
+        const addr = try std.Io.net.IpAddress.parse(self.opts.host, self.opts.port);
+        self.listener = try addr.listen(self.io, .{ .reuse_address = true });
+        self.bound_port.store(self.listener.?.socket.address.getPort(), .release);
+    }
+
     /// Starts accepting TCP connections and dispatching HTTP requests to `self.app`.
     pub fn listenAndServe(self: *HttpServer) !void {
-        const addr = try std.Io.net.IpAddress.parse(self.opts.host, self.opts.port);
-        var tcp_server = try addr.listen(self.io, .{ .reuse_address = true });
-        defer tcp_server.deinit(self.io);
-        self.bound_port.store(tcp_server.socket.address.getPort(), .release);
+        if (self.listener == null) try self.open();
+        var tcp_server = self.listener.?;
+        defer {
+            tcp_server.deinit(self.io);
+            self.listener = null;
+        }
 
         self.watchdog_stop.store(false, .release);
         const watchdog = try std.Thread.spawn(.{}, watchdogLoop, .{self});

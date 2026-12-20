@@ -101,6 +101,7 @@ my-app/
 ├── lyn.json                  # Project config: sources, pages, public, cache, navigation mode
 ├── .env                      # Local environment variables (APP_NAME, APP_ENV, APP_PORT, DB_PATH, and a random APP_SECRET)
 ├── .gitignore                # Keeps .env, databases, storage/, dist/ and .lyn-cache/ out of Git
+├── .vscode/                  # Breakpoints in VS Code (see editors.md)
 ├── migrations/               # Numbered SQL migration files (tracked in _lyn_migrations)
 ├── public/
 │   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)

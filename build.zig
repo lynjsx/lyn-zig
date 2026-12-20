@@ -188,6 +188,14 @@ pub fn build(b: *std.Build) void {
     run_outbound.addFileArg(b.path("tests/outbound/fakes.mjs"));
     outbound_step.dependOn(&run_outbound.step);
 
+    // `lynz new` and `lynz serve` for real: source maps, --reuse, VS Code's files. Not in `test`: it needs node
+    const debug_step = b.step("debug", "Run only the tests of breakpoints: source maps, serve --reuse, the files for VS Code (needs node)");
+    const run_debug = b.addSystemCommand(&.{"node"});
+    run_debug.addFileArg(b.path("tests/js/debug.mjs"));
+    run_debug.addArtifactArg(exe);
+    run_debug.has_side_effects = true;
+    debug_step.dependOn(&run_debug.step);
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
     test_step.dependOn(examples_step);
     test_step.dependOn(&run_lynz_tests.step);

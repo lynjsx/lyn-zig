@@ -19,7 +19,7 @@ This guide explains the heart of Lyn-Zig: writing `.lynz` components. By the end
 | **Component** | A top-level `pub fn` in a `.lynz` file that returns `lyn.Node`. You render it like an HTML tag: `<Badge label="New" />`. |
 | **JSX** | HTML-like markup embedded inside Zig (`return (<h1>Hello {name}</h1>);`). The compiler translates it into `lyn.node.el(...)` calls. |
 | **Prop** | A parameter of a component, given as an attribute of the same name: `<Badge label="New" />` calls `Badge("New")`. |
-| **State** | A reactive variable declared with `var x = lyn.state(initial);`. Changing it in an event handler automatically updates the DOM in the browser. |
+| **State** | A reactive variable declared with `var x = lyn.state(initial);`. Changing it in an event handler automatically updates the DOM in the browser. State that the component body itself gives a value is [computed](#state-that-the-component-computes). |
 | **Island** | An interactive component rendered inside HTML with hydration markers (`data-lyn` / `data-pe-id`). Static parts of the page never download island JS. |
 | **SSR (Server-Side Rendering)** | Running your Zig component on the server first so the browser gets complete, readable HTML immediately. |
 | **Hydration** | The moment the tiny browser runtime reads the initial JSON state and attaches your compiled event handlers to existing DOM nodes. |
@@ -222,6 +222,27 @@ The browser runs this code too, so it can only use [what browser code can use](z
 | A `return` in a loop or inside an expression, or `return error.X` | Choose with `if`/`else` or `switch` at the top level of the component, and return markup that says what is wrong. |
 | After a `return` that depends on state: a `lyn.state` declared there, or a local that only the server can compute | Move it before the first such `if`. |
 | A component tag or `{children}` in markup that such a return gives (`LYNZ013`) | Keep it in markup that doesn't change, and put the `if` inside (`{if (open) <p>...</p> else null}`). |
+
+### State That the Component Computes
+
+A `lyn.state` that the component body gives a value works as a local does:
+
+```zig
+pub fn Level() lyn.Node {
+    var count = lyn.state(0);
+    var level = lyn.state("low");
+    if (count > 2) {
+        level = "high";
+    } else {
+        level = "low";
+    }
+    return (<button onClick={() => count += 1}>{count}: {level}</button>);
+}
+```
+
+`level` has the type of its first value (`[]const u8` here) and follows `count`, as `var level: []const u8 = "low";` would. When nothing it reads is state, the server computes it once and it stays as it is.
+
+An event handler can't change it as well: the next change of `count` would overwrite that. `lynz check` reports `LYNZ012: state variable "level" is computed in the component body and also changed in an event handler` at the line of the handler. Let handlers change one value, and compute a second one from it. The values of `lyn.context`, `lyn.live`, `lyn.liveChannel`, `lyn.liveJob`, `lyn.call` and `lyn.fetch` come from outside the component: the body can't give them a value (`LYNZ014`).
 
 ### Branches for Some Visitors Only
 
@@ -524,9 +545,9 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 | `LYNZ004` | Error | Empty `permission=""` attribute on a JSX tag. | Provide a non-empty permission key such as `permission="tasks.view"` or remove the attribute. |
 | `LYNZ010` | Error | Two routes with the same `METHOD + path` (a `//lyn:route` or a file's route), or a page file with several `pub` components and no `//lyn:route`, so the page isn't clear. | Remove or rename one of the conflicting routes (`lynz list` shows both files); give the page `//lyn:route`, or move the other components to `ui/components/` or make them not `pub`. |
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
-| `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
+| `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. Or a handler changes a state that the component body computes. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
 | `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.live` without a channel, a `lyn.call` of something that isn't a server function, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
-| `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Or a condition in a local that may keep a value from some visitors, in a way the server can't follow. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
+| `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Or a condition in a local that may keep a value from some visitors, in a way the server can't follow. Reported only if browser code needs it. Or the component body gives a `lyn.context` or `lyn.live` value a new value. | Follow the message, or see [Conditions](#conditions-if). |
 
 ---
 

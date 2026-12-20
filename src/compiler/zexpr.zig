@@ -1419,6 +1419,8 @@ pub const Host = struct {
     needed: *const fn (ctx: *anyopaque, s: *const Stmt) error{OutOfMemory}!?Need,
     /// A state is assigned
     assigned: *const fn (ctx: *anyopaque, name: []const u8) error{OutOfMemory}!void,
+    /// Whether a name is a state that the body of the component gives a value
+    computed: *const fn (ctx: *anyopaque, name: []const u8) bool,
 };
 
 /// Names the browser runtime and generated code use: a user name that is one of them gets a `$` added.
@@ -1565,6 +1567,8 @@ pub const Emitter = struct {
     }
 
     pub fn stmt(self: *Emitter, s: *const Stmt) EmitError!void {
+        // (see sourcemap.zig)
+        if (s.kind != .block) try self.out.print(self.arena, "\x01{d}\x02", .{s.start});
         switch (s.kind) {
             .var_decl => |d| {
                 try self.w(if (d.is_const) "const " else "let ");
@@ -1900,6 +1904,9 @@ pub const Emitter = struct {
     }
 
     fn assignTarget(self: *Emitter, target: *const Expr) EmitError!void {
+        if (self.host) |h| if (@import("flow.zig").rootName(target)) |n| if (!self.isLocal(n) and h.computed(h.ctx, n)) {
+            return self.failFmt(target.start, "state variable \"{s}\" is computed in the component body and also changed in an event handler. Change it in one place: compute it in the body, or let handlers change it and compute a second variable from it", .{n});
+        };
         switch (target.kind) {
             .ident => |name| {
                 if (std.mem.eql(u8, name, "_")) return self.fail(target.start, "_ can't be assigned here");
@@ -2794,7 +2801,7 @@ fn translateHandlerForTest(arena: std.mem.Allocator, src: []const u8) ![]const u
     var em = Emitter.init(arena, src, .{ .ctx = &dummy, .lookup = testResolver });
     em.async_ok = true;
     try em.stmts(stmts);
-    return em.out.items;
+    return @import("sourcemap.zig").strip(arena, em.out.items);
 }
 
 test "Zig statements become JavaScript: loops, typed locals, captures, labels, destructuring (DC-04)" {

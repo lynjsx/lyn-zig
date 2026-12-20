@@ -290,6 +290,8 @@ pub const HmrHub = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     poll_only: bool = false,
+    /// Tells `lynz serve --reuse` whose server this is
+    project: ?[]const u8 = null,
     scan_mu: @import("../core/sync.zig").Mutex = .{},
     heartbeat_ms: u64 = 15_000,
     scan_interval_ms: u64 = 80,
@@ -547,6 +549,7 @@ pub const HmrHub = struct {
         }
 
         var res = try Response.jsonRaw(req.allocator, 200, json);
+        if (self.project) |id| try res.setHeader("X-Lyn-Project", id);
         try res.setHeader("Cache-Control", "no-store");
         try res.setHeader("X-Content-Type-Options", "nosniff");
         return res;

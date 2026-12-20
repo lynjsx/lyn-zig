@@ -145,7 +145,7 @@ test "what the server's conditions rule out is nowhere in the page: values, fiel
     }
     try std.testing.expect(has(admin, "987654"));
     // Conditions held in locals, whatever way they were given their value, and compared with true, false and null
-    for ([_][2][]const u8{ .{ "held", "abcdefghijklmnopqrstuv" }, .{ "compared", "abcdefghijklmnopqrstuv" }, .{ "twice", "abcdefghijklmn" } }) |page| {
+    for ([_][2][]const u8{ .{ "held", "abcdefghijklmnopqrstuv" }, .{ "compared", "abcdefghijklmnopqrstuv" }, .{ "twice", "abcdefghijklmn" }, .{ "computed", "ab" } }) |page| {
         const for_guest = try f.body(a, try std.fmt.allocPrint(a, "/if/{s}", .{page[0]}));
         errdefer std.debug.print("{s}\n", .{for_guest});
         try std.testing.expect(!has(for_guest, "SECRET"));
@@ -154,6 +154,14 @@ test "what the server's conditions rule out is nowhere in the page: values, fiel
             errdefer std.debug.print("SECRET-{c} isn't in the admin's page\n{s}\n", .{ c, for_admin });
             try std.testing.expect(has(for_admin, &.{ 'S', 'E', 'C', 'R', 'E', 'T', '-', c }));
         }
+    }
+    // State the body gives a value: drawn by the server as the local it is
+    const drawn = try f.body(a, "/if/computed?start=3");
+    for ([_][]const u8{ "a", "b" }) |id| {
+        const from = std.mem.indexOf(u8, drawn, try std.fmt.allocPrint(a, "<p id=\"{s}-line\">", .{id})).?;
+        const line = drawn[from..std.mem.indexOfPos(u8, drawn, from, "</p>").?];
+        errdefer std.debug.print("{s}\n", .{line});
+        for ([_][]const u8{ "high", "-->6<", "big", "1.5 10 ", "-->3<" }) |part| try std.testing.expect(has(line, part));
     }
     // permission="..." alone
     const reader = try f.body(a, "/if/secrets");
@@ -171,7 +179,7 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
 
     const headers = .{ .@"Content-Type" = "text/html; charset=utf-8" };
     var pages: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice", "/save", "/admin/users", "/admin/roles" }) |path| {
+    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice", "/if/computed", "/save", "/admin/users", "/admin/roles" }) |path| {
         const html = try f.body(a, path);
         try pages.put(a, path, try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .status = 200, .headers = headers, .body = html }, .{}), .{}));
     }

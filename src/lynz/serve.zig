@@ -945,6 +945,16 @@ fn stopOnSignal(stop: *std.atomic.Value(bool)) void {
     std.posix.sigaction(.INT, &act, null);
 }
 
+/// What the app ends with when it can't have its port: `lynz serve` then ends too.
+pub const no_port: u8 = 98;
+
+fn cannotListen(out: *std.Io.Writer, host: []const u8, port: u16, err: anyerror) !u8 {
+    if (err == error.AddressInUse) {
+        try out.print("http://{s}:{d} is already in use by another server: stop it, or choose a port with --port\n", .{ host, port });
+    } else try out.print("could not listen on http://{s}:{d}: {s}\n", .{ host, port, @errorName(err) });
+    return no_port;
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
     const cmd: ?[]const u8 = if (args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) args[0] else null;
     const poll_mode = hasFlag(args, "--poll");
@@ -978,12 +988,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     if (work and h.scheduler.tasks.items.len > 0) (try std.Thread.spawn(.{}, Host.scheduleInBackground, .{h})).detach();
 
     if (h.app.service != null) {
+        var service_srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
+        service_srv.open() catch |err| return cannotListen(out, host, port, err);
         try out.print("Service {s} listening on http://{s}:{d}: it answers the app's main process only\n", .{ h.split.?.mesh.self_service.?, host, port });
         try out.flush();
-        var service_srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
         try service_srv.listenAndServe();
         return 0;
     }
+
+    h.hmr_hub.project = flagValue(args, "--project");
+    var srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
+    if (!h.production and server_mod.portTaken(io, host, port)) return cannotListen(out, host, port, error.AddressInUse);
+    srv.open() catch |err| return cannotListen(out, host, port, err);
 
     const hmr_str = if (!h.hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
     if (h.production) try out.print(
@@ -996,7 +1012,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     if (work) try out.print("  Jobs and {d} scheduled task(s) run in this process\n", .{h.scheduler.tasks.items.len});
     try out.flush();
 
-    var srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
     try srv.listenAndServe();
     return 0;
 }

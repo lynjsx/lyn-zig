@@ -63,6 +63,22 @@ zig build -Doptimize=ReleaseSafe
    - Type `zcomp` + `Tab` to expand an interactive `.lynz` component snippet, or `zadmin` + `Tab` for a `//lyn:admin` endpoint.
    - Open the Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`) and run **Lyn: Start Dev Server**, **Lyn: Check Project**, **Lyn: Open Lyn Studio**, or **Lyn: Open Admin Console**.
 
+#### Debug in VS Code
+
+`lynz new` writes a `.vscode` folder with an option for **Run and Debug**. Set a breakpoint in an event handler of a `.lynz` file, choose **Lyn: browser only**, and press F5. It starts `lynz serve` if it doesn't run yet, opens Chrome at `http://127.0.0.1:8080`, and stops in handlers and in what the browser computes again when state changes. `lynz` must be on your `PATH`.
+
+- This works with a development server only. With `LYN_ENV=production`, and in the program of `lynz build`, pages have no source map.
+- When `.env` names another `APP_PORT`, change `url` in `.vscode/launch.json` as well.
+- When the DevTools of that Chrome window are open, both stop at a breakpoint. Close DevTools, or continue in both.
+- There is no option for server code: a debugger knows the Zig file that a `.lynz` file becomes, not the `.lynz` file. `lldb .lyn-cache/app/zig-out/bin/app` takes breakpoints in those files, which have the same lines (`breakpoint set -f index.zig -l 6` for line 6 of `index.lynz`), and in your own `.zig` files.
+
+For a project without the folder, make a new one beside it and copy the files:
+
+```bash
+lynz new /tmp/new-app
+cp -R /tmp/new-app/.vscode my-app/
+```
+
 ---
 
 ### Neovim (`nvim-lspconfig` / Built-In `vim.lsp`)

@@ -164,6 +164,8 @@ pub const Body = struct {
     /// All markup of the file, in order
     markup: []const [2]usize,
     states: []const []const u8,
+    /// States the body itself gives a value: locals whose first value is what lyn.state(...) has
+    computed: []const []const u8 = &.{},
     stmts: []const *Stmt = &.{},
     decls: std.ArrayList(*Decl) = .empty,
     conds: std.ArrayList(CondInfo) = .empty,
@@ -295,6 +297,13 @@ pub const Body = struct {
         switch (s.kind) {
             .var_decl => |v| {
                 const is_state = if (v.init) |e| isHook(e) and self.isState(v.name) else false;
+                if (v.init) |e| if (!is_state and isHook(e) and self.isComputed(v.name)) {
+                    const first = e.kind.call.args[0];
+                    // (lyn.state(.{}) is an empty list, see lynz.zig)
+                    if (first.kind == .anon_list and first.kind.anon_list.len == 0) first.kind = .{ .string_lit = "\"\"" };
+                    s.kind.var_decl.init = first;
+                    return self.walkStmt(s, list, index, scope_end);
+                };
                 const d = try self.declare(.{
                     .name = v.name,
                     .kind = if (is_state) .state else .local,
@@ -496,6 +505,11 @@ pub const Body = struct {
 
     fn isState(self: *const Body, name: []const u8) bool {
         for (self.states) |s| if (std.mem.eql(u8, s, name)) return true;
+        return false;
+    }
+
+    fn isComputed(self: *const Body, name: []const u8) bool {
+        for (self.computed) |s| if (std.mem.eql(u8, s, name)) return true;
         return false;
     }
 

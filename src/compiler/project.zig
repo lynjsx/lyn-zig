@@ -383,6 +383,20 @@ pub const ProjectScan = struct {
         return result;
     }
 
+    /// Generates the code again, with the source maps of a development server (`lynz serve`).
+    pub fn withSourceMaps(self: *ProjectScan, io: std.Io) !void {
+        if (self.gen == null) return;
+        const ga = self.genArena();
+        const sources = try ga.alloc(codegen.Source, self.files.items.len);
+        for (sources, self.files.items, self.rels.items, self.sources_owned.items) |*s, f, rel, src| s.* = .{
+            .path = f.source_path,
+            .rel = rel,
+            .src = src,
+            .map_path = std.Io.Dir.cwd().realPathFileAlloc(io, f.source_path, ga) catch null,
+        };
+        self.gen = try codegen.generate(ga, sources);
+    }
+
     /// Memory that lives as long as the scan (generated code, messages).
     fn genArena(self: *ProjectScan) std.mem.Allocator {
         if (self.gen_arena == null) {

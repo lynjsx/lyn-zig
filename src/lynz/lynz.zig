@@ -263,6 +263,8 @@ pub const empty: Empty = .{};
 pub const IslandDef = struct {
     name: []const u8,
     js: []const u8,
+    /// The same code with a source map, from `lynz serve` in development. Other pages never get it.
+    debug_js: ?[]const u8 = null,
     features: runtime.FeatureFlags = .{},
     helpers: []const []const u8 = &.{},
 };
@@ -706,7 +708,7 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
     }
     pg.has_islands = ctx.defs.items.len > 0;
     for (ctx.defs.items) |d| {
-        try pg.addIslandScript(d.js);
+        try pg.addIslandScript(if (setup.hot) d.debug_js orelse d.js else d.js);
         inline for (@typeInfo(runtime.FeatureFlags).@"struct".field_names) |f| {
             if (@field(d.features, f)) @field(pg.features, f) = true;
         }
