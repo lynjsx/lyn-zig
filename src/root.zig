@@ -29,6 +29,7 @@ pub const compiler = @import("compiler/compiler.zig");
 pub const project = @import("compiler/project.zig");
 pub const zexpr = @import("compiler/zexpr.zig");
 pub const codegen = @import("compiler/codegen.zig");
+pub const graph = @import("compiler/graph.zig");
 pub const lynz = @import("lynz/lynz.zig");
 
 pub const env = @import("config/env.zig");
