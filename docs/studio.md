@@ -8,7 +8,7 @@ When you are building a full-stack app, bugs usually hide in the seams between l
 
 In this guide you will learn:
 
-1. How to open and navigate every tab in Lyn Studio (`Overview`, `Routes & RPC`, `Services`, `Middlewares`, `Impersonation`, `Database & SQL`, `Migrations`, `Queue`, `Live`, `Profiler`, `UI Kit`, `Diagnostics`).
+1. How to open and navigate every tab in Lyn Studio (`Overview`, `Routes & RPC`, `Components`, `Services`, `Middlewares`, `Impersonation`, `Database & SQL`, `Migrations`, `Queue`, `Live`, `Profiler`, `UI Kit`, `Diagnostics`).
 2. How Studio protects secrets with automatic `.env` redaction and **strict local-only + `X-Lyn-Studio: 1` guards** (and why it is switched off in production mode).
 3. How to mount `Studio`, `Profiler`, and `renderDevErrorPage` inside your own custom Zig app.
 4. When to use **Lyn Studio** vs. **Lyn Admin (`/_lyn/admin`)**.
@@ -41,6 +41,7 @@ Open `http://127.0.0.1:8080/_lyn/studio` in your browser.
 | --- | --- | --- |
 | **Overview & Masked `.env`** | `GET /_lyn/studio/api/overview` | Framework/Zig version, navigation mode (`spa`/`mpa`), file/component/island counts, route/RPC counts, DB connection & table count, recent requests/errors, and every `.env` variable with secrets masked as `••••••••`. |
 | **Routes & RPC Explorer** | `GET /_lyn/studio/api/routes` | Separate lists of Pages (with layout & directives), Endpoints (method, pattern, directives), and Server Functions (RPCs with `//lyn:auth` & `//lyn:service`). |
+| **Components (component graph)** | `GET /_lyn/studio/api/graph` | Every component with its props, what it renders, the pages with their layouts, and who reads or writes each context ([below](#the-components-tab-the-component-graph)). |
 | **Microservices** | `GET /_lyn/studio/api/services` | Lists every discovered `//lyn:service` group and its `lynz split:plan` status. |
 | **Middleware Matrix** | `GET /_lyn/studio/api/middlewares` | Shows global `Pipeline` entries, built-in security directives, and per-route protection status. |
 | **Dev Impersonation** | `GET /_lyn/studio/api/impersonation`, `POST .../start`, `POST .../stop` | Switch active test personas in development to verify RBAC views without logging out. |
@@ -51,6 +52,17 @@ Open `http://127.0.0.1:8080/_lyn/studio` in your browser.
 | **Request Profiler** | `GET /_lyn/studio/api/profiler`, `POST .../clear` | Newest-first timeline of the last 200 requests showing method, path, HTTP status, duration in milliseconds, and route kind (`page`, `endpoint`, `rpc`, `runtime`, `static`, `admin`). |
 | **UI Component Catalog** | `GET /_lyn/studio/api/ui/catalog`, `POST /_lyn/studio/api/ui/add` | Browse the 5 built-in UI Kit components and install them into `ui/components/` with one click. |
 | **Compiler Diagnostics** | `GET /_lyn/studio/api/diagnostics` | Live scan of all `.lynz` files showing any `LYNZ001`–`LYNZ011` problems with file, line, and column. |
+
+### The Components tab: the component graph
+
+- Every component of the project (a `fn` that returns `lyn.Node`) as a box: pages (with their route), layouts (`Layout` of `ui/pages/layout.lynz` and of the folders under it) and components, in columns from the pages to what they render.
+- **Renders**: an arrow from a component to each component it uses, labelled with the attributes it passes (`title, count, children`). Tags inside `{...}` count too (`{lyn.map(&rows, (r) => <Row item={r} />)}`). A layout's dashed arrow points to the pages it wraps.
+- **Props** are the component's parameters, with their Zig types as written: a `?T` parameter is optional (the tag may leave it out), every other one is required. Zig parameters have no default values, so `default` is always `null`. `*lyn.Request` and `std.mem.Allocator` parameters are filled in by the server and aren't props.
+- **Contexts**: shared browser state (`var cartCount = lyn.context("cartCount", 0);`) and request values that stay on the server (`lyn.serverContext([]const u8, "plan")`) as round boxes. An orange arrow goes from each component that writes a context (a handler assigns to the variable: `cartCount += qty`), a dotted one to each component that only reads it. Any function that calls `lyn.serverContext` reads that key, server functions included. The setup file (lyn.json `"bootstrap"`) is a writer of what it defines: `contexts.provide("theme", .allow, f)` or `.guard` gives the shared context `lyn.context("theme", ...)` starts with; `.server_only` (and `contexts.define`/`contexts.set` without a policy for the browser) is server context.
+- A component's `id` is its file in the sources folder without `.lynz`, and its name (`components/card.Card`): two files may each have a component of the same name.
+- Click a box for its details: the props with their types, what it renders and with which props, who renders it (and a required prop they leave out), the layouts around it, and its contexts. Clicking a context lists who writes and who reads it.
+- The list on the left filters by name, route or file; scroll to zoom and drag to move. Components that nothing renders, and files whose markup doesn't parse (`LYNZ001`), are listed when nothing is selected; the rest of the graph is still drawn.
+- `GET /_lyn/studio/api/graph` answers the same data as JSON: `{components: [{id, name, file, line, kind, route, layouts, props: [{name, type, required, default}], renders: [{component, tag, props, line}], contexts: [{id, key, kind, access, variable}]}], contexts: [{id, key, kind, default, readers, writers}], problems: [{file, line, message}]}`. It is built from the same scan `lynz check` makes (`src/compiler/graph.zig`). Every Lyn port answers it in this shape and draws it with the same view (`src/dev/studio-graph.js`, inlined into the Studio page).
 
 ---
 
