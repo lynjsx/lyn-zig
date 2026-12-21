@@ -133,6 +133,7 @@ pub const Studio = struct {
             for ([_][]const u8{
                 "impersonation/start", "impersonation/stop", "db/query",     "migrations/run", "migrations/rollback",
                 "queue/work",          "queue/retry",        "queue/forget", "profiler/clear", "ui/add",
+                "env/reveal",
             }) |change| {
                 if (std.mem.eql(u8, action, change) and !std.ascii.eqlIgnoreCase(req.method, "POST")) {
                     return Response.jsonRaw(req.allocator, 405, "{\"error\":\"Method Not Allowed\"}");
@@ -148,6 +149,8 @@ pub const Studio = struct {
             if (std.mem.eql(u8, action, "db/tables")) return self.apiDbTables(req);
             if (std.mem.eql(u8, action, "db/rows")) return self.apiDbRows(req);
             if (std.mem.eql(u8, action, "db/query")) return self.apiDbQuery(req);
+            // A secret's full value: a POST from Studio's own page only, so no other site can read it
+            if (std.mem.eql(u8, action, "env/reveal")) return self.apiEnvReveal(req);
             if (std.mem.eql(u8, action, "migrations")) return self.apiMigrations(req);
             if (std.mem.eql(u8, action, "migrations/run")) return self.apiMigrate(req, true);
             if (std.mem.eql(u8, action, "migrations/rollback")) return self.apiMigrate(req, false);
@@ -261,15 +264,16 @@ pub const Studio = struct {
             .time = "live",
         });
         try jw.objectField("env");
-        try jw.beginObject();
+        try jw.beginArray();
         if (self.env) |e| {
             var it = e.vars.iterator();
             while (it.next()) |kv| {
-                try jw.objectField(kv.key_ptr.*);
-                try jw.write(env_mod.Env.maskedValue(kv.key_ptr.*, kv.value_ptr.*));
+                const shown = try env_mod.Env.partlyMaskedValue(req.allocator, kv.key_ptr.*, kv.value_ptr.*);
+                defer req.allocator.free(shown.value);
+                try jw.write(.{ .key = kv.key_ptr.*, .value = shown.value, .masked = shown.masked });
             }
         }
-        try jw.endObject();
+        try jw.endArray();
         try jw.endObject();
 
         return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
@@ -622,6 +626,20 @@ pub const Studio = struct {
             "{{\"items\":{s},\"data\":{s},\"rows\":{s},\"total\":{d},\"page\":{d},\"perPage\":{d},\"lastPage\":{d},\"columns\":{s}}}",
             .{ rows_json, rows_json, rows_json, total, page, per_page, last_page, cols_json },
         );
+        return jsonOwnedResponse(req.allocator, 200, body);
+    }
+
+    /// The full value of a variable loaded from `.env` (not the process environment).
+    fn apiEnvReveal(self: *const Studio, req: *Request) !Response {
+        const unknown = "{\"error\":\"Unknown .env variable\"}";
+        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
+        defer parsed.deinit();
+        if (parsed.value != .object) return Response.jsonRaw(req.allocator, 404, unknown);
+        const key_val = parsed.value.object.get("key") orelse return Response.jsonRaw(req.allocator, 404, unknown);
+        if (key_val != .string or key_val.string.len == 0) return Response.jsonRaw(req.allocator, 404, unknown);
+        const e = self.env orelse return Response.jsonRaw(req.allocator, 404, unknown);
+        const value = e.get(key_val.string) orelse return Response.jsonRaw(req.allocator, 404, unknown);
+        const body = try std.json.Stringify.valueAlloc(req.allocator, .{ .key = key_val.string, .value = value }, .{});
         return jsonOwnedResponse(req.allocator, 200, body);
     }
 
@@ -1054,6 +1072,59 @@ test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP pari
     defer svc_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), svc_res.status);
     try std.testing.expect(std.mem.indexOf(u8, svc_res.body, "\"services\":[{\"name\":\"analytics\"") != null);
+}
+
+test "Studio's .env view hides the middle of a secret; the full value only through a POST from Studio's page" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var env = env_mod.Env.init(allocator);
+    defer env.deinit();
+    const secret = "sk_live_0123456789abcdef3f9a";
+    try env.set("APP_KEY", secret);
+    try env.set("APP_NAME", "Notes");
+    var stu = Studio.init(allocator, &app, &prof);
+    defer stu.deinit();
+    stu.env = &env;
+
+    var ov_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
+    defer ov_req.deinit();
+    var ov = try Studio.handleHttp(&stu, &ov_req);
+    defer ov.deinit();
+    try std.testing.expectEqual(@as(u16, 200), ov.status);
+    try std.testing.expect(std.mem.indexOf(u8, ov.body, secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, ov.body, "{\"key\":\"APP_KEY\",\"value\":\"sk_l••••••••3f9a\",\"masked\":true}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ov.body, "{\"key\":\"APP_NAME\",\"value\":\"Notes\",\"masked\":false}") != null);
+
+    const T = struct {
+        fn reveal(st: *Studio, method: []const u8, key: []const u8, header: bool, site: ?[]const u8, want: []const u8) !u16 {
+            var req = try Request.init(std.testing.allocator, method, "/_lyn/studio/api/env/reveal");
+            defer req.deinit();
+            try req.addHeader("Host", "localhost:8080");
+            try req.addHeader("Content-Type", "application/json");
+            if (header) try req.addHeader("X-Lyn-Studio", "1");
+            if (site) |v| try req.addHeader("Sec-Fetch-Site", v);
+            const body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .key = key }, .{});
+            defer std.testing.allocator.free(body);
+            req.body = body;
+            var res = try Studio.handleHttp(st, &req);
+            defer res.deinit();
+            if (std.mem.indexOf(u8, res.body, want) == null) {
+                std.debug.print("no {s} in {s}\n", .{ want, res.body });
+                return error.TestUnexpectedResult;
+            }
+            return res.status;
+        }
+    };
+    try std.testing.expectEqual(@as(u16, 200), try T.reveal(&stu, "POST", "APP_KEY", true, null, "{\"key\":\"APP_KEY\",\"value\":\"" ++ secret ++ "\"}"));
+    try std.testing.expectEqual(@as(u16, 405), try T.reveal(&stu, "GET", "APP_KEY", true, null, "error"));
+    try std.testing.expectEqual(@as(u16, 403), try T.reveal(&stu, "POST", "APP_KEY", false, null, "error"));
+    try std.testing.expectEqual(@as(u16, 403), try T.reveal(&stu, "POST", "APP_KEY", true, "cross-site", "error"));
+    // Only values loaded from .env, not the process environment
+    try std.testing.expectEqual(@as(u16, 404), try T.reveal(&stu, "POST", "PATH", true, null, "Unknown"));
+    try std.testing.expectEqual(@as(u16, 404), try T.reveal(&stu, "POST", "", true, null, "Unknown"));
 }
 
 test "Studio refuses DNS rebinding, proxied requests and production; dev error page escapes (H-01/H-02)" {

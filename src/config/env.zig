@@ -164,6 +164,35 @@ pub const Env = struct {
         if (isSecretKey(key) and val.len > 0) return "••••••••";
         return val;
     }
+
+    /// Studio's view of a value: a secret's middle hidden (`sk_l••••••••3f9a`), anything else as is. The caller
+    /// frees the result. `masked` says whether it was hidden; the full value is only sent when asked for.
+    pub fn partlyMaskedValue(allocator: std.mem.Allocator, key: []const u8, val: []const u8) !struct { value: []u8, masked: bool } {
+        if (isSecretKey(key) and val.len > 0) return .{ .value = try maskMiddle(allocator, val), .masked = true };
+        return .{ .value = try allocator.dupe(u8, val), .masked = false };
+    }
+
+    /// Hides the middle of a value, keeping a few characters at each end so two values can be told apart. Values
+    /// under 8 characters are hidden whole, so the ends never give most of them away. Counts UTF-8 characters, not
+    /// bytes (bytes when the value isn't valid UTF-8). The caller frees the result.
+    pub fn maskMiddle(allocator: std.mem.Allocator, val: []const u8) ![]u8 {
+        const mark = "••••••••";
+        const by_char = std.unicode.utf8ValidateSlice(val);
+        const n = if (by_char) std.unicode.utf8CountCodepoints(val) catch val.len else val.len;
+        if (n < 8) return allocator.dupe(u8, mark);
+        const keep: usize = if (n >= 16) 4 else 2;
+        const head = charOffset(val, keep, by_char);
+        const tail = charOffset(val, n - keep, by_char);
+        return std.mem.concat(allocator, u8, &.{ val[0..head], mark, val[tail..] });
+    }
+
+    fn charOffset(s: []const u8, k: usize, by_char: bool) usize {
+        if (!by_char) return k;
+        var i: usize = 0;
+        var c: usize = 0;
+        while (c < k) : (c += 1) i += std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        return i;
+    }
 };
 
 pub const Config = struct {
@@ -227,4 +256,26 @@ test "env parsing, interpolation, typed getters, and secret masking" {
     try std.testing.expectEqualStrings("default_val", env.get("FALLBACK").?);
     try std.testing.expectEqualStrings("••••••••", Env.maskedValue("DB_PASSWORD", env.get("DB_PASSWORD").?));
     try std.testing.expectEqualStrings("Lyn Zig", Env.maskedValue("APP_NAME", env.get("APP_NAME").?));
+
+    // Studio's view hides only the middle of a secret, and short values whole
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "sk_live_0123456789abcdef3f9a", "sk_l••••••••3f9a" },
+        .{ "abcdefxyyz", "ab••••••••yz" },
+        .{ "short", "••••••••" },
+        .{ "ééabcdefüü", "éé••••••••üü" }, // multibyte characters are not cut
+        .{ "ééééééé", "••••••••" }, // 7 characters, 14 bytes: hidden whole
+    }) |case| {
+        const got = try Env.maskMiddle(allocator, case[0]);
+        defer allocator.free(got);
+        try std.testing.expectEqualStrings(case[1], got);
+    }
+    const secret = try Env.partlyMaskedValue(allocator, "DB_PASSWORD", env.get("DB_PASSWORD").?);
+    defer allocator.free(secret.value);
+    try std.testing.expectEqualStrings("supe••••••••alue", secret.value);
+    try std.testing.expect(secret.masked);
+    const plain = try Env.partlyMaskedValue(allocator, "APP_NAME", env.get("APP_NAME").?);
+    defer allocator.free(plain.value);
+    try std.testing.expectEqualStrings("Lyn Zig", plain.value);
+    try std.testing.expect(!plain.masked);
 }
