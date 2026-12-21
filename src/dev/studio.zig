@@ -21,7 +21,17 @@ const build_options = @import("lyn_build_options");
 
 pub const HmrHub = hmr_mod.HmrHub;
 
-const STUDIO_HTML = @embedFile("studio.html");
+const graph_mod = @import("../compiler/graph.zig");
+
+const STUDIO_HTML = studioPage();
+
+/// studio.html with the component graph view (studio-graph.js, the same file in every Lyn port) before `</body>`.
+fn studioPage() []const u8 {
+    @setEvalBranchQuota(1_000_000);
+    const html = @embedFile("studio.html");
+    const end = std.mem.lastIndexOf(u8, html, "</body>") orelse html.len;
+    return html[0..end] ++ "<script>\n" ++ @embedFile("studio-graph.js") ++ "</script>\n" ++ html[end..];
+}
 
 pub const Profiler = struct {
     allocator: std.mem.Allocator,
@@ -140,6 +150,7 @@ pub const Studio = struct {
             }
             if (std.mem.eql(u8, action, "overview")) return self.apiOverview(req);
             if (std.mem.eql(u8, action, "routes")) return self.apiRoutes(req);
+            if (std.mem.eql(u8, action, "graph")) return self.apiGraph(req);
             if (std.mem.eql(u8, action, "services")) return self.apiServices(req);
             if (std.mem.eql(u8, action, "middlewares")) return self.apiMiddlewares(req);
             if (std.mem.eql(u8, action, "impersonation")) return self.apiImpersonation(req);
@@ -900,6 +911,27 @@ pub const Studio = struct {
         return Response.jsonValue(req.allocator, 200, .{ .ok = true, .installed = dest });
     }
 
+    /// The component graph (see src/compiler/graph.zig), from the project's sources as they are now.
+    fn apiGraph(self: *const Studio, req: *Request) !Response {
+        const io = self.io orelse return Response.jsonRaw(req.allocator, 200, "{\"components\":[],\"contexts\":[],\"problems\":[]}");
+        var arena: std.heap.ArenaAllocator = .init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scan = project_mod.ProjectScan.scan(req.allocator, io, self.project_dir) catch |err| {
+            return Response.jsonValue(req.allocator, 500, .{ .@"error" = try std.fmt.allocPrint(a, "The project could not be read: {s}", .{@errorName(err)}) });
+        };
+        defer scan.deinit();
+        var boot: ?graph_mod.Bootstrap = null;
+        if (scan.config.bootstrap) |b| {
+            const path = try std.fs.path.join(a, &.{ self.project_dir, b });
+            if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024))) |src| {
+                boot = .{ .file = b, .source = src };
+            } else |_| {}
+        }
+        const g = try graph_mod.build(a, &scan, boot);
+        return jsonOwnedResponse(req.allocator, 200, try std.json.Stringify.valueAlloc(req.allocator, g, .{}));
+    }
+
     fn apiDiagnostics(self: *const Studio, req: *Request) !Response {
         if (self.io) |io| {
             var scan = project_mod.ProjectScan.scan(req.allocator, io, self.project_dir) catch {
@@ -1234,4 +1266,47 @@ test "Studio shows and changes the app's own jobs and migrations" {
     try T.ask(&s, "POST", "/_lyn/studio/api/queue/work", "{}", "\"processed\":1");
     try T.ask(&s, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":1}", "\"removed\":1");
     try T.ask(&s, "GET", "/_lyn/studio/api/migrations", "", "\"migrations\":[]");
+}
+
+test "Studio's Components tab: the page carries the graph view, and api/graph draws the project" {
+    const a = std.testing.allocator;
+    var app = App.init(a);
+    defer app.deinit();
+    var prof = Profiler.init(a);
+    defer prof.deinit();
+    var s = Studio.init(a, &app, &prof);
+    defer s.deinit();
+    s.io = std.testing.io;
+    s.project_dir = "examples/site";
+
+    const get = struct {
+        fn run(st: *Studio, path: []const u8) !Response {
+            var req = try Request.init(std.testing.allocator, "GET", path);
+            defer req.deinit();
+            req.remote_ip = "127.0.0.1";
+            try req.addHeader("Host", "localhost");
+            return Studio.handleHttp(st, &req);
+        }
+    }.run;
+
+    var ui = try get(&s, "/_lyn/studio");
+    defer ui.deinit();
+    try std.testing.expectEqual(@as(u16, 200), ui.status);
+    try std.testing.expect(std.mem.indexOf(u8, ui.body, "data-tab=\"graph\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.body, "window.LynGraph = { mount, layout };") != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, ui.body, "\n"), "</html>"));
+
+    var res = try get(&s, "/_lyn/studio/api/graph");
+    defer res.deinit();
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, res.body, .{});
+    defer parsed.deinit();
+    const comps = parsed.value.object.get("components").?.array.items;
+    var pages: usize = 0;
+    for (comps) |c| {
+        if (std.mem.eql(u8, c.object.get("kind").?.string, "page")) pages += 1;
+    }
+    try std.testing.expect(pages >= 3);
+    try std.testing.expect(parsed.value.object.get("contexts").? == .array);
+    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("problems").?.array.items.len);
 }
