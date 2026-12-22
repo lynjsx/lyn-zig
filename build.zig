@@ -212,8 +212,9 @@ pub fn build(b: *std.Build) void {
 
     // `zig build coverage`: the tests once more, each under kcov (Linux, macOS), which notes the lines of src/ they
     // reach; the merged report goes to zig-out/coverage/merged (index.html, coverage.json), and fewer lines than
-    // -Dcoverage-min percent is an error. Zig compiles only what is used, so a function nothing calls isn't counted.
-    const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 80)") orelse "80";
+    // -Dcoverage-min percent is an error (the default: what CI reached for v0.7.0, 85.66%, rounded down). Zig compiles
+    // only what is used, so a function nothing calls isn't counted.
+    const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 85)") orelse "85";
     const coverage_step = b.step("coverage", "Run the tests under kcov and check the line coverage of src/ (needs kcov)");
     const merge = b.addSystemCommand(&.{ "kcov", "--merge", "zig-out/coverage/merged" });
     merge.has_side_effects = true;
