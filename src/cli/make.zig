@@ -110,7 +110,7 @@ const Make = struct {
             text = try std.fmt.allocPrint(self.a, "{s}    try {s}\n{s}", .{ text[0..at], line, text[at..] });
             // `s` is used now
             if (std.mem.indexOf(u8, text, "    _ = s;")) |i| {
-                const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len - 1;
+                const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse (text.len - 1);
                 text = try std.mem.concat(self.a, u8, &.{ text[0..i], text[end + 1 ..] });
             }
         }
