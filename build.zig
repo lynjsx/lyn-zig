@@ -218,11 +218,14 @@ pub fn build(b: *std.Build) void {
     const merge = b.addSystemCommand(&.{ "kcov", "--merge", "zig-out/coverage/merged" });
     merge.has_side_effects = true;
     var previous: ?*std.Build.Step = null;
-    for ([_]struct { []const u8, *std.Build.Step.Compile }{
-        .{ "unit", mod_tests },      .{ "cli", exe_tests },         .{ "e2e", e2e_tests },
-        .{ "parity", parity_tests }, .{ "runtime", runtime_tests }, .{ "fuzz", fuzz_tests },
-        .{ "lynz", lynz_tests },
-    }) |t| {
+    for ([_]struct { []const u8, *std.Build.Module }{
+        .{ "unit", lyn_mod },                      .{ "cli", exe.root_module },
+        .{ "e2e", e2e_tests.root_module },         .{ "parity", parity_tests.root_module },
+        .{ "runtime", runtime_tests.root_module }, .{ "fuzz", fuzz_tests.root_module },
+        .{ "lynz", lynz_tests.root_module },
+    }) |entry| {
+        // Built by LLVM: kcov reads its debug info (that of Zig's own x86_64 backend gives it no lines)
+        const t = .{ entry[0], b.addTest(.{ .name = entry[0], .root_module = entry[1], .use_llvm = true }) };
         const out = b.fmt("zig-out/coverage/{s}", .{t[0]});
         // (kcov wants the folder to be there, and src/ in full)
         const run = b.addSystemCommand(&.{ "sh", "-c", "mkdir -p \"$1\" && exec kcov --clean --include-path=\"$(pwd)/src\" \"$1\" \"$2\"", "kcov", out });
