@@ -62,7 +62,7 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.eql(u8, cmd, "build")) return cmdBuild(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "serve")) return cmdServe(allocator, io, rest, out, environ);
     if (std.mem.eql(u8, cmd, "split:plan")) return cmdSplitPlan(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "lsp")) return cmdLsp(allocator, io);
+    if (std.mem.eql(u8, cmd, "lsp")) return cmdLsp(allocator, io, environ);
     if (std.mem.eql(u8, cmd, "ui:list")) return cmdUiList(out);
     if (std.mem.eql(u8, cmd, "ui:add")) return cmdUiAdd(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "ui:export")) return cmdUiExport(allocator, io, rest, out);
@@ -857,8 +857,11 @@ fn cmdSplitPlan(allocator: std.mem.Allocator, io: std.Io, args: []const []const 
     return 0;
 }
 
-fn cmdLsp(allocator: std.mem.Allocator, io: std.Io) !u8 {
-    var srv = lsp_mod.LspServer.init(allocator);
+fn cmdLsp(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !u8 {
+    // Zig checks the pages too; the lyn-zig checkout (when found) also lets it check their types
+    const lyn_root = findLynRoot(allocator, io, environ) catch null;
+    defer if (lyn_root) |r| allocator.free(r);
+    var srv = lsp_mod.LspServer.initHost(allocator, io, environ, lyn_root);
     defer srv.deinit();
     try srv.runStdio(io);
     return 0;

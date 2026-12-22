@@ -72,12 +72,12 @@ pub fn context(key: []const u8, v: anytype) State(@TypeOf(v)) {
     const T = State(@TypeOf(v));
     const ctx = current orelse return state(v);
     const reg = ctx.contexts orelse return state(v);
-    const json = reg.clientValueFor(node.scratchAllocator(), ctx.req orelse return state(v), key) catch |err| {
+    const json = (reg.clientValueFor(node.scratchAllocator(), ctx.req orelse return state(v), key) catch |err| {
         if (err == error.ContextIsPrivate) {
             std.log.warn("lyn.context(\"{s}\"): its policy keeps it on the server, so the page starts with the component's own value", .{key});
         } else std.log.warn("lyn.context(\"{s}\"): {s}", .{ key, @errorName(err) });
         return state(v);
-    } orelse return state(v);
+    }) orelse return state(v);
     return std.json.parseFromSliceLeaky(T, node.scratchAllocator(), json, .{ .ignore_unknown_fields = true }) catch |err| {
         std.log.warn("lyn.context(\"{s}\"): the setup's value doesn't fit the component's type {s}: {s}", .{ key, @typeName(T), @errorName(err) });
         return state(v);
