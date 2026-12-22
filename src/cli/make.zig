@@ -350,6 +350,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
         } });
         return 1;
     }
+    const cfg = try project.ProjectConfig.loadOrDefault(a, io, dir);
+    for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
+    for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
+    // (it has types of its own, and says itself what is wrong with a field)
+    if (what == .crud) return page(a, io, dir, words.items, flags, out);
     var fields: std.ArrayList(Field) = .empty;
     for (words.items[1..]) |w| {
         const f = fieldOf(w) catch |err| {
@@ -362,10 +367,6 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
         };
         try fields.append(a, f);
     }
-    const cfg = try project.ProjectConfig.loadOrDefault(a, io, dir);
-    for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
-    for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
-    if (what == .crud) return page(a, io, dir, words.items, flags, out);
     const m: Make = .{ .a = a, .io = io, .dir = dir, .out = out, .force = flags.force, .cfg = &cfg };
     const given = words.items[0];
     if (what == .migration) {
@@ -436,7 +437,7 @@ test "make:crud writes the page of Studio's generator, and says what is missing"
     try t.expect(std.mem.indexOf(u8, try box.read("web/pages/notes.lynz"), "//lyn:auth\n") != null);
     try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{"Note"}, &w.writer));
     try t.expect(std.mem.indexOf(u8, w.written(), "(--force writes it again)") != null);
-    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "note", "--force", "--virtual", "--fields=title:string, done:bool" }, &w.writer));
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "note", "--force", "--virtual", "--fields=title:string, done:bool, note:text?, due:date" }, &w.writer));
     try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "a:blob", "--force" }, &w.writer));
     try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{}, &w.writer));
     try t.expect(std.mem.endsWith(u8, w.written(), "[--auth] [--virtual] [--force]\n"));

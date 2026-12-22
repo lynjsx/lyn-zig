@@ -665,7 +665,11 @@ pub fn queue(allocator: std.mem.Allocator, given: Message, opts: queue_mod.Dispa
 }
 
 pub fn runQueued(job: *queue_mod.JobContext, q: Queued) !void {
-    const a = job.allocator;
+    try send(try messageOf(job.allocator, q));
+}
+
+/// The message that was handed to the queue. Its attachments are base64 there: a job is JSON, and they are any bytes.
+fn messageOf(a: std.mem.Allocator, q: Queued) !Message {
     const atts = try a.alloc(Attachment, q.attachments.len);
     for (atts, q.attachments) |*o, att| {
         const dec = std.base64.standard.Decoder;
@@ -673,7 +677,60 @@ pub fn runQueued(job: *queue_mod.JobContext, q: Queued) !void {
         try dec.decode(data, att.data);
         o.* = .{ .filename = att.filename, .content_type = att.content_type, .data = data };
     }
-    try send(.{ .from = q.from, .to = q.to, .subject = q.subject, .text_body = q.text, .html_body = q.html, .reply_to = q.reply_to, .attachments = atts });
+    return .{ .from = q.from, .to = q.to, .subject = q.subject, .text_body = q.text, .html_body = q.html, .reply_to = q.reply_to, .attachments = atts };
+}
+
+test "a queued message arrives as it was, whatever bytes its attachments have" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(i);
+    const sent: Message = .{
+        .from = "a@b.c",
+        .to = "c@d.e",
+        .subject = "Caf\u{e9} \u{1f375}",
+        .text_body = "a\nb \"c\" </script> \xff",
+        .reply_to = "e@f.g",
+        .attachments = &.{ .{ .filename = "all.bin", .content_type = "application/octet-stream", .data = &bytes }, .{ .filename = "none.txt", .content_type = "text/plain", .data = "" } },
+    };
+    const Seen = struct {
+        var got: ?Message = null;
+        var keep: std.mem.Allocator = undefined;
+        fn run(_: *queue_mod.JobContext, q: Queued) !void {
+            got = try messageOf(keep, .{
+                .from = try keep.dupe(u8, q.from),
+                .to = try keep.dupe(u8, q.to),
+                .subject = try keep.dupe(u8, q.subject),
+                .text = try keep.dupe(u8, q.text),
+                .html = "",
+                .reply_to = try keep.dupe(u8, q.reply_to.?),
+                .attachments = try std.json.parseFromSliceLeaky(@FieldType(Queued, "attachments"), keep, try std.json.Stringify.valueAlloc(keep, q.attachments, .{}), .{}),
+            });
+        }
+    };
+    Seen.keep = a;
+    defer Seen.got = null;
+    var q = queue_mod.Queue.init(T.allocator);
+    defer q.deinit();
+    running.secret = "0123456789abcdef0123456789abcdef";
+    running.setQueue(&q);
+    defer {
+        running.setQueue(null);
+        running.secret = "";
+    }
+    try q.on(job_name, Seen.run);
+    try queue(T.allocator, sent, .{});
+    try T.expect(try q.workNext("default", running.nowSec() + 1));
+    const got = Seen.got.?;
+    try T.expectEqualStrings(sent.subject, got.subject);
+    try T.expectEqualStrings(sent.text_body, got.text_body);
+    try T.expectEqualStrings("e@f.g", got.reply_to.?);
+    try T.expectEqual(@as(usize, 2), got.attachments.len);
+    try T.expectEqualSlices(u8, &bytes, got.attachments[0].data);
+    try T.expectEqualStrings("", got.attachments[1].data);
+    try T.expectEqualStrings(try sent.buildMime(a), try got.buildMime(a));
 }
 
 test "subjects beyond ASCII, dates, and settings" {

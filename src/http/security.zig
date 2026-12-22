@@ -582,6 +582,8 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         // Only the name that the visitor used
         &.{.{ "X-Forwarded-Host", "abc.example-tunnel.dev" }},
         &.{ .{ "X-Forwarded-For", "127.0.0.1" }, .{ "X-Forwarded-Host", "localhost, abc.example-tunnel.dev" } },
+        &.{ .{ "Host", "localhost" }, .{ "Forwarded", "for=127.0.0.1;host=abc.example-tunnel.dev" } },
+        &.{ .{ "Host", "abc.example-tunnel.dev" }, .{ "X-Forwarded-Host", "abc.example-tunnel.dev" } },
     }) |headers| {
         try T.expect(.proxied, "127.0.0.1", headers);
     }
@@ -599,6 +601,8 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         try T.expect(null, "::ffff:127.0.0.1", headers);
         for ([_][]const u8{ "192.168.1.20", "2001:db8::7", "", "unknown" }) |peer| try T.expect(.not_loopback_peer, peer, headers);
     }
+    // Each Host header counts, whatever the server makes of two
+    try T.expect(.foreign_host, "127.0.0.1", &.{ .{ "Host", "localhost" }, .{ "Host", "evil.example" } });
     for ([_][]const u8{ "evil.example", "127.evil.example", "local\x00host", "\xff", "" }) |host| try T.expect(.foreign_host, "127.0.0.1", &.{.{ "Host", host }});
     for ([_]T.H{ .{ "Sec-Fetch-Site", "cross-site" }, .{ "Origin", "null" }, .{ "Origin", "\xff" }, .{ "Origin", "https://localhost.evil.example" } }) |h| try T.expect(.cross_site, "127.0.0.1", &.{h});
 

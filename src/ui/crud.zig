@@ -503,7 +503,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
 
     // The page
     try o.put("//lyn:route GET /{s}\n//lyn:permission {s}.view label=\"View {s}\" group=\"{s}\"\n{s}pub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try list{s}(allocator));\n    var editing = lyn.state({s});\n    var problem = lyn.state(\"\");\n", .{ slug, slug, title, title, auth, name, many, no_id });
-    if (options.virtual_list) try o.put("    var from = lyn.state(0);\n", .{});
+    if (options.virtual_list) try o.put("    var from = lyn.state(@as(usize, 0));\n", .{});
     if (key.text) try o.put("    var new_id = lyn.state(\"\");\n", .{});
     for (fields) |f| try o.put("    var new_{s} = lyn.state({s});\n", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });
     try o.put("    lyn.title(\"{s}\");\n    return (\n        <main>\n            <h1>{s}</h1>\n            <p role=\"alert\">{{problem}}</p>\n            <form onSubmit={{(e) => {{\n                e.preventDefault();\n                const done = save{s}(editing, .{{ ", .{ title, title, name });

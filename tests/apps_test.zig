@@ -344,7 +344,7 @@ test "a new project, served: its tools for this computer only, the documentation
     try T.expect(holds((try p.until("/users", 200, name)).body, "ada@example.com"));
     const saved = try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}");
     try T.expectEqual(@as(u16, 200), saved.status);
-    try T.expectEqual(@as(u16, 403), (try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "203.0.113.7" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}")).status);
+    try T.expectEqual(@as(u16, 401), (try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "203.0.113.7" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}")).status);
     // The app ends with `lynz serve`
     p.stop();
     for (0..100) |_| {
