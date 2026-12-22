@@ -609,8 +609,10 @@ test "a connection without a known address is not served: it could pass for the 
         }
         defer if (!reset) client.close(io);
         const stream = try listener.accept(io);
-        const peer = peerAddress(stream);
-        try std.testing.expectEqual(reset, peer == null);
+        // (the reset may take a moment to arrive)
+        var waited: usize = 0;
+        while (reset and peerAddress(stream) != null and waited < 400) : (waited += 1) io.sleep(.fromMilliseconds(5), .awake) catch {};
+        try std.testing.expectEqual(reset, peerAddress(stream) == null);
         srv.serveStream(stream);
         try std.testing.expectEqual(@as(usize, 1), asked);
     }

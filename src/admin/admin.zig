@@ -1759,7 +1759,8 @@ test "the quick sign-in is for the developer at this computer, and only without 
         adm.opts = opts;
         try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, T.local));
         try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, tunnel));
-        if (opts.guard == null) try std.testing.expectEqual(AdminPanel.Access.none, try T.access(&adm, T.local, quick));
+        // (a guard decides alone, whatever cookie there is)
+        try std.testing.expectEqual(if (opts.guard == null) AdminPanel.Access.none else .full, try T.access(&adm, T.local, quick));
     }
 
     // A session made with the password works through a tunnel, as before
