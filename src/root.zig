@@ -4,6 +4,7 @@ pub const build_options = @import("lyn_build_options");
 pub const version = build_options.version;
 
 pub const runtime = @import("runtime/embed.zig");
+pub const trace = @import("core/trace.zig");
 pub const sync = @import("core/sync.zig");
 pub const node = @import("core/node.zig");
 pub const page = @import("core/page.zig");
@@ -35,6 +36,7 @@ pub const lynz = @import("lynz/lynz.zig");
 pub const env = @import("config/env.zig");
 pub const validator = @import("validation/validator.zig");
 pub const db = @import("db/db.zig");
+pub const inspect = @import("db/inspect.zig");
 
 pub const permissions = @import("auth/permissions.zig");
 pub const auth = @import("auth/auth.zig");
@@ -50,6 +52,7 @@ pub const split = @import("service/split.zig");
 
 pub const admin = @import("admin/admin.zig");
 pub const hmr = @import("dev/hmr.zig");
+pub const redact = @import("dev/redact.zig");
 pub const studio = @import("dev/studio.zig");
 pub const lsp = @import("lsp/server.zig");
 pub const uikit = @import("ui/uikit.zig");

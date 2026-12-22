@@ -4,6 +4,7 @@
 const std = @import("std");
 const build_options = @import("lyn_build_options");
 const sync_mod = @import("../core/sync.zig");
+const trace = @import("../core/trace.zig");
 
 /// False when built with `-Dsqlite=false`: tests that need a database skip themselves.
 pub const sqlite_enabled = build_options.enable_sqlite;
@@ -428,8 +429,8 @@ pub const Connection = struct {
         self.allocator.free(self.dsn);
     }
 
-    /// Takes `mu` for a statement, once no other thread is in a transaction.
-    fn acquire(self: *Connection) error{DatabaseBusy}!void {
+    /// Takes `mu` for a statement, once no other thread is in a transaction. (`inspect.zig` does too.)
+    pub fn acquire(self: *Connection) error{DatabaseBusy}!void {
         const me = std.Thread.getCurrentId();
         var waited: u32 = 0;
         while (true) {
@@ -443,7 +444,7 @@ pub const Connection = struct {
         }
     }
 
-    fn release(self: *Connection) void {
+    pub fn release(self: *Connection) void {
         self.tx_owner = if (self.inTransactionLocked()) std.Thread.getCurrentId() else null;
         self.mu.unlock();
     }
@@ -460,7 +461,7 @@ pub const Connection = struct {
         return owner == std.Thread.getCurrentId();
     }
 
-    fn inTransactionLocked(self: *const Connection) bool {
+    pub fn inTransactionLocked(self: *const Connection) bool {
         if (self.tx_depth > 0) return true;
         if (comptime build_options.enable_sqlite) {
             if (self.handle) |h| return sqlite3_get_autocommit(h) == 0;
@@ -538,23 +539,40 @@ pub const Connection = struct {
         self.write_hook_ctx = ctx;
     }
 
-    fn recordQuery(self: *Connection, sql: []const u8, arg_count: usize, err_opt: ?[]const u8) void {
+    /// What one statement was: for `query_log`, and for the request that Studio's Profiler shows.
+    const Ran = struct { args: []const Value = &.{}, start: u64, rows: i64 = 0, err: ?[]const u8 = null };
+
+    fn recordQuery(self: *Connection, sql: []const u8, ran: Ran) void {
+        const took = trace.microseconds() -| ran.start;
+        if (trace.current) |t| noteQuery(t, sql, ran, took) catch {};
         if (self.query_log.items.len >= 256) {
             const old = self.query_log.orderedRemove(0);
             self.allocator.free(old.sql);
             if (old.err_msg) |m| self.allocator.free(m);
         }
         const sql_copy = self.allocator.dupe(u8, sql) catch return;
-        const err_copy = if (err_opt) |e| self.allocator.dupe(u8, e) catch null else null;
+        const err_copy = if (ran.err) |e| self.allocator.dupe(u8, e) catch null else null;
         self.query_log.append(self.allocator, .{
             .sql = sql_copy,
-            .arg_count = arg_count,
-            .duration_us = 1,
+            .arg_count = ran.args.len,
+            .duration_us = took,
             .err_msg = err_copy,
         }) catch {
             self.allocator.free(sql_copy);
             if (err_copy) |m| self.allocator.free(m);
         };
+    }
+
+    fn noteQuery(t: *trace.Trace, sql: []const u8, ran: Ran, took: u64) !void {
+        const bindings = try t.allocator.alloc(std.json.Value, ran.args.len);
+        for (ran.args, bindings) |v, *b| b.* = switch (v) {
+            .null_val => .null,
+            .int => |n| .{ .integer = n },
+            .float => |f| .{ .float = f },
+            .bool_val => |x| .{ .bool = x },
+            .text => |x| .{ .string = try t.allocator.dupe(u8, x) },
+        };
+        t.addQuery(.{ .sql = try t.allocator.dupe(u8, sql), .bindings = bindings, .duration_us = took, .rows = ran.rows, .at = trace.now() });
     }
 
     pub fn exec(self: *Connection, sql: []const u8) !void {
@@ -572,16 +590,17 @@ pub const Connection = struct {
         const db = self.handle orelse return error.NotConnected;
         const zsql = try allocZ(self.allocator, sql);
         defer self.allocator.free(zsql);
+        const start = trace.microseconds();
 
         var errmsg: ?[*:0]u8 = null;
         const rc = sqlite3_exec(db, zsql.ptr, null, null, &errmsg);
         if (rc != SQLITE_OK) {
             const err_slice = if (errmsg) |m| std.mem.span(m) else "sqlite exec error";
-            self.recordQuery(sql, 0, err_slice);
+            self.recordQuery(sql, .{ .start = start, .err = err_slice });
             if (errmsg) |m| sqlite3_free(m);
             return error.SqlExecFailed;
         }
-        self.recordQuery(sql, 0, null);
+        self.recordQuery(sql, .{ .start = start, .rows = sqlite3_changes(db) });
         return self.afterRawStatementLocked(sql);
     }
 
@@ -623,9 +642,10 @@ pub const Connection = struct {
     fn runLocked(self: *Connection, sql: []const u8, args: []const Value, ended: *Ended) !RunResult {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         const db = self.handle orelse return error.NotConnected;
+        const start = trace.microseconds();
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
-            self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
+            self.recordQuery(sql, .{ .args = args, .start = start, .err = std.mem.span(sqlite3_errmsg(db)) });
             return error.SqlPrepareFailed;
         }
         {
@@ -633,11 +653,11 @@ pub const Connection = struct {
             try bindValues(stmt.?, args);
             const rc = sqlite3_step(stmt.?);
             if (rc != SQLITE_DONE and rc != SQLITE_ROW) {
-                self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
+                self.recordQuery(sql, .{ .args = args, .start = start, .err = std.mem.span(sqlite3_errmsg(db)) });
                 return error.SqlStepFailed;
             }
         }
-        self.recordQuery(sql, args.len, null);
+        self.recordQuery(sql, .{ .args = args, .start = start, .rows = sqlite3_changes(db) });
         const res: RunResult = .{ .changes = sqlite3_changes(db), .row_id = sqlite3_last_insert_rowid(db) };
         ended.* = self.afterRawStatementLocked(sql);
         return res;
@@ -655,9 +675,10 @@ pub const Connection = struct {
         try self.acquire();
         defer self.release();
         const db = self.handle orelse return error.NotConnected;
+        const start = trace.microseconds();
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
-            self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
+            self.recordQuery(sql, .{ .args = args, .start = start, .err = std.mem.span(sqlite3_errmsg(db)) });
             return error.SqlPrepareFailed;
         }
         defer _ = sqlite3_finalize(stmt.?);
@@ -688,6 +709,7 @@ pub const Connection = struct {
                             const slice = if (txt_ptr) |p| p[0..n] else "";
                             break :blk .{ .text = try allocator.dupe(u8, slice) };
                         },
+                        // (a blob: `inspect.zig` tells what it is)
                         else => .{ .null_val = {} },
                     };
                     errdefer if (val == .text) allocator.free(val.text);
@@ -703,11 +725,11 @@ pub const Connection = struct {
             } else if (rc == SQLITE_DONE) {
                 break;
             } else {
-                self.recordQuery(sql, args.len, std.mem.span(sqlite3_errmsg(db)));
+                self.recordQuery(sql, .{ .args = args, .start = start, .err = std.mem.span(sqlite3_errmsg(db)) });
                 return error.SqlStepFailed;
             }
         }
-        self.recordQuery(sql, args.len, null);
+        self.recordQuery(sql, .{ .args = args, .start = start, .rows = @intCast(res.rows.items.len) });
         return res;
     }
 
@@ -1636,7 +1658,7 @@ pub const Migration = struct {
     }
 };
 
-pub const MigrationState = struct { name: []const u8, batch: ?i64 };
+pub const MigrationState = struct { name: []const u8, batch: ?i64, applied_at: ?[]const u8 = null };
 
 pub const Migrator = struct {
     allocator: std.mem.Allocator,
@@ -1645,6 +1667,8 @@ pub const Migrator = struct {
     /// The migration that `migrate` or `rollback` stopped at.
     failed: ?[]const u8 = null,
     owned: std.ArrayList([]u8) = .empty,
+    /// The names of what the last `migrate` applied or the last `rollback` undid, in that order.
+    done: std.ArrayList([]const u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, conn: *Connection) Migrator {
         return .{ .allocator = allocator, .conn = conn };
@@ -1652,6 +1676,7 @@ pub const Migrator = struct {
 
     pub fn deinit(self: *Migrator) void {
         self.migrations.deinit(self.allocator);
+        self.done.deinit(self.allocator);
         for (self.owned.items) |o| self.allocator.free(o);
         self.owned.deinit(self.allocator);
     }
@@ -1712,6 +1737,7 @@ pub const Migrator = struct {
 
     pub fn migrate(self: *Migrator) !usize {
         try self.ensureTable();
+        self.done.clearRetainingCapacity();
         const next_batch = try self.lastBatch() + 1;
         var applied: usize = 0;
         for (self.migrations.items) |m| {
@@ -1729,6 +1755,7 @@ pub const Migrator = struct {
                 &.{ .{ .text = m.name }, .{ .int = next_batch } },
             );
             try self.conn.commit();
+            try self.done.append(self.allocator, m.name);
             applied += 1;
         }
         self.failed = null;
@@ -1739,6 +1766,7 @@ pub const Migrator = struct {
     /// migration is undone whole or not at all.
     pub fn rollback(self: *Migrator, steps: usize) !usize {
         try self.ensureTable();
+        self.done.clearRetainingCapacity();
         var rolled: usize = 0;
         for (0..steps) |_| {
             const batch = try self.lastBatch();
@@ -1761,6 +1789,7 @@ pub const Migrator = struct {
                 try self.conn.exec(m.down_sql);
                 _ = try self.conn.execute("DELETE FROM \"_lyn_migrations\" WHERE name = ?", &.{.{ .text = mname }});
                 try self.conn.commit();
+                try self.done.append(self.allocator, m.name);
                 rolled += 1;
             }
         }
@@ -1768,17 +1797,25 @@ pub const Migrator = struct {
         return rolled;
     }
 
-    /// Every migration with the batch it was applied in, or null. Free the list, not the names.
+    /// Every migration with the batch it was applied in and when, or null. Free the list, not the texts. It only reads:
+    /// a database that was never migrated has no table for this, and doesn't get one here.
     pub fn status(self: *Migrator) ![]MigrationState {
-        try self.ensureTable();
         const out = try self.allocator.alloc(MigrationState, self.migrations.items.len);
         errdefer self.allocator.free(out);
-        for (self.migrations.items, out) |m, *st| st.* = .{ .name = m.name, .batch = try self.batchOf(m.name) };
+        for (self.migrations.items, out) |m, *st| st.* = .{ .name = m.name, .batch = null };
+        if (!self.conn.hasTable("_lyn_migrations")) return out;
+        var res = try self.conn.query(self.allocator, "SELECT name, batch, applied_at FROM \"_lyn_migrations\"", &.{});
+        defer res.deinit();
+        for (res.rows.items) |*row| for (out) |*st| {
+            if (!std.mem.eql(u8, st.name, row.getText("name") orelse continue)) continue;
+            st.batch = row.getInt("batch");
+            st.applied_at = if (row.getText("applied_at")) |t| try self.own(try self.allocator.dupe(u8, t)) else null;
+        };
         return out;
     }
 };
 
-/// The database of the running app: the one at `DB_PATH`, or the one its setup gave to `useDb`. For server functions,
+/// The database of the running app: the one that `DB_PATH` or lyn.json names, or the one its setup gave to `useDb`. For server functions,
 /// job handlers and scheduled tasks.
 pub fn default() error{NoDatabase}!*Connection {
     return @import("../core/running.zig").db() orelse error.NoDatabase;
