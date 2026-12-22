@@ -470,6 +470,13 @@ test "security helpers: production, hosts, redirects, script JSON, secrets, prox
     try std.testing.expect(!isLocalRedirect("/\\evil.example"));
     try std.testing.expect(!isLocalRedirect("https://evil.example"));
     try std.testing.expect(!isLocalRedirect("/a\r\nSet-Cookie: x=1"));
+    // (a browser leaves tabs and lines out of an address, so each of these would be //evil.example)
+    for ([_][]const u8{ "/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "/\x00/evil.example", "/\t\\evil.example", "\t//evil.example", "/\\/evil.example", "\\\\evil.example", "" }) |away| {
+        std.testing.expect(!isLocalRedirect(away)) catch |err| {
+            std.debug.print("{f} counts as an address of this app\n", .{std.ascii.hexEscape(away, .lower)});
+            return err;
+        };
+    }
 
     const sj = try scriptJsonAlloc(a, "{\"u\":\"</script><b>&\u{2028}\"}");
     defer a.free(sj);

@@ -420,6 +420,8 @@ test "a demo of somebody else's code renders, and can't reach the files, the net
     , .{ p.dir, p.port }));
     try p.write("demo/ui/components/demo.lynz", "const lyn = @import(\"lyn\");\npub fn Demo() lyn.Node {\n    return (<Card />);\n}\n");
     try p.write("cache/x", "");
+    // (as Studio does it, whose list of variables is short: CI's own cache folder isn't one that the compiler may write to)
+    _ = p.env.swapRemove("ZIG_LOCAL_CACHE_DIR");
     try p.env.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.join(al, &.{ p.dir, "cache" }));
     const said = try p.lynz(&.{ "demo:render", try std.fs.path.join(al, &.{ p.dir, "demo" }), "--cache", try std.fs.path.join(al, &.{ p.dir, "cache" }) });
     errdefer std.debug.print("{?d}\n{s}\n", .{ said.code, said.text });

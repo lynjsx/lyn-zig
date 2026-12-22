@@ -647,6 +647,37 @@ fn secretRpc(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.j
     return .{ .ok_json = try allocator.dupe(u8, "\"secret\"") };
 }
 
+test "arguments by name, as the Admin Console sends them" {
+    const t = std.testing;
+    const F = struct {
+        fn echo(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, args: std.json.Value) anyerror!RpcResult {
+            return .{ .ok_json = try std.json.Stringify.valueAlloc(allocator, args, .{}) };
+        }
+    };
+    var reg = ServerRegistry.init(t.allocator);
+    defer reg.deinit();
+    try reg.register(.{ .name = "save", .handler = F.echo, .param_names = &.{ "title", "price", "note" } });
+    try reg.register(.{ .name = "raw", .handler = F.echo });
+    const cases = [_]struct { []const u8, u16, []const u8 }{
+        .{ "{\"fn\":\"save\",\"args\":{\"price\":9007199254740993,\"title\":\"\u{1f375}\"}}", 200, "[\"\u{1f375}\",9007199254740993,null]" },
+        .{ "{\"fn\":\"save\",\"args\":{}}", 200, "[null,null,null]" },
+        .{ "{\"fn\":\"save\",\"args\":{\"title\":\"a\",\"owner\":1}}", 400, "no parameter of that name" },
+        .{ "{\"fn\":\"raw\",\"args\":{\"title\":\"a\"}}", 400, "must be an array" },
+        .{ "{\"fn\":\"save\",\"args\":\"a\"}", 400, "must be an array" },
+    };
+    for (cases) |c| {
+        var req = try Request.init(t.allocator, "POST", "/_lyn/rpc");
+        defer req.deinit();
+        try req.addHeader("X-Lyn-Rpc", "1");
+        req.body = c[0];
+        var res = try reg.handleHttp(&req, &.{}, 100);
+        defer res.deinit();
+        errdefer std.debug.print("{s}: {d} {s}\n", .{ c[0], res.status, res.body });
+        try t.expectEqual(c[1], res.status);
+        try t.expect(std.mem.indexOf(u8, res.body, c[2]) != null);
+    }
+}
+
 test "rpc fails closed without a guard and needs a Bearer token to skip CSRF (H-07, H-13)" {
     const allocator = std.testing.allocator;
     var reg = ServerRegistry.init(allocator);
