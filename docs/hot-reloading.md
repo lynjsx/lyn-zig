@@ -116,7 +116,7 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 ### What Reaches the Browser (Security)
 
 - Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production). With `app.production = true` (what `LYN_ENV=production` does for `lynz serve`) the App never routes to `/_lyn/hmr`, even if a hub is mounted.
-- `/_lyn/hmr` and its SSE stream only answer local requests: a loopback peer, a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), no proxy headers, and not cross-site. Anything else gets `403 {"error":"Lyn HMR is restricted to localhost in development mode"}`.
+- `/_lyn/hmr` and its SSE stream only answer local requests: a loopback peer, a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), no header of a tunnel or proxy that names somebody elsewhere, and not cross-site. Anything else gets `403 {"error":"Lyn HMR is restricted to localhost in development mode"}`.
 - The compile-error overlay HTML-escapes the error text, so a source snippet in it can't inject markup.
 - In production, browsers keep `/_lyn/*.js` for a year, but only under the address with the version of the runtime (`/_lyn/lyn.js?v=...`), which changes when an upgrade changes the runtime. Any other address is answered with `Cache-Control: no-cache`.
 
@@ -134,7 +134,7 @@ The app watches `public/` (or the `public` path configured in `lyn.json`) for `.
 
 ### 3. HMR does not connect through a reverse proxy, tunnel or LAN IP
 
-HMR refuses any request that carries proxy headers (`X-Forwarded-For`, `Forwarded`, …) or whose `Host` is not a loopback name, so it does not work behind Nginx, through a public tunnel, or from another device on your network. Open the dev server directly as `http://localhost:8080` or `http://127.0.0.1:8080` (use `ssh -L 8080:127.0.0.1:8080 devbox` for a remote machine). If SSE still feels delayed, start the server with `./bin/lynz serve --poll`.
+HMR refuses any request that a tunnel or proxy makes for somebody elsewhere (`X-Forwarded-For`, `CF-Connecting-IP`, `Forwarded`, …) or whose `Host` is not a loopback name, so it does not work through a public tunnel or from another device on your network. A proxy on your own machine [has to pass on `Host` and the address](studio.md#tunnels-and-proxies-in-front-of-lynz-serve). Open the dev server directly as `http://localhost:8080` or `http://127.0.0.1:8080` (use `ssh -L 8080:127.0.0.1:8080 devbox` for a remote machine). If SSE still feels delayed, start the server with `./bin/lynz serve --poll`.
 
 ---
 

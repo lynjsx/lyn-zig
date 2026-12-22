@@ -32,7 +32,7 @@ zig build -Doptimize=ReleaseSafe
 Expected output:
 
 ```text
-lynz v0.7.0 (Zig 0.17.1)
+lynz v0.7.1 (Zig 0.17.1)
 ```
 
 If you are building in a freestanding environment without `libsqlite3`, pass `-Dsqlite=false`:

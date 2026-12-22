@@ -27,6 +27,8 @@ pub const admin_session_ttl_sec: i64 = 8 * 3600;
 pub const AdminSession = struct {
     identity: []u8,
     expires_at_sec: i64,
+    /// Made without a password (`/api/dev-login`): good only for what could make it again, see `accessOf`.
+    quick: bool = false,
 };
 
 const ADMIN_HTML_TPL = @embedFile("admin.html");
@@ -180,6 +182,11 @@ pub const AdminPanel = struct {
         return !self.opts.production and !self.isConfiguredForProduction() and self.opts.allow_loopback_dev;
     }
 
+    /// The developer, at this computer, in an app that has no other way in.
+    fn mayUseQuickLogin(self: *const AdminPanel, req: *const Request) bool {
+        return self.devModeActive() and security.isDevRequestAllowed(req);
+    }
+
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *AdminPanel = @ptrCast(@alignCast(raw_ctx.?));
         var res = try self.dispatch(req);
@@ -215,9 +222,9 @@ pub const AdminPanel = struct {
         }
 
         // Loopback enforcement when in dev-loopback mode with no explicit auth: loopback peer, loopback Host
-        // (DNS rebinding), no proxy headers, not cross-site (H-01)
+        // (DNS rebinding), no header that names a visitor elsewhere, not cross-site (H-01)
         if (!self.isConfiguredForProduction() and self.opts.allow_loopback_dev and !security.isDevRequestAllowed(req)) {
-            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn Admin dev mode is restricted to localhost\"}");
+            return security.devRefusalResponse(req, "Lyn Admin dev mode is restricted to localhost");
         }
 
         const sub = if (req.path.len >= self.opts.prefix.len) req.path[self.opts.prefix.len..] else "";
@@ -248,10 +255,11 @@ pub const AdminPanel = struct {
             return res;
         }
         if (std.mem.eql(u8, sub, "/api/dev-login") and std.ascii.eqlIgnoreCase(req.method, "POST")) {
-            if (self.opts.production or !security.isDevRequestAllowed(req)) {
-                return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Dev quick login is only available on localhost in development\"}");
+            // Off as soon as there is another way in: a password, a guard or an ability
+            if (!self.mayUseQuickLogin(req) or req.header("host") == null) {
+                return security.devRefusalResponse(req, "Dev quick login is only available on localhost in development, without an admin password, guard or ability");
             }
-            return self.issueAdminSession(req, "dev-admin@localhost");
+            return self.issueAdminSession(req, "dev-admin@localhost", true);
         }
 
         // Main HTML shell (exact Lyn PHP Admin UI via @embedFile)
@@ -312,7 +320,7 @@ pub const AdminPanel = struct {
             self.mu.lock();
             defer self.mu.unlock();
             if (self.sessions.get(tok)) |sess| {
-                if (self.nowSec() < sess.expires_at_sec) return .full;
+                if (self.nowSec() < sess.expires_at_sec and (!sess.quick or self.mayUseQuickLogin(req))) return .full;
             }
         }
         if (self.opts.ability) |ab| {
@@ -320,7 +328,7 @@ pub const AdminPanel = struct {
                 if (mgr.can(req.user_id, ab)) return .user;
             }
         }
-        if (self.devModeActive() and security.isDevRequestAllowed(req)) return .full;
+        if (self.mayUseQuickLogin(req)) return .full;
         return .none;
     }
 
@@ -416,11 +424,11 @@ pub const AdminPanel = struct {
             return Response.jsonRaw(req.allocator, 401, "{\"error\":\"Invalid admin credentials\"}");
         }
         const ident = if (parsed.value.object.get("identity")) |iv| (if (iv == .string and iv.string.len > 0) iv.string else "admin") else "admin";
-        return self.issueAdminSession(req, ident);
+        return self.issueAdminSession(req, ident, false);
     }
 
     /// New session with a 256-bit token from the OS CSPRNG (H-11/H-16). Expired sessions are pruned here.
-    fn issueAdminSession(self: *AdminPanel, req: *Request, identity: []const u8) !Response {
+    fn issueAdminSession(self: *AdminPanel, req: *Request, identity: []const u8, quick: bool) !Response {
         const io = self.io orelse return error.AdminPanelIoRequired;
         const now = self.nowSec();
 
@@ -435,7 +443,7 @@ pub const AdminPanel = struct {
             errdefer self.allocator.free(tok_copy);
             const id_copy = try self.allocator.dupe(u8, identity);
             errdefer self.allocator.free(id_copy);
-            try self.sessions.put(self.allocator, tok_copy, .{ .identity = id_copy, .expires_at_sec = now + admin_session_ttl_sec });
+            try self.sessions.put(self.allocator, tok_copy, .{ .identity = id_copy, .expires_at_sec = now + admin_session_ttl_sec, .quick = quick });
         }
 
         var res = try Response.jsonValue(req.allocator, 200, .{ .ok = true, .identity = identity });
@@ -1390,6 +1398,7 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     // HTML shell matches Lyn PHP Admin Console (theme toggle, 9-guide docs dock, RBAC tab)
     var html_req = try Request.init(allocator, "GET", "/_lyn/admin");
     defer html_req.deinit();
+    html_req.remote_ip = "127.0.0.1";
     var html_res = try AdminPanel.handleHttp(&adm, &html_req);
     defer html_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), html_res.status);
@@ -1399,6 +1408,7 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     // Missing X-Lyn-Admin -> 403
     var bad_api = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
     defer bad_api.deinit();
+    bad_api.remote_ip = "127.0.0.1";
     var bad_res = try AdminPanel.handleHttp(&adm, &bad_api);
     defer bad_res.deinit();
     try std.testing.expectEqual(@as(u16, 403), bad_res.status);
@@ -1406,6 +1416,7 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     // Schema returns groups + counts + rbacSummary
     var sch_req = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
     defer sch_req.deinit();
+    sch_req.remote_ip = "127.0.0.1";
     try sch_req.addHeader("X-Lyn-Admin", "1");
     var sch_res = try AdminPanel.handleHttp(&adm, &sch_req);
     defer sch_res.deinit();
@@ -1416,6 +1427,7 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     // Valid invoke (accepts both `args` and `params`)
     var inv_req = try Request.init(allocator, "POST", "/_lyn/admin/api/invoke");
     defer inv_req.deinit();
+    inv_req.remote_ip = "127.0.0.1";
     try inv_req.addHeader("X-Lyn-Admin", "1");
     inv_req.body = "{\"id\":\"kpis\",\"args\":{}}";
     var inv_res = try AdminPanel.handleHttp(&adm, &inv_req);
@@ -1427,6 +1439,7 @@ test "AdminPanel fail-closed production, Lyn PHP parity UI/schema, CSRF, invoke,
     // RBAC Inspect
     var insp_req = try Request.init(allocator, "GET", "/_lyn/admin/api/rbac/inspect?userId=u1&check=tasks.delete");
     defer insp_req.deinit();
+    insp_req.remote_ip = "127.0.0.1";
     try insp_req.addHeader("X-Lyn-Admin", "1");
     var insp_res = try AdminPanel.handleHttp(&adm, &insp_req);
     defer insp_res.deinit();
@@ -1514,6 +1527,7 @@ test "admin sessions: random tokens, server-side logout, expiry, dev gate, fail-
     dev.io = std.testing.io;
     var rebind = try Request.init(allocator, "POST", "/_lyn/admin/api/dev-login");
     defer rebind.deinit();
+    rebind.remote_ip = "127.0.0.1";
     try rebind.addHeader("Host", "evil.example:8080");
     try rebind.addHeader("Origin", "http://evil.example:8080");
     var rres = try AdminPanel.handleHttp(&dev, &rebind);
@@ -1521,6 +1535,7 @@ test "admin sessions: random tokens, server-side logout, expiry, dev gate, fail-
     try std.testing.expectEqual(@as(u16, 403), rres.status);
     var proxied = try Request.init(allocator, "GET", "/_lyn/admin/api/schema");
     defer proxied.deinit();
+    proxied.remote_ip = "127.0.0.1";
     try proxied.addHeader("Host", "localhost:8080");
     try proxied.addHeader("X-Forwarded-For", "203.0.113.9");
     try proxied.addHeader("X-Lyn-Admin", "1");
@@ -1660,6 +1675,101 @@ test "a limited admin can't grant, change or hand out more than they hold (H-45)
     defer pw.deinit();
     pw.attachAuth(&mgr, &perms);
     try std.testing.expectEqual(@as(u16, 401), try adminCall(&pw, "GET", "/_lyn/admin/api/schema", "vera", ""));
+}
+
+test "the quick sign-in is for the developer at this computer, and only without another way in (H-01)" {
+    const T = struct {
+        const H = [2][]const u8;
+        const local: []const H = &.{.{ "Host", "localhost:8080" }};
+        fn init(req: *Request, headers: []const H, cookie: ?[]const u8) !void {
+            req.remote_ip = "127.0.0.1";
+            try req.addHeader("X-Lyn-Admin", "1");
+            for (headers) |h| try req.addHeader(h[0], h[1]);
+            if (cookie) |c| try req.addHeader("Cookie", c);
+        }
+        fn status(adm: *AdminPanel, method: []const u8, path: []const u8, headers: []const H, cookie: ?[]const u8) !u16 {
+            var req = try Request.init(std.testing.allocator, method, path);
+            defer req.deinit();
+            try init(&req, headers, cookie);
+            req.body = "{\"password\":\"correct horse battery staple\"}";
+            var res = try AdminPanel.handleHttp(adm, &req);
+            defer res.deinit();
+            return res.status;
+        }
+        fn quick(adm: *AdminPanel, headers: []const H) !u16 {
+            return status(adm, "POST", "/_lyn/admin/api/dev-login", headers, null);
+        }
+        fn access(adm: *AdminPanel, headers: []const H, cookie: ?[]const u8) !AdminPanel.Access {
+            var req = try Request.init(std.testing.allocator, "GET", "/report");
+            defer req.deinit();
+            try init(&req, headers, cookie);
+            return adm.accessOf(&req);
+        }
+        fn signIn(adm: *AdminPanel, path: []const u8) ![]u8 {
+            var req = try Request.init(std.testing.allocator, "POST", path);
+            defer req.deinit();
+            try init(&req, local, null);
+            req.body = "{\"password\":\"correct horse battery staple\"}";
+            var res = try AdminPanel.handleHttp(adm, &req);
+            defer res.deinit();
+            try std.testing.expectEqual(@as(u16, 200), res.status);
+            const c = res.getHeader("Set-Cookie").?;
+            return std.testing.allocator.dupe(u8, c[0..std.mem.indexOfScalar(u8, c, ';').?]);
+        }
+        fn admits(_: ?*anyopaque, _: *const Request) bool {
+            return true;
+        }
+    };
+    const a = std.testing.allocator;
+    var adm = AdminPanel.init(a, .{});
+    defer adm.deinit();
+    adm.io = std.testing.io;
+    adm.now_sec_override = 1000;
+
+    const tunnel: []const T.H = &.{ .{ "Host", "localhost:8080" }, .{ "CF-Connecting-IP", "203.0.113.9" } };
+    try std.testing.expectEqual(@as(u16, 200), try T.quick(&adm, T.local));
+    try std.testing.expectEqual(@as(u16, 200), try T.quick(&adm, &.{ .{ "Host", "127.0.0.1" }, .{ "X-Forwarded-For", "127.0.0.1" } }));
+    try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, tunnel));
+    try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, &.{})); // no Host
+    adm.opts.allowed_hosts = &.{ "myapp.example", "localhost" };
+    // A name the app allows is no name of this computer
+    try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, &.{.{ "Host", "myapp.example" }}));
+    try std.testing.expectEqual(@as(u16, 200), try T.quick(&adm, T.local));
+    adm.opts.allowed_hosts = &.{};
+
+    // Its session is good at this computer only, also for the app's own `//lyn:auth` routes (`accessOf`)
+    const quick = try T.signIn(&adm, "/_lyn/admin/api/dev-login");
+    defer a.free(quick);
+    try std.testing.expectEqual(AdminPanel.Access.full, try T.access(&adm, T.local, quick));
+    try std.testing.expectEqual(AdminPanel.Access.none, try T.access(&adm, tunnel, quick));
+    try std.testing.expectEqual(@as(u16, 403), try T.status(&adm, "GET", "/_lyn/admin/api/schema", tunnel, quick));
+
+    // Each other way in turns it off, and ends its sessions
+    const configured = [_]AdminOptions{
+        .{ .admin_password = "correct horse battery staple" },
+        .{ .admin_password_hash = "pbkdf2_sha256$1$x$x" },
+        .{ .ability = "admin.access" },
+        .{ .guard = T.admits },
+        .{ .production = true },
+        .{ .allow_loopback_dev = false },
+        // as `lynz serve` sets it with ADMIN_PASSWORD
+        .{ .admin_password = "correct horse battery staple", .allow_loopback_dev = false },
+    };
+    for (configured) |opts| {
+        adm.opts = opts;
+        try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, T.local));
+        try std.testing.expectEqual(@as(u16, 403), try T.quick(&adm, tunnel));
+        // (a guard decides alone, whatever cookie there is)
+        try std.testing.expectEqual(if (opts.guard == null) AdminPanel.Access.none else .full, try T.access(&adm, T.local, quick));
+    }
+
+    // A session made with the password works through a tunnel, as before
+    adm.opts = configured[0];
+    const signed_in = try T.signIn(&adm, "/_lyn/admin/api/login");
+    defer a.free(signed_in);
+    try std.testing.expectEqual(@as(u16, 200), try T.status(&adm, "GET", "/_lyn/admin/api/schema", tunnel, signed_in));
+    try std.testing.expectEqual(@as(u16, 401), try T.status(&adm, "GET", "/_lyn/admin/api/schema", T.local, quick));
+    try std.testing.expectEqual(@as(u16, 401), try T.status(&adm, "GET", "/_lyn/admin/api/schema", T.local, null));
 }
 
 test "a guest is sent from the console to its sign-in page" {

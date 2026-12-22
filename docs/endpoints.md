@@ -188,7 +188,7 @@ try app.routes.add(.{
 
 | Method / Field | Return Type | Purpose |
 | --- | --- | --- |
-| `req.method`, `req.path`, `req.target`, `req.body`, `req.remote_ip` | `[]const u8` | Core HTTP request metadata and body bytes. `remote_ip` is the real client address (IPv6 included); behind a proxy it comes from `X-Forwarded-For` only if the proxy is in `app.trusted_proxies`. |
+| `req.method`, `req.path`, `req.target`, `req.body`, `req.remote_ip` | `[]const u8` | Core HTTP request metadata and body bytes. `remote_ip` is the real client address (IPv6 included); behind a proxy it comes from `X-Forwarded-For` only if the proxy is in `app.trusted_proxies`. A `Request` you make yourself has none (`""`) until you set it, and doesn't count as local. |
 | `req.peer_ip` | `?[]const u8` | The socket peer, before any proxy header was applied. |
 | `req.is_https` | `bool` | `true` when a trusted proxy sent `X-Forwarded-Proto: https`. |
 | `req.user_id`, `req.user_email`, `req.user_role`, `req.session_id`, `req.impersonated_by` | `?[]const u8` | Populated by authentication middleware / `AppTester.actingAs`. |
@@ -202,7 +202,7 @@ try app.routes.add(.{
 | `req.host()` / `req.contentType()` | `[]const u8` | Convenience getters with safe defaults. |
 | `req.isJsonRequest()` | `bool` | Checks `Content-Type` or `Accept` for `application/json`. |
 | `req.isSafeMethod()` | `bool` | `true` for `GET`, `HEAD`, `OPTIONS`. |
-| `req.isLoopback()` | `bool` | `true` when the peer address is loopback: `127.x.x.x`, `::1` or `::ffff:127.x.x.x`. |
+| `req.isLoopback()` | `bool` | `true` when `remote_ip` is loopback: `127.x.x.x`, `::1` or `::ffff:127.x.x.x`. Visitors of a tunnel on your machine are too: to know the developer, use `lyn.security.isDevRequestAllowed(req)`. |
 | `req.parseJsonBody(allocator)` | `!std.json.Parsed(std.json.Value)` | Parses `req.body` as JSON (empty body becomes `{}`). Always `defer parsed.deinit();`. A body that isn't JSON returns `error.InvalidJson`; one nested deeper than 128 levels, `error.JsonTooDeep`; an object with more than 10,000 keys, `error.JsonTooManyKeys`. If your handler just does `try req.parseJsonBody(...)`, `App` answers those with `400 {"error":"Invalid JSON body"}` (or `"JSON body nested too deeply"`, `"JSON body has too many keys"`), never a `500`. |
 | `req.parseMultipart(allocator)` | `!MultipartData` | Parses `multipart/form-data` text fields and `UploadedFile` entries (at most 100 files and 1000 fields, else `error.TooManyParts`). Always `defer mp.deinit();`. |
 

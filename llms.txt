@@ -1,6 +1,6 @@
-# Lyn Zig (.lynz · v0.7.0)
+# Lyn Zig (.lynz · v0.7.1)
 
-> Version: v0.7.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.7.1 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Systems-grade speed meets full-stack JSX ergonomics. Lyn-Zig is a zero-dependency full-stack Zig 0.17+ framework for interactive web apps: components are typed Zig functions returning `lyn.Node` with JSX in `.lynz` files. Static components ship 0 bytes of JS; the compiler translates the Zig of interactive islands to minimal JavaScript on top of an embedded runtime (`@embedFile`); Zig server functions called from event handlers become typed RPC endpoints at `POST /_lyn/rpc` automatically. `lynz serve` turns a project into one Zig program (`.lyn-cache/app/`: one generated `.zig` per `.lynz`, built with `zig build` against the lyn-zig checkout or `LYN_ZIG_ROOT`) and rebuilds it on save; `lynz build` writes it to `dist/app`. Zero external Zig package dependencies; Node.js is not required.
 
 ## Verification Loop
@@ -128,7 +128,7 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 - SSR never renders `on*`, `srcdoc` or odd attribute names from data; `data:image/` only on `src`/`poster`/`srcset` (`node.safeUrlFor(url, attr)`).
 - URLs with `javascript:`, `vbscript:`, or non-image `data:` schemes sanitize to `about:blank` in both SSR and browser runtime.
 - `AdminPanel` fails closed (HTTP 403) in production unless `guard`, `ability`, or `admin_password`/`admin_password_hash` is configured, strips CORS, sets `X-Frame-Options: DENY` + `frame-ancestors 'none'`, and requires `X-Lyn-Admin: 1` on `/api/*`. Needs `adm.io` for logins (`error.AdminPanelIoRequired`); random 256-bit session tokens, 8 h server-side sessions, server-side logout; item `ability` denied without `attachAuth`.
-- `Studio`, `/_lyn/hmr` and the admin dev login only answer local requests: loopback peer, loopback `Host` (DNS rebinding), no proxy headers, not cross-site. Off in production. Studio requires `X-Lyn-Studio: 1` on mutating API requests.
+- `Studio`, `/_lyn/hmr` and the admin dev login only answer local requests: loopback peer, loopback `Host` (DNS rebinding), no header of a tunnel or proxy that names somebody elsewhere (`lyn.security.isDevRequestAllowed(req)`), not cross-site. The dev login is off once an admin password, guard or ability is set. Off in production. Studio requires `X-Lyn-Studio: 1` on mutating API requests.
 - `BroadcastHub` and `LiveHub` channels are deny-by-default. Behind a proxy set `app.trusted_proxies` for `remote_ip`/`is_https`.
 - Upgrade notes: docs/standalone.md#upgrading-an-existing-app-security-hardening. Vulnerability reports: SECURITY.md.
 - `Validator` fails closed (`error.UnknownValidationRule`) on unknown rules; `Storage` rejects `..`, `\`, `?`, `#`, and control characters (`error.InvalidPath`).

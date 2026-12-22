@@ -261,3 +261,134 @@ test "nested layouts, the page's title and meta, and what lyn.call starts with" 
     try std.testing.expect(has(save, "<meta name=\"description\" content=\"Saves &quot;a&quot; draft\">"));
     try std.testing.expect(has(save, "\"saved$status\":\"idle\"") and has(save, "\"count$status\":\"loading\""));
 }
+
+/// What the server answers to `request` over a connection of its own, up to `room.len` bytes.
+fn overTheWire(port: u16, request: []const u8, room: []u8) ![]const u8 {
+    const io = std.testing.io;
+    const stream = try (try std.Io.net.IpAddress.parse("127.0.0.1", port)).connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll(request);
+    try w.interface.flush();
+    var rbuf: [4096]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    return room[0..try r.interface.readSliceShort(room)];
+}
+
+const DevServer = struct {
+    host: *serve.Host,
+    srv: lyn.HttpServer,
+    thread: std.Thread,
+
+    /// The server of `lynz serve`, in development with hot reloading.
+    fn start(self: *DevServer, env: []const u8) !u16 {
+        const a = std.testing.allocator;
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        self.host = (try serve.Host.create(a, std.testing.io, &app.spec, .{ .env_text = env, .hot = true, .status_path = "tests/lynz/no-build.txt" }, &out.writer)) orelse return error.AppDidNotStart;
+        self.srv = lyn.HttpServer.init(std.heap.smp_allocator, std.testing.io, &self.host.app, .{ .port = 0 });
+        self.thread = try std.Thread.spawn(.{}, struct {
+            fn run(s: *lyn.HttpServer) void {
+                s.listenAndServe() catch {};
+            }
+        }.run, .{&self.srv});
+        for (0..500) |_| {
+            if (self.srv.bound_port.load(.acquire) != 0) break;
+            std.testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        return self.srv.bound_port.load(.acquire);
+    }
+
+    fn stop(self: *DevServer) void {
+        self.host.hmr_hub.stop_flag.store(true, .release); // ends the streams of /_lyn/hmr
+        self.srv.stop();
+        var buf: [64]u8 = undefined;
+        _ = overTheWire(self.srv.bound_port.load(.acquire), "GET / HTTP/1.0\r\n\r\n", &buf) catch {};
+        self.thread.join();
+        self.host.destroy();
+    }
+};
+
+test "the dev server's tools answer the developer at this computer, not the visitors of a tunnel to it (H-01)" {
+    const get = [_]struct { []const u8, []const u8 }{
+        .{ "GET /_lyn/studio", "" },
+        .{ "GET /_lyn/studio/api/overview", "" },
+        .{ "GET /_lyn/hmr", "" },
+        .{ "GET /_lyn/hmr", "Accept: text/event-stream\r\n" },
+        .{ "GET /_lyn/admin", "" },
+        .{ "GET /_lyn/admin/api/schema", "X-Lyn-Admin: 1\r\n" },
+        .{ "POST /_lyn/admin/api/dev-login", "Content-Length: 0\r\n" },
+    };
+    const at_home = [_][]const u8{
+        "Host: localhost:8080\r\n",
+        "Host: 127.0.0.1\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Host: localhost\r\n",
+    };
+    const tunnels = [_][]const u8{
+        "Host: localhost:8080\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nCF-Connecting-IP: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nTrue-Client-IP: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nX_Forwarded_For: 203.0.113.9\r\n",
+        "Host: localhost:8080\r\nX-Forwarded-For: 127.0.0.1\r\nX-Forwarded-For: 203.0.113.9\r\n",
+        "Host: abc.example-tunnel.dev\r\n",
+    };
+    var line: [1024]u8 = undefined;
+    // (enough of each answer to know it by; the stream of /_lyn/hmr doesn't end)
+    var room: [80]u8 = undefined;
+
+    var dev: DevServer = undefined;
+    var port = try dev.start("");
+    {
+        defer dev.stop();
+        for (get) |g| {
+            errdefer std.debug.print("{s}\n", .{g[0]});
+            for (at_home) |headers| {
+                const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "{s} HTTP/1.1\r\n{s}{s}Connection: close\r\n\r\n", .{ g[0], headers, g[1] }), &room);
+                try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+            }
+            for (tunnels) |headers| {
+                errdefer std.debug.print("{s}\n", .{headers});
+                const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "{s} HTTP/1.1\r\n{s}{s}Connection: close\r\n\r\n", .{ g[0], headers, g[1] }), &room);
+                try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 403"));
+            }
+        }
+        // The app's pages are for everybody
+        const page = try overTheWire(port, "GET /counter HTTP/1.1\r\nHost: abc.example-tunnel.dev\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n", &room);
+        try std.testing.expect(std.mem.startsWith(u8, page, "HTTP/1.1 200"));
+    }
+
+    // What needs a sign-in (`//lyn:auth`), in an app without users: the developer passes, a tunnel's visitors don't
+    port = try dev.start("DB_PATH=:memory:\n");
+    {
+        defer dev.stop();
+        for ([_]?[]const u8{ null, "203.0.113.9" }) |visitor| {
+            var req = try lyn.Request.init(std.testing.allocator, "POST", "/_lyn/rpc");
+            defer req.deinit();
+            req.remote_ip = "127.0.0.1";
+            if (visitor) |v| try req.addHeader("CF-Connecting-IP", v);
+            for ([_]struct { bool, ?[]const u8, ?[]const u8 }{ .{ true, null, null }, .{ true, "admin", null }, .{ false, null, "tasks.delete" } }) |needs| {
+                try std.testing.expectEqual(visitor == null, serve.Access.guard(&dev.host.access, &req, "f", needs[0], needs[1], needs[2]));
+            }
+            try std.testing.expect(serve.Access.guard(&dev.host.access, &req, "f", false, null, null));
+        }
+    }
+
+    // With a password there is no sign-in without it, for nobody
+    port = try dev.start("ADMIN_PASSWORD=correct horse battery staple\n");
+    {
+        defer dev.stop();
+        for (at_home ++ tunnels) |headers| {
+            const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "POST /_lyn/admin/api/dev-login HTTP/1.1\r\n{s}Content-Length: 0\r\nConnection: close\r\n\r\n", .{headers}), &room);
+            try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 403"));
+        }
+    }
+
+    // In production none of them answers, at this computer neither
+    port = try dev.start("LYN_ENV=production\nAPP_SECRET=0123456789abcdef0123456789abcdef\n");
+    defer dev.stop();
+    for (get) |g| {
+        errdefer std.debug.print("{s}\n", .{g[0]});
+        const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "{s} HTTP/1.1\r\n{s}{s}Connection: close\r\n\r\n", .{ g[0], at_home[0], g[1] }), &room);
+        try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 40"));
+    }
+}

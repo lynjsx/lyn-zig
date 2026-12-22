@@ -59,7 +59,7 @@ zig build && zig build test
 Expected output:
 
 ```text
-lynz v0.7.0 (Zig 0.17.1)
+lynz v0.7.1 (Zig 0.17.1)
 ```
 
 What just happened?
@@ -164,7 +164,7 @@ Open those three URLs in your browser:
 
 Keep the server running. `lynz serve` watches your `.lynz` files, `lyn.json` and `.env`: when one changes, it builds the app again and restarts it, and Hot Module Reloading (HMR) over SSE reloads the browser. CSS in `public/` is swapped in without a rebuild.
 
-Studio, HMR and the Admin quick-login are development tools, so they only answer requests from your own computer. Open them as `http://127.0.0.1:8080` or `http://localhost:8080`. From your phone, through your LAN IP, or through a tunnel they answer `403`: that is a safety feature, not a bug.
+Studio, HMR and the Admin quick-login are development tools, so they only answer requests from your own computer. Open them as `http://127.0.0.1:8080` or `http://localhost:8080`. From your phone, through your LAN IP, or through a tunnel they answer `403`: that is a safety feature, not a bug. Some forwards can't be told from you, though: never open the dev server to others with `ssh -R`, `ngrok tcp` or a router's port forward ([why](studio.md#tunnels-and-proxies-in-front-of-lynz-serve)).
 
 `lynz new` also put a random `APP_SECRET` in `.env`. Treat it like a password: never commit `.env` (the generated `.gitignore` already excludes it) and never share it.
 

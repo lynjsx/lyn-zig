@@ -112,6 +112,7 @@ pub const AppTester = struct {
         };
         var req = try Request.init(if (arena) |a| a.allocator() else self.allocator, method, target);
         defer req.deinit();
+        req.remote_ip = "127.0.0.1";
         req.body = body;
         req.user_id = self.acting_user_id;
         req.user_role = self.acting_user_role;
