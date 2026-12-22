@@ -167,7 +167,7 @@ fn secretAt(a: Allocator, text: []const u8, at: usize) Allocator.Error!?Span {
         ':' => {
             if (std.mem.startsWith(u8, rest, "://")) {
                 // https://name:password@host
-                const host = rest[3 .. 3 + (std.mem.indexOfAny(u8, rest[3..], "/?# \n\"'") orelse rest.len - 3)];
+                const host = rest[3 .. 3 + (std.mem.indexOfAny(u8, rest[3..], "/?# \n\"'") orelse (rest.len - 3))];
                 const end = std.mem.lastIndexOfScalar(u8, host, '@') orelse host.len;
                 const colon = std.mem.indexOfScalar(u8, host[0..end], ':') orelse return null;
                 const value = host[colon + 1 .. end];

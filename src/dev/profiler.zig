@@ -129,7 +129,7 @@ pub const Profiler = struct {
         } else null;
         const handler = if (notes) |t| t.handler else "";
         var out: Object = .{ .a = a };
-        try out.put("id", try print(a, "{x:0>8}", .{(@as(u64, @trunc(now)) << 12 | (n & 0xfff)) & 0xffff_ffff}));
+        try out.put("id", try print(a, "{x:0>8}", .{((@as(u64, @trunc(now)) << 12) | (n & 0xfff)) & 0xffff_ffff}));
         try out.put("time", try print(a, "{s}", .{clockOf(@trunc(now))}));
         try out.put("timestamp", .{ .float = now });
         try out.put("method", str(r.method));

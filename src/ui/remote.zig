@@ -553,7 +553,7 @@ fn isComponent(f: []const u8) bool {
 }
 
 fn isAsset(f: []const u8) bool {
-    return isComponent(f) or isPath(f) and std.mem.endsWith(u8, f, ".md");
+    return isComponent(f) or (isPath(f) and std.mem.endsWith(u8, f, ".md"));
 }
 
 fn isImage(f: []const u8) bool {

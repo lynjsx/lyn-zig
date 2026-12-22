@@ -309,7 +309,7 @@ const Call = struct {
         const scan = self.s.scan orelse return null;
         for (scan.files.items, 0..) |f, i| {
             if (file) |want| if (!std.mem.eql(u8, want, f.source_path)) continue;
-            for (f.functions.items, 0..) |x, j| if (std.mem.eql(u8, x.name, name) and (file != null or !x.is_component and x.is_pub)) return .{ .file = i, .index = j };
+            for (f.functions.items, 0..) |x, j| if (std.mem.eql(u8, x.name, name) and (file != null or (!x.is_component and x.is_pub))) return .{ .file = i, .index = j };
         }
         return null;
     }

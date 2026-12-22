@@ -213,7 +213,7 @@ pub const Kit = struct {
         const old = std.mem.eql(u8, textOf(o, "format"), old_bundle_format);
         if (!old and !std.mem.eql(u8, textOf(o, "schema"), bundle_schema)) return self.refusal.no(422, "This isn't a UI bundle: its \"schema\" isn't {s}", .{bundle_schema});
         const name = if (old and o.get("name") == null) std.fs.path.stem(textOf(o, "filename")) else textOf(o, "name");
-        if (!isName(name) or old and !std.mem.eql(u8, textOf(o, "filename"), try std.fmt.allocPrint(self.a, "{s}.lynz", .{name}))) {
+        if (!isName(name) or (old and !std.mem.eql(u8, textOf(o, "filename"), try std.fmt.allocPrint(self.a, "{s}.lynz", .{name})))) {
             return self.refusal.no(422, "\"{s}\" can't be a component's name: use letters, digits and _", .{name});
         }
         const source = textOf(o, "source");
