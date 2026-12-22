@@ -33,9 +33,8 @@ APP_ENV=development # "production" turns on production mode (see standalone.md)
 APP_PORT=8080 # inline comments supported when unquoted
 APP_DEBUG=true
 APP_URL="http://127.0.0.1:${APP_PORT:-3000}"
-DB_PATH=app.db
 # At least 32 random bytes: `openssl rand -hex 32` (`lynz new` writes one for you)
-APP_SECRET=b163ec3148d6f8b9847fb5d5b7138d6eb6f3a4ec7d2d0c6569a6081398d839c8
+APP_KEY=b163ec3148d6f8b9847fb5d5b7138d6eb6f3a4ec7d2d0c6569a6081398d839c8
 DB_PASSWORD="super-secret-password"
 ```
 
@@ -53,7 +52,7 @@ pub fn loadSettings(allocator: std.mem.Allocator, io: std.Io) !void {
     const app_name = env.getOr("APP_NAME", "Lyn-Zig App");
     const port = env.getInt("APP_PORT", 8080);
     const debug = env.getBool("APP_DEBUG", false);
-    const secret = try env.require("APP_SECRET"); // returns error.MissingRequiredEnvVar if unset/empty
+    const secret = try env.require("APP_KEY"); // returns error.MissingRequiredEnvVar if unset/empty
 
     // Secret redaction: keys containing SECRET, PASSWORD, PASS, TOKEN, KEY, PRIVATE, CREDENTIAL, DSN, or AUTH
     // automatically mask to "••••••••" in Lyn Studio!
@@ -127,7 +126,7 @@ if (!outcome.ok()) {
 
 ## Users in a `lynz` Project
 
-Say in the setup which table has the users. From then on `//lyn:auth`, `//lyn:permission`, `permission="..."` and `isAllowed(...)` are about the signed-in user.
+Say in the setup which table has the users. From then on `//lyn:auth`, `//lyn:permission`, `permission="..."` and `isAllowed(...)` in browser code are about the signed-in user. In development, Studio lets you [act as one of them](studio.md#acting-as-another-account).
 
 ```zig
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
@@ -275,7 +274,7 @@ pub fn authWalkthrough(
     //   lyn.auth.verifyDummy(password); return error.BadPassword;
 
     // 2. Initialize AuthManager and connect Granular RBAC Permissions.
-    //    The secret must be at least 32 bytes (error.WeakSecret otherwise): use APP_SECRET.
+    //    The secret must be at least 32 bytes (error.WeakSecret otherwise): use APP_KEY.
     var mgr = try lyn.auth.AuthManager.init(allocator, "app-secret-at-least-32-bytes-long");
     defer mgr.deinit();
     mgr.attachPermissions(perms);
@@ -509,7 +508,7 @@ Browser RPCs send `X-Lyn-Rpc: 1` and pass the same-origin check. A non-browser c
 | Security Layer | Runs On | Notes |
 | --- | --- | --- |
 | `Env`, `Validator`, `AuthManager`, `OAuthProvider`, `Pipeline`, `RateLimiter` | Native Zig Server ONLY | All secrets, hashes, HMAC signing keys, and rate buckets live strictly in server RAM. |
-| `isAllowed("perm")` / `permission="..."` | Both SSR and Browser | Browser receives only the user's granted permission names (`<meta name="lyn-permissions">`) for UI visibility; server enforces authorization independently on every RPC and endpoint. |
+| `permission="..."` / `isAllowed("perm")` | On the server / in browser event handlers | The browser receives only the user's granted permission names (`<meta name="lyn-permissions">`) for UI visibility; server enforces authorization independently on every RPC and endpoint. |
 
 ### What Reaches the Browser (Security)
 
@@ -526,9 +525,9 @@ Browser RPCs send `X-Lyn-Rpc: 1` and pass the same-origin check. A non-browser c
 
 Always keep `.env` in `.gitignore` and commit a `.env.example` with placeholder values instead.
 
-### 2. Using a weak or hardcoded `APP_SECRET` in production
+### 2. Using a weak or hardcoded `APP_KEY` in production
 
-Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET` so session cookies and API tokens cannot be forged. Shorter secrets are refused: `AuthManager.init` returns `error.WeakSecret`, and `lynz serve` in production mode will not start. In tests, use `lyn.auth.randomSecretHex(io)`.
+Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_KEY` so session cookies and API tokens cannot be forged. Shorter secrets are refused: `AuthManager.init` returns `error.WeakSecret`, and `lynz serve` in production mode will not start. In tests, use `lyn.auth.randomSecretHex(io)`.
 
 ### 3. Passing stack-local `Cors` (or other middleware config) that goes out of scope
 

@@ -630,7 +630,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     };
     const hot = !mode.production and !hasFlag(args, "--no-hot");
     // Studio makes its demos with it
-    const own: ?[]const u8 = if (mode.production) null else std.process.executablePathAlloc(io, allocator) catch null;
+    const own: ?[:0]const u8 = if (mode.production) null else std.process.executablePathAlloc(io, allocator) catch null;
     defer if (own) |p| allocator.free(p);
 
     const lyn_root = (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
@@ -669,6 +669,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
         break :blk env.get("APP_PORT");
     };
     const port_text = port_arg orelse app_port orelse try std.fmt.bufPrint(&port_buf, "{d}", .{cfg.port});
+    if (std.fmt.parseInt(u16, port_text, 10) catch null) |p| if (!try serve_mod.portIsFree(io, host, p, out)) return 1;
     var split: Split = .{ .allocator = allocator, .io = io, .environ = environ };
     defer split.deinit();
     if (hasFlag(args, "--split")) if (!try split.plan(target, args, port_text, mode.production, &env, out)) return 1;

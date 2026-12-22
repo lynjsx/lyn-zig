@@ -44,7 +44,7 @@ Supported field syntax in `src/schedule/schedule.zig`:
 Name the tasks in the setup file. Times are UTC.
 
 ```zig
-// app/setup.zig
+// app/boot.zig
 const std = @import("std");
 const lyn = @import("lyn");
 

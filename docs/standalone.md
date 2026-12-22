@@ -152,16 +152,16 @@ pub fn main(init: std.process.Init) !void {
     // Production is explicit: LYN_ENV or APP_ENV set to "production" (or "prod"), read from the
     // process environment first, then from .env. Anything else (or nothing) means development.
     const mode = lyn.cli.ServeMode.resolve(init.environ_map, &env);
-    // In production, refuse to start without an APP_SECRET of at least 32 bytes
+    // In production, refuse to start without an APP_KEY of at least 32 bytes
     mode.check() catch {
-        std.log.err("APP_SECRET must be at least 32 random bytes (try `openssl rand -hex 32`)", .{});
+        std.log.err("APP_KEY must be at least 32 random bytes (try `openssl rand -hex 32`)", .{});
         std.process.exit(1);
     };
     const is_prod = mode.production;
     const host = env.getOr("APP_HOST", "0.0.0.0");
     const port: u16 = @intCast(env.getInt("APP_PORT", 8080));
     const db_path = env.getOr("DB_PATH", "app.db");
-    const app_secret = try env.require("APP_SECRET");
+    const app_secret = try env.require("APP_KEY");
 
     // 2. Open SQLite3 in WAL mode
     var conn = try lyn.db.Connection.openSqlite(gpa, db_path, true);
@@ -172,7 +172,7 @@ pub fn main(init: std.process.Init) !void {
     defer perms.deinit();
     try perms.attachDb(&conn);
 
-    // Returns error.WeakSecret if APP_SECRET is shorter than 32 bytes
+    // Returns error.WeakSecret if APP_KEY is shorter than 32 bytes
     var auth_mgr = try lyn.auth.AuthManager.init(gpa, app_secret);
     defer auth_mgr.deinit();
     auth_mgr.attachPermissions(&perms);
@@ -199,7 +199,7 @@ pub fn main(init: std.process.Init) !void {
     var adm = lyn.admin.AdminPanel.init(gpa, .{
         .title = env.getOr("APP_NAME", "Lyn-Zig Admin"),
         .production = is_prod,
-        .admin_password_hash = env.get("ADMIN_PASSWORD_HASH"),
+        .admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH"),
         .studio_url = null, // Never link Studio in production
     });
     defer adm.deinit();
@@ -293,8 +293,8 @@ Studio, `/_lyn/hmr` and the admin dev login are local development tools: in deve
 
 ```bash
 export LYN_ENV=production
-export APP_SECRET="$(openssl rand -hex 32)"          # in real deployments: from your secret manager
-export ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" below
+export APP_KEY="$(openssl rand -hex 32)"          # in real deployments: from your secret manager
+export LYN_ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" below
 ./zig-out/bin/lynz serve examples/site --port 8080
 ```
 
@@ -310,15 +310,15 @@ What changes in production mode:
 
 | | Development (default) | Production (`LYN_ENV=production`) |
 | --- | --- | --- |
-| `APP_SECRET` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_SECRET must be set to at least 32 random bytes in production` and exits with status `1`. |
+| `APP_KEY` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_KEY must be set to at least 32 random bytes in production` and exits with status `1`. |
 | Lyn Studio (`/_lyn/studio`) | On (local requests only) | Off, even if mounted |
 | HMR (`/_lyn/hmr`) | On (local requests only) | Off |
 | `500` responses | Include the Zig error name | Plain `Internal Server Error` (the error name goes to the log) |
 | `//lyn:auth`, `//lyn:permission` | Local requests pass | Need a login to Lyn Admin, `401` otherwise |
 | `LYNZ011` (a guard that would not run) | Printed | The server does not start |
-| Lyn Admin (`/_lyn/admin`) | Dev quick-login for local requests | `403` until `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` is set; cookie gets `Secure` |
+| Lyn Admin (`/_lyn/admin`) | You, at this computer; with users, a click on an administrator's account | `403` that says why, until something says [who may come in](admin.md#step-3-who-can-open-it); cookie gets `Secure` |
 
-**Admin password.** Prefer `ADMIN_PASSWORD_HASH` over a plain `ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
+**Admin password.** `LYN_ADMIN_USER` or `LYN_ADMIN_EMAIL` is the user name that goes with it (`admin` without them). Prefer `LYN_ADMIN_PASSWORD_HASH` over a plain `LYN_ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
 
 ```zig
 test "print an admin password hash" {
@@ -328,17 +328,17 @@ test "print an admin password hash" {
 }
 ```
 
-**Scaffolded projects.** `lynz new` writes a fresh random 64-hex-character `APP_SECRET` into `.env` and adds a `.gitignore` that keeps `.env` out of Git. An older project whose `.env` still says `APP_SECRET=change-me-in-production` refuses to start in production, as intended: replace it with `openssl rand -hex 32`.
+**Scaffolded projects.** `lynz new` writes a fresh random 64-hex-character `APP_KEY` into `.env` and adds a `.gitignore` that keeps `.env` out of Git. An older project whose `.env` still says `APP_KEY=change-me-in-production` refuses to start in production, as intended: replace it with `openssl rand -hex 32`.
 
-**Binding to other machines.** If you run the dev server with `--host 0.0.0.0`, it prints a warning: Studio, HMR and the admin dev login still only answer requests from the machine itself.
+**Binding to other machines.** If you run the dev server with `--host 0.0.0.0`, it prints a warning: Studio, HMR and the Admin Console without a password still only answer requests from the machine itself. A port that another program uses is told before anything is built.
 
 ---
 
 ## Production Security Checklist
 
 1. `LYN_ENV=production` (or `app.production = true` in your own binary), so Studio, HMR and error details are off.
-2. `APP_SECRET` is at least 32 random bytes (`openssl rand -hex 32`) stored outside Git. Every other signing key (`INTERNAL_SERVICE_KEY`, `LocalDisk.signing_secret`) is also at least 32 bytes.
-3. `AdminPanel` runs with `.production = true`, `adm.io` set, a PBKDF2 `ADMIN_PASSWORD_HASH` (or `guard`/`ability`), and `.allowed_hosts` configured.
+2. `APP_KEY` is at least 32 random bytes (`openssl rand -hex 32`) stored outside Git. Every other signing key (`INTERNAL_SERVICE_KEY`, `LocalDisk.signing_secret`) is also at least 32 bytes.
+3. `AdminPanel` runs with `.production = true`, `adm.io` set, a PBKDF2 `LYN_ADMIN_PASSWORD_HASH` (or `guard`/`ability`), `.secret` set to the `APP_KEY`, and `.allowed_hosts` configured.
 4. `app.trusted_proxies` lists your reverse proxy, and `app.security_headers = .{ .hsts_max_age = 31536000 }` is set behind HTTPS. Cookies you set yourself use `.secure = true`.
 5. Every `//lyn:auth <ability>` and `//lyn:permission` has a guard registered with `app.rpc.setGuard(...)`, or those routes and RPCs are denied (see [Auth & Middleware](auth-and-middleware.md)).
 6. `ContextRegistry.strict_mode = true` if you export shared context values.
@@ -355,7 +355,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | What changed | What you do |
 | --- | --- |
 | **Secrets must be at least 32 bytes.** `AuthManager.init`, `Mesh.init`, `ServiceAuth.issue`/`verify`, and `LocalDisk.temporaryUrl`/`verifyTemporaryUrl` return `error.WeakSecret` for shorter keys. `LocalDisk.signing_secret` has no default any more. | Generate keys with `openssl rand -hex 32` (in tests: `lyn.auth.randomSecretHex(io)`). Pass `.signing_secret` to every `LocalDisk`. ([Uploads & Storage](uploads-and-storage.md)) |
-| **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_SECRET`, or `lynz serve` exits with status `1`. Set `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
+| **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_KEY`, or `lynz serve` exits with status `1`. Set `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
 | **Dev tools only answer local, unproxied requests.** Studio, `/_lyn/hmr` and the admin dev login check the socket peer, the `Host` header, the headers in which tunnels and proxies name the visitor, and `Origin`/`Sec-Fetch-Site`. | Open them as `localhost`, `127.0.0.1` or `[::1]`, not through a LAN IP, a tunnel or a custom hostname. ([Studio](studio.md)) |
 | **Guards fail closed.** An RPC, route or admin item with `//lyn:auth <ability>` or `//lyn:permission` and no guard is denied (`401` without a user, `403` otherwise). | Register a guard with `app.rpc.setGuard(...)`; for admin items, `adm.attachAuth(...)`. ([Auth & Middleware](auth-and-middleware.md)) |
 | **`AdminPanel.io` must be set** for logins, or login fails with `error.AdminPanelIoRequired`. Admin sessions expire after 8 hours and logout ends them on the server. | `adm.io = io;` (`lynz serve` does this). ([Admin](admin.md)) |
@@ -384,7 +384,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **New error `LYNZ011`** for directives that would not run. | Run `lynz check` and follow the messages. |
 | **Named middlewares run.** `RouteEntry.middlewares` was ignored before. | Register each with `app.defineMiddleware(name, handler, ctx)`, or requests fail with `error.UnknownMiddleware`. |
 | **`permission="..."` on a component tag is checked**, and `lyn.node.render` leaves gated content out. `lyn.Node` has a new variant `.gated`. | Use `renderWithPermissions`; add the variant to your own `switch`. |
-| **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability` and `login_attempts_per_minute`. |
+| **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability`. |
 | **Strict HTTP.** Ambiguous framing gets `400`, `Expect` values other than `100-continue` `417`, more than 100 headers or more than 16 KiB of headers `431`; slow connections are closed. | Raise the timeouts in `ListenOptions` for very slow uploads. |
 | **Paths.** `req.path` has no slash at the end, and `//admin` no longer reaches `/admin`. | Use `req.target` for the original. |
 | **Responses for one user** get `Cache-Control: private, no-cache`. CORS answers name the caller's origin and send `Vary: Origin`. | Set your own `Cache-Control` if a CDN may keep the page. |
@@ -448,6 +448,24 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **`make:model`, `make:crud`, `make:job` and `make:mail` write to `app/` and `ui/pages/`**, not `src/`. Migrations are named by time. | Nothing. |
 | **`lyn.live.TransportKind` is gone.** It had no effect. | Remove `hub.transport = ...`. |
 
+### Studio, Admin Console and Project Layout (December 2026)
+
+Studio and the Admin Console now have the pages and the API of every Lyn port, and `lynz new` writes [the layout of every port](project-structure.md). Existing projects keep working; a line at the start names what has a new name. [Upgrading an existing project](project-structure.md#upgrading-an-existing-project) says how to move.
+
+| What changed | What you do |
+| --- | --- |
+| **Names.** `APP_SECRET` is `APP_KEY`, `ADMIN_PASSWORD(_HASH)` is `LYN_ADMIN_PASSWORD(_HASH)`, `migrations/` is `database/migrations/`, the navigation `"ssr"` is `"mpa"`. | Nothing: both work. Code of yours that reads `APP_SECRET` keeps the name that your `.env` has. |
+| **`lyn.json` counts.** `pages`, which was read but not used, now names the pages folder; `name`, `components`, `database`, `migrations` and `port` are new. A wrong value is named, and `lynz check` and `build` fail. `name` is the title of pages without one. | Correct a `"pages"` that named another folder than the one with your pages. |
+| **Signing in to the Admin Console asks for a user name too**: `LYN_ADMIN_USER`, `LYN_ADMIN_EMAIL` or `admin`. `POST /_lyn/admin/api/login` needs the header `X-Lyn-Admin: 1` and takes `{"email", "password"}`; `POST /_lyn/admin/login` is gone. | Update scripts that sign in. |
+| **Users of the app can sign in to the Console** by their own password, when their role is an administrator's and no password, guard, ability or `authenticate` is set. | Set `s.admin.opts.ability`, or `LYN_ADMIN_PASSWORD_HASH`, if that isn't what you want. |
+| **In production, any way in counts**, and without one the Console says what is missing. `/_lyn/admin/api/schema` and the like answer in the shape of every port: ids of panels are `endpoint:GET:/path`, `rpc:name`, `admin_rpc:name` and `registered:id`; `invoke` takes `args` and answers `result`. `/api/csv-preview` is gone: the page reads the file itself. | Update scripts that call the API. |
+| **In development, the Console and Studio check the `Host` header** with a password too. | Open them at `localhost`, or name yours in `LYN_ADMIN_HOSTS` and `LYN_STUDIO_HOSTS`. |
+| **`lyn.admin.AdminItem` has no `kind`, `method`, `path` and `discovery` any more**, `AdminOptions` no `login_attempts_per_minute`; new are `admin_user`, `authenticate`, `auto_discover`, `hosts` and `secret`. | Remove them from hand-written registrations. Set `.secret`, or sessions end with the process. |
+| **Functions that look like an administrator's are panels** (`/api/admin/...`, `admin...`), and the type of a panel without `type=` follows the rules of every port. | Write `type=`, `//lyn:admin hidden=true`, or `s.admin.opts.auto_discover = false`. |
+| **`make:crud` makes a page only** (with its migration), as Studio's generator does, and each of its functions needs a permission. It no longer writes `app/models/`. | `lynz make:model` makes the model. Give the permissions to a role in Access Control. |
+| **`ui:export` writes `lyn-ui/v1`**, the bundle format of every port. | Nothing: older bundles can be installed. |
+| **`lynz serve` ends when its port is taken**, before it builds. | Use `--port` or `"port"`. |
+
 ---
 
 ## Common Mistakes & Troubleshooting
@@ -456,13 +474,13 @@ The security-hardening release tightened many defaults. Most apps only need the 
 
 Inside Docker or cloud VMs, binding to `127.0.0.1` only accepts traffic from inside the container. Set `APP_HOST=0.0.0.0` (when exposing a container port) or keep `127.0.0.1` when Caddy/Nginx runs on the same host.
 
-### 2. Shipping `AdminPanel` in production without `ADMIN_PASSWORD_HASH`
+### 2. Shipping `AdminPanel` in production without `LYN_ADMIN_PASSWORD_HASH`
 
 `AdminPanel` intentionally fails closed with HTTP `403`. Generate a PBKDF2 hash with `lyn.auth.hashPasswordDefault` (see Step 4) and inject it via environment variable.
 
-### 3. The server exits at startup with `APP_SECRET must be set to at least 32 random bytes`
+### 3. The server exits at startup with `APP_KEY must be set to at least 32 random bytes`
 
-You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_SECRET` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
+You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_KEY` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
 
 ### 4. Studio or `/_lyn/hmr` answers `403` on a remote dev box
 
@@ -478,7 +496,7 @@ Dev tools only answer requests from the same machine, with a loopback `Host` (`l
 
 1. Build both `zig build -Doptimize=ReleaseSafe` and `zig build -Doptimize=ReleaseSmall -Dsqlite=false` and compare the binary sizes with `ls -lh zig-out/bin/lynz`.
 2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and open the page's source: it links `/_lyn/lyn.js?v=...`. Verify that `curl -I` of that address returns `Cache-Control: public, max-age=31536000, immutable`, and without `?v=...` `no-cache` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
-3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_SECRET` and watch it refuse to start. Then add `APP_SECRET="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
+3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_KEY` and watch it refuse to start. Then add `APP_KEY="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
 
 ## Next Steps
 

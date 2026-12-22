@@ -15,7 +15,7 @@ In this guide you will learn:
 
 ## The Database of a `lynz` Project
 
-`DB_PATH=app.db` in `.env` opens it, and `lyn.db.default()` gives it to server functions, jobs and tasks:
+`"database": "database/app.sqlite"` in `lyn.json` names it (`DB_PATH` in the environment or `.env` can name another file), and `lyn.db.default()` gives it to server functions, jobs and tasks:
 
 ```zig
 const Post = struct { id: i64, title: []const u8, author: []const u8 };
@@ -23,19 +23,7 @@ const Post = struct { id: i64, title: []const u8, author: []const u8 };
 pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
     const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
     for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
-    var q = (try lyn.db.default()).table("posts");
-    defer q.deinit();
-    _ = q.select("posts.id, posts.title, users.email AS author");
-    _ = try q.join("users", "users.id", "=", "posts.user_id");
-    _ = try q.whereIn("posts.tag_id", ids);
-    const res = try q.orderBy("posts.id", "DESC").limit(20).get(allocator);
-    return res.as(Post, allocator);
-}
-
-pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
-    const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
-    for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
-    var q = (try lyn.db.default()).table("posts");
+    var q = (try lyn.db.default().table("posts");
     defer q.deinit();
     _ = q.select("posts.id, posts.title, users.email AS author");
     _ = try q.join("users", "users.id", "=", "posts.user_id");
@@ -70,7 +58,7 @@ pub fn postsJson(allocator: std.mem.Allocator) !lyn.Response {
 ### Migrations
 
 ```sql
--- migrations/20261219_090000_create_posts.sql
+-- database/migrations/20261219_090000_create_posts.sql
 -- up
 CREATE TABLE posts (
     id INTEGER PRIMARY KEY,
@@ -102,7 +90,7 @@ const lyn = @import("lyn");
 pub fn openAppDb(allocator: std.mem.Allocator) !lyn.db.Connection {
     // Third argument `wal = true` enables WAL mode + synchronous=NORMAL for disk DBs.
     // Pass ":memory:" with wal = false for fast in-memory unit tests.
-    return lyn.db.Connection.openSqlite(allocator, "app.db", true);
+    return lyn.db.Connection.openSqlite(allocator, "database/app.sqlite", true);
 }
 ```
 
@@ -125,7 +113,7 @@ defer conn.deinit();
 
 ## Step 2: Schema DDL (`TableBuilder`) & Migrations (`Migrator`)
 
-You can define schemas either with SQL files in `migrations/` (above) or in Zig with `TableBuilder` + `Migrator`:
+You can define schemas either with SQL files in `database/migrations/` (above) or in Zig with `TableBuilder` + `Migrator`:
 
 ```zig
 const std = @import("std");
@@ -161,7 +149,7 @@ pub fn setupSchema(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !void
 
 ### CLI Migration Workflow
 
-Generate and apply the `.sql` files in `migrations/`, in the order of their names:
+Generate and apply the `.sql` files in `database/migrations/`, in the order of their names:
 
 ```bash
 ./bin/lynz make:migration create_courses code:string credits:int

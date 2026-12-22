@@ -484,6 +484,8 @@ Security is built into `src/core/node.zig` and `runtime/lyn.js` identically:
 <BillingPanel permission="billing.view" />
 ```
 
+In an event handler, `isAllowed("key")` (or `is_allowed`) asks in the browser; in markup and in the component's body, which run on the server, it is an error (`LYNZ013`): use `permission=` there.
+
 The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `is_allowed("key")` call, and `//lyn:permission` directive so they appear immediately in `/_lyn/admin#rbac`. During SSR, `lyn.node.renderWithPermissions` omits unauthorized elements completely and **never emits** `permission="..."` into the HTML DOM. On a component tag the key is checked too: without it the component is not rendered at all. `lyn.node.render` knows no permissions, so it leaves gated content out; use `renderWithPermissions`.
 
 A tag name from data that isn't a plain name renders nothing, and neither does an element whose `permission` is not a string.

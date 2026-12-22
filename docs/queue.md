@@ -40,7 +40,7 @@ pub fn run(job: *lyn.queue.JobContext, args: Args) !void {
 ```
 
 ```zig
-// app/setup.zig
+// app/boot.zig
 const lyn = @import("lyn");
 pub const invoices = @import("jobs/invoices.zig");
 
@@ -195,7 +195,7 @@ lynz queue:retry 42                                # or --all
 lynz queue:forget 42                               # or --all
 ```
 
-On a server without `lynz`, `./dist/app` takes the same commands. The Queue tab of **Lyn Studio** shows the jobs, and runs, retries and forgets them.
+On a server without `lynz`, `./dist/app` takes the same commands. The Database tab of [Lyn Studio](studio.md) shows the jobs, and runs, retries and forgets them.
 
 ---
 

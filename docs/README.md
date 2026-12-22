@@ -59,6 +59,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 
 - [Getting Started](getting-started.md) — Install Zig 0.17.1+, build `lynz`, scaffold a project, write your first interactive page, and run all 4 showcase apps.
 - [Common Snippets & Cookbook](snippets.md) — Copy-paste recipes for reactive forms, HTTP 422 validation, SQLite transactions, `lyn.live()`, uploads, S3 SigV4, queues, mail, RBAC, Admin panels, and `//lyn:service` functions.
+- [Project Structure and `lyn.json`](project-structure.md) — The folders and settings that every Lyn port shares, and how to move an older project to them.
 - [CLI & Scaffolding (`lynz`)](cli.md) — Complete walkthrough of every `lynz` subcommand, preset, generator, migration runner, and CI output format.
 
 ## Frontend & UI
@@ -77,7 +78,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 - [File Uploads & Local / S3 Storage](uploads-and-storage.md) — `UploadedFile` validation and magic-byte image sniffing, path-hardened `LocalDisk` signed URLs, `MemoryDisk`, and pure-Zig AWS SigV4 `S3Disk` (S3, R2, MinIO).
 - [Mail & Component HTML Emails](mail.md) — Component emails, queued mail, SMTP over TLS, Resend/Postmark/Mailgun, attachments, header-injection guards, and a fake for tests.
 - [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — `.env` secret masking, fail-closed `validate()`, PBKDF2-HMAC-SHA256, signed cookie sessions, Bearer tokens, OAuth 2.0 PKCE S256, `Pipeline`, `SecurityHeaders`, `Cors`, and `RateLimiter`.
-- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — Production-ready `/_lyn/admin` console, 9 typed renderers, RFC-4180 CSV Import & Export, fail-closed security, Permission Objects (`permission="..."`, `//lyn:permission`, `isAllowed` / `is_allowed`), Roles, and User Groups.
+- [Admin Console (`/_lyn/admin`) & Granular RBAC](admin.md) — The `/_lyn/admin` console for development and production: nine panel types made of your functions, CSV import and export, sign-in, Permission Objects (`permission="..."`, `//lyn:permission`, `isAllowed` / `is_allowed`), Roles, and User Groups.
 
 ## Realtime & Scale
 
@@ -89,7 +90,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 ## Developer Experience
 
 - [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — Built-in SHA-256 watcher, push SSE + `--poll` fallback, CSS-only hot reload, state-preserving `.lynz` swaps, and live compile error overlays.
-- [Lyn Studio & Dev Error Page](studio.md) — Development-only `/_lyn/studio` dashboard (masked `.env`, Routes & RPC explorer, Middlewares, DB SQL runner, Queue/Live monitors, Request Profiler, and `.lynz`-mapped error pages).
+- [Lyn Studio & Dev Error Page](studio.md) — Development-only `/_lyn/studio`: component graph, routes and RPC playground, acting as another account, tables and SQL, migrations, jobs, cache, UI kit and generators, Request Profiler, and `.lynz`-mapped error pages.
 - [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — Unified VS Code / Cursor / Antigravity extension plus zero-dependency stdio LSP 3.17 setup for Neovim, Helix, and Zed.
 - [Testing & Headless Browser E2E](testing.md) — Leak-checked `zig build test`, fluent `AppTester` and `TestResponse` assertions, test fakes, and `BrowserSession` headless Chrome CDP helpers.
 

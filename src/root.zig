@@ -60,6 +60,7 @@ pub const dev_pages = @import("dev/pages.zig");
 pub const people = @import("dev/people.zig");
 pub const studio_demo = @import("dev/demo.zig");
 pub const studio = @import("dev/studio.zig");
+pub const studio_contract = @import("dev/contract.zig");
 pub const lsp = @import("lsp/server.zig");
 pub const uikit = @import("ui/uikit.zig");
 pub const ui_remote = @import("ui/remote.zig");

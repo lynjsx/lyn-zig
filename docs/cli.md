@@ -74,7 +74,7 @@ cd study-tracker
 ../bin/lynz make components/PomodoroTimer --island
 ../bin/lynz make:crud Note title:string body:text done:bool
 
-# Step 6: Create the table in the database at DB_PATH (app.db)
+# Step 6: Create the table in the database, database/app.sqlite
 ../bin/lynz migrate
 
 # Step 7: Run the checks and the tests in tests/
@@ -99,7 +99,7 @@ Created ui/components/PomodoroTimer.lynz
 Expected output for `../bin/lynz migrate`:
 
 ```text
-Applied 1 migration(s) to ./app.db.
+Applied 1 migration(s) to ./database/app.sqlite.
 ```
 
 ---
@@ -110,8 +110,8 @@ Applied 1 migration(s) to ./app.db.
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Scaffolds `lyn.json`, `.env` (with a fresh random 32-byte `APP_SECRET`), `.gitignore`, `public/app.css`, `ui/pages/index.lynz`, `ui/api/health.lynz`, `app/setup.zig`, `tests/app_test.zig`, `ui/components/`, and `migrations/`. |
-| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--work`, `--split`, `--replicas 1`, `--service name` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). With `--work` it also runs the jobs and the scheduled tasks, and with `--split` it runs each `//lyn:service` in processes of its own ([Microservices](microservices.md)). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or a `.zig` file of the setup folder changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_SECRET` (32+ bytes) required, Admin login via `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH`. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced, for the [app's own users](auth-and-middleware.md#users-in-a-lynz-project) once the setup calls `s.useUsers`. Until then whoever is signed in to Lyn Admin (or works on the same machine in development) passes, and everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
+| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Makes a project in the [standard layout](project-structure.md#what-lynz-new-writes): `lyn.json`, `.env` (with a fresh random 32-byte `APP_KEY`), `.gitignore`, `app/boot.zig`, `public/app.css`, `ui/`, `database/migrations/` and a test. |
+| `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--work`, `--split`, `--replicas 1`, `--service name` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). With `--work` it also runs the jobs and the scheduled tasks, and with `--split` it runs each `//lyn:service` in processes of its own ([Microservices](microservices.md)). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or a `.zig` file of the setup folder changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_KEY` (32+ bytes) required, and an [Admin Console](admin.md#step-3-who-can-open-it) that needs a way in. When another program has the port, it says so and ends. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced, for the [app's own users](auth-and-middleware.md#users-in-a-lynz-project) once the setup calls `s.useUsers`. Until then whoever is signed in to Lyn Admin (or works on the same machine in development) passes, and everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
 | `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ014`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
 | `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
@@ -124,7 +124,7 @@ Applied 1 migration(s) to ./app.db.
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz migrate [target]` | none | Applies the pending `.sql` files of `migrations/`, in the order of their names, to the database at `DB_PATH` (`app.db` without one). |
+| `lynz migrate [target]` | none | Applies the pending `.sql` files of `database/migrations/`, in the order of their names, to the project's database (`"database"` in `lyn.json`, or `DB_PATH`). |
 | `lynz migrate:status [target]` | none | Lists the migrations, each applied (with its batch) or pending. |
 | `lynz migrate:rollback [target]` | `--steps N` (default `1`) | Undoes the last `N` batches (a batch is what one `migrate` applied) with the `-- down` part of each file. |
 | `lynz queue:work [target]` | `--queue a,b`, `--threads 1`, `--stop-when-empty` | Builds the app and runs its background jobs. |
@@ -144,9 +144,9 @@ Field types are `string`, `text`, `int`, `float` and `bool`; without fields you 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
 | `lynz make <Folder/Name>` | `--island`, `--force` | Creates `ui/<Folder/Name>.lynz` (static by default; interactive with `lyn.state(false)` when `--island` is passed). |
-| `lynz make:migration <name> [field:type ...]` | `--force` | Creates `migrations/<time>_<name>.sql` with an `-- up` and a `-- down` part. |
+| `lynz make:migration <name> [field:type ...]` | `--force` | Creates `database/migrations/<time>_<name>.sql` with an `-- up` and a `-- down` part. |
 | `lynz make:model <Name> [field:type ...]` | `--force` | Creates `app/models/<Name>.zig` (a row struct, `list`, `create`, `update`, `remove`) and its migration. |
-| `lynz make:crud <Name> [field:type ...]` | `--force` | The model, and a page in `ui/pages/` that lists, adds, edits and deletes rows, for signed-in users. |
+| `lynz make:crud <Name> [field:type ...]` | `--auth`, `--virtual`, `--fields=a:int,b`, `--force` | A page in the pages folder that lists, adds, edits and deletes the rows of a table, and the migration that makes the table. Without fields it uses the table that is there, with its columns. The page and its functions need the permissions `notes.view`, `notes.save` and `notes.delete`; `--auth` also asks for a signed-in user; `--virtual` is for thousands of rows. A type is `string`, `text`, `int`, `float`, `bool` or `date`, and `text?` may be empty. Studio's CRUD generator writes the same page |
 | `lynz make:job <Name>` | `--force` | Creates `app/jobs/<Name>.zig` and registers it in the setup file. |
 | `lynz make:mail <Name>` | `--force` | Creates `app/mail/<Name>.zig`, a mail with its markup. |
 | `lynz ui:list` | none | Lists the 5 built-in UI Kit components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`). |
@@ -224,7 +224,7 @@ Use `lynz check --format=json` in editor plugins or custom build scripts, and `l
 
 - `lynz serve`, `build` and `cache` write the app's source and build into `.lyn-cache/app/`. Keep `.lyn-cache/` and `dist/` in `.gitignore` and never put them inside `public/`.
 - `lynz serve` binds to `127.0.0.1` by default so Lyn Studio (`/_lyn/studio`) and dev-mode Admin (`/_lyn/admin`) are unreachable from external networks. Even with `--host 0.0.0.0` (the server prints a warning), Studio, HMR and the admin dev login only answer requests from the machine itself, with a loopback `Host` and no proxy headers.
-- `lynz new` writes a random `APP_SECRET` into `.env` (readable only by you) and a `.gitignore` that keeps `.env` out of Git. Don't copy one project's `.env` into another: each app should have its own secret.
+- `lynz new` writes a random `APP_KEY` into `.env` (readable only by you) and a `.gitignore` that keeps `.env` out of Git. Don't copy one project's `.env` into another: each app should have its own secret.
 
 ---
 
@@ -246,13 +246,13 @@ By design, `lynz ui:add DataTable` refuses to overwrite a customized `ui/compone
 ./bin/lynz ui:add DataTable --force
 ```
 
-### 3. `lynz new` skips existing files
+### 3. `lynz new` says the folder is not empty
 
-`lynz new my-app` preserves files that already exist in `my-app/` unless you pass `--force`.
+`lynz new my-app` writes nothing into a folder that has files. `--force` writes into it, over the files that `lynz new` makes; other files, and the `APP_KEY` of a `.env` that is there, stay.
 
-### 4. `lynz serve` exits with `APP_SECRET must be set to at least 32 random bytes in production`
+### 4. `lynz serve` exits with `APP_KEY must be set to at least 32 random bytes in production`
 
-`LYN_ENV` or `APP_ENV` says `production` (in your shell or in `.env`) and `APP_SECRET` is missing or too short, for example the old `change-me-in-production` placeholder. Set `APP_SECRET` to the output of `openssl rand -hex 32`, or remove `APP_ENV=production` while developing.
+`LYN_ENV` or `APP_ENV` says `production` (in your shell or in `.env`) and `APP_KEY` is missing or too short, for example the old `change-me-in-production` placeholder. Set `APP_KEY` to the output of `openssl rand -hex 32`, or remove `APP_ENV=production` while developing.
 
 ### 5. `lynz check` exits with status `1`
 
@@ -283,6 +283,7 @@ Fix the reported line and re-run `lynz check` until it prints `OK: 0 diagnostics
 
 ## Next Steps
 
-- [Projects & `lyn.json`](projects.md) — customize `sources`, `cache`, `public`, `navigation`, and the app's setup.
+- [Project Structure and `lyn.json`](project-structure.md) — the standard folders, and every setting.
+- [Projects](projects.md) — how `lynz` builds a project, and the app's setup.
 - [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — understand how `lynz serve` rebuilds and pushes edits over SSE.
 - [Standalone Native Zig Binaries](standalone.md) — package your app into a single `ReleaseSafe` executable.

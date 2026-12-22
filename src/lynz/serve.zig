@@ -1023,14 +1023,35 @@ fn renderOnce(h: *Host, target: []const u8, out: *std.Io.Writer) !u8 {
 
 /// Answers requests until the end; or says why it can't.
 fn listen(srv: *server_mod.HttpServer, port: u16, out: *std.Io.Writer) !u8 {
-    srv.listenAndServe() catch |err| switch (err) {
-        error.AddressInUse => {
-            try out.print("Port {d} is in use by another program: end that one, or take another port with --port {d}, APP_PORT or \"port\" in lyn.json.\n", .{ port, if (port < 65535) port + 1 else 8080 });
-            return 1;
-        },
-        else => return err,
+    srv.listenAndServe() catch |err| {
+        if (err != error.AddressInUse) return err;
+        try portInUse(port, out);
+        return 1;
     };
     return 0;
+}
+
+fn portInUse(port: u16, out: *std.Io.Writer) !void {
+    try out.print("Port {d} is in use by another program: end that one, or take another port with --port {d}, APP_PORT or \"port\" in lyn.json.\n", .{ port, if (port < 65535) port + 1 else 8080 });
+}
+
+/// Whether the app can have this port; says so if it can't. `lynz serve` asks before it builds the app.
+pub fn portIsFree(io: std.Io, host: []const u8, port: u16, out: *std.Io.Writer) !bool {
+    const addr = std.Io.net.IpAddress.parse(host, port) catch return true; // (the app says what is wrong with it)
+    var server = addr.listen(io, .{ .reuse_address = true }) catch |err| {
+        if (err != error.AddressInUse) return true;
+        try portInUse(port, out);
+        return false;
+    };
+    server.deinit(io);
+    // macOS lets one program have 127.0.0.1:port beside another one's 0.0.0.0:port: whoever answers there is asked too
+    if (addr != .ip4) return true;
+    const any = std.mem.eql(u8, &addr.ip4.bytes, &.{ 0, 0, 0, 0 });
+    const there: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = if (any) .{ 127, 0, 0, 1 } else addr.ip4.bytes, .port = port } };
+    var stream = there.connect(io, .{ .mode = .stream }) catch return true;
+    stream.close(io);
+    try portInUse(port, out);
+    return false;
 }
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
@@ -1088,4 +1109,28 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 
     var srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
     return listen(&srv, port, out);
+}
+
+test "a port of another program is told before anything is built, whichever address that program has" {
+    const T = std.testing;
+    const io = T.io;
+    for ([_][]const u8{ "0.0.0.0", "127.0.0.1" }) |theirs| for ([_][]const u8{ "0.0.0.0", "127.0.0.1" }) |ours| {
+        const addr = try std.Io.net.IpAddress.parse(theirs, 0);
+        var server = try addr.listen(io, .{});
+        const port = server.socket.address.ip4.port;
+        var said: std.Io.Writer.Allocating = .init(T.allocator);
+        defer said.deinit();
+        {
+            defer server.deinit(io);
+            try T.expect(!try portIsFree(io, ours, port, &said.writer));
+            try T.expect(std.mem.indexOf(u8, said.written(), "is in use by another program") != null);
+        }
+        said.clearRetainingCapacity();
+        try T.expect(try portIsFree(io, ours, port, &said.writer));
+        try T.expectEqualStrings("", said.written());
+    };
+    // An address that isn't one is the app's to explain
+    var said: std.Io.Writer.Allocating = .init(T.allocator);
+    defer said.deinit();
+    try T.expect(try portIsFree(io, "not an address", 1, &said.writer));
 }

@@ -36,8 +36,8 @@ lyn-zig/
 │   ├── live/               # LiveHub (ETag 304, SSE, DB auto-watch)
 │   ├── events/             # EventBus & BroadcastHub
 │   ├── service/            # Mesh & ServiceAuth, split.zig (--split)
-│   ├── admin/              # AdminPanel + embedded admin.html & login.html
-│   ├── dev/                # HmrHub + Lyn Studio + embedded studio.html
+│   ├── admin/              # The Admin Console's API: sign-in, panels, Access Control
+│   ├── dev/                # HmrHub, Studio's API, and in ui/ the pages that every Lyn port shares (never edit them here)
 │   ├── lsp/                # Built-in LSP 3.17 stdio server
 │   ├── ui/                 # uikit.zig & zindex.zig
 │   ├── testing/            # AppTester, TestResponse, BrowserSession CDP

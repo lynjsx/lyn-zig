@@ -99,18 +99,28 @@ Inspect the generated directory tree:
 ```text
 my-app/
 ├── lyn.json                  # Project config: sources, pages, public, cache, navigation mode
-├── .env                      # Local environment variables (APP_NAME, APP_ENV, APP_PORT, DB_PATH, and a random APP_SECRET)
+├── .env                      # Settings and secrets of this computer: APP_NAME, APP_ENV and a random APP_KEY
 ├── .gitignore                # Keeps .env, databases, storage/, dist/ and .lyn-cache/ out of Git
-├── migrations/               # Numbered SQL migration files (tracked in _lyn_migrations)
+├── app/
+│   └── boot.zig              # Runs when the app starts: users, jobs, middlewares
+├── database/
+│   └── migrations/           # SQL files that make the tables (the database is database/app.sqlite)
 ├── public/
 │   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)
+├── tests/
+│   └── app_test.zig          # Run by lynz test
 └── ui/
     ├── api/
     │   └── health.lynz       # GET /api/health endpoint + //lyn:admin stats panel
-    ├── components/           # Reusable .lynz components and UI Kit components
+    ├── components/
+    │   └── counter.lynz      # A component with a button
     └── pages/
-        └── index.lynz        # Home page mapped to GET /
+        ├── index.lynz        # Home page mapped to GET /
+        ├── layout.lynz       # Around every page
+        └── not_found.lynz    # The page for 404
 ```
+
+[Project Structure and `lyn.json`](project-structure.md) describes each folder and setting.
 
 ---
 
@@ -166,7 +176,7 @@ Keep the server running. `lynz serve` watches your `.lynz` files, `lyn.json` and
 
 Studio, HMR and the Admin quick-login are development tools, so they only answer requests from your own computer. Open them as `http://127.0.0.1:8080` or `http://localhost:8080`. From your phone, through your LAN IP, or through a tunnel they answer `403`: that is a safety feature, not a bug. Some forwards can't be told from you, though: never open the dev server to others with `ssh -R`, `ngrok tcp` or a router's port forward ([why](studio.md#tunnels-and-proxies-in-front-of-lynz-serve)).
 
-`lynz new` also put a random `APP_SECRET` in `.env`. Treat it like a password: never commit `.env` (the generated `.gitignore` already excludes it) and never share it.
+`lynz new` also put a random `APP_KEY` in `.env`. Treat it like a password: never commit `.env` (the generated `.gitignore` already excludes it) and never share it.
 
 ---
 

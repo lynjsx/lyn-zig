@@ -89,7 +89,7 @@ With this layout, the `Add to Shared Cart` button of `ProductPage` above updates
 ## Step 2: A Context That Starts with a Value from the Server
 
 ```zig
-// app/setup.zig
+// app/boot.zig
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
     try s.app.contexts.provide("theme", .allow, theme);
     try s.app.contexts.provide("plan", .server_only, plan);

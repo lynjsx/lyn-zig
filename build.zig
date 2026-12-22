@@ -188,7 +188,26 @@ pub fn build(b: *std.Build) void {
     run_outbound.addFileArg(b.path("tests/outbound/fakes.mjs"));
     outbound_step.dependOn(&run_outbound.step);
 
+    // `lynz` as its users have it: it makes, builds and serves projects
+    const apps_options = b.addOptions();
+    apps_options.addOptionPath("lynz", exe.getEmittedBin());
+    const apps_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/apps_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = enable_sqlite,
+        .imports = &.{
+            .{ .name = "lyn", .module = lyn_mod },
+            .{ .name = "options", .module = apps_options.createModule() },
+        },
+    }) });
+    if (enable_sqlite) apps_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    const run_apps_tests = b.addRunArtifact(apps_tests);
+    // (what they start uses the sources of lyn-zig, which the step doesn't know of)
+    run_apps_tests.has_side_effects = true;
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
+    test_step.dependOn(&run_apps_tests.step);
     test_step.dependOn(examples_step);
     test_step.dependOn(&run_lynz_tests.step);
     test_step.dependOn(&run_mod_tests.step);
@@ -203,6 +222,9 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(&run_mod_tests.step);
     const lynz_step = b.step("lynz", "Run only the tests of a .lynz project, tests/lynz/app (its browser part needs node)");
     lynz_step.dependOn(&run_lynz_tests.step);
+
+    const apps_step = b.step("apps", "Run only the tests that make, build and serve projects with lynz");
+    apps_step.dependOn(&run_apps_tests.step);
 
     const fuzz_step = b.step("fuzz", "Run only the parser fuzz test");
     fuzz_step.dependOn(&run_fuzz_tests.step);
