@@ -187,6 +187,7 @@ pub const HttpServer = struct {
 
     fn serveStream(self: *HttpServer, stream: std.Io.net.Stream) void {
         defer stream.close(self.io);
+        const peer = peerAddress(stream) orelse return; // it is over already
         var conn: Conn = .{ .server = self, .stream = stream };
         self.addConn(&conn);
         defer self.removeConn(&conn);
@@ -236,7 +237,7 @@ pub const HttpServer = struct {
             const target_copy = arena.dupe(u8, http_req.head.target) catch break;
 
             var req = Request.init(arena, method_str, target_copy) catch break;
-            req.remote_ip = formatRemoteIp(arena, stream.socket.address) catch break;
+            req.remote_ip = formatRemoteIp(arena, peer) catch break;
 
             // A header that can't be kept ends the connection: without it a check could decide the wrong way
             var hit = http_req.iterateHeaders();
@@ -355,6 +356,20 @@ pub const HttpServer = struct {
 };
 
 const shutdownSocket = @import("../core/deadline.zig").shutdownSocket;
+
+/// The address that connected, or null when nobody can say: the connection is over already, or it is of another kind.
+/// Asked for here because std.Io says 127.0.0.1 for an address it can't read, which would make it the developer's (H-01).
+fn peerAddress(stream: std.Io.net.Stream) ?std.Io.net.IpAddress {
+    if (@import("builtin").os.tag == .windows) return stream.socket.address;
+    const posix = std.posix;
+    var addr: std.Io.Threaded.PosixAddress = undefined;
+    var len: posix.socklen_t = @sizeOf(std.Io.Threaded.PosixAddress);
+    if (posix.errno(posix.system.getpeername(stream.socket.handle, &addr.any, &len)) != .SUCCESS) return null;
+    return switch (addr.any.family) {
+        posix.AF.INET, posix.AF.INET6 => std.Io.Threaded.addressFromPosix(&addr),
+        else => null,
+    };
+}
 
 /// Formats the socket peer address (H-01/H-12). IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is shown as IPv4 so the
 /// loopback check and rate-limit keys see the real client; other IPv6 peers keep their own address.
@@ -562,6 +577,43 @@ fn deepPage(_: ?*anyopaque, req: *Request) !Response {
     for (0..7000) |_| n = node.el("div", &.{}, &.{n});
     const html = try node.render(req.allocator, n);
     return Response.htmlOwned(req.allocator, 200, html);
+}
+
+test "a connection without a known address is not served: it could pass for the developer's (H-01)" {
+    const io = std.testing.io;
+    const posix = std.posix;
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    var asked: usize = 0;
+    try app.use("count", struct {
+        fn count(ctx: ?*anyopaque, req: *Request, next: @import("middleware.zig").NextFn, next_ctx: ?*anyopaque) anyerror!Response {
+            @as(*usize, @ptrCast(@alignCast(ctx.?))).* += 1;
+            return next(next_ctx, req);
+        }
+    }.count, &asked);
+    var srv = HttpServer.init(std.testing.allocator, io, &app, .{});
+    const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try any.listen(io, .{});
+    defer listener.deinit(io);
+
+    for ([_]bool{ false, true }) |reset| {
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        var wbuf: [128]u8 = undefined;
+        var w = client.writer(io, &wbuf);
+        try w.interface.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        try w.interface.flush();
+        if (reset) {
+            const now = extern struct { onoff: c_int = 1, seconds: c_int = 0 }{};
+            try posix.setsockopt(client.socket.handle, posix.SOL.SOCKET, posix.SO.LINGER, std.mem.asBytes(&now));
+            client.close(io);
+        }
+        defer if (!reset) client.close(io);
+        const stream = try listener.accept(io);
+        const peer = peerAddress(stream);
+        try std.testing.expectEqual(reset, peer == null);
+        srv.serveStream(stream);
+        try std.testing.expectEqual(@as(usize, 1), asked);
+    }
 }
 
 test "a page that nests too deep fails with 500 and the server keeps serving (DC-17)" {

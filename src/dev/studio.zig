@@ -115,10 +115,10 @@ pub const Studio = struct {
 
     pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *Studio = @ptrCast(@alignCast(raw_ctx.?));
-        // Development only, and only for local requests: loopback peer, loopback Host (no DNS rebinding), no proxy
-        // forwarding headers, not cross-site (H-01). `App` never routes here in production.
+        // Development only, and only for local requests: loopback peer, loopback Host (no DNS rebinding), no header
+        // that names a visitor elsewhere, not cross-site (H-01). `App` never routes here in production.
         if (!self.enabled or self.app.production or !security.isDevRequestAllowed(req)) {
-            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn Studio is restricted to localhost in development mode\"}");
+            return security.devRefusalResponse(req, "Lyn Studio is restricted to localhost in development mode");
         }
 
         const sub = if (req.path.len >= 12) req.path[12..] else "";
@@ -1081,6 +1081,7 @@ test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP pari
 
     var local_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer local_req.deinit();
+    local_req.remote_ip = "127.0.0.1";
     var local_res = try Studio.handleHttp(&studio, &local_req);
     defer local_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), local_res.status);
@@ -1090,6 +1091,7 @@ test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP pari
 
     var html_req = try Request.init(allocator, "GET", "/_lyn/studio");
     defer html_req.deinit();
+    html_req.remote_ip = "127.0.0.1";
     var html_res = try Studio.handleHttp(&studio, &html_req);
     defer html_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), html_res.status);
@@ -1100,6 +1102,7 @@ test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP pari
     studio.services = &.{"analytics"};
     var svc_req = try Request.init(allocator, "GET", "/_lyn/studio/api/services");
     defer svc_req.deinit();
+    svc_req.remote_ip = "127.0.0.1";
     var svc_res = try Studio.handleHttp(&studio, &svc_req);
     defer svc_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), svc_res.status);
@@ -1123,6 +1126,7 @@ test "Studio's .env view hides the middle of a secret; the full value only throu
 
     var ov_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer ov_req.deinit();
+    ov_req.remote_ip = "127.0.0.1";
     var ov = try Studio.handleHttp(&stu, &ov_req);
     defer ov.deinit();
     try std.testing.expectEqual(@as(u16, 200), ov.status);
@@ -1134,6 +1138,7 @@ test "Studio's .env view hides the middle of a secret; the full value only throu
         fn reveal(st: *Studio, method: []const u8, key: []const u8, header: bool, site: ?[]const u8, want: []const u8) !u16 {
             var req = try Request.init(std.testing.allocator, method, "/_lyn/studio/api/env/reveal");
             defer req.deinit();
+            req.remote_ip = "127.0.0.1";
             try req.addHeader("Host", "localhost:8080");
             try req.addHeader("Content-Type", "application/json");
             if (header) try req.addHeader("X-Lyn-Studio", "1");
@@ -1170,6 +1175,7 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
 
     var rebind = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer rebind.deinit();
+    rebind.remote_ip = "127.0.0.1";
     try rebind.addHeader("Host", "evil.example:18731");
     var r1 = try Studio.handleHttp(&studio, &rebind);
     defer r1.deinit();
@@ -1177,6 +1183,7 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
 
     var proxied = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer proxied.deinit();
+    proxied.remote_ip = "127.0.0.1";
     try proxied.addHeader("Host", "localhost:8080");
     try proxied.addHeader("X-Forwarded-For", "203.0.113.5");
     var r2 = try Studio.handleHttp(&studio, &proxied);
@@ -1185,6 +1192,7 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
 
     var ok = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer ok.deinit();
+    ok.remote_ip = "127.0.0.1";
     try ok.addHeader("Host", "localhost:8080");
     var r3 = try Studio.handleHttp(&studio, &ok);
     defer r3.deinit();
@@ -1193,6 +1201,7 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
     app.production = true;
     var prod = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
     defer prod.deinit();
+    prod.remote_ip = "127.0.0.1";
     var r4 = try app.handle(&prod);
     defer r4.deinit();
     try std.testing.expect(r4.status == 404 or r4.status == 403);
@@ -1201,6 +1210,33 @@ test "Studio refuses DNS rebinding, proxied requests and production; dev error p
     const page = try renderDevErrorPage(allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
     defer allocator.free(page);
     try std.testing.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
+}
+
+test "a trusted proxy's word doesn't make a visitor the developer (H-01)" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var prof = Profiler.init(allocator);
+    defer prof.deinit();
+    var studio = Studio.init(allocator, &app, &prof);
+    defer studio.deinit();
+    app.mountStudio(Studio.handleHttp, &studio);
+    // Whoever is in the trusted range can write the header
+    for ([_]struct { []const u8, []const u8, []const u8, u16 }{
+        .{ "192.168.", "192.168.1.20", "127.0.0.1", 403 },
+        .{ "127.0.0.1", "127.0.0.1", "203.0.113.9", 403 },
+        .{ "127.0.0.1", "127.0.0.1", "127.0.0.1", 200 },
+    }) |case| {
+        app.trusted_proxies = &.{case[0]};
+        var req = try Request.init(allocator, "GET", "/_lyn/studio");
+        defer req.deinit();
+        req.remote_ip = case[1];
+        try req.addHeader("Host", "localhost:8080");
+        try req.addHeader("X-Forwarded-For", case[2]);
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expectEqual(case[3], res.status);
+    }
 }
 
 test "studio changes things only on POST, and keeps an edited component (H-43)" {
@@ -1221,6 +1257,7 @@ test "studio changes things only on POST, and keeps an edited component (H-43)" 
         fn run(st: *Studio, method: []const u8, path: []const u8, body: []const u8) !u16 {
             var req = try Request.init(std.testing.allocator, method, path);
             defer req.deinit();
+            req.remote_ip = "127.0.0.1";
             try req.addHeader("Host", "localhost:8080");
             if (body.len > 0) try req.addHeader("X-Lyn-Studio", "1");
             req.body = body;
@@ -1273,6 +1310,7 @@ test "Studio's read-only SQL can't change the database or its settings" {
     }) |case| {
         var req = try Request.init(allocator, "POST", "/_lyn/studio/api/db/query");
         defer req.deinit();
+        req.remote_ip = "127.0.0.1";
         try req.addHeader("Host", "localhost:8080");
         try req.addHeader("X-Lyn-Studio", "1");
         const body = try std.json.Stringify.valueAlloc(allocator, .{ .sql = case[0] }, .{});

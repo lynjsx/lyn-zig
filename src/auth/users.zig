@@ -259,7 +259,7 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);
 
     // Ten tries a minute for one account, however its name is written
-    for (0..10) |_| _ = try mgr.login_limiter.hit("login:127.0.0.1:ada@x.test", tries_account, 60, running.nowSec());
+    for (0..10) |_| _ = try mgr.login_limiter.hit("login::ada@x.test", tries_account, 60, running.nowSec());
     try std.testing.expectError(error.TooManyAttempts, attempt(&req, "ADA@x.test", "pass word 1"));
 }
 

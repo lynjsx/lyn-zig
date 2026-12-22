@@ -151,6 +151,11 @@ fn clientAddress(input: []const u8) !void {
     _ = lyn.security.hostWithoutPort(input);
     _ = lyn.security.isLoopbackHost(input);
     _ = lyn.request.isLoopbackAddress(input);
+    var req = try lyn.request.Request.init(allocator, "GET", "/");
+    defer req.deinit();
+    req.remote_ip = "127.0.0.1";
+    for ([_][]const u8{ "X-Forwarded-For", "Forwarded", "X-Forwarded-Host", "Host" }) |name| try req.addHeader(name, input);
+    _ = lyn.security.isDevRequestAllowed(&req);
 }
 
 const test_message: lyn.mail.Message = .{ .from = "a@example.com", .to = "b@example.com", .subject = "s", .html_body = "h", .text_body = "t" };

@@ -283,7 +283,7 @@ With that set:
 - `req.is_https` is `true` when the proxy says `X-Forwarded-Proto: https`, so HSTS is sent and the admin cookie gets `Secure`.
 - Rate limits (`//lyn:ratelimit`, the admin login limit) count per real client instead of putting every visitor in one bucket.
 
-Studio, `/_lyn/hmr` and the admin dev login refuse any request that carries proxy headers, so they never work through Caddy or Nginx. That is on purpose: they are local development tools.
+Studio, `/_lyn/hmr` and the admin dev login are local development tools: in development they refuse every visitor that a proxy says is elsewhere, whatever `trusted_proxies` is, and in production they are off. A proxy that passes on no address hides its visitors from this check, so never put one in front of a development server that others can reach ([what a proxy must send](studio.md#tunnels-and-proxies-in-front-of-lynz-serve)).
 
 ---
 
@@ -356,7 +356,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | --- | --- |
 | **Secrets must be at least 32 bytes.** `AuthManager.init`, `Mesh.init`, `ServiceAuth.issue`/`verify`, and `LocalDisk.temporaryUrl`/`verifyTemporaryUrl` return `error.WeakSecret` for shorter keys. `LocalDisk.signing_secret` has no default any more. | Generate keys with `openssl rand -hex 32` (in tests: `lyn.auth.randomSecretHex(io)`). Pass `.signing_secret` to every `LocalDisk`. ([Uploads & Storage](uploads-and-storage.md)) |
 | **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_SECRET`, or `lynz serve` exits with status `1`. Set `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
-| **Dev tools only answer local, unproxied requests.** Studio, `/_lyn/hmr` and the admin dev login check the socket peer, the `Host` header, proxy headers and `Origin`/`Sec-Fetch-Site`. | Open them as `localhost`, `127.0.0.1` or `[::1]`, not through a LAN IP, a tunnel or a custom hostname. ([Studio](studio.md)) |
+| **Dev tools only answer local, unproxied requests.** Studio, `/_lyn/hmr` and the admin dev login check the socket peer, the `Host` header, the headers in which tunnels and proxies name the visitor, and `Origin`/`Sec-Fetch-Site`. | Open them as `localhost`, `127.0.0.1` or `[::1]`, not through a LAN IP, a tunnel or a custom hostname. ([Studio](studio.md)) |
 | **Guards fail closed.** An RPC, route or admin item with `//lyn:auth <ability>` or `//lyn:permission` and no guard is denied (`401` without a user, `403` otherwise). | Register a guard with `app.rpc.setGuard(...)`; for admin items, `adm.attachAuth(...)`. ([Auth & Middleware](auth-and-middleware.md)) |
 | **`AdminPanel.io` must be set** for logins, or login fails with `error.AdminPanelIoRequired`. Admin sessions expire after 8 hours and logout ends them on the server. | `adm.io = io;` (`lynz serve` does this). ([Admin](admin.md)) |
 | **CSRF skip needs a real Bearer token.** Only `Authorization: Bearer <token of 16+ characters>` skips the `X-Lyn-Rpc` / same-origin check. | Clients that sent `Basic …` or a bare token must send `X-Lyn-Rpc: 1` or a Bearer token. ([Endpoints](endpoints.md)) |
@@ -466,7 +466,7 @@ You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_SEC
 
 ### 4. Studio or `/_lyn/hmr` answers `403` on a remote dev box
 
-Dev tools only answer requests from the same machine, with a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`) and no proxy headers. Use an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 devbox`) and open `http://localhost:8080`, instead of the LAN IP or a public tunnel URL.
+Dev tools only answer requests from the same machine, with a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`) and no header that names a visitor elsewhere. Use an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 devbox`) and open `http://localhost:8080`, instead of the LAN IP or a public tunnel URL.
 
 ### 5. Copying `zig-out/bin/my-app` without `public/`
 

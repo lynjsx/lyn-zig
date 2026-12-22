@@ -231,9 +231,10 @@ pub const Request = struct {
     headers: std.ArrayList(Header) = .empty,
     body: []const u8 = "",
     /// The socket peer address, or the client address from `X-Forwarded-For` when the peer is one of
-    /// `App.trusted_proxies` (H-12). Never taken from headers otherwise.
-    remote_ip: []const u8 = "127.0.0.1",
-    /// The socket peer address as accepted (before any trusted-proxy resolution).
+    /// `App.trusted_proxies` (H-12). Never taken from headers otherwise. Empty when nobody said it: such a request is
+    /// not a local one (`lyn.testing` says 127.0.0.1).
+    remote_ip: []const u8 = "",
+    /// The socket peer address as accepted (before any trusted-proxy resolution). `App` sets it from `remote_ip`.
     peer_ip: ?[]const u8 = null,
     /// The request arrived over HTTPS (set by `App` from `X-Forwarded-Proto` of a trusted proxy, or by a TLS server).
     is_https: bool = false,
@@ -394,7 +395,8 @@ pub const Request = struct {
     }
 
     /// The client is loopback: the socket peer, or the forwarded client when the peer is a trusted proxy.
-    /// Forwarding headers from untrusted peers never change this.
+    /// Forwarding headers from untrusted peers never change this. Not enough to know the developer by: a tunnel on this
+    /// computer is loopback too (see `security.isDevRequestAllowed`).
     pub fn isLoopback(self: *const Request) bool {
         return isLoopbackAddress(self.remote_ip);
     }
@@ -618,18 +620,13 @@ fn hexVal(c: u8) ?u8 {
     };
 }
 
-/// The socket peer is loopback: 127.0.0.0/8, ::1, or IPv4-mapped 127.x.
+/// An address of this computer: 127.0.0.0/8 or ::1, also written ::ffff:127.0.0.1. Only a whole address is one, not
+/// 127.1, 0177.0.0.1, 127.example.com or ::1%lo0.
 pub fn isLoopbackAddress(ip: []const u8) bool {
-    const clean = std.mem.trim(u8, ip, " []");
-    if (std.mem.eql(u8, clean, "::1") or std.mem.eql(u8, clean, "0:0:0:0:0:0:0:1")) return true;
-    const v4 = if (std.ascii.startsWithIgnoreCase(clean, "::ffff:")) clean[7..] else clean;
-    if (!std.mem.startsWith(u8, v4, "127.")) return false;
-    var it = std.mem.splitScalar(u8, v4, '.');
-    var n: usize = 0;
-    while (it.next()) |oct| : (n += 1) {
-        _ = std.fmt.parseInt(u8, oct, 10) catch return false;
-    }
-    return n == 4;
+    return switch (std.Io.net.IpAddress.parse(std.mem.trim(u8, ip, " \t"), 0) catch return false) {
+        .ip4 => |a| a.bytes[0] == 127,
+        .ip6 => |a| if (std.Io.net.Ip4Address.fromIp6(a)) |v4| v4.bytes[0] == 127 else std.mem.eql(u8, &a.bytes, &std.Io.net.Ip6Address.loopback(0).bytes),
+    };
 }
 
 test "request query, cookie, and multipart upload parsing + validation" {

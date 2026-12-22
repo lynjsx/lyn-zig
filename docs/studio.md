@@ -132,17 +132,39 @@ return lyn.Response.htmlOwned(req.allocator, 500, err_html);
 
 - **Strict Local-Only Enforcement**: On every single request, `Studio.handleHttp` checks that Studio is enabled, that `app.production` is off, and that the request really comes from your own machine:
   1. the socket peer is a loopback address (`127.x.x.x`, `::1`);
-  2. there are no proxy headers (`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `X-Forwarded-Host`), because a local reverse proxy would make every visitor look like `127.0.0.1`;
+  2. no header says that a tunnel or a proxy asks for somebody elsewhere (see [below](#tunnels-and-proxies-in-front-of-lynz-serve)): those run on your machine too, so all their visitors come from `127.0.0.1`;
   3. the `Host` header is `localhost`, `*.localhost`, `127.0.0.1` or `[::1]` (any port). This blocks **DNS rebinding**, where an evil web page makes its own domain point at `127.0.0.1` so your browser talks to Studio on its behalf;
   4. the browser does not report the request as cross-site (`Sec-Fetch-Site: cross-site`, or a foreign or `null` `Origin`).
 
-  Anything else (such as a remote IP like `203.0.113.5`) immediately receives HTTP `403 {"error":"Lyn Studio is restricted to localhost in development mode"}`. In production mode (`LYN_ENV=production` / `app.production = true`) the App does not route to Studio at all, even if it is mounted.
+  Anything else (such as a remote IP like `203.0.113.5`) immediately receives HTTP `403 {"error":"Lyn Studio is restricted to localhost in development mode"}`, with the name of the header that told, if one did. In production mode (`LYN_ENV=production` / `app.production = true`) the App does not route to Studio at all, even if it is mounted.
 - **CSRF Header on Mutations**: Every non-`GET`/`HEAD`/`OPTIONS` call under `/_lyn/studio/api/*` requires header `X-Lyn-Studio: 1` and passes `middleware.verifySameOrigin`.
 - **Automatic `.env` Redaction**: Any env key containing `SECRET`, `PASSWORD`, `PASS`, `TOKEN`, `KEY`, `PRIVATE`, `CREDENTIAL`, `DSN`, or `AUTH` has its middle hidden in `api/overview` (`sk_l••••••••3f9a`, or `••••••••` under 8 characters); the full value is never in it. Only `POST /_lyn/studio/api/env/reveal`, with the same `X-Lyn-Studio: 1` and same-origin checks as `db/query`, gives it (`GET` is `405`), and only for values loaded from `.env`, not the process environment.
 - **Hardened Headers**: Studio sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - **Changes Need `POST`**: every action that changes something answers `405` to a `GET`, so a link or an image can't trigger it.
 - **Read-Only SQL by Default**: `POST /_lyn/studio/api/db/query` rejects write queries (`INSERT`, `UPDATE`, `DELETE`, `DROP`) with HTTP `403` unless `allowWrite: true` is explicitly passed. So are `PRAGMA`s that set a value (`PRAGMA foreign_keys = OFF`), also behind `EXPLAIN`.
 - **Bounded Paging**: `?page=` values are capped at 1,000,000, so a huge page number can't overflow and crash the server.
+
+### Tunnels and proxies in front of `lynz serve`
+
+One rule (`lyn.security.isDevRequestAllowed(req)`) decides who is the developer, for Studio, `/_lyn/hmr`, the Admin Console without a password, its dev quick login, and `//lyn:auth` routes of an app without users. Visitors of a tunnel or proxy get your pages, and `403` for these tools.
+
+Every address in `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `X-Cluster-Client-IP`, `Fly-Client-IP`, `Forwarded` (`for=`) and headers whose names end like these (`X-Original-Forwarded-For`) has to be an address of your own machine, and every name in `X-Forwarded-Host` one of its names. What can't be read (`unknown`) counts as somebody elsewhere. `app.trusted_proxies` changes nothing here.
+
+A proxy on your machine that only you use keeps working if it sends the `Host` you typed and addresses of your machine. nginx:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+Apache sends `X-Forwarded-For` by itself, and needs `ProxyPreserveHost On`.
+
+**What Lyn can't detect:** whatever passes on no address looks exactly like your own browser, and opens these tools to all its visitors. Never put one of these in front of a dev server that others can reach:
+
+- raw TCP forwards: `ssh -R`, `ngrok tcp`, a port forwarded in your router;
+- a proxy that isn't set to pass the address on, such as nginx with only `proxy_pass`.
+
+To show somebody your app, use an HTTP tunnel such as ngrok or cloudflared, or run it in [production mode](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction). To use Studio on a remote machine yourself, `ssh -L` is fine: only you can connect to it.
 
 ---
 

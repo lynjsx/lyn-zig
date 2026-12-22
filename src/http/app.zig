@@ -568,6 +568,7 @@ test "App fails closed without a guard, sends default security headers, honours 
     app.trusted_proxies = &.{"127.0.0.1"};
     var req4 = try Request.init(allocator, "GET", "/");
     defer req4.deinit();
+    req4.remote_ip = "127.0.0.1";
     try req4.addHeader("X-Forwarded-For", "203.0.113.9");
     try req4.addHeader("X-Forwarded-Proto", "https");
     var res4 = try app.handle(&req4);

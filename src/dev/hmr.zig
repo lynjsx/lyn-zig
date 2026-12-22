@@ -497,7 +497,7 @@ pub const HmrHub = struct {
         const self: *HmrHub = @ptrCast(@alignCast(raw_ctx.?));
         // Development tooling: local requests only (H-01), same gate as Studio
         if (!security.isDevRequestAllowed(req)) {
-            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Lyn HMR is restricted to localhost in development mode\"}");
+            return security.devRefusalResponse(req, "Lyn HMR is restricted to localhost in development mode");
         }
         if (std.ascii.eqlIgnoreCase(req.method, "OPTIONS")) {
             var res = Response.noContent(req.allocator);
@@ -742,6 +742,7 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
     // 3. JSON polling response matches runtime/hmr.js schema {"code":"...","css":"..."}
     var poll_req = try Request.init(allocator, "GET", "/_lyn/hmr");
     defer poll_req.deinit();
+    poll_req.remote_ip = "127.0.0.1";
     var poll_res = try HmrHub.handleHttp(&hub, &poll_req);
     defer poll_res.deinit();
     try std.testing.expectEqual(@as(u16, 200), poll_res.status);
@@ -751,6 +752,7 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
     // 4. SSE Accept header returns retry: 1000 + default data: event matching EventSource.onmessage
     var sse_req = try Request.init(allocator, "GET", "/_lyn/hmr");
     defer sse_req.deinit();
+    sse_req.remote_ip = "127.0.0.1";
     try sse_req.addHeader("Accept", "text/event-stream");
     var sse_res = try HmrHub.handleHttp(&hub, &sse_req);
     defer sse_res.deinit();
@@ -787,12 +789,14 @@ test "HMR endpoint is local-only (H-01)" {
     try std.testing.expectEqual(@as(u16, 403), r1.status);
     var rebind = try Request.init(allocator, "GET", "/_lyn/hmr");
     defer rebind.deinit();
+    rebind.remote_ip = "127.0.0.1";
     try rebind.addHeader("Host", "evil.example");
     var r2 = try HmrHub.handleHttp(&hub, &rebind);
     defer r2.deinit();
     try std.testing.expectEqual(@as(u16, 403), r2.status);
     var local = try Request.init(allocator, "GET", "/_lyn/hmr");
     defer local.deinit();
+    local.remote_ip = "127.0.0.1";
     try local.addHeader("Host", "localhost:8080");
     var r3 = try HmrHub.handleHttp(&hub, &local);
     defer r3.deinit();

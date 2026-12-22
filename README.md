@@ -121,7 +121,7 @@ The standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn
 
 - `lynz serve` runs your app in development mode by default. Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_SECRET` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode (a `ReleaseSafe` build, as `lynz build` makes): Studio, HMR and debug output are off, and Admin needs `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH`.
 - `lynz new` writes a random `APP_SECRET` and a `.gitignore` that keeps `.env` out of Git.
-- Studio, HMR and the admin dev login only answer local, unproxied requests; guards, broadcast channels and admin abilities fail closed; bodies over the limit get `413`.
+- Studio, HMR and the admin dev login answer only you, at this computer, not visitors of a tunnel or proxy ([what Lyn can't detect](docs/studio.md#tunnels-and-proxies-in-front-of-lynz-serve)); guards, broadcast channels and admin abilities fail closed; bodies over the limit get `413`.
 - Upgrading an existing app? Read [Upgrading an Existing App (Security Hardening)](docs/standalone.md#upgrading-an-existing-app-security-hardening).
 - Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
 
