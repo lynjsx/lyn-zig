@@ -52,7 +52,7 @@ pub fn attempt(req: *Request, login_text: []const u8, password: []const u8) !boo
     var q = o.conn.table(o.table.table);
     defer q.deinit();
     _ = try q.where(o.table.login, .{ .text = name });
-    var res = q.limit(2).get(req.allocator) catch |err| switch (err) {
+    var res = q.limit(2).get(req.allocator) catch |err| switch (@as(anyerror, err)) {
         error.InvalidText => return false,
         else => return err,
     };

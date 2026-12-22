@@ -1082,7 +1082,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     const h = (try Host.create(allocator, io, spec, .{
         .environ = environ,
-        .hot = cmd == null and !hasFlag(args, "--no-hot"),
+        .hot = cmd == null and !hasFlag(args, "--no-hot") and flagValue(args, "--render") == null,
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
         .service = flagValue(args, "--service"),

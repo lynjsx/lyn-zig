@@ -16,6 +16,7 @@ const uikit = @import("../ui/uikit.zig");
 const files = @import("../core/files.zig");
 const runtime = @import("../runtime/embed.zig");
 const sync = @import("../core/sync.zig");
+const trace = @import("../core/trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Kit = uikit.Kit;
@@ -153,6 +154,9 @@ pub const Limited = struct {
     env: *const std.process.Environ.Map,
     ms: u64,
     bytes: usize,
+    /// A process group of its own, which ends as a whole. Not for a program that can't start others: that one ends with
+    /// the group that it is in.
+    group: bool = true,
 };
 
 pub const Done = struct { end: enum { ok, failed, time, bytes }, out: []const u8, err: []const u8 };
@@ -160,8 +164,9 @@ pub const Done = struct { end: enum { ok, failed, time, bytes }, out: []const u8
 /// Runs a program with a time limit and a limit on its output. What it started ends with it; and one of those that left its
 /// group, and holds on to the output, isn't waited for.
 pub fn limited(a: Allocator, io: std.Io, what: Limited) !Done {
-    var child = try std.process.spawn(io, .{ .argv = what.argv, .cwd = .{ .path = what.cwd }, .environ_map = what.env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .pgid = 0 });
+    var child = try std.process.spawn(io, .{ .argv = what.argv, .cwd = .{ .path = what.cwd }, .environ_map = what.env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .pgid = if (what.group) 0 else null });
     const pid = child.id.?;
+    const all = if (what.group) -pid else pid;
     var texts: [2]std.ArrayList(u8) = .{ .empty, .empty };
     var fds = [_]std.posix.pollfd{
         .{ .fd = child.stdout.?.handle, .events = std.posix.POLL.IN, .revents = 0 },
@@ -191,17 +196,17 @@ pub fn limited(a: Allocator, io: std.Io, what: Limited) !Done {
         }
     }
     // Its group, which is there also when the program itself is gone
-    if (stopped != null) std.posix.kill(-pid, .KILL) catch {};
+    if (stopped != null) std.posix.kill(all, .KILL) catch {};
     // (it closed its output and still runs: it has said what it had to say)
     var term: std.process.Child.Term = .{ .exited = 1 };
     if (stopped == null) {
-        var late: Late = .{ .pid = pid, .ms = @intCast(@min(until -| now(io), 2000)) };
+        var late: Late = .{ .pid = all, .ms = @intCast(@min(until -| now(io), 2000)) };
         const t = std.Thread.spawn(.{}, Late.watch, .{&late}) catch null;
         term = child.wait(io) catch .{ .exited = 1 };
         late.over.store(true, .release);
         if (t) |th| th.join();
     } else child.kill(io);
-    std.posix.kill(-pid, .KILL) catch {};
+    if (what.group) std.posix.kill(-pid, .KILL) catch {};
     return .{ .end = stopped orelse (if (term == .exited and term.exited == 0) .ok else .failed), .out = texts[0].items, .err = texts[1].items };
 }
 
@@ -216,7 +221,7 @@ const Late = struct {
             if (self.over.load(.acquire)) return;
             sync.sleepMs(20);
         }
-        if (!self.over.load(.acquire)) std.posix.kill(-self.pid, .KILL) catch {};
+        if (!self.over.load(.acquire)) std.posix.kill(self.pid, .KILL) catch {};
     }
 };
 
@@ -251,20 +256,20 @@ pub fn renderProfile(a: Allocator, exe: []const u8) ![]const u8 {
     , .{try quoted(a, exe)});
 }
 
-/// macOS: the compiler may read what it needs outside of the person's home, and in it only the folders that are given;
+/// macOS: the compiler may read what the system has, and in the folders of people only what is given;
 /// it writes to `writes` only, and asks nobody on the network. (A source can have the compiler put any file into the
 /// program.)
-pub fn buildProfile(a: Allocator, home: ?[]const u8, reads: []const []const u8, writes: []const []const u8) ![]const u8 {
+pub fn buildProfile(a: Allocator, homes: []const []const u8, reads: []const []const u8, writes: []const []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\")");
     for (writes) |w| try out.print(a, " (subpath {s})", .{try quoted(a, w)});
     try out.appendSlice(a, ")\n");
-    if (home) |h| if (h.len > 1) {
-        try out.print(a, "(deny file-read-data (subpath {s}))\n(allow file-read-data", .{try quoted(a, h)});
-        for (reads) |r| try out.print(a, " (subpath {s})", .{try quoted(a, r)});
-        for (writes) |w| try out.print(a, " (subpath {s})", .{try quoted(a, w)});
-        try out.appendSlice(a, ")\n");
-    };
+    try out.appendSlice(a, "(deny file-read-data");
+    for (homes) |h| try out.print(a, " (subpath {s})", .{try quoted(a, h)});
+    try out.appendSlice(a, ")\n(allow file-read-data");
+    for (reads) |r| try out.print(a, " (subpath {s})", .{try quoted(a, r)});
+    for (writes) |w| try out.print(a, " (subpath {s})", .{try quoted(a, w)});
+    try out.appendSlice(a, ")\n");
     try out.appendSlice(a, "(deny file-read-data (regex #\"/\\.env[^/]*$\"))\n");
     return out.items;
 }
@@ -273,7 +278,7 @@ const linux = std.os.linux;
 
 /// `lynz demo:run <program>`: becomes the demo's program, with limits that it can't lift again. Only comes back when that
 /// doesn't work.
-pub fn runConfined(a: Allocator, io: std.Io, exe: []const u8, env: *const std.process.Environ.Map) !void {
+pub fn runConfined(a: Allocator, io: std.Io, exe: []const u8, env: *const std.process.Environ.Map) anyerror!void {
     const posix = std.posix;
     const Limit = struct {
         fn set(what: posix.rlimit_resource, n: u64) !void {
@@ -371,4 +376,120 @@ fn seccompFilter() ?[]const Bpf {
         out = out ++ [_]Bpf{ .{ .code = equal, .jf = 1, .k = @intFromEnum(@field(linux.SYS, name)) }, .{ .code = answer, .k = allow } };
     };
     return out ++ [_]Bpf{.{ .code = answer, .k = refuse }};
+}
+
+const T = std.testing;
+
+/// `lynz`, as a script that does what the test wants to see handled.
+fn fake(box: *uikit.Sandbox, script: []const u8) ![]const u8 {
+    const a = box.arena.allocator();
+    try box.put("lynz", try std.mem.concat(a, u8, &.{ "#!/bin/sh\n", script }));
+    const at = try std.Io.Dir.cwd().realPathFileAlloc(T.io, try std.fs.path.join(a, &.{ box.dir, "lynz" }), a);
+    if (std.posix.system.chmod(try a.dupeSentinel(u8, at, 0), 0o755) != 0) return error.Chmod;
+    return at;
+}
+
+const demo_source = "const lyn = @import(\"lyn\");\npub fn Demo() lyn.Node {\n    return (<b>x</b>);\n}\n";
+
+test "a demo is made in a folder of its own, without the app's environment, once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var box: uikit.Sandbox = undefined;
+    const k = try box.init();
+    defer box.deinit();
+    const a = box.arena.allocator();
+    var env = std.process.Environ.Map.init(T.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("APP_KEY", "4711-app-key");
+    try env.put("AWS_SECRET_ACCESS_KEY", "4711-aws");
+    const lynz = try fake(&box,
+        \\echo "<html><body><p>`env | sort | tr '\n' ' '`</p><p>$*</p><p>`cat ui/components/component.lynz ui/components/demo.lynz | tr '<' '['`</p>"
+        \\echo '<script src="/_lyn/lyn.js?v=1" data-lyn-runtime></script></body></html>'
+        \\ls -ld . | cut -c1-10
+        \\date +%N >> "$4/runs"
+        \\
+    );
+    const html = try page(k, lynz, &env, "// the component\n", demo_source, "Card \"</script>\"");
+    try T.expect(std.mem.indexOf(u8, html, "4711") == null);
+    for ([_][]const u8{ "PATH=/usr/bin:/bin", "HOME=", "ZIG_GLOBAL_CACHE_DIR=", "demo:render ", "// the component", "drwx------", "<body style=\"margin:0;" }) |x| try T.expect(std.mem.indexOf(u8, html, x) != null);
+    try T.expect(std.mem.indexOf(u8, html, "src=\"/_lyn") == null and std.mem.indexOf(u8, html, "<script data-lyn-runtime>") != null);
+    // Made already: nothing runs for it (and another title is another page)
+    try T.expectEqualStrings(html, try page(k, null, null, "// the component\n", demo_source, "Card \"</script>\""));
+    _ = try page(k, lynz, &env, "// the component\n", demo_source, "Another");
+    try T.expectEqual(@as(usize, 2), std.mem.count(u8, try box.read(".lyn-cache/demo-zig/runs"), "\n"));
+    // Nothing of it stays in the temporary folder
+    const start = std.mem.indexOf(u8, html, "HOME=").? + 5;
+    const dir = html[start..std.mem.indexOfScalarPos(u8, html, start, ' ').?];
+    try T.expectEqual(null, files.kindOf(T.io, dir));
+
+    // The newest pages are kept
+    for (0..kept_pages + 4) |i| try box.put(try std.fmt.allocPrint(a, ".lyn-cache/studio-demos/{d}.html", .{i}), "x");
+    _ = try page(k, lynz, &env, "// a third one\n", demo_source, "Third");
+    var d = try std.Io.Dir.cwd().openDir(T.io, try std.fs.path.join(a, &.{ box.dir, ".lyn-cache/studio-demos" }), .{ .iterate = true });
+    defer d.close(T.io);
+    var it = d.iterate();
+    var n: usize = 0;
+    while (try it.next(T.io)) |_| n += 1;
+    try T.expectEqual(@as(usize, kept_pages), n);
+}
+
+test "a demo that doesn't work says why, and one is made at a time" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var box: uikit.Sandbox = undefined;
+    const k = try box.init();
+    defer box.deinit();
+    try box.expectRefused(500, "no component Demo", page(k, null, null, "", "pub fn Other() void {}\n", ""));
+    try box.expectRefused(500, "lynz serve", page(k, null, null, "", demo_source, ""));
+    try box.expectRefused(500, "/ui/components/demo.lynz:3: it's broken", page(k, try fake(&box, "echo \"$2/ui/components/demo.lynz:3: it's broken\" >&2; exit 1\n"), null, "", demo_source, ""));
+    try box.expectRefused(500, "says nothing", page(k, try fake(&box, "exit 3\n"), null, "", demo_source, ""));
+    try box.expectRefused(500, "more than 5 MB", page(k, try fake(&box, "exec yes 'a long line of text that comes again and again'\n"), null, "", demo_source, ""));
+    building.lock();
+    defer building.unlock();
+    try box.expectRefused(500, "Another demo", page(k, "/nonexistent/lynz", null, "", demo_source, ""));
+}
+
+test "a program with limits: its time, its output, and whatever it started" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = std.process.Environ.Map.init(T.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const sh = struct {
+        fn f(al: Allocator, e: *const std.process.Environ.Map, script: []const u8, ms: u64, group: bool) !Done {
+            return limited(al, T.io, .{ .argv = &.{ "/bin/sh", "-c", script }, .cwd = "/", .env = e, .ms = ms, .bytes = 100_000, .group = group });
+        }
+    }.f;
+    const began = trace.microseconds();
+    const both = try sh(a, &env, "echo out; echo err >&2", 5000, true);
+    try T.expect(both.end == .ok and std.mem.eql(u8, both.out, "out\n") and std.mem.eql(u8, both.err, "err\n"));
+    try T.expectEqual(.failed, (try sh(a, &env, "exit 2", 5000, true)).end);
+    try T.expectEqual(.time, (try sh(a, &env, "sleep 100", 200, true)).end);
+    try T.expectEqual(.time, (try sh(a, &env, "exec sleep 100", 200, false)).end);
+    try T.expectEqual(.bytes, (try sh(a, &env, "exec yes", 5000, false)).end);
+    // It closes its output and goes on: it has nothing more to say
+    try T.expectEqual(.failed, (try sh(a, &env, "exec >&- 2>&-; exec sleep 100", 5000, true)).end);
+    // What it leaves behind ends too
+    const left = try sh(a, &env, "sleep 100 >/dev/null 2>&1 & echo $!", 5000, true);
+    try T.expectEqual(.ok, left.end);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, left.out, "\n"), 10);
+    for (0..200) |_| {
+        if (std.posix.system.kill(pid, @fromBackingInt(0)) != 0) break;
+        sync.sleepMs(10);
+    } else return error.StillThere;
+    // A child in a session of its own, with the output still open: nobody waits for it
+    const away = try sh(a, &env, "perl -e 'use POSIX; exit if fork; setsid(); print \"$$\\n\"; $|=1; print \"\"; sleep 30' ", 500, true);
+    if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, away.out, "\n"), 10)) |p| std.posix.kill(p, .KILL) catch {} else |_| {}
+    try T.expect((trace.microseconds() - began) / 1000 < 15_000);
+}
+
+test "what the sandboxes say" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try renderProfile(a, "/tmp/a \"b\"\\c");
+    try T.expect(std.mem.indexOf(u8, r, "(deny default)") != null and std.mem.indexOf(u8, r, "(allow process-exec (literal \"/tmp/a \\\"b\\\"\\\\c\"))") != null);
+    const b = try buildProfile(a, &.{"/Users"}, &.{"/Users/x/lyn"}, &.{"/private/tmp/d"});
+    for ([_][]const u8{ "(deny network*)", "(deny file-write*)", "(deny file-read-data (subpath \"/Users\"))", "(subpath \"/Users/x/lyn\") (subpath \"/private/tmp/d\"))" }) |x| try T.expect(std.mem.indexOf(u8, b, x) != null);
 }

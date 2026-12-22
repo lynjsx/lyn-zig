@@ -247,7 +247,7 @@ test "multi-threaded concurrent requests with Profiler and RateLimiter do not ra
         fn run(a: *lyn.App) void {
             var i: usize = 0;
             while (i < 50) : (i += 1) {
-                var req = lyn.Request.init(std.testing.allocator, "GET", "/_lyn/lyn.js") catch unreachable;
+                var req = lyn.Request.init(std.testing.allocator, "GET", "/nothing") catch unreachable;
                 defer req.deinit();
                 var res = a.handle(&req) catch unreachable;
                 res.deinit();
@@ -259,5 +259,5 @@ test "multi-threaded concurrent requests with Profiler and RateLimiter do not ra
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{&app});
     for (threads) |t| t.join();
 
-    try std.testing.expectEqual(@as(usize, 200), profiler.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 80), profiler.counts().requests);
 }

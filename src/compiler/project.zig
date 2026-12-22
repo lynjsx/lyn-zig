@@ -45,6 +45,8 @@ pub const ProjectScan = struct {
     diagnostics: std.ArrayList(jsx.Diagnostic) = .empty,
     /// Each file's path in the sources folder ("pages/index.lynz")
     rels: std.ArrayList([]u8) = .empty,
+    /// How many `.lynz` files the last `emitApp` found changed
+    changed: usize = 0,
     /// The generated Zig and JavaScript (`scan` only)
     gen: ?codegen.Result = null,
     gen_arena: ?*std.heap.ArenaAllocator = null,
@@ -331,9 +333,14 @@ pub const ProjectScan = struct {
         const app_dir = if (opts.out_dir) |d| try self.allocator.dupe(u8, d) else try std.fs.path.join(self.allocator, &.{ self.root, self.config.cache_dir, "app" });
         errdefer self.allocator.free(app_dir);
 
-        // gen/ and src/ from scratch: a file that is gone must not stay
         const gen_dir = try std.fs.path.join(a, &.{ app_dir, "gen" });
         const src_dir = try std.fs.path.join(a, &.{ app_dir, "src" });
+        self.changed = 0;
+        for (self.rels.items, self.sources_owned.items) |rel, now| {
+            const before = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ src_dir, rel }), a, .limited(8 * 1024 * 1024)) catch "";
+            if (!std.mem.eql(u8, before, now)) self.changed += 1;
+        }
+        // gen/ and src/ from scratch: a file that is gone must not stay
         cwd.deleteTree(io, gen_dir) catch {};
         cwd.deleteTree(io, src_dir) catch {};
         try cwd.createDirPath(io, gen_dir);

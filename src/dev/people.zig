@@ -116,7 +116,7 @@ pub const People = struct {
         if (id != null) try sql.print(a, " AND CAST({s} AS TEXT) = ?", .{try inspect.quoted(a, src.id)});
         try sql.print(a, " ORDER BY {s} LIMIT {d}", .{ try inspect.quoted(a, src.id), limit });
         const args: []const db_mod.Value = if (id) |want| &.{.{ .text = want }} else &.{};
-        const rows = src.conn.query(a, sql.items, args) catch |err| switch (err) {
+        const rows = src.conn.query(a, sql.items, args) catch |err| switch (@as(anyerror, err)) {
             error.InvalidText => return &.{},
             else => return err,
         };
