@@ -59,7 +59,7 @@ zig build && zig build test
 Expected output:
 
 ```text
-lynz v0.6.0 (Zig 0.17.1)
+lynz v0.7.0 (Zig 0.17.1)
 ```
 
 What just happened?

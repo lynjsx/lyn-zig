@@ -34,6 +34,9 @@ pub const Options = struct {
     timeout_ms: i64 = 10_000,
 };
 
+/// A file open in the editor: its text counts, not what is on disk (it may not be saved, or not be there yet)
+pub const Open = struct { path: []const u8, text: []const u8 };
+
 pub const Outcome = struct {
     diags: []const Diag = &.{},
     /// zig couldn't be started: nothing of Zig's was checked
@@ -74,8 +77,9 @@ pub fn projectRoot(arena: std.mem.Allocator, io: std.Io, file: []const u8) !?[]c
     return null;
 }
 
-/// Checks the page `text` (the open document `uri`). Everything lives in `arena`.
-pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u8, text: []const u8) !Outcome {
+/// Checks the page `text` (the open document `uri`); the project's other files as `open` has them, else from disk.
+/// Everything lives in `arena`.
+pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u8, text: []const u8, open: []const Open) !Outcome {
     const path = (try uriPath(arena, uri)) orelse uri;
 
     // The project's sources, with this page as the editor has it
@@ -106,11 +110,21 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u
                     if (count > 5000) break;
                 }
             } else |_| {}
-            var have_own = false;
-            for (rels.items) |r| if (std.mem.eql(u8, r, own_rel)) {
-                have_own = true;
-            };
-            if (!have_own) try rels.append(arena, own_rel);
+            // This page, and files open in the editor that aren't saved yet
+            var extra: std.ArrayList([]const u8) = .empty;
+            try extra.append(arena, own_rel);
+            for (open) |o| {
+                if (!std.mem.endsWith(u8, o.path, ".lynz") or !std.mem.startsWith(u8, o.path, src_root) or o.path.len <= src_root.len + 1 or !std.fs.path.isSep(o.path[src_root.len])) continue;
+                const rel = try arena.dupe(u8, o.path[src_root.len + 1 ..]);
+                std.mem.replaceScalar(u8, rel, '\\', '/');
+                try extra.append(arena, rel);
+            }
+            for (extra.items) |e| {
+                const known = for (rels.items) |r| {
+                    if (std.mem.eql(u8, r, e)) break true;
+                } else false;
+                if (!known) try rels.append(arena, e);
+            }
             std.mem.sort([]const u8, rels.items, {}, struct {
                 fn lt(_: void, x: []const u8, y: []const u8) bool {
                     return std.mem.lessThan(u8, x, y);
@@ -123,7 +137,9 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u
                     continue;
                 }
                 const full = try std.fs.path.join(arena, &.{ src_root, rel });
-                const content = std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(8 * 1024 * 1024)) catch continue;
+                const content = for (open) |o| {
+                    if (std.mem.eql(u8, o.path, full)) break o.text;
+                } else std.Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(8 * 1024 * 1024)) catch continue;
                 try sources.append(arena, .{ .path = full, .rel = rel, .src = content });
             }
         }
@@ -239,6 +255,31 @@ pub fn semanticCheck(arena: std.mem.Allocator, io: std.Io, opts: Options, lyn_ro
         try lines.append(arena, '\n');
     }
     return mapErrors(arena, rel_zig, lines.items, text, gen.files[idx].code);
+}
+
+/// The UTF-16 units of `bytes` (LSP counts columns so; Zig and Lyn count bytes); a cut UTF-8 sequence counts once.
+fn utf16Len(bytes: []const u8) usize {
+    var n: usize = 0;
+    for (bytes) |c| {
+        if (c & 0xC0 == 0x80) continue;
+        n += if (c >= 0xF0) 2 else 1;
+    }
+    return n;
+}
+
+/// `diags` with their columns (bytes of a line of `text`) in UTF-16 units, as an editor counts them.
+pub fn utf16Columns(arena: std.mem.Allocator, text: []const u8, diags: []const Diag) ![]const Diag {
+    const lines = try splitLines(arena, text);
+    const out = try arena.dupe(Diag, diags);
+    for (out) |*d| {
+        if (d.line >= lines.len) continue;
+        const l = lines[d.line];
+        const col = utf16Len(l[0..@min(d.col, l.len)]) + (d.col -| l.len);
+        const end = utf16Len(l[0..@min(d.end_col, l.len)]) + (d.end_col -| l.len);
+        d.col = col;
+        d.end_col = @max(end, col + 1);
+    }
+    return out;
 }
 
 fn isIdentStart(c: u8) bool {
@@ -399,4 +440,41 @@ test "mapErrors: a name in markup goes to the line the markup had; code after th
     try std.testing.expectEqual(@as(?usize, 4), columnOf("a + nosuch", "nosuch"));
     try std.testing.expectEqualStrings("/a b/c.lynz", (try uriPath(a, "file:///a%20b/c.lynz")).?);
     try std.testing.expectEqual(@as(?[]const u8, null), try uriPath(a, "untitled:Untitled-1"));
+}
+
+test "mapErrors: a name quoted in the message, a line it can't place, the same error twice" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The generated line differs from the page's, and Zig points at no name: the name it quotes is looked up
+    const text = "pub fn P() lyn.Node {\n    return (<p>{count}</p>);\n}\n";
+    const code = "pub fn P() lyn.Node {\n    return (lyn.node.el(\"p\", &.{}, &.{lyn.lynz.child((count))}));\n}\n";
+    const d = try mapErrors(a, "/t/f.zig", "/t/f.zig:2:12: error: unused 'count' here\n/t/f.zig:2:12: error: unused 'count' here\n", text, code);
+    try std.testing.expectEqual(@as(usize, 1), d.len);
+    try std.testing.expectEqual(@as(usize, 1), d[0].line);
+    try std.testing.expectEqual(@as(usize, 16), d[0].col);
+    try std.testing.expectEqual(@as(usize, 21), d[0].end_col);
+    // Nothing to look up: the whole line, from its first character that isn't blank
+    const e = try mapErrors(a, "/t/f.zig", "/t/f.zig:2:12: error: something is wrong\nnot a message\n/t/f.zig:x:1: error: no line\n/t/f.zig:0:1: error: line 0\n", text, code);
+    try std.testing.expectEqual(@as(usize, 1), e.len);
+    try std.testing.expectEqual(@as(usize, 4), e[0].col);
+    try std.testing.expectEqual(text.len - "\n}\n".len - "pub fn P() lyn.Node {\n".len, e[0].end_col);
+}
+
+test "utf16Columns: bytes become UTF-16 units; past the line and past the text stay put" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = "a\u{e9}\u{1F642}x\r\nsecond\n";
+    const in = [_]Diag{
+        .{ .line = 0, .col = 7, .end_col = 8, .severity = 1, .code = "", .source = "", .message = "" },
+        .{ .line = 1, .col = 8, .end_col = 9, .severity = 1, .code = "", .source = "", .message = "" },
+        .{ .line = 9, .col = 3, .end_col = 3, .severity = 1, .code = "", .source = "", .message = "" },
+    };
+    const out = try utf16Columns(a, text, &in);
+    try std.testing.expectEqual(@as(usize, 4), out[0].col);
+    try std.testing.expectEqual(@as(usize, 5), out[0].end_col);
+    try std.testing.expectEqual(@as(usize, 8), out[1].col);
+    try std.testing.expectEqual(@as(usize, 9), out[1].end_col);
+    try std.testing.expectEqual(@as(usize, 3), out[2].col);
 }
