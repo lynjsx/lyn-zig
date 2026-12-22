@@ -567,7 +567,7 @@ fn isWeb(url: []const u8) bool {
     const rest = for ([_][]const u8{ "https://", "http://" }) |s| {
         if (std.mem.startsWith(u8, url, s)) break url[s.len..];
     } else return false;
-    if (rest.len == 0 or !std.ascii.isAlphanumeric(rest[0]) and rest[0] < 0x80) return false;
+    if (rest.len == 0 or (!std.ascii.isAlphanumeric(rest[0]) and rest[0] < 0x80)) return false;
     for (url) |c| if (c <= 0x20 or c == 0x7f or std.mem.indexOfScalar(u8, "<>\"'`\\", c) != null) return false;
     return true;
 }
