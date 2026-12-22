@@ -503,7 +503,7 @@ const Call = struct {
 
     fn dbRows(self: Call) anyerror!Response {
         const conn = try self.needDb();
-        const name = self.req.queryParam("table") orelse "";
+        const name = self.req.query("table") orelse "";
         for (try inspect.names(self.a, conn)) |n| {
             if (std.mem.eql(u8, n, name)) break;
         } else return self.no(404, "Unknown table", .{});
@@ -522,7 +522,7 @@ const Call = struct {
 
     /// (`0` and what isn't a number are the first page, as in lyn-php.)
     fn numberParam(self: Call, name: []const u8, default: usize, most: usize) !usize {
-        const given = self.req.queryParam(name) orelse return default;
+        const given = self.req.query(name) orelse return default;
         return std.math.clamp(std.fmt.parseInt(usize, given, 10) catch 1, 1, most);
     }
 
@@ -597,12 +597,28 @@ const Call = struct {
     /// The JSON of a job, or its text when it is none.
     fn parsed(self: Call, text: ?[]const u8) Value {
         const t = text orelse return .null;
-        return std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch .{ .string = t };
+        return self.exact(std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t }) catch .{ .string = t };
+    }
+
+    /// Numbers that JavaScript would round go to the page as a text.
+    fn exact(self: Call, v: Value) error{OutOfMemory}!Value {
+        switch (v) {
+            .integer => |n| return inspect.wholeNumber(self.a, n),
+            .number_string => |n| return .{ .string = n },
+            .array => |l| for (l.items) |*x| {
+                x.* = try self.exact(x.*);
+            },
+            .object => |o| for (o.values()) |*x| {
+                x.* = try self.exact(x.*);
+            },
+            else => {},
+        }
+        return v;
     }
 
     fn jobs(self: Call) anyerror!Response {
         const none = &[_]Value{};
-        const q = self.s.queue orelse return self.ok(.{ .connected = self.s.db != null, .initialized = false, .stats = Value.null, .jobs = none, .failed = none, .progress = none });
+        const q = self.s.queue orelse return self.ok(.{ .connected = self.s.db != null, .initialized = false, .stats = @as(Value, .null), .jobs = none, .failed = none, .progress = none });
         const Job = struct { id: u64, queue: []const u8, name: []const u8, payload: Value, attempts: u32, maxAttempts: u32, priority: i32, availableAt: i64, reservedAt: ?i64, reservedBy: ?[]const u8, uniqueKey: ?[]const u8, lastError: ?[]const u8, createdAt: i64 };
         const Failed = struct { id: u64, queue: []const u8, name: []const u8, payload: []const u8, attempts: u32, exception_class: []const u8, error_message: []const u8, trace: ?[]const u8 = null, failed_at: i64 };
         const Progress = struct { jobId: u64, queue: []const u8, name: []const u8, status: []const u8, progress: u8, message: []const u8, result: Value, @"error": ?[]const u8, updatedAt: i64 };
@@ -701,7 +717,7 @@ const Call = struct {
     }
 
     fn param(self: Call, name: []const u8, default: []const u8) []const u8 {
-        const v = std.mem.trim(u8, self.req.queryParam(name) orelse "", " \t\r\n");
+        const v = std.mem.trim(u8, self.req.query(name) orelse "", " \t\r\n");
         return if (v.len > 0) v else default;
     }
 
