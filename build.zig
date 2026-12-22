@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_sqlite", enable_sqlite);
-    build_options.addOption([]const u8, "version", "0.6.0");
+    build_options.addOption([]const u8, "version", "0.7.0");
 
     const assets_mod = b.createModule(.{
         .root_source_file = b.path("runtime/assets.zig"),
@@ -209,6 +209,51 @@ pub fn build(b: *std.Build) void {
 
     const parity_step = b.step("parity", "Run only the server/browser parity test (needs node)");
     parity_step.dependOn(&run_parity_tests.step);
+
+    // `zig build coverage`: the tests once more, each under kcov (Linux, macOS), which notes the lines of src/ they
+    // reach; the merged report goes to zig-out/coverage/merged (index.html, coverage.json), and fewer lines than
+    // -Dcoverage-min percent is an error (the default: what CI reached for v0.7.0, 85.66%, rounded down). Zig compiles
+    // only what is used, so a function nothing calls isn't counted.
+    const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 85)") orelse "85";
+    const coverage_step = b.step("coverage", "Run the tests under kcov and check the line coverage of src/ (needs kcov)");
+    const merge = b.addSystemCommand(&.{ "kcov", "--merge", "zig-out/coverage/merged" });
+    merge.has_side_effects = true;
+    var previous: ?*std.Build.Step = null;
+    for ([_]struct { []const u8, *std.Build.Module }{
+        .{ "unit", lyn_mod },                      .{ "cli", exe.root_module },
+        .{ "e2e", e2e_tests.root_module },         .{ "parity", parity_tests.root_module },
+        .{ "runtime", runtime_tests.root_module }, .{ "fuzz", fuzz_tests.root_module },
+        .{ "lynz", lynz_tests.root_module },
+    }) |entry| {
+        // Built by LLVM: kcov reads its debug info (that of Zig's own x86_64 backend gives it no lines)
+        const t = .{ entry[0], b.addTest(.{ .name = entry[0], .root_module = entry[1], .use_llvm = true }) };
+        const out = b.fmt("zig-out/coverage/{s}", .{t[0]});
+        // (kcov wants the folder to be there, and src/ in full)
+        const run = b.addSystemCommand(&.{ "sh", "-c", "mkdir -p \"$1\" && exec kcov --clean --include-path=\"$(pwd)/src\" \"$1\" \"$2\"", "kcov", out });
+        run.addArtifactArg(t[1]);
+        run.has_side_effects = true;
+        if (b.graph.host.result.os.tag == .macos) {
+            // kcov reads the lines from a .dSYM on macOS
+            const dsym = b.addSystemCommand(&.{"dsymutil"});
+            dsym.addArtifactArg(t[1]);
+            dsym.has_side_effects = true;
+            run.step.dependOn(&dsym.step);
+        }
+        // one at a time: the tests use the same ports and folders
+        if (previous) |p| run.step.dependOn(p);
+        previous = &run.step;
+        merge.addArg(out);
+    }
+    merge.step.dependOn(previous.?);
+    const cov_check = b.addRunArtifact(b.addExecutable(.{ .name = "coverage-check", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/coverage.zig"),
+        .target = b.graph.host,
+    }) }));
+    cov_check.addArg("zig-out/coverage/merged/kcov-merged/coverage.json");
+    cov_check.addArg(coverage_min);
+    cov_check.has_side_effects = true;
+    cov_check.step.dependOn(&merge.step);
+    coverage_step.dependOn(&cov_check.step);
 }
 
 /// The `main.zig` of the app `lynz compile <project> --app-out` writes for a `.lynz` project.

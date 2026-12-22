@@ -186,7 +186,7 @@ pub const LspServer = struct {
 
         if (std.mem.eql(u8, method, "initialize")) {
             return try self.buildResponse(allocator, id_val,
-                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.6.0"}}
+                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.7.0"}}
             );
         }
 
@@ -226,7 +226,11 @@ pub const LspServer = struct {
                 self.allocator.free(old.key);
                 self.allocator.free(old.value);
             }
-            return null;
+            // What was shown for it goes, and a semantic check still running for it publishes nothing
+            self.state_mu.lock();
+            if (self.generations.getPtr(uri)) |g| g.* += 1;
+            self.state_mu.unlock();
+            return try renderDiagnostics(allocator, uri, &.{});
         }
 
         if (std.mem.eql(u8, method, "textDocument/hover")) {
@@ -284,8 +288,13 @@ pub const LspServer = struct {
         var wbuf: [8192]u8 = undefined;
         var stdin_r: std.Io.File.Reader = .init(.stdin(), io, &rbuf);
         var stdout_w: std.Io.File.Writer = .init(.stdout(), io, &wbuf);
+        try self.serve(&stdin_r.interface, &stdout_w.interface);
+    }
+
+    /// The event loop over any reader and writer: messages until the input ends or `exit` after `shutdown`.
+    pub fn serve(self: *LspServer, in: *std.Io.Reader, out: *std.Io.Writer) !void {
         self.out_mu.lock();
-        self.out = &stdout_w.interface;
+        self.out = out;
         self.out_mu.unlock();
         defer {
             self.out_mu.lock();
@@ -296,7 +305,7 @@ pub const LspServer = struct {
         while (true) {
             var content_len: usize = 0;
             while (true) {
-                const line_opt = stdin_r.interface.takeDelimiter('\n') catch return;
+                const line_opt = in.takeDelimiter('\n') catch return;
                 const line = line_opt orelse return;
                 const trimmed = std.mem.trimEnd(u8, line, "\r\n");
                 if (trimmed.len == 0) break;
@@ -309,15 +318,15 @@ pub const LspServer = struct {
 
             const body = try self.allocator.alloc(u8, content_len);
             defer self.allocator.free(body);
-            stdin_r.interface.readSliceAll(body) catch return;
+            in.readSliceAll(body) catch return;
 
-            self.input_pending = stdin_r.interface.bufferedLen() > 0;
+            self.input_pending = in.bufferedLen() > 0;
             if (try self.handleMessage(self.allocator, body)) |reply| {
                 defer self.allocator.free(reply);
                 self.out_mu.lock();
                 defer self.out_mu.unlock();
-                try stdout_w.interface.print("Content-Length: {d}\r\n\r\n{s}", .{ reply.len, reply });
-                try stdout_w.interface.flush();
+                try out.print("Content-Length: {d}\r\n\r\n{s}", .{ reply.len, reply });
+                try out.flush();
             }
             if (self.shutdown_requested and std.mem.indexOf(u8, body, "\"exit\"") != null) break;
         }
@@ -367,7 +376,7 @@ pub const LspServer = struct {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const diags = try self.fastDiagnostics(arena, uri, text, ask_zig);
+        const diags = try host.utf16Columns(arena, text, try self.fastDiagnostics(arena, uri, text, ask_zig));
         if (semantic and ask_zig) self.startSemantic(uri, text, diags);
         return renderDiagnostics(allocator, uri, diags);
     }
@@ -394,7 +403,15 @@ pub const LspServer = struct {
         if (!ask_zig) return out.items;
         // Code Lyn can't read is no Zig yet: what Zig would say of it follows from Lyn's error
         if (compiled.hasErrors()) return out.items;
-        const outcome = host.check(arena, io, self.host_opts, uri, text) catch return out.items;
+        // The project's other files as the editor has them
+        var open: std.ArrayList(host.Open) = .empty;
+        var docs = self.documents.iterator();
+        while (docs.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, uri)) continue;
+            const p = (host.uriPath(arena, e.key_ptr.*) catch null) orelse continue;
+            try open.append(arena, .{ .path = p, .text = e.value_ptr.* });
+        }
+        const outcome = host.check(arena, io, self.host_opts, uri, text, open.items) catch return out.items;
         if (outcome.zig_missing and !self.zig_missing_logged) {
             self.zig_missing_logged = true;
             std.debug.print("lynz lsp: could not run `{s}` (set ZIG to the zig executable): Zig's own errors are not checked\n", .{self.host_opts.zig_exe});
@@ -480,7 +497,7 @@ pub const LspServer = struct {
         if (now != job.generation) return; // the page changed since: its next save checks it again
         var all: std.ArrayList(host.Diag) = .empty;
         all.appendSlice(a, job.fast) catch return;
-        all.appendSlice(a, found) catch return;
+        all.appendSlice(a, host.utf16Columns(a, job.text, found) catch return) catch return;
         const note = renderDiagnostics(a, job.uri, all.items) catch return;
         self.out_mu.lock();
         defer self.out_mu.unlock();
@@ -705,4 +722,350 @@ test "LSP semantic check: zig build check of the project finds a type error of t
     try std.testing.expect(std.mem.indexOf(u8, found[0].message, "expected type") != null);
     // what isn't on disk is not checked (the lines would not match)
     try std.testing.expectEqual(@as(usize, 0), (try host.semanticCheck(ar.allocator(), io, fx.lsp.host_opts, lyn_root, build_options.enable_sqlite, fx.uri, HostFixture.clean)).len);
+}
+
+/// A didOpen/didChange/didSave/didClose message for `uri` (the caller frees)
+fn docMessage(method: []const u8, uri: []const u8, text: ?[]const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer w.deinit();
+    var jw: std.json.Stringify = .{ .writer = &w.writer };
+    if (std.mem.eql(u8, method, "textDocument/didChange")) {
+        try jw.write(.{ .jsonrpc = "2.0", .method = method, .params = .{ .textDocument = .{ .uri = uri, .version = 2 }, .contentChanges = .{.{ .text = text.? }} } });
+    } else if (text) |t| {
+        try jw.write(.{ .jsonrpc = "2.0", .method = method, .params = .{ .textDocument = .{ .uri = uri, .languageId = "lynz", .version = 1, .text = t } } });
+    } else {
+        try jw.write(.{ .jsonrpc = "2.0", .method = method, .params = .{ .textDocument = .{ .uri = uri } } });
+    }
+    return w.toOwnedSlice();
+}
+
+/// What the server publishes for a message, parsed (the caller deinits)
+fn send(lsp: *LspServer, method: []const u8, uri: []const u8, text: ?[]const u8) !std.json.Parsed(std.json.Value) {
+    const a = std.testing.allocator;
+    const msg = try docMessage(method, uri, text);
+    defer a.free(msg);
+    const reply = (try lsp.handleMessage(a, msg)).?;
+    defer a.free(reply);
+    return std.json.parseFromSlice(std.json.Value, a, reply, .{});
+}
+
+fn messageOf(d: std.json.Value) []const u8 {
+    return d.object.get("message").?.string;
+}
+
+test "LSP asks Zig: the other files of the project as the editor has them, also before they are saved" {
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try fx.tmp.dir.createDirPath(io, "ui/components");
+    const badge = "const lyn = @import(\"lyn\");\npub fn Badge(label: []const u8) lyn.Node {\n    return (<span>{label}</span>);\n}\n";
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ui/components/Badge.lynz", .data = badge });
+    const uses = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<Badge label=\"a\" /><Pill label=\"b\" /><Fresh />");
+    defer a.free(uses);
+
+    // Pill is in no file yet: a mistake Lyn finds in the project (and so Zig isn't asked)
+    var before = try fx.open(uses);
+    defer before.deinit();
+    if (fx.lsp.zig_missing_logged) return error.SkipZigTest;
+    try std.testing.expect(diagsOf(before).len >= 1);
+    try std.testing.expectEqualStrings("lynz", diagsOf(before)[0].object.get("source").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(before)[0]), "<Pill>") != null);
+    try std.testing.expectEqual(@as(i64, 10), startOf(diagsOf(before)[0]).line);
+
+    // Badge.lynz gets Pill in the editor, and a new file, not saved, has Fresh
+    const badge_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lynz", .{fx.root});
+    defer a.free(badge_uri);
+    const fresh_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Fresh.lynz", .{fx.root});
+    defer a.free(fresh_uri);
+    var b1 = try send(&fx.lsp, "textDocument/didOpen", badge_uri, badge ++ "pub fn Pill(label: []const u8) lyn.Node {\n    return (<b>{label}</b>);\n}\n");
+    defer b1.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(b1).len);
+    var f1 = try send(&fx.lsp, "textDocument/didOpen", fresh_uri, "const lyn = @import(\"lyn\");\npub fn Fresh() lyn.Node {\n    return (<i>new</i>);\n}\n");
+    defer f1.deinit();
+    var after = try fx.open(uses);
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(after).len);
+
+    // Closed without saving: what is on disk counts again
+    var c1 = try send(&fx.lsp, "textDocument/didClose", badge_uri, null);
+    defer c1.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(c1).len);
+    var c2 = try send(&fx.lsp, "textDocument/didClose", fresh_uri, null);
+    defer c2.deinit();
+    var closed = try fx.open(uses);
+    defer closed.deinit();
+    try std.testing.expect(diagsOf(closed).len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(closed)[0]), "<Pill>") != null);
+}
+
+test "LSP asks Zig: a page in no project, a page outside its project's sources, a page Lyn rejects" {
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const und = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled = nosuchvar * 2;");
+    defer a.free(und);
+
+    // No lyn.json above it: the page alone, still checked by Zig
+    try fx.tmp.dir.deleteFile(io, "lyn.json");
+    var lone = try fx.open(und);
+    defer lone.deinit();
+    if (fx.lsp.zig_missing_logged) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(lone).len);
+    try std.testing.expectEqual(@as(i64, 2), startOf(diagsOf(lone)[0]).line);
+    var lone_clean = try fx.open(HostFixture.clean);
+    defer lone_clean.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(lone_clean).len);
+
+    // A project, and a file next to lyn.json, not under its sources
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "lyn.json", .data = "{\"sourceDir\":\"ui\"}" });
+    const outside = try std.fmt.allocPrint(a, "file://{s}/scratch.lynz", .{fx.root});
+    defer a.free(outside);
+    var out = try send(&fx.lsp, "textDocument/didOpen", outside, und);
+    defer out.deinit();
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(out).len);
+    try std.testing.expectEqualStrings("zig", diagsOf(out)[0].object.get("source").?.string);
+
+    // What Lyn rejects (here the compiler of one file already) is shown alone: Zig isn't asked about it
+    const bad = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<p>{nosuch}</div>");
+    defer a.free(bad);
+    var rejected = try fx.open(bad);
+    defer rejected.deinit();
+    try std.testing.expect(diagsOf(rejected).len >= 1);
+    for (diagsOf(rejected)) |d| try std.testing.expectEqualStrings("lynz", d.object.get("source").?.string);
+}
+
+test "LSP asks Zig: columns in UTF-16, Windows line endings, a big page" {
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+
+    // é is 2 bytes and 1 unit, 🙂 4 bytes and 2 units: nosuch starts at unit 29, not at byte 32
+    const wide = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<p>{\"h\u{e9}llo \u{1F642}\"} {nosuch}</p>");
+    defer a.free(wide);
+    var w = try fx.open(wide);
+    defer w.deinit();
+    if (fx.lsp.zig_missing_logged) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(w).len);
+    try std.testing.expectEqual(@as(i64, 10), startOf(diagsOf(w)[0]).line);
+    try std.testing.expectEqual(@as(i64, 29), startOf(diagsOf(w)[0]).character);
+    const end = diagsOf(w)[0].object.get("range").?.object.get("end").?.object.get("character").?.integer;
+    try std.testing.expectEqual(@as(i64, 35), end);
+
+    // CRLF: the same lines and columns
+    const und = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled = nosuchvar * 2;");
+    defer a.free(und);
+    const crlf = try std.mem.replaceOwned(u8, a, und, "\n", "\r\n");
+    defer a.free(crlf);
+    var c = try fx.open(crlf);
+    defer c.deinit();
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(c).len);
+    try std.testing.expectEqual(@as(i64, 2), startOf(diagsOf(c)[0]).line);
+    try std.testing.expectEqual(@as(i64, 20), startOf(diagsOf(c)[0]).character);
+
+    // 3000 more lines before it: the error moves with them
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    try big.appendSlice(a, "const lyn = @import(\"lyn\");\n");
+    for (0..3000) |i| try big.print(a, "pub fn filler{d}() i64 {{ return {d}; }}\n", .{ i, i });
+    try big.appendSlice(a, und["const lyn = @import(\"lyn\");\n".len..]);
+    var bg = try fx.open(big.items);
+    defer bg.deinit();
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(bg).len);
+    try std.testing.expectEqual(@as(i64, 3002), startOf(diagsOf(bg)[0]).line);
+}
+
+test "LSP asks Zig: without zig, or with a zig that hangs, Lyn's own diagnostics still come" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const und = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled = nosuchvar * 2;");
+    defer a.free(und);
+    const bad = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<p>{nosuch}</div>");
+    defer a.free(bad);
+
+    // ZIG names nothing that runs: logged once, nothing of Zig's
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("ZIG", "/nonexistent/lyn-test/zig");
+    try env.put("TMPDIR", fx.root);
+    var missing = LspServer.initHost(a, io, &env, null);
+    defer missing.deinit();
+    try std.testing.expectEqualStrings("/nonexistent/lyn-test/zig", missing.host_opts.zig_exe);
+    try std.testing.expectEqualStrings(fx.root, missing.host_opts.tmp_dir);
+    var m1 = try send(&missing, "textDocument/didOpen", fx.uri, und);
+    defer m1.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(m1).len);
+    try std.testing.expect(missing.zig_missing_logged);
+    var m2 = try send(&missing, "textDocument/didChange", fx.uri, bad);
+    defer m2.deinit();
+    try std.testing.expect(diagsOf(m2).len >= 1);
+
+    // A zig that never answers is stopped after the timeout
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "slow-zig", .data = "#!/bin/sh\nexec sleep 30\n" });
+    const slow_path = try std.fmt.allocPrint(a, "{s}/slow-zig", .{fx.root});
+    defer a.free(slow_path);
+    try std.Io.Dir.cwd().setFilePermissions(io, slow_path, .fromMode(0o755), .{});
+    var slow = LspServer.initHost(a, io, null, null);
+    defer slow.deinit();
+    slow.host_opts = .{ .zig_exe = slow_path, .tmp_dir = fx.root, .timeout_ms = 300 };
+    const t0 = std.Io.Clock.awake.now(io);
+    var s1 = try send(&slow, "textDocument/didOpen", fx.uri, und);
+    defer s1.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(s1).len);
+    try std.testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 10_000);
+    try std.testing.expect(!slow.zig_missing_logged);
+}
+
+test "LSP asks Zig: a change with newer input waiting is left to that input; close clears" {
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    const und = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled = nosuchvar * 2;");
+    defer a.free(und);
+    var first = try fx.open(HostFixture.clean);
+    defer first.deinit();
+    if (fx.lsp.zig_missing_logged) return error.SkipZigTest;
+
+    fx.lsp.input_pending = true;
+    var skipped = try send(&fx.lsp, "textDocument/didChange", fx.uri, und);
+    defer skipped.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(skipped).len);
+    fx.lsp.input_pending = false;
+    var checked = try send(&fx.lsp, "textDocument/didChange", fx.uri, und);
+    defer checked.deinit();
+    try std.testing.expectEqual(@as(usize, 1), diagsOf(checked).len);
+
+    const gen = fx.lsp.generations.get(fx.uri).?;
+    var closed = try send(&fx.lsp, "textDocument/didClose", fx.uri, null);
+    defer closed.deinit();
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(closed).len);
+    try std.testing.expectEqualStrings(fx.uri, closed.value.object.get("params").?.object.get("uri").?.string);
+    try std.testing.expect(fx.lsp.generations.get(fx.uri).? > gen);
+    try std.testing.expect(fx.lsp.documents.get(fx.uri) == null);
+}
+
+/// Waits (up to 5 minutes) until the semantic check's thread is done
+fn waitSemantic(lsp: *LspServer) !void {
+    var i: usize = 0;
+    while (i < 3000) : (i += 1) {
+        lsp.state_mu.lock();
+        const busy = lsp.semantic_busy;
+        lsp.state_mu.unlock();
+        if (!busy) return;
+        std.testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+    return error.Timeout;
+}
+
+test "LSP semantic check on save: in the background, the newest save wins, an older text is never published" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fx: HostFixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const lyn_root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a);
+    defer a.free(lyn_root);
+    fx.lsp.lyn_root = lyn_root;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    fx.lsp.out = &out.writer;
+    defer fx.lsp.out = null;
+
+    const typed = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled: []const u8 = a * 2;");
+    defer a.free(typed);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = HostFixture.page_rel, .data = typed });
+    var opened = try fx.open(typed);
+    defer opened.deinit();
+    if (fx.lsp.zig_missing_logged) {
+        try waitSemantic(&fx.lsp);
+        return error.SkipZigTest;
+    }
+    try std.testing.expectEqual(@as(usize, 0), diagsOf(opened).len);
+    // Saved twice while the first check runs: the second waits, and replaces any other waiting one
+    var s1 = try send(&fx.lsp, "textDocument/didSave", fx.uri, null);
+    defer s1.deinit();
+    var s2 = try send(&fx.lsp, "textDocument/didSave", fx.uri, null);
+    defer s2.deinit();
+    try waitSemantic(&fx.lsp);
+    fx.lsp.out_mu.lock();
+    const written = try a.dupe(u8, out.written());
+    fx.lsp.out_mu.unlock();
+    defer a.free(written);
+    try std.testing.expect(std.mem.indexOf(u8, written, "Content-Length: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "expected type") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "\"line\":2") != null);
+
+    // Changed after the save: the check of the saved text publishes nothing
+    out.clearRetainingCapacity();
+    var s3 = try send(&fx.lsp, "textDocument/didSave", fx.uri, null);
+    defer s3.deinit();
+    fx.lsp.input_pending = true; // (Lyn's check only: quick)
+    var changed = try send(&fx.lsp, "textDocument/didChange", fx.uri, HostFixture.clean);
+    defer changed.deinit();
+    fx.lsp.input_pending = false;
+    try waitSemantic(&fx.lsp);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+
+    // A save with the text in it, and a page with an error found already: no semantic check
+    const und = try std.mem.replaceOwned(u8, a, HostFixture.clean, "const doubled = a * 2;", "const doubled = nosuchvar * 2;");
+    defer a.free(und);
+    const save_msg = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"text\":{f}}}}}", .{ fx.uri, std.json.fmt(und, .{}) });
+    defer a.free(save_msg);
+    const r = (try fx.lsp.handleMessage(a, save_msg)).?;
+    defer a.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, r, "nosuchvar") != null);
+    try std.testing.expect(!fx.lsp.semantic_busy);
+}
+
+test "LSP serve: framed messages in, framed answers out, until exit" {
+    const a = std.testing.allocator;
+    var lsp = LspServer.init(a);
+    defer lsp.deinit();
+    const msgs = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":\"one\",\"method\":\"initialize\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///x/p.lynz\",\"text\":\"pub fn Index() lyn.Node { return (<div html={raw}><span>bad</span></div>); }\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"textDocument/hover\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}",
+    };
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(a);
+    for (msgs) |m| try input.print(a, "Content-Length: {d}\r\nContent-Type: application/vscode-jsonrpc\r\n\r\n{s}", .{ m.len, m });
+    var in: std.Io.Reader = .fixed(input.items);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try lsp.serve(&in, &out.writer);
+    const got = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"id\":\"one\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "LYNZ002") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"id\":null") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"id\":3,\"result\":null") != null);
+    // nothing after exit
+    try std.testing.expect(std.mem.indexOf(u8, got, "\"id\":4") == null);
+    try std.testing.expect(lsp.out == null);
+
+    // A broken header or an empty body ends the loop
+    var lsp2 = LspServer.init(a);
+    defer lsp2.deinit();
+    var in2: std.Io.Reader = .fixed("Content-Length: nope\r\n\r\n{}");
+    var out2: std.Io.Writer.Allocating = .init(a);
+    defer out2.deinit();
+    try lsp2.serve(&in2, &out2.writer);
+    try std.testing.expectEqual(@as(usize, 0), out2.written().len);
+    var in3: std.Io.Reader = .fixed("Content-Length: 50\r\n\r\n{}");
+    try lsp2.serve(&in3, &out2.writer);
+    try std.testing.expectEqual(@as(usize, 0), out2.written().len);
 }
