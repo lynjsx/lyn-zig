@@ -178,9 +178,9 @@ fn shapeOf(k: Kit, conn: *db_mod.Connection, name: []const u8) !Shape {
 
 /// One and several, where the endings don't say it
 const irregular = [_][2][]const u8{
-    .{ "person", "people" }, .{ "child", "children" }, .{ "man", "men" },         .{ "woman", "women" },   .{ "mouse", "mice" },      .{ "foot", "feet" },
-    .{ "tooth", "teeth" },   .{ "movie", "movies" },   .{ "cookie", "cookies" },  .{ "tie", "ties" },      .{ "pie", "pies" },        .{ "cache", "caches" },
-    .{ "menu", "menus" },    .{ "status", "statuses" }, .{ "bonus", "bonuses" },  .{ "bus", "buses" },     .{ "campus", "campuses" }, .{ "virus", "viruses" },
+    .{ "person", "people" }, .{ "child", "children" },    .{ "man", "men" },        .{ "woman", "women" }, .{ "mouse", "mice" },      .{ "foot", "feet" },
+    .{ "tooth", "teeth" },   .{ "movie", "movies" },      .{ "cookie", "cookies" }, .{ "tie", "ties" },    .{ "pie", "pies" },        .{ "cache", "caches" },
+    .{ "menu", "menus" },    .{ "status", "statuses" },   .{ "bonus", "bonuses" },  .{ "bus", "buses" },   .{ "campus", "campuses" }, .{ "virus", "viruses" },
     .{ "alias", "aliases" }, .{ "analysis", "analyses" }, .{ "axis", "axes" },
 };
 /// The same for one and several
@@ -556,8 +556,8 @@ test "names of tables, one and several" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][3][]const u8{
-        .{ "OrderItem", "order_item", "order_items" }, .{ "category", "category", "categories" }, .{ "box", "box", "boxes" },
-        .{ "Person", "person", "people" },             .{ "news", "news", "news" },               .{ "day", "day", "days" },
+        .{ "OrderItem", "order_item", "order_items" }, .{ "category", "category", "categories" },      .{ "box", "box", "boxes" },
+        .{ "Person", "person", "people" },             .{ "news", "news", "news" },                    .{ "day", "day", "days" },
         .{ "address", "address", "addresses" },        .{ "Order item", "order_item", "order_items" }, .{ "HTTPLog", "httplog", "httplogs" },
         .{ "status", "status", "statuses" },           .{ "crash", "crash", "crashes" },
     }) |c| {

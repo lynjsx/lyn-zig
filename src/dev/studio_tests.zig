@@ -190,8 +190,8 @@ const Bench = struct {
 };
 
 const changing = [_][]const u8{
-    "impersonation/start", "impersonation/stop", "env/reveal",  "db/query",    "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget",
-    "cache/forget",        "cache/flush",        "profiler/clear", "ui/remote/install", "ui/add", "ui/crud",         "ui/export",  "ui/install",
+    "impersonation/start", "impersonation/stop", "env/reveal",     "db/query",          "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget",
+    "cache/forget",        "cache/flush",        "profiler/clear", "ui/remote/install", "ui/add",         "ui/crud",             "ui/export",  "ui/install",
 };
 
 test "an app with nothing: every section answers" {
@@ -327,11 +327,11 @@ test "bodies of any kind" {
 
     const Case = struct { []const u8, u16, []const []const u8 };
     for ([_]Case{
-        .{ "impersonation/start", 400, &.{ "id", "email" } },            .{ "env/reveal", 404, &.{"key"} },
-        .{ "db/query", 400, &.{ "sql", "allowWrite" } },                 .{ "queue/work", 200, &.{ "queue", "maxJobs" } },
-        .{ "queue/retry", 400, &.{ "id", "all" } },                      .{ "queue/forget", 400, &.{ "id", "all" } },
-        .{ "cache/forget", 422, &.{"key"} },                             .{ "ui/remote/install", 400, &.{ "file", "commit", "force", "repo", "branch" } },
-        .{ "ui/add", 400, &.{ "name", "force" } },                       .{ "ui/crud", 400, &.{ "model", "fields", "force", "auth", "virtual" } },
+        .{ "impersonation/start", 400, &.{ "id", "email" } },                            .{ "env/reveal", 404, &.{"key"} },
+        .{ "db/query", 400, &.{ "sql", "allowWrite" } },                                 .{ "queue/work", 200, &.{ "queue", "maxJobs" } },
+        .{ "queue/retry", 400, &.{ "id", "all" } },                                      .{ "queue/forget", 400, &.{ "id", "all" } },
+        .{ "cache/forget", 422, &.{"key"} },                                             .{ "ui/remote/install", 400, &.{ "file", "commit", "force", "repo", "branch" } },
+        .{ "ui/add", 400, &.{ "name", "force" } },                                       .{ "ui/crud", 400, &.{ "model", "fields", "force", "auth", "virtual" } },
         .{ "ui/export", 400, &.{ "file", "name", "version", "author", "description" } }, .{ "ui/install", 400, &.{ "bundle", "force" } },
     }) |c| {
         if (std.mem.eql(u8, c[0], "db/query") and !db_mod.sqlite_enabled) continue;
@@ -419,9 +419,9 @@ test "the SQL Runner: reads for everybody, writes when they are allowed, and the
     try T.expectEqual(@as(usize, 200), q.len("rows"));
     for ([_][]const u8{ "EXPLAIN SELECT n FROM t", "pragma table_info(t);", "PRAGMA user_version", "  \n-- a\nSELECT 1" }) |sql| _ = try b.done("db/query", .{ .sql = sql });
     for ([_][]const u8{
-        "SELECT 1; DROP TABLE t",    "PRAGMA user_version = 7",  "PRAGMA main.user_version(7)", "PRAGMA/**/foreign_keys=OFF",         "EXPLAIN /* */ pragma foreign_keys = OFF", "PRAGMA writable_schema = 1",
-        "PRAGMA wal_checkpoint",     "PRAGMA query_only = ON",   "BEGIN",                       "WITH x AS (SELECT 1) DELETE FROM t", "/* SELECT */ DROP TABLE t",               "ATTACH 'x.db' AS x", "EXPLAIN DELETE FROM t",
-        "DELETE FROM t RETURNING n",
+        "SELECT 1; DROP TABLE t", "PRAGMA user_version = 7",   "PRAGMA main.user_version(7)", "PRAGMA/**/foreign_keys=OFF",         "EXPLAIN /* */ pragma foreign_keys = OFF", "PRAGMA writable_schema = 1",
+        "PRAGMA wal_checkpoint",  "PRAGMA query_only = ON",    "BEGIN",                       "WITH x AS (SELECT 1) DELETE FROM t", "/* SELECT */ DROP TABLE t",               "ATTACH 'x.db' AS x",
+        "EXPLAIN DELETE FROM t",  "DELETE FROM t RETURNING n",
     }) |sql| {
         const got = try b.post("db/query", try std.json.Stringify.valueAlloc(b.a(), .{ .sql = sql }, .{}));
         errdefer std.debug.print("{s}: {d} {s}\n", .{ sql, got.status, got.text });

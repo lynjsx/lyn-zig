@@ -21,10 +21,9 @@ const admin_docs = @embedFile("admin-docs.json");
 
 /// Every section of Studio (tab.section). The page hides those that a port leaves out.
 pub const studio_features = [_][]const u8{
-    "overview.summary",   "overview.env", "overview.cache", "routes.pages",  "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
-    "graph",              "auth.impersonation",             "auth.matrix",   "auth.global",      "auth.builtin",
-    "db.tables",          "db.sql",       "db.migrations",  "db.queue",      "ui.catalog",       "ui.remote",  "ui.crud",         "ui.export",
-    "ui.install",         "profiler",     "diagnostics",
+    "overview.summary", "overview.env",       "overview.cache", "routes.pages", "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
+    "graph",            "auth.impersonation", "auth.matrix",    "auth.global",  "auth.builtin",     "db.tables",  "db.sql",          "db.migrations",
+    "db.queue",         "ui.catalog",         "ui.remote",      "ui.crud",      "ui.export",        "ui.install", "profiler",        "diagnostics",
 };
 
 pub const admin_features = [_][]const u8{ "groups", "login", "devLogin", "rbac", "rbac.inspect", "docs", "csv.import", "csv.export" };
@@ -140,8 +139,8 @@ pub const Framework = struct {
     runtimeVersion: []const u8 = builtin.zig_version_string,
     componentsRepo: []const u8 = default_repo,
     keywords: []const []const u8 = &.{
-        "fn",    "pub",    "const",     "var",       "struct", "enum",   "union",  "comptime", "inline",    "defer", "errdefer", "orelse", "catch",
-        "try",   "switch", "undefined", "anytype",   "anyerror", "usize", "void",   "bool",     "i64",       "u8",    "f64",      "lyn",    "lynz",
+        "fn",    "pub",    "const",     "var",         "struct",   "enum",  "union", "comptime", "inline", "defer", "errdefer", "orelse", "catch",
+        "try",   "switch", "undefined", "anytype",     "anyerror", "usize", "void",  "bool",     "i64",    "u8",    "f64",      "lyn",    "lynz",
         "error", "test",   "null",      "unreachable",
     },
 };
@@ -195,7 +194,7 @@ pub const AdminText = struct {
         \\
     ,
     permissionAttr: []const u8 = "//lyn:permission",
-    rbacDbWarn: []const u8 = "<strong>Database not connected:</strong> Roles and User Groups are kept until the app restarts. Keep them with <code>try s.permissions.attachDb(s.db.?);</code> in app/boot.zig (<code>s.useUsers(.{})</code> does it too).",
+    rbacDbWarn: []const u8 = "<strong>Database not connected:</strong> Roles and User Groups are kept until the app restarts. To keep them, name a database: <code>\"database\": \"database/app.sqlite\"</code> in <code>lyn.json</code>.",
     rbacNoPermissions: []const u8 = "No permission objects match. Put <code>//lyn:permission key</code> above a function, <code>&lt;div permission=\"key\"&gt;</code> or <code>isAllowed(\"key\")</code> in a <code>.lynz</code> component, or define a custom permission object in the Permission Objects tab.",
 };
 

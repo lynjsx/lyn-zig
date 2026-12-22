@@ -310,7 +310,7 @@ fn confineLinux(a: Allocator, exe: []const u8) !void {
             return if (linux.errno(rc) == .SUCCESS) rc else error.NoSandbox;
         }
     }.f;
-    _ = try check(linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
+    _ = try check(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0));
 
     // Every right on files of the first version of Landlock, which all later ones have
     const execute: u64 = 1 << 0;
@@ -333,13 +333,13 @@ const Bpf = extern struct { code: u16, jt: u8 = 0, jf: u8 = 0, k: u32 };
 
 /// What a program needs that computes, and writes to its pipes. (`execve` begins it: Landlock says that it is the only one.)
 const allowed_calls = [_][]const u8{
-    "read",            "write",          "readv",          "writev",        "pread64",       "preadv",       "preadv2",         "close",         "lseek",
-    "mmap",            "munmap",         "mprotect",       "mremap",        "madvise",       "brk",          "futex",           "exit",          "exit_group",
-    "rt_sigaction",    "rt_sigprocmask", "rt_sigreturn",   "sigaltstack",   "gettid",        "getpid",       "getppid",         "clock_gettime", "clock_getres",
-    "clock_nanosleep", "nanosleep",      "getrandom",      "open",          "openat",        "stat",         "fstat",           "newfstatat",    "statx",
-    "access",          "faccessat",      "faccessat2",     "readlink",      "readlinkat",    "getcwd",       "prlimit64",       "getrlimit",     "set_tid_address",
-    "set_robust_list", "rseq",           "arch_prctl",     "membarrier",    "sched_yield",   "sched_getaffinity", "poll",       "ppoll",         "fcntl",
-    "uname",           "sysinfo",        "getuid",         "geteuid",       "getgid",        "getegid",      "execve",          "dup",           "restart_syscall",
+    "read",            "write",          "readv",        "writev",      "pread64",     "preadv",            "preadv2",   "close",         "lseek",
+    "mmap",            "munmap",         "mprotect",     "mremap",      "madvise",     "brk",               "futex",     "exit",          "exit_group",
+    "rt_sigaction",    "rt_sigprocmask", "rt_sigreturn", "sigaltstack", "gettid",      "getpid",            "getppid",   "clock_gettime", "clock_getres",
+    "clock_nanosleep", "nanosleep",      "getrandom",    "open",        "openat",      "stat",              "fstat",     "newfstatat",    "statx",
+    "access",          "faccessat",      "faccessat2",   "readlink",    "readlinkat",  "getcwd",            "prlimit64", "getrlimit",     "set_tid_address",
+    "set_robust_list", "rseq",           "arch_prctl",   "membarrier",  "sched_yield", "sched_getaffinity", "poll",      "ppoll",         "fcntl",
+    "uname",           "sysinfo",        "getuid",       "geteuid",     "getgid",      "getegid",           "execve",    "dup",           "restart_syscall",
 };
 
 /// A program for the kernel's packet filter, which gets each call. Null for a machine whose numbers aren't here.
@@ -363,17 +363,17 @@ fn seccompFilter() ?[]const Bpf {
         .{ .code = answer, .k = 0x8000_0000 }, // the end of the process
         .{ .code = load, .k = 0 }, // the call
         // (a C library takes clone when there is no clone3; the flags of that one can be read here)
-        .{ .code = equal, .jf = 1, .k = @intFromEnum(linux.SYS.clone3) },
+        .{ .code = equal, .jf = 1, .k = @backingInt(linux.SYS.clone3) },
         .{ .code = answer, .k = absent },
         // clone makes a thread or a process: only a thread is allowed
-        .{ .code = equal, .jf = 4, .k = @intFromEnum(linux.SYS.clone) },
+        .{ .code = equal, .jf = 4, .k = @backingInt(linux.SYS.clone) },
         .{ .code = load, .k = 16 },
         .{ .code = any_bit, .jf = 1, .k = 0x0001_0000 }, // CLONE_THREAD
         .{ .code = answer, .k = allow },
         .{ .code = answer, .k = refuse },
     };
     for (allowed_calls) |name| if (@hasField(linux.SYS, name)) {
-        out = out ++ [_]Bpf{ .{ .code = equal, .jf = 1, .k = @intFromEnum(@field(linux.SYS, name)) }, .{ .code = answer, .k = allow } };
+        out = out ++ [_]Bpf{ .{ .code = equal, .jf = 1, .k = @backingInt(@field(linux.SYS, name)) }, .{ .code = answer, .k = allow } };
     };
     return out ++ [_]Bpf{.{ .code = answer, .k = refuse }};
 }

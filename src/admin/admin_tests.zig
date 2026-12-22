@@ -845,6 +845,12 @@ test "the panels of the app's functions, their tabs and what their forms ask for
     try T.expect(!list.is("params.0.required") and list.is("params.0.nullable") and list.is("params.1.required"));
     try T.expect(!list.is("autoLoad")); // it needs a page
 
+    // Without discovery there is only what says that it is a panel, and nothing else can be called
+    b.adm.opts.auto_discover = false;
+    try T.expectEqual(@as(i64, 10), (try b.read("schema")).int("counts.total"));
+    try b.refused(404, "", "invoke", .{ .id = "rpc:adminPing" });
+    b.adm.opts.auto_discover = true;
+
     const role = try b.item("endpoint:POST:/api/admin/users/{id}/role");
     try T.expectEqualStrings("users", role.str("groupSlug"));
     try T.expectEqualStrings("id", role.str("placeholders.0"));

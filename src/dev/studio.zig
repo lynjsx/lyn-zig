@@ -46,7 +46,7 @@ const no_db = "Database is not connected";
 
 /// What changes something: a POST of Studio's page
 const changes = [_][]const u8{
-    "impersonation/start", "impersonation/stop", "env/reveal",  "db/query",    "migrations/run", "migrations/rollback", "queue/work",
+    "impersonation/start", "impersonation/stop", "env/reveal",   "db/query",    "migrations/run", "migrations/rollback", "queue/work",
     "queue/retry",         "queue/forget",       "cache/forget", "cache/flush", "profiler/clear", "ui/remote/install",   "ui/add",
     "ui/crud",             "ui/export",          "ui/install",
 };
@@ -183,11 +183,11 @@ const Call = struct {
             return self.change(action, try Fields.of(self.req, self.refusal));
         };
         const reads = .{
-            .{ "overview", overview },           .{ "routes", routes },         .{ "graph", graph },
+            .{ "overview", overview },           .{ "routes", routes },           .{ "graph", graph },
             .{ "services", services },           .{ "middlewares", middlewares }, .{ "impersonation", impersonation },
-            .{ "db/tables", dbTables },          .{ "db/rows", dbRows },        .{ "migrations", migrations },
-            .{ "queue", jobs },                  .{ "cache", cached },          .{ "profiler", profiled },
-            .{ "ui/catalog", uiCatalog },        .{ "ui/remote", uiRemote },    .{ "ui/remote/preview", uiRemotePreview },
+            .{ "db/tables", dbTables },          .{ "db/rows", dbRows },          .{ "migrations", migrations },
+            .{ "queue", jobs },                  .{ "cache", cached },            .{ "profiler", profiled },
+            .{ "ui/catalog", uiCatalog },        .{ "ui/remote", uiRemote },      .{ "ui/remote/preview", uiRemotePreview },
             .{ "ui/remote/demo", uiRemoteDemo }, .{ "diagnostics", diagnostics }, .{ "live", liveChannels },
         };
         inline for (reads) |r| if (std.mem.eql(u8, action, r[0])) return r[1](self);

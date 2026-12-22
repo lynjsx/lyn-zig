@@ -2,6 +2,8 @@
 //! and the lines in the app's setup (`"bootstrap"` in lyn.json) that make them part of the app.
 const std = @import("std");
 const project = @import("../compiler/project.zig");
+const crud = @import("../ui/crud.zig");
+const uikit = @import("../ui/uikit.zig");
 
 const Field = struct {
     name: []const u8,
@@ -199,58 +201,6 @@ const Make = struct {
         try self.join(name, rel, false);
     }
 
-    fn crud(self: *const Make, name: []const u8, table: []const u8, fields: []const Field) !void {
-        const a = self.a;
-        var t: std.ArrayList(u8) = .empty;
-        try t.print(a, "const std = @import(\"std\");\nconst lyn = @import(\"lyn\");\nconst {s} = @import(\"bootstrap\").{s};\n\n", .{ name, name });
-        try t.print(a, "// //lyn:auth: only signed-in users get past these lines. Use //lyn:permission {s}.manage to let in fewer\n\n", .{table});
-        // Numbers come from text fields: the server reads them, so "abc" is refused there
-        try t.print(a, "//lyn:auth\npub fn save{s}(allocator: std.mem.Allocator, id: i64", .{name});
-        for (fields) |f| try t.print(a, ", {s}: {s}", .{ f.name, if (f.kind == .bool) "bool" else "[]const u8" });
-        try t.print(a, ") ![]{s}.Row {{\n", .{name});
-        for (fields) |f| if (f.kind == .string or f.kind == .text) try t.print(a, "    if ({s}.len > {d}) return error.TooLong;\n", .{ f.name, @as(u32, if (f.kind == .string) 255 else 20_000) });
-        try t.print(a, "    const fields: {s}.Fields = .{{\n", .{name});
-        for (fields) |f| switch (f.kind) {
-            .int => try t.print(a, "        .{s} = if ({s}.len == 0) 0 else try std.fmt.parseInt(i64, {s}, 10),\n", .{ f.name, f.name, f.name }),
-            .float => try t.print(a, "        .{s} = if ({s}.len == 0) 0 else try std.fmt.parseFloat(f64, {s}),\n", .{ f.name, f.name, f.name }),
-            else => try t.print(a, "        .{s} = {s},\n", .{ f.name, f.name }),
-        };
-        try t.print(a, "    }};\n    if (id == 0) {{\n        _ = try {s}.create(allocator, fields);\n    }} else if (!try {s}.update(allocator, id, fields)) return error.NotFound;\n    return {s}.list(allocator);\n}}\n\n", .{ name, name, name });
-        try t.print(a, "//lyn:auth\npub fn remove{s}(allocator: std.mem.Allocator, id: i64) ![]{s}.Row {{\n    try {s}.remove(id);\n    return {s}.list(allocator);\n}}\n\n", .{ name, name, name, name });
-
-        try t.print(a, "//lyn:route GET /{s}\n//lyn:auth\npub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try {s}.list(allocator));\n    var editing = lyn.state(0);\n", .{ table, name, name });
-        for (fields) |f| try t.print(a, "    var {s} = lyn.state({s});\n", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });
-        try t.print(a, "    lyn.title(\"{s}\");\n    return (\n        <main>\n            <h1>{s}</h1>\n            <form onSubmit={{(e) => {{ e.preventDefault(); rows = save{s}(editing", .{ table, table, name });
-        for (fields) |f| try t.print(a, ", {s}", .{f.name});
-        try t.appendSlice(a, "); editing = 0;");
-        for (fields) |f| try t.print(a, " {s} = {s};", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });
-        try t.appendSlice(a, " }}>\n");
-        for (fields) |f| {
-            try t.print(a, "                <label>{s} ", .{f.name});
-            switch (f.kind) {
-                .bool => try t.print(a, "<input type=\"checkbox\" checked={{{s}}} onChange={{(e) => {s} = e.target.checked}} />", .{ f.name, f.name }),
-                .text => try t.print(a, "<textarea value={{{s}}} onInput={{(e) => {s} = e.target.value}}></textarea>", .{ f.name, f.name }),
-                else => try t.print(a, "<input {s}value={{{s}}} onInput={{(e) => {s} = e.target.value}} />", .{ if (f.kind == .string) "" else "inputmode=\"decimal\" ", f.name, f.name }),
-            }
-            try t.appendSlice(a, "</label>\n");
-        }
-        try t.appendSlice(a, "                <button type=\"submit\">{if (editing == 0) \"Add\" else \"Save\"}</button>\n            </form>\n            <table>\n                <thead><tr>");
-        for (fields) |f| try t.print(a, "<th>{s}</th>", .{f.name});
-        try t.appendSlice(a, "<th></th></tr></thead>\n                <tbody>{lyn.map(rows, (r) => <tr key={r.id}>");
-        for (fields) |f| switch (f.kind) {
-            .bool => try t.print(a, "<td>{{if (r.{s}) \"yes\" else \"no\"}}</td>", .{f.name}),
-            else => try t.print(a, "<td>{{r.{s}}}</td>", .{f.name}),
-        };
-        try t.appendSlice(a, "<td><button type=\"button\" onClick={() => { editing = r.id;");
-        for (fields) |f| switch (f.kind) {
-            .int, .float => try t.print(a, " {s} = \"\" ++ r.{s};", .{ f.name, f.name }),
-            else => try t.print(a, " {s} = r.{s};", .{ f.name, f.name }),
-        };
-        try t.print(a, " }}}}>Edit</button> <button type=\"button\" onClick={{() => rows = remove{s}(r.id)}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
-        if (try self.write(try std.fmt.allocPrint(a, "{s}/{s}.lynz", .{ self.cfg.pages_dir orelse self.cfg.sources_dir, table }), t.items))
-            try self.out.print("Next: lynz migrate, then open /{s}. Its functions and page ask for a signed-in user (//lyn:auth).\n", .{table});
-    }
-
     fn job(self: *const Make, name: []const u8, snake: []const u8) !void {
         const rel = try std.fmt.allocPrint(self.a, "app/jobs/{s}.zig", .{name});
         _ = try self.write(rel, try std.fmt.allocPrint(self.a,
@@ -353,22 +303,49 @@ fn fieldOf(arg: []const u8) !Field {
     return .{ .name = name, .kind = kind };
 }
 
+/// `make:crud`: the page that Studio's CRUD generator writes too, for a new table or for one that is there.
+fn page(a: std.mem.Allocator, io: std.Io, dir: []const u8, words: []const []const u8, options: crud.Options, out: *std.Io.Writer) !u8 {
+    var refusal: uikit.Refusal = .{ .a = a };
+    const kit: uikit.Kit = .{ .a = a, .io = io, .dir = dir, .refusal = &refusal };
+    const made = crud.generate(kit, words[0], words[1..], options) catch |err| {
+        if (err != error.Refused) return err;
+        try out.print("{s}{s}\n", .{ refusal.message, if (refusal.status == 409) " (--force writes it again)" else "" });
+        return 1;
+    };
+    for (made.files) |f| try out.print("Wrote {s}\n", .{f});
+    try out.print("Next: {s}open {s}. Its page and functions need the permissions {s}.view, {s}.save and {s}.delete{s}.\n", .{
+        if (made.migrate) "lynz migrate, then " else "", made.route, made.route[1..], made.route[1..], made.route[1..], if (options.auth) ", and a signed-in user" else "",
+    });
+    return 0;
+}
+
 pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var words: std.ArrayList([]const u8) = .empty;
-    var force = false;
+    var more: std.ArrayList([]const u8) = .empty;
+    var flags: crud.Options = .{};
     for (args) |w| {
-        if (std.mem.eql(u8, w, "--force")) force = true else if (!std.mem.startsWith(u8, w, "--")) try words.append(a, w);
+        if (std.mem.eql(u8, w, "--force")) flags.force = true;
+        if (std.mem.eql(u8, w, "--auth")) flags.auth = true;
+        if (std.mem.eql(u8, w, "--virtual")) flags.virtual_list = true;
+        // As lyn-php has them: `--fields=title:string,done:bool`
+        if (std.mem.startsWith(u8, w, "--fields=")) {
+            var it = std.mem.tokenizeScalar(u8, w["--fields=".len..], ',');
+            while (it.next()) |f| try more.append(a, std.mem.trim(u8, f, " "));
+        }
+        if (!std.mem.startsWith(u8, w, "--")) try words.append(a, w);
     }
+    if (words.items.len > 0) try words.appendSlice(a, more.items);
     const what = std.meta.stringToEnum(enum { model, migration, crud, job, mail }, cmd["make:".len..]) orelse {
         try out.print("Unknown command: {s} (make:model, make:migration, make:crud, make:job, make:mail)\n", .{cmd});
         return 1;
     };
     if (words.items.len == 0 or !nameOk(words.items[0])) {
         try out.print("Usage: lynz {s} {s}{s} [--force]\n", .{ cmd, if (what == .migration) "create_notes" else "Note", switch (what) {
-            .model, .migration, .crud => " [title:string body:text count:int price:float done:bool]",
+            .model, .migration => " [title:string body:text count:int price:float done:bool]",
+            .crud => " [title:string body:text? count:int price:float done:bool due:date] [--auth] [--virtual]",
             else => "",
         } });
         return 1;
@@ -388,7 +365,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
     const cfg = try project.ProjectConfig.loadOrDefault(a, io, dir);
     for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
     for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
-    const m: Make = .{ .a = a, .io = io, .dir = dir, .out = out, .force = force, .cfg = &cfg };
+    if (what == .crud) return page(a, io, dir, words.items, flags, out);
+    const m: Make = .{ .a = a, .io = io, .dir = dir, .out = out, .force = flags.force, .cfg = &cfg };
     const given = words.items[0];
     if (what == .migration) {
         const snake = try snakeOf(a, given);
@@ -401,17 +379,16 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
     const snake = try snakeOf(a, name);
     const table = try tableOf(a, snake);
     switch (what) {
-        .model, .crud => {
+        .model => {
             if (fields.items.len == 0) try fields.append(a, .{ .name = "title", .kind = .string });
             const mig = try std.fmt.allocPrint(a, "create_{s}", .{table});
             // (made twice, it doesn't create the table twice)
             if (!try m.migrationWith(try std.fmt.allocPrint(a, "_{s}.sql", .{mig}), false)) try m.migration(mig, table, fields.items);
             try m.model(name, table, fields.items);
-            if (what == .crud) try m.crud(name, table, fields.items);
         },
         .job => try m.job(name, snake),
         .mail => try m.mail(name),
-        .migration => unreachable,
+        .migration, .crud => unreachable,
     }
     return 0;
 }
@@ -432,7 +409,7 @@ test "make: names, and files that join the app's setup once" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lyn.json", .data = "{\n  \"sources\": \"ui\"\n}\n" });
     var w: std.Io.Writer.Allocating = .init(a);
     try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer));
-    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:crud", &.{ "Note", "title:string", "done:bool" }, &w.writer));
+    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:model", &.{ "Note", "title:string", "done:bool" }, &w.writer));
     const again = w.written().len;
     try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer));
     try t.expect(std.mem.indexOf(u8, w.written()[again..], "exists: not changed") != null);
@@ -443,4 +420,24 @@ test "make: names, and files that join the app's setup once" {
     const cfg = try tmp.dir.readFileAlloc(t.io, "lyn.json", a, .limited(10_000));
     try t.expectEqualStrings("app/boot.zig", (try std.json.parseFromSliceLeaky(struct { bootstrap: []const u8, sources: []const u8 }, a, cfg, .{})).bootstrap);
     try t.expectEqual(@as(u8, 1), try run(a, t.io, dir, "make:model", &.{"../evil"}, &w.writer));
+}
+
+test "make:crud writes the page of Studio's generator, and says what is missing" {
+    if (comptime !@import("../db/db.zig").sqlite_enabled) return error.SkipZigTest;
+    const t = std.testing;
+    var box: uikit.Sandbox = undefined;
+    const k = try box.init();
+    defer box.deinit();
+    try box.put("lyn.json", "{\n  \"sources\": \"web\",\n  \"pages\": \"web/pages\"\n}\n");
+    var w: std.Io.Writer.Allocating = .init(k.a);
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "title:string", "done:bool", "--auth" }, &w.writer));
+    errdefer std.debug.print("{s}\n", .{w.written()});
+    for ([_][]const u8{ "Wrote web/pages/notes.lynz", "lynz migrate, then open /notes", "notes.save", "signed-in user" }) |want| try t.expect(std.mem.indexOf(u8, w.written(), want) != null);
+    try t.expect(std.mem.indexOf(u8, try box.read("web/pages/notes.lynz"), "//lyn:auth\n") != null);
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{"Note"}, &w.writer));
+    try t.expect(std.mem.indexOf(u8, w.written(), "(--force writes it again)") != null);
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "note", "--force", "--virtual", "--fields=title:string, done:bool" }, &w.writer));
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "a:blob", "--force" }, &w.writer));
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{}, &w.writer));
+    try t.expect(std.mem.endsWith(u8, w.written(), "[--auth] [--virtual] [--force]\n"));
 }

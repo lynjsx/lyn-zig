@@ -414,23 +414,29 @@ fn hasWord(words: []const u8, any_of: []const []const u8) bool {
     return false;
 }
 
+/// The first word, after the `admin` that says whose function it is.
 fn firstWord(words: []const u8, any_of: []const []const u8) bool {
     var it = std.mem.tokenizeScalar(u8, words, '_');
-    return if (it.next()) |w| hasWord(w, any_of) else false;
+    var w = it.next() orelse return false;
+    if (std.mem.eql(u8, w, "admin")) w = it.next() orelse return false;
+    return hasWord(w, any_of);
 }
 
-/// What the Admin Console shows for a function that doesn't say: the same rules as lyn-php's `docs/admin.md`.
+/// What the Admin Console shows for a function that doesn't say: `docs/admin.md` has the rules.
 pub fn inferAdminType(fn_name: []const u8, method: []const u8, has_upload: bool, has_params: bool) AdminPanelType {
     var buf: [256]u8 = undefined;
     const w = wordsOf(&buf, fn_name);
     if (has_upload and hasWord(w, &.{ "import", "csv", "bulk" })) return .import_csv;
     if (firstWord(w, &.{"import"}) or std.mem.startsWith(u8, w, "_csv_import_") or std.mem.startsWith(u8, w, "_bulk_import_")) return .import_csv;
+    // What changes something is not a panel that only shows: `updateStatus`, `clearLogs`
+    if (inferDanger(fn_name, method) or firstWord(w, &.{ "clear", "run", "trigger", "dispatch" })) return .action;
+    const changes = [_][]const u8{ "save", "store", "add", "create", "update", "set", "send", "change", "edit", "assign", "approve", "reject", "mark", "move", "start", "stop", "enable", "disable", "toggle", "retry", "sync", "rebuild", "make", "publish", "archive", "restore" };
+    if (firstWord(w, &changes)) return if (has_params) .form else .action;
     if (hasWord(w, &.{ "stats", "metrics", "kpi", "kpis", "summary", "overview", "counts" })) return .stats;
     if (hasWord(w, &.{ "audit", "log", "logs", "activity", "activities", "events", "feed", "history" })) return .log;
     if (hasWord(w, &.{ "chart", "breakdown", "series", "trend", "trends", "distribution" })) return .chart;
     if (hasWord(w, &.{ "health", "status", "info", "config", "detail", "details", "inspect", "get", "show" })) return .detail;
     if (std.ascii.eqlIgnoreCase(method, "GET") or firstWord(w, &.{ "list", "all", "search", "find", "browse", "fetch" })) return .table;
-    if (std.ascii.eqlIgnoreCase(method, "DELETE") or firstWord(w, &.{ "delete", "remove", "purge", "prune", "clear", "reset", "flush", "run", "trigger", "dispatch", "revoke", "suspend", "ban" })) return .action;
     return if (has_params) .form else .action;
 }
 
@@ -562,6 +568,11 @@ test "the Admin Console reads what a function does from its name" {
         .{ "bandUpdate", "POST", false, true, .form, false },
         .{ "syncNow", "POST", false, false, .action, false },
         .{ "user", "DELETE", false, true, .action, true },
+        .{ "updateStatus", "POST", false, true, .form, false },
+        .{ "adminClearLogs", "POST", false, false, .action, false },
+        .{ "purgeHistory", "POST", false, false, .action, true },
+        .{ "adminStats", "POST", false, false, .stats, false },
+        .{ "admin", "GET", false, false, .table, false },
         .{ "", "POST", false, false, .action, false },
     }) |c| {
         errdefer std.debug.print("{s}\n", .{c[0]});

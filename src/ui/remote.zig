@@ -298,7 +298,7 @@ pub const Remote = struct {
         const own = try k.a.dupe(u8, &sha256(written));
         var entry: std.json.ObjectMap = .empty;
         for ([_][2][]const u8{
-            .{ "repo", found.repo },        .{ "branch", branch }, .{ "commit", found.commit },                 .{ "file", file }, .{ "url", found.url },
+            .{ "repo", found.repo },           .{ "branch", branch }, .{ "commit", found.commit },                     .{ "file", file }, .{ "url", found.url },
             .{ "sourceSha256", found.sha256 }, .{ "sha256", own },    .{ "installedAt", try iso(k.a, seconds(k.io)) },
         }) |p| try entry.put(k.a, p[0], .{ .string = p[1] });
         record(k, lock, rel, .{ .object = entry }) catch |err| return switch (err) {
@@ -646,12 +646,13 @@ test "a repository's components from its registry.json, kept for a while" {
     defer r.deinit();
     var hub: FakeGitHub = .{ .pages = &.{
         .{ "/repos/lynjsx/zig-components/commits/main", 200, "{\"sha\":\"" ++ test_sha ++ "\"}" },
-        .{ "/registry.json", 200,
-        \\{"components":[
-        \\  {"name":"Card","file":"/components/Cards/Card/component/Card.lynz","version":2,"category":"Cards","tags":["Card","x",7],"demo":"a/Demo.lynz","docs":"../x.md","image":"a/C ard?.svg","contributor":{"name":"Zoë","website":"javascript:alert(1)","date":"2026-12-01"}},
-        \\  {"name":"B","file":"B.lyn-ui.json","website":"https://example.com/a","author":"b"},
-        \\  {"name":"bad","file":"../../etc/passwd.lynz"}, {"file":"x.sh"}, 7, null
-        \\]}
+        .{
+            "/registry.json", 200,
+            \\{"components":[
+            \\  {"name":"Card","file":"/components/Cards/Card/component/Card.lynz","version":2,"category":"Cards","tags":["Card","x",7],"demo":"a/Demo.lynz","docs":"../x.md","image":"a/C ard?.svg","contributor":{"name":"Zoë","website":"javascript:alert(1)","date":"2026-12-01"}},
+            \\  {"name":"B","file":"B.lyn-ui.json","website":"https://example.com/a","author":"b"},
+            \\  {"name":"bad","file":"../../etc/passwd.lynz"}, {"file":"x.sh"}, 7, null
+            \\]}
         },
     } };
     hub.attach(&r);
@@ -688,13 +689,14 @@ test "a repository without a list has its components in folders" {
     defer r.deinit();
     var hub: FakeGitHub = .{ .pages = &.{
         .{ "/commits/main", 200, "{\"sha\":\"" ++ test_sha ++ "\"}" },
-        .{ "?recursive=1", 200,
-        \\{"tree":[
-        \\ {"type":"blob","path":"components/data-tables/Grid/component/Grid.lynz"}, {"type":"blob","path":"components/data-tables/Grid/demo/Demo.lynz"},
-        \\ {"type":"blob","path":"components/data-tables/Grid/docs/README.md"}, {"type":"blob","path":"components/data-tables/Grid/faq/FAQ.md"}, {"type":"blob","path":"components/data-tables/Grid/preview/Grid.PNG"},
-        \\ {"type":"blob","path":"components/Bell/component/Bell.lyn-ui.json"}, {"type":"blob","path":"Hat/component/Hat.lynz"}, {"type":"blob","path":"Hat/component/Other.lynz"},
-        \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lynz"}, {"type":"blob","path":"README.md"}, 7
-        \\]}
+        .{
+            "?recursive=1", 200,
+            \\{"tree":[
+            \\ {"type":"blob","path":"components/data-tables/Grid/component/Grid.lynz"}, {"type":"blob","path":"components/data-tables/Grid/demo/Demo.lynz"},
+            \\ {"type":"blob","path":"components/data-tables/Grid/docs/README.md"}, {"type":"blob","path":"components/data-tables/Grid/faq/FAQ.md"}, {"type":"blob","path":"components/data-tables/Grid/preview/Grid.PNG"},
+            \\ {"type":"blob","path":"components/Bell/component/Bell.lyn-ui.json"}, {"type":"blob","path":"Hat/component/Hat.lynz"}, {"type":"blob","path":"Hat/component/Other.lynz"},
+            \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lynz"}, {"type":"blob","path":"README.md"}, 7
+            \\]}
         },
     } };
     hub.attach(&r);

@@ -26,7 +26,6 @@ extern "c" fn sqlite3_stmt_readonly(s: *Stmt) c_int;
 extern "c" fn sqlite3_finalize(s: *Stmt) c_int;
 extern "c" fn sqlite3_step(s: *Stmt) c_int;
 
-
 extern "c" fn sqlite3_column_count(s: *Stmt) c_int;
 extern "c" fn sqlite3_column_name(s: *Stmt, i: c_int) ?[*:0]const u8;
 extern "c" fn sqlite3_column_type(s: *Stmt, i: c_int) c_int;

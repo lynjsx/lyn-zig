@@ -111,6 +111,9 @@ pub const AdminOptions = struct {
     /// The admin password, local dev mode, administrators, and a guard that admits a request without a user are not
     /// limited.
     rbac_ability: ?[]const u8 = "admin.rbac",
+    /// Show functions of the app's that look like an administrator's (`/api/admin/...`, `adminX`), besides those with
+    /// `//lyn:admin`
+    auto_discover: bool = true,
     /// Under which names the Console answers, besides localhost: `LYN_ADMIN_HOSTS`, and the app's own list
     hosts: ?[]const u8 = null,
     allowed_hosts: []const []const u8 = &.{},

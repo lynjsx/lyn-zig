@@ -205,7 +205,8 @@ fn item(a: Allocator, f: *const compiler.CompiledFile, x: *const compiler.Functi
         .source = try std.fmt.allocPrint(a, "{s}:{d}", .{ f.source_path, x.line }),
         .confirm = if (said) |s| s.confirm else if (danger) try std.fmt.allocPrint(a, "Are you sure you want to run {s}?", .{shown}) else null,
         .danger = danger,
-        .auto_load = (if (said) |s| s.auto_load else null) orelse loadsItself(kind, params),
+        // (what nobody called a panel runs by itself only when it can't change anything)
+        .auto_load = (if (said) |s| s.auto_load else null) orelse (!danger and loadsItself(kind, params) and (said != null or route == null or std.ascii.eqlIgnoreCase(method, "GET"))),
         .submit_label = labelOf(kind, if (said) |s| s.submit_label orelse "" else ""),
         .discovery = if (said != null) .attribute else .convention,
         .calls = calls,
@@ -503,7 +504,10 @@ fn count(a: Allocator, counts: *Counts, name: []const u8) !void {
 /// The panels of the app's functions and of its code, in the order of the page.
 fn itemsFor(c: *const Call, all: bool) ![]Item {
     var out: std.ArrayList(Item) = .empty;
-    for (c.p.project_items) |it| if (all or mayUse(c, &it)) try out.append(c.a, it);
+    for (c.p.project_items) |it| {
+        if (it.discovery == .convention and !c.p.opts.auto_discover) continue;
+        if (all or mayUse(c, &it)) try out.append(c.a, it);
+    }
     for (c.p.items.items) |*r| {
         const it = try registered(c.a, r);
         if (all or mayUse(c, &it)) try out.append(c.a, it);
@@ -612,7 +616,7 @@ pub fn answer(c: *Call) anyerror!Response {
     var kinds = [_]usize{ 0, 0, 0 };
     for (items, out) |it, *o| {
         try count(c.a, &by_type, it.type.toString());
-        kinds[@intFromEnum(it.kind)] += 1;
+        kinds[@backingInt(it.kind)] += 1;
         var upload = false;
         for (it.params) |x| upload = upload or std.mem.eql(u8, x.input, "file");
         o.* = .{
