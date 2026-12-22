@@ -1259,7 +1259,8 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
     });
     try app.rpc.register(.{ .name = "wipe", .handler = reachedFunction });
     try app.rpc.register(.{ .name = "audited", .handler = reachedFunction });
-    app.rpc.setGuard(serve_mod.adminGuard, &adm);
+    var access: serve_mod.Access = .{ .admin = &adm };
+    app.rpc.setGuard(serve_mod.Access.guard, &access);
     serve_mod.applyDirectives(&app, &scan);
 
     const call = struct {
@@ -1289,7 +1290,8 @@ test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and perm
     // Signed in to the Admin Console, the same calls go through
     var login = try req_mod.Request.init(allocator, "POST", "/_lyn/admin/api/login");
     defer login.deinit();
-    login.body = "{\"password\":\"correct horse battery staple\"}";
+    try login.addHeader("X-Lyn-Admin", "1");
+    login.body = "{\"username\":\"admin\",\"password\":\"correct horse battery staple\"}";
     var lres = try admin_mod.AdminPanel.handleHttp(&adm, &login);
     defer lres.deinit();
     const set = lres.getHeader("Set-Cookie").?;

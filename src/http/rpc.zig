@@ -208,10 +208,7 @@ pub const ServerRegistry = struct {
         }
         const fn_name = fn_val.string;
         if (@import("../core/trace.zig").current) |t| t.handler = if (t.handler.len == 0) try t.allocator.dupe(u8, fn_name) else "(several)";
-        const args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
-        if (args_val != .array) {
-            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");
-        }
+        var args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
 
         const entry = self.entries.get(fn_name) orelse {
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown server function\"}");
@@ -220,7 +217,34 @@ pub const ServerRegistry = struct {
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown server function\"}");
         }
 
+        // By name, as the forms of the Admin Console send them
+        var ordered: ?std.json.Array = null;
+        defer if (ordered) |*l| l.deinit();
+        if (args_val == .object) if (entry.param_names) |names| {
+            ordered = (try inOrder(req.allocator, args_val.object, names)) orelse
+                return Response.jsonRaw(req.allocator, 400, "{\"error\":\"The function has no parameter of that name\"}");
+            args_val = .{ .array = ordered.? };
+        };
+        if (args_val != .array) {
+            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");
+        }
+
         return self.invokeEntry(entry, req, args_val, now_sec);
+    }
+
+    /// Named arguments in the order of the function's parameters, null for what isn't there. No list when there is one
+    /// that the function doesn't have.
+    pub fn inOrder(allocator: std.mem.Allocator, args: std.json.ObjectMap, names: []const []const u8) !?std.json.Array {
+        var known: usize = 0;
+        var list = std.json.Array.init(allocator);
+        errdefer list.deinit();
+        for (names) |n| {
+            known += @intFromBool(args.contains(n));
+            try list.append(args.get(n) orelse .null);
+        }
+        if (known == args.count()) return list;
+        list.deinit();
+        return null;
     }
 
     pub fn invokeByName(
@@ -245,7 +269,8 @@ pub const ServerRegistry = struct {
         return false;
     }
 
-    fn invokeEntry(
+    /// Calls a function after its guards, its rate limit and its middlewares.
+    pub fn invokeEntry(
         self: *ServerRegistry,
         entry: RpcEntry,
         req: *Request,

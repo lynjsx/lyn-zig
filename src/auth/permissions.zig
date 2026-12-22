@@ -134,6 +134,8 @@ pub const Permissions = struct {
         const group_roles = try conn.query(a, "SELECT group_id, role_id FROM " ++ TABLE_GROUP_ROLES, &.{});
         const members = try conn.query(a, "SELECT group_id, user_id FROM " ++ TABLE_GROUP_MEMBERS, &.{});
         const user_roles = try conn.query(a, "SELECT user_id, role_id FROM " ++ TABLE_USER_ROLES, &.{});
+        // (those of the app's code are defined by it, or gone with it)
+        const customs = try conn.query(a, "SELECT perm_key, label, category, description FROM " ++ TABLE_PERMISSIONS ++ " WHERE source = 'custom'", &.{});
         // Into memory only: it is in the database already
         self.db = null;
         defer self.db = conn;
@@ -148,6 +150,23 @@ pub const Permissions = struct {
         for (group_roles.rows.items) |*g| self.assignRoleToGroup(text(g, "group_id"), text(g, "role_id")) catch |err| if (err != error.GroupNotFound) return err;
         for (members.rows.items) |*m| self.addUserToGroup(text(m, "group_id"), text(m, "user_id")) catch |err| if (err != error.GroupNotFound) return err;
         for (user_roles.rows.items) |*u| try self.assignRoleToUser(text(u, "user_id"), text(u, "role_id"));
+        for (customs.rows.items) |*c| if (!self.isDefined(text(c, "perm_key"))) try self.defineWithSource(text(c, "perm_key"), text(c, "label"), text(c, "category"), text(c, "description"), "custom");
+    }
+
+    /// Keeps what changes from now on in this database, and reads what it has already. An app that gives nobody a role
+    /// gets no tables for it: they are made with the first change.
+    pub fn keepIn(self: *Permissions, conn: *db_mod.Connection) !void {
+        self.db = conn;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const there = try conn.query(arena.allocator(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", &.{.{ .text = TABLE_ROLES }});
+        if (there.rows.items.len > 0) try self.loadDb();
+    }
+
+    fn isDefined(self: *const Permissions, key: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        return self.defs.contains(key);
     }
 
     fn text(row: *const db_mod.Row, col: []const u8) []const u8 {
@@ -203,7 +222,7 @@ pub const Permissions = struct {
             try self.ensureTables();
             _ = try conn.execute(
                 "INSERT INTO " ++ TABLE_PERMISSIONS ++ " (perm_key, label, category, description, source) VALUES (?, ?, ?, ?, ?) " ++
-                    "ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, category=excluded.category, description=excluded.description",
+                    "ON CONFLICT(perm_key) DO UPDATE SET label=excluded.label, category=excluded.category, description=excluded.description, source=excluded.source",
                 &.{ .{ .text = clean }, .{ .text = lbl }, .{ .text = cat }, .{ .text = description }, .{ .text = source } },
             );
         }
@@ -284,7 +303,7 @@ pub const Permissions = struct {
             errdefer freeList(self.allocator, &list);
             for (perm_keys) |pk| {
                 const clean = std.mem.trim(u8, pk, " \t\r\n");
-                if (clean.len > 0) try appendCopy(self.allocator, &list, clean);
+                if (clean.len > 0 and !containsStr(list.items, clean)) try appendCopy(self.allocator, &list, clean);
             }
             self.lock();
             defer self.unlock();

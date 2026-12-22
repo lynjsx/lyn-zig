@@ -69,6 +69,8 @@ pub const PermissionDirective = struct {
 
 pub const AdminDirective = struct {
     group: []const u8 = "General",
+    /// The place of the group's tab
+    group_order: ?i32 = null,
     panel_type: ?AdminPanelType = null,
     title: ?[]const u8 = null,
     description: ?[]const u8 = null,
@@ -83,6 +85,26 @@ pub const AdminDirective = struct {
     auto_load: ?bool = null,
 };
 
+/// `//lyn:field <parameter> ...`: how the Admin Console's form asks for a parameter of the function.
+pub const FieldDirective = struct {
+    param: []const u8 = "",
+    /// text, number, checkbox, select, textarea, json, email, password, date, datetime-local, url, tel, color or file
+    input: ?[]const u8 = null,
+    label: ?[]const u8 = null,
+    /// `admin, member`, or `admin: Administrator, member: Member`
+    options: ?[]const u8 = null,
+    placeholder: ?[]const u8 = null,
+    help: ?[]const u8 = null,
+    default: ?[]const u8 = null,
+    required: ?bool = null,
+    min: ?[]const u8 = null,
+    max: ?[]const u8 = null,
+    step: ?[]const u8 = null,
+    rows: ?u32 = null,
+};
+
+pub const field_inputs = [_][]const u8{ "text", "number", "checkbox", "select", "textarea", "json", "email", "password", "date", "datetime-local", "url", "tel", "color", "file" };
+
 pub const RateLimitDirective = struct {
     max: u32 = 60,
     decay_seconds: u32 = 60,
@@ -94,6 +116,7 @@ pub const FunctionDirectives = struct {
     auth: ?AuthDirective = null,
     permissions: std.ArrayList(PermissionDirective) = .empty,
     admin: ?AdminDirective = null,
+    fields: std.ArrayList(FieldDirective) = .empty,
     rate_limit: ?RateLimitDirective = null,
     middlewares: std.ArrayList([]const u8) = .empty,
     service: ?[]const u8 = null,
@@ -101,6 +124,7 @@ pub const FunctionDirectives = struct {
 
     pub fn deinit(self: *FunctionDirectives, allocator: std.mem.Allocator) void {
         self.permissions.deinit(allocator);
+        self.fields.deinit(allocator);
         self.middlewares.deinit(allocator);
     }
 
@@ -160,7 +184,7 @@ fn split(rest_raw: []const u8, exact: bool) LooseDirective {
 }
 
 fn isKnownKind(kind: []const u8) bool {
-    for ([_][]const u8{ "route", "auth", "permission", "admin", "ratelimit", "middleware", "service" }) |k| {
+    for ([_][]const u8{ "route", "auth", "permission", "admin", "field", "ratelimit", "middleware", "service" }) |k| {
         if (std.ascii.eqlIgnoreCase(k, kind)) return true;
     }
     return false;
@@ -170,7 +194,7 @@ fn isKnownKind(kind: []const u8) bool {
 /// page or function open.
 pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
     if (!d.exact) return "this is not read as a directive: write it as //lyn:name, without spaces and in lower case";
-    if (!isKnownKind(d.kind)) return "unknown directive (known: route, auth, permission, admin, ratelimit, middleware, service)";
+    if (!isKnownKind(d.kind)) return "unknown directive (known: route, auth, permission, admin, field, ratelimit, middleware, service)";
     if (std.ascii.eqlIgnoreCase(d.kind, "auth")) {
         var abilities: usize = 0;
         var it = TokenKvIter.init(d.args);
@@ -200,8 +224,21 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
         // A misspelled `ability=` would leave the panel to everyone in the console
         var it = TokenKvIter.init(d.args);
         while (it.next()) |tok| {
-            if (!isOneOf(tok.key orelse "", &.{ "group", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" })) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
+            if (!isOneOf(tok.key orelse "", &.{ "group", "groupOrder", "group_order", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" })) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
         }
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "field")) {
+        var names: usize = 0;
+        var it = TokenKvIter.init(d.args);
+        while (it.next()) |tok| {
+            const k = tok.key orelse {
+                names += @intFromBool(tok.val.len > 0);
+                continue;
+            };
+            if (!isOneOf(k, &.{ "input", "label", "options", "placeholder", "help", "default", "required", "min", "max", "step", "rows" })) return "unknown option for //lyn:field (options: input, label, options, placeholder, help, default, required, min, max, step, rows)";
+            if (std.ascii.eqlIgnoreCase(k, "input") and !isOneOf(tok.val, &field_inputs)) return "//lyn:field has an input= that forms don't know";
+            if (std.ascii.eqlIgnoreCase(k, "required") and !isOneOf(tok.val, &.{ "true", "false" })) return "required= is true or false";
+        }
+        if (names != 1) return "//lyn:field is written as: //lyn:field <parameter> label=\"...\" options=\"a, b\"";
     } else if (std.ascii.eqlIgnoreCase(d.kind, "ratelimit")) {
         var numbers: usize = 0;
         var it = TokenKvIter.init(d.args);
@@ -285,6 +322,7 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         while (it.next()) |tok| {
             if (tok.key) |k| {
                 if (std.ascii.eqlIgnoreCase(k, "group")) adm.group = tok.val;
+                if (isOneOf(k, &.{ "groupOrder", "group_order" })) adm.group_order = std.fmt.parseInt(i32, tok.val, 10) catch null;
                 if (std.ascii.eqlIgnoreCase(k, "type")) adm.panel_type = AdminPanelType.fromString(tok.val);
                 if (std.ascii.eqlIgnoreCase(k, "title")) adm.title = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "description")) adm.description = tok.val;
@@ -302,6 +340,21 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
             }
         }
         out.admin = adm;
+    } else if (std.ascii.eqlIgnoreCase(kind, "field")) {
+        var f: FieldDirective = .{};
+        var it = TokenKvIter.init(args_str);
+        while (it.next()) |tok| {
+            const k = tok.key orelse {
+                if (f.param.len == 0) f.param = tok.val;
+                continue;
+            };
+            inline for (.{ "input", "label", "options", "placeholder", "help", "default", "min", "max", "step" }) |n| if (std.ascii.eqlIgnoreCase(k, n)) {
+                @field(f, n) = tok.val;
+            };
+            if (std.ascii.eqlIgnoreCase(k, "required")) f.required = std.ascii.eqlIgnoreCase(tok.val, "true");
+            if (std.ascii.eqlIgnoreCase(k, "rows")) f.rows = std.fmt.parseInt(u32, tok.val, 10) catch null;
+        }
+        if (f.param.len > 0) try out.fields.append(allocator, f);
     } else if (std.ascii.eqlIgnoreCase(kind, "ratelimit")) {
         var rl: RateLimitDirective = .{};
         var pos_idx: usize = 0;
@@ -331,38 +384,71 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
     }
 }
 
-/// Smart panel-type inference matching `phpeir/docs/admin.md` section 2.
-pub fn inferAdminType(fn_name: []const u8, method: []const u8, has_upload: bool, has_params: bool) AdminPanelType {
-    var lower_buf: [128]u8 = undefined;
-    const len = @min(fn_name.len, lower_buf.len);
-    for (fn_name[0..len], 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
-    const low = lower_buf[0..len];
+/// The words of a function's name in lower case, with `_` around each: `_list_users_` for `listUsers` and `list_users`.
+fn wordsOf(buf: *[256]u8, name: []const u8) []const u8 {
+    var n: usize = 1;
+    buf[0] = '_';
+    for (name, 0..) |c, i| {
+        if (n + 3 > buf.len) break;
+        const next = if (i + 1 < name.len) name[i + 1] else 0;
+        const starts = std.ascii.isUpper(c) and i > 0 and (!std.ascii.isUpper(name[i - 1]) or std.ascii.isLower(next));
+        if ((starts or !std.ascii.isAlphanumeric(c)) and buf[n - 1] != '_') {
+            buf[n] = '_';
+            n += 1;
+        }
+        if (std.ascii.isAlphanumeric(c)) {
+            buf[n] = std.ascii.toLower(c);
+            n += 1;
+        }
+    }
+    if (buf[n - 1] != '_') {
+        buf[n] = '_';
+        n += 1;
+    }
+    return buf[0..n];
+}
 
-    if (has_upload and (containsAny(low, &.{ "import", "csv", "bulk" }))) return .import_csv;
-    if (std.mem.startsWith(u8, low, "import_")) return .import_csv;
-    if (containsAny(low, &.{ "stats", "metrics", "kpi", "summary", "overview", "counts" })) return .stats;
-    if (containsAny(low, &.{ "audit", "log", "logs", "activity", "activities", "events", "feed", "history" })) return .log;
-    if (containsAny(low, &.{ "chart", "breakdown", "series", "trend", "distribution" })) return .chart;
-    if (containsAny(low, &.{ "health", "status", "info", "config", "detail", "inspect", "get_", "show_" })) return .detail;
-    if (std.ascii.eqlIgnoreCase(method, "GET") or containsAny(low, &.{ "list_", "all_", "search_", "find_", "browse_", "fetch_" })) return .table;
-    if (std.ascii.eqlIgnoreCase(method, "DELETE") or containsAny(low, &.{ "delete_", "remove_", "purge_", "prune_", "clear_", "reset_", "flush_", "run_", "trigger_", "dispatch_", "revoke_", "suspend_", "ban_" })) return .action;
+fn hasWord(words: []const u8, any_of: []const []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, words, '_');
+    while (it.next()) |w| for (any_of) |x| if (std.mem.eql(u8, w, x)) return true;
+    return false;
+}
+
+fn firstWord(words: []const u8, any_of: []const []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, words, '_');
+    return if (it.next()) |w| hasWord(w, any_of) else false;
+}
+
+/// What the Admin Console shows for a function that doesn't say: the same rules as lyn-php's `docs/admin.md`.
+pub fn inferAdminType(fn_name: []const u8, method: []const u8, has_upload: bool, has_params: bool) AdminPanelType {
+    var buf: [256]u8 = undefined;
+    const w = wordsOf(&buf, fn_name);
+    if (has_upload and hasWord(w, &.{ "import", "csv", "bulk" })) return .import_csv;
+    if (firstWord(w, &.{"import"}) or std.mem.startsWith(u8, w, "_csv_import_") or std.mem.startsWith(u8, w, "_bulk_import_")) return .import_csv;
+    if (hasWord(w, &.{ "stats", "metrics", "kpi", "kpis", "summary", "overview", "counts" })) return .stats;
+    if (hasWord(w, &.{ "audit", "log", "logs", "activity", "activities", "events", "feed", "history" })) return .log;
+    if (hasWord(w, &.{ "chart", "breakdown", "series", "trend", "trends", "distribution" })) return .chart;
+    if (hasWord(w, &.{ "health", "status", "info", "config", "detail", "details", "inspect", "get", "show" })) return .detail;
+    if (std.ascii.eqlIgnoreCase(method, "GET") or firstWord(w, &.{ "list", "all", "search", "find", "browse", "fetch" })) return .table;
+    if (std.ascii.eqlIgnoreCase(method, "DELETE") or firstWord(w, &.{ "delete", "remove", "purge", "prune", "clear", "reset", "flush", "run", "trigger", "dispatch", "revoke", "suspend", "ban" })) return .action;
     return if (has_params) .form else .action;
 }
 
 pub fn inferDanger(fn_name: []const u8, method: []const u8) bool {
-    if (std.ascii.eqlIgnoreCase(method, "DELETE")) return true;
-    var lower_buf: [128]u8 = undefined;
-    const len = @min(fn_name.len, lower_buf.len);
-    for (fn_name[0..len], 0..) |c, i| lower_buf[i] = std.ascii.toLower(c);
-    const low = lower_buf[0..len];
-    return containsAny(low, &.{ "delete", "remove", "purge", "prune", "flush", "revoke", "reset", "drop", "destroy", "ban", "suspend" });
+    var buf: [256]u8 = undefined;
+    return std.ascii.eqlIgnoreCase(method, "DELETE") or
+        hasWord(wordsOf(&buf, fn_name), &.{ "delete", "remove", "purge", "prune", "flush", "revoke", "reset", "drop", "destroy", "ban", "suspend" });
 }
 
-fn containsAny(haystack: []const u8, needles: []const []const u8) bool {
-    for (needles) |n| {
-        if (std.mem.indexOf(u8, haystack, n) != null) return true;
-    }
-    return false;
+/// The guards of a route or server function, as its directives are written.
+pub fn written(a: std.mem.Allocator, e: anytype) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (e.auth_required) try out.append(a, try std.fmt.allocPrint(a, "//lyn:auth{s}{s}", .{ if (e.auth_ability != null) " " else "", e.auth_ability orelse "" }));
+    if (e.permission_key) |k| try out.append(a, try std.fmt.allocPrint(a, "//lyn:permission {s}", .{k}));
+    if (e.rate_limit_max > 0) try out.append(a, try std.fmt.allocPrint(a, "//lyn:ratelimit {d} {d}", .{ e.rate_limit_max, e.rate_limit_decay }));
+    for (e.middlewares) |m| try out.append(a, try std.fmt.allocPrint(a, "//lyn:middleware {s}", .{m}));
+    if (e.service_name) |n| try out.append(a, try std.fmt.allocPrint(a, "//lyn:service {s}", .{n}));
+    return out.items;
 }
 
 const KvToken = struct {
@@ -456,4 +542,56 @@ test "directive parser extracts route, auth, permission, admin, ratelimit, middl
     try std.testing.expectEqual(@as(usize, 2), d.middlewares.items.len);
     try std.testing.expectEqual(AdminPanelType.stats, inferAdminType("admin_workspace_kpis", "GET", false, false));
     try std.testing.expect(inferDanger("prune_expired_sessions", "POST"));
+}
+
+test "the Admin Console reads what a function does from its name" {
+    const T = std.testing;
+    const C = struct { []const u8, []const u8, bool, bool, AdminPanelType, bool };
+    for ([_]C{
+        .{ "listUsers", "GET", false, true, .table, false },
+        .{ "searchCatalog", "POST", false, true, .table, false }, // "log" is in it, and it isn't one
+        .{ "importUsersCsv", "POST", true, true, .import_csv, false },
+        .{ "import_users", "POST", false, true, .import_csv, false },
+        .{ "bulkImport", "POST", false, true, .import_csv, false },
+        .{ "HTTPLogs", "GET", false, false, .log, false },
+        .{ "auditLog", "GET", false, false, .log, false },
+        .{ "salesTrend", "GET", false, false, .chart, false },
+        .{ "getUser", "GET", false, true, .detail, false },
+        .{ "deleteUser", "POST", false, true, .action, true },
+        .{ "removeAll", "DELETE", false, false, .action, true },
+        .{ "bandUpdate", "POST", false, true, .form, false },
+        .{ "syncNow", "POST", false, false, .action, false },
+        .{ "user", "DELETE", false, true, .action, true },
+        .{ "", "POST", false, false, .action, false },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try T.expectEqual(c[4], inferAdminType(c[0], c[1], c[2], c[3]));
+        try T.expectEqual(c[5], inferDanger(c[0], c[1]));
+    }
+    try T.expectEqual(AdminPanelType.table, inferAdminType(&@as([400]u8, @splat('q')), "GET", false, false));
+}
+
+test "a field of a form, and what is wrong with one" {
+    const T = std.testing;
+    var d = try parseCommentBlock(T.allocator, &.{
+        "//lyn:admin group=Users groupOrder=3",
+        "//lyn:field role label=\"The role\" options=\"admin: Administrator, member\" required=false default=member help=\"What for?\"",
+        "//lyn:field note input=textarea rows=9 placeholder=...",
+        "//lyn:field label=x",
+    });
+    defer d.deinit(T.allocator);
+    try T.expectEqual(@as(?i32, 3), d.admin.?.group_order);
+    try T.expectEqual(@as(usize, 2), d.fields.items.len);
+    const f = d.fields.items[0];
+    try T.expectEqualStrings("role", f.param);
+    try T.expectEqualStrings("The role", f.label.?);
+    try T.expectEqualStrings("admin: Administrator, member", f.options.?);
+    try T.expectEqualStrings("member", f.default.?);
+    try T.expectEqual(@as(?bool, false), f.required);
+    try T.expectEqual(@as(?u32, 9), d.fields.items[1].rows);
+    for ([_][]const u8{ "//lyn:field", "//lyn:field label=x", "//lyn:field a b", "//lyn:field a inptu=text", "//lyn:field a input=txt", "//lyn:field a required=yes" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try T.expect(directiveProblem(looksLikeDirective(bad).?) != null);
+    }
+    try T.expect(directiveProblem(looksLikeDirective("//lyn:field a input=email label='E-mail'").?) == null);
 }

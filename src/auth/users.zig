@@ -49,34 +49,58 @@ pub fn attempt(req: *Request, login_text: []const u8, password: []const u8) !boo
     if (!(try o.mgr.login_limiter.hit(by_ip, tries_address, 60, now)).allowed) return error.TooManyAttempts;
     if (!(try o.mgr.login_limiter.hit(by_both, tries_account, 60, now)).allowed) return error.TooManyAttempts;
 
-    var q = o.conn.table(o.table.table);
+    const uid = try passwordOwner(o.mgr, req.allocator, name, password) orelse return false;
+    defer req.allocator.free(uid);
+    try login(req, uid);
+    return true;
+}
+
+/// The id of the user with this login and password, if there is one who may sign in. Counts no attempts: `attempt` and
+/// the Admin Console do.
+pub fn passwordOwner(mgr: *auth_mod.AuthManager, allocator: std.mem.Allocator, name: []const u8, password: []const u8) !?[]u8 {
+    const table = mgr.users orelse return error.NoUsers;
+    const conn = mgr.db orelse return error.NoDatabase;
+    if (name.len == 0 or name.len > 320 or password.len == 0 or password.len > 1024) return null;
+    var q = conn.table(table.table);
     defer q.deinit();
-    _ = try q.where(o.table.login, .{ .text = name });
-    var res = q.limit(2).get(req.allocator) catch |err| switch (@as(anyerror, err)) {
-        error.InvalidText => return false,
+    _ = try q.where(table.login, .{ .text = name });
+    var res = q.limit(2).get(allocator) catch |err| switch (@as(anyerror, err)) {
+        error.InvalidText => return null,
         else => return err,
     };
     defer res.deinit();
     // Two accounts with one login: nobody can say whose password this is
     const row = if (res.rows.items.len == 1) &res.rows.items[0] else null;
-    const stored = if (row) |r| r.getText(o.table.password) orelse "" else "";
+    const stored = if (row) |r| r.getText(table.password) orelse "" else "";
     if (row == null or !std.mem.startsWith(u8, stored, "pbkdf2_")) {
         auth_mod.verifyDummy(password); // takes as long as a wrong password
-        return false;
+        return null;
     }
-    if (!auth_mod.verifyPassword(password, stored)) return false;
-    if (!isActive(o.table, row.?)) return false;
-    const uid = try (row.?.get(o.table.id) orelse return error.UserHasNoId).toOwnedString(req.allocator);
-    defer req.allocator.free(uid);
-    if (auth_mod.needsRehash(stored)) if (hash(req.allocator, password)) |fresh| {
-        defer req.allocator.free(fresh);
-        var up = o.conn.table(o.table.table);
+    if (!auth_mod.verifyPassword(password, stored)) return null;
+    if (!isActive(table, row.?)) return null;
+    const uid = try (row.?.get(table.id) orelse return error.UserHasNoId).toOwnedString(allocator);
+    errdefer allocator.free(uid);
+    if (auth_mod.needsRehash(stored)) if (hash(allocator, password)) |fresh| {
+        defer allocator.free(fresh);
+        var up = conn.table(table.table);
         defer up.deinit();
-        _ = try up.where(o.table.id, row.?.get(o.table.id).?);
-        _ = up.update(&.{o.table.password}, &.{.{ .text = fresh }}) catch {};
+        _ = try up.where(table.id, row.?.get(table.id).?);
+        _ = up.update(&.{table.password}, &.{.{ .text = fresh }}) catch {};
     } else |_| {};
-    try login(req, uid);
-    return true;
+    return uid;
+}
+
+/// What the user's password is stored as now, to notice when it changes. Null when there is no such user (any more).
+pub fn storedPassword(mgr: *auth_mod.AuthManager, allocator: std.mem.Allocator, user_id: []const u8) !?[]u8 {
+    const table = mgr.users orelse return null;
+    const conn = mgr.db orelse return null;
+    var q = conn.table(table.table);
+    defer q.deinit();
+    _ = try q.where(table.id, .{ .text = user_id });
+    var res = try q.limit(1).get(allocator);
+    defer res.deinit();
+    if (res.rows.items.len == 0 or !isActive(table, &res.rows.items[0])) return null;
+    return try allocator.dupe(u8, res.rows.items[0].getText(table.password) orelse "");
 }
 
 fn isActive(t: UserTable, row: *const db_mod.Row) bool {

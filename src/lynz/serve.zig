@@ -10,6 +10,7 @@ const req_mod = @import("../http/request.zig");
 const res_mod = @import("../http/response.zig");
 const rpc_mod = @import("../http/rpc.zig");
 const admin_mod = @import("../admin/admin.zig");
+const admin_schema = @import("../admin/schema.zig");
 const directives_mod = @import("../compiler/directives.zig");
 const project = @import("../compiler/project.zig");
 const hmr_mod = @import("../dev/hmr.zig");
@@ -39,7 +40,7 @@ pub const Page = struct { symbol: []const u8, file: []const u8, render: lynz.Pag
 pub const EndpointFn = *const fn (req: *Request) anyerror!Response;
 pub const Endpoint = struct { symbol: []const u8, file: []const u8, handler: EndpointFn };
 pub const Rpc = struct { name: []const u8, handler: rpc_mod.RpcHandlerFn };
-pub const AdminFn = struct { symbol: []const u8, file: []const u8, handler: admin_mod.AdminInvokeFn };
+pub const AdminFn = @import("../admin/schema.zig").OwnFn;
 /// A `.lynz` file of the project, relative to the project folder ("ui/pages/index.lynz")
 pub const SourceFile = struct { path: []const u8, rel: []const u8, content: []const u8 };
 
@@ -292,18 +293,6 @@ fn endpointHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
 fn streamHmr(raw_ctx: ?*anyopaque, io: std.Io, http_req: *std.http.Server.Request) anyerror!void {
     const hub: *hmr_mod.HmrHub = @ptrCast(@alignCast(raw_ctx.?));
     return hub.streamSse(io, http_req);
-}
-
-fn runtimeStatus(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror![]u8 {
-    return allocator.dupe(u8, "{\"engine\":\"lyn-zig\",\"healthy\":true}");
-}
-
-/// Who may pass `//lyn:auth` and `//lyn:permission` when the project's setup set no guard of its own: whoever may use
-/// the Admin Console (the admin password in production, any local request in development).
-pub fn adminGuard(raw: ?*anyopaque, req: *const Request, _: []const u8, auth_required: bool, ability: ?[]const u8, permission: ?[]const u8) bool {
-    if (!auth_required and ability == null and permission == null) return true;
-    const adm: *admin_mod.AdminPanel = @ptrCast(@alignCast(raw.?));
-    return adm.accessOf(req) != .none;
 }
 
 /// Puts the `//lyn:auth`, `//lyn:permission`, `//lyn:ratelimit` and `//lyn:middleware` directives of the project on its
@@ -686,7 +675,9 @@ pub const Host = struct {
         self.db = conn;
         self.stu.db = conn;
         self.people.db = conn;
+        self.adm.sessions.db = conn;
         self.stu.people = self.people;
+        self.adm.people = self.people;
         running.setDb(conn);
     }
 
@@ -750,12 +741,19 @@ pub const Host = struct {
 
         for (scan.files.items) |f| {
             for (f.permissions.items) |p| {
+                // (a key is asked for in many places, and one of them says what it is)
+                if (p.label == null and self.perms.defs.contains(p.key)) continue;
                 try self.perms.defineWithSource(p.key, p.label orelse p.key, p.group orelse "", p.description orelse "", p.source_kind);
             }
         }
+        try self.findServices();
         self.adm.io = io;
-        self.adm.permissions = &self.perms;
-        try self.mountPanels();
+        self.adm.attachAuth(&self.auth, &self.perms);
+        self.adm.app = app;
+        self.adm.scan = scan;
+        self.adm.opts.secret = self.auth.secret;
+        self.adm.opts.hosts = running.setting("LYN_ADMIN_HOSTS");
+        self.adm.opts.admin_user = running.setting("LYN_ADMIN_USER") orelse running.setting("LYN_ADMIN_EMAIL");
         app.mountAdmin("/_lyn/admin", admin_mod.AdminPanel.handleHttp, &self.adm);
 
         self.stu.env = &self.env;
@@ -795,6 +793,7 @@ pub const Host = struct {
         };
         self.routes = try mountRoutes(allocator, app, self.spec, scan, &self.pages, app_name);
         app.rpc.setGuard(Access.guard, &self.access);
+        self.adm.project_items = try admin_schema.itemsOf(self.adm.arena.allocator(), app, scan, self.spec.admin);
         if (!try self.joinSplit(opts.service orelse running.setting("LYN_SERVICE"), out)) return false;
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
@@ -840,7 +839,10 @@ pub const Host = struct {
                 return false;
             };
         }
+        // What the Console changes stays, on top of what the setup has just said
+        if (self.db) |conn| if (self.perms.db == null) try self.perms.keepIn(conn);
         self.stu.people = self.people;
+        self.adm.people = self.people;
         self.stu.split = if (self.split) |*x| x else null;
         // After the project's own rules: those come first
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
@@ -872,56 +874,14 @@ pub const Host = struct {
         return true;
     }
 
-    /// Admin Console panels: functions with //lyn:admin
-    fn mountPanels(self: *Host) !void {
-        var panels: usize = 0;
-        for (self.scan.files.items) |f| {
-            for (f.functions.items) |fnm| {
-                if (fnm.directives.service) |sv| {
-                    const dup = for (self.services.items) |ex| {
-                        if (std.mem.eql(u8, ex, sv)) break true;
-                    } else false;
-                    if (!dup) try self.services.append(self.allocator, sv);
-                }
-                const ad = fnm.directives.admin orelse continue;
-                if (ad.hidden) continue;
-                const entry = for (self.spec.admin) |e| {
-                    if (std.mem.eql(u8, e.symbol, fnm.name) and std.mem.eql(u8, e.file, f.source_path)) break e;
-                } else continue;
-                const ptype = ad.panel_type orelse .table;
-                try self.adm.register(.{
-                    .id = fnm.name,
-                    .group = ad.group,
-                    .panel_type = ptype,
-                    .title = ad.title orelse fnm.name,
-                    .description = ad.description orelse "",
-                    .icon = ad.icon orelse "",
-                    .order = ad.order,
-                    .columns_csv = ad.columns,
-                    .confirm = ad.confirm,
-                    .danger = ad.danger,
-                    .ability = ad.ability,
-                    .submit_label = ad.submit_label orelse "",
-                    .auto_load = ad.auto_load orelse (ptype != .action and ptype != .import_csv),
-                    .kind = if (fnm.directives.route != null) "endpoint" else "admin_rpc",
-                    .method = if (fnm.directives.route) |rt| rt.method else "POST",
-                    .path = if (fnm.directives.route) |rt| rt.path else null,
-                    .fn_name = fnm.name,
-                    .source = f.source_path,
-                    .discovery = "directive",
-                    .handler = entry.handler,
-                });
-                panels += 1;
-            }
-        }
-        if (panels == 0) try self.adm.register(.{
-            .id = "sys_health",
-            .group = "System",
-            .panel_type = .stats,
-            .title = "Runtime Status",
-            .description = "Live Lyn-Zig server health",
-            .handler = runtimeStatus,
-        });
+    /// The `//lyn:service` names of the project.
+    fn findServices(self: *Host) !void {
+        for (self.scan.files.items) |f| for (f.functions.items) |fnm| {
+            const name = fnm.directives.service orelse continue;
+            for (self.services.items) |have| {
+                if (std.mem.eql(u8, have, name)) break;
+            } else try self.services.append(self.allocator, name);
+        };
     }
 
     fn workInBackground(self: *Host) void {

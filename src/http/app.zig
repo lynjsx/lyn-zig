@@ -252,6 +252,14 @@ pub const App = struct {
         return self.pipeline.run(req, dispatchCore, &dispatch_ctx);
     }
 
+    /// Answers a request that the app itself makes for the visitor of another one (the Admin Console's call of an
+    /// endpoint): with the app's middlewares, the route's guards and its rate limit.
+    pub fn callRoute(self: *App, req: *Request) !Response {
+        var kind: []const u8 = "endpoint";
+        var ctx = DispatchCtx{ .app = self, .kind = &kind };
+        return self.pipeline.run(req, dispatchCore, &ctx);
+    }
+
     /// H-39: a response for one user must not be kept by a shared cache. Without a `Cache-Control` a cache may store
     /// a page on its own judgement, so answers that depend on who asks get one unless the handler set its own.
     fn defaultCacheControl(req: *const Request, res: *Response, kind: []const u8) !void {

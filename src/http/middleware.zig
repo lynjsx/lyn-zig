@@ -293,6 +293,21 @@ pub const RateLimiter = struct {
         return .{ .allowed = true, .remaining = max_requests - 1, .retry_after_sec = 0 };
     }
 
+    /// Starts the count of `key` again.
+    pub fn forget(self: *RateLimiter, key: []const u8) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.buckets.fetchRemove(key)) |kv| self.allocator.free(kv.key);
+    }
+
+    /// Whether `key` has a count that isn't over yet, without counting this.
+    pub fn isCounted(self: *RateLimiter, key: []const u8, now_sec: i64) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const b = self.buckets.get(key) orelse return false;
+        return now_sec < b.reset_at_sec;
+    }
+
     /// One pass (H-36): this runs with the lock held, and the number of buckets is up to the clients.
     fn sweepLocked(self: *RateLimiter, now_sec: i64) void {
         self.removeExpiring(now_sec, std.math.maxInt(usize));

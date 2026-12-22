@@ -81,6 +81,8 @@ fn nameOf(text: []const u8) ?[]const u8 {
 pub const Names = struct {
     any_address: bool = false,
     allowed: ?[]const u8 = null,
+    /// The same, as the app's code lists them
+    also: []const []const u8 = &.{},
 
     pub fn accept(self: Names, host: []const u8) bool {
         if (isLoopbackHost(host)) return true;
@@ -91,16 +93,19 @@ pub const Names = struct {
 
     pub fn lists(self: Names, host: []const u8) bool {
         const name = nameOf(host) orelse return false;
-        var it = std.mem.splitScalar(u8, self.allowed orelse return false, ',');
-        while (it.next()) |one| {
-            const n = nameOf(one) orelse continue;
-            if (n.len > 0 and std.ascii.eqlIgnoreCase(n, name)) return true;
-        }
+        var it = std.mem.splitScalar(u8, self.allowed orelse "", ',');
+        while (it.next()) |one| if (is(one, name)) return true;
+        for (self.also) |one| if (is(one, name)) return true;
         return false;
     }
 
+    fn is(one: []const u8, name: []const u8) bool {
+        const n = nameOf(one) orelse return false;
+        return n.len > 0 and std.ascii.eqlIgnoreCase(n, name);
+    }
+
     pub fn any(self: Names) bool {
-        return std.mem.trim(u8, self.allowed orelse "", " ,\t").len > 0;
+        return self.also.len > 0 or std.mem.trim(u8, self.allowed orelse "", " ,\t").len > 0;
     }
 };
 
@@ -199,10 +204,15 @@ pub fn devRefusalResponse(req: *const Request, what: []const u8) !Response {
 }
 
 pub fn devRefusalResponseAs(req: *const Request, names: Names, what: []const u8) !Response {
-    const name = elsewhereHeaderAs(req, names) orelse return Response.jsonValue(req.allocator, 403, .{ .@"error" = what });
-    const text = try std.fmt.allocPrint(req.allocator, "{s}. This request came through a proxy or tunnel (its header {s} names something else than this computer): open it at localhost, on the port that lynz serve shows", .{ what, name[0..@min(name.len, 64)] });
+    const text = try devRefusalText(req.allocator, req, names, what);
     defer req.allocator.free(text);
     return Response.jsonValue(req.allocator, 403, .{ .@"error" = text });
+}
+
+/// `what`, and which header told that the visitor is elsewhere, if one did.
+pub fn devRefusalText(allocator: std.mem.Allocator, req: *const Request, names: Names, what: []const u8) ![]u8 {
+    const name = elsewhereHeaderAs(req, names) orelse return allocator.dupe(u8, what);
+    return std.fmt.allocPrint(allocator, "{s}. This request came through a proxy or tunnel (its header {s} names something else than this computer): open it at localhost, on the port that lynz serve shows", .{ what, name[0..@min(name.len, 64)] });
 }
 
 /// The name of the first header that says the request was made for somebody elsewhere, or null. Every address in the

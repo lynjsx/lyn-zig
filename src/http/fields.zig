@@ -10,7 +10,9 @@ pub const Refusal = struct {
     status: u16 = 500,
     message: []const u8 = "Internal Server Error",
     /// Seconds to wait, for a 429
-    retry_after: ?u32 = null,
+    retry_after: ?i64 = null,
+    /// The methods there are, for a 405
+    allow: ?[]const u8 = null,
 
     pub const Error = error{ Refused, OutOfMemory };
 
@@ -18,6 +20,12 @@ pub const Refusal = struct {
         self.status = status;
         self.message = try std.fmt.allocPrint(self.a, fmt, args);
         return error.Refused;
+    }
+
+    /// `Allow: GET, HEAD` and the like
+    pub fn only(self: *Refusal, methods: []const u8) Error {
+        self.allow = methods;
+        return self.no(405, "Method Not Allowed", .{});
     }
 };
 

@@ -564,10 +564,15 @@ pub const ProjectScan = struct {
         try spec.appendSlice(a, "    .admin = &.{\n");
         for (self.files.items, 0..) |f, fi| for (f.functions.items) |fnm| {
             const ad = fnm.directives.admin orelse continue;
-            if (ad.hidden or fnm.is_component) continue;
+            if (ad.hidden or fnm.is_component or !fnm.is_pub or fnm.directives.route != null) continue;
+            // (one that the browser calls has its guards there)
+            const called = for (gen.rpcs) |r| {
+                if (r.file == fi and std.mem.eql(u8, r.name, fnm.name)) break true;
+            } else false;
+            if (called) continue;
             n += 1;
             const file_path = try std.fs.path.join(a, &.{ self.config.sources_dir, self.rels.items[fi] });
-            try body.print(a, "fn admin{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, input: std.json.Value) anyerror![]u8 {{\n    return lyn.lynz.callAdmin(file{d}.{s}, a, req, input, {s});\n}}\n", .{ n, fi, fnm.name, try paramNames(a, self.fnDecl(fi, fnm.name)) });
+            try body.print(a, "fn admin{d}(_: ?*anyopaque, a: std.mem.Allocator, req: *lyn.Request, args: std.json.Value) anyerror!lyn.rpc.RpcResult {{\n    return lyn.lynz.callAdmin(file{d}.{s}, a, req, args);\n}}\n", .{ n, fi, fnm.name });
             try spec.print(a, "        .{{ .symbol = \"{s}\", .file = ", .{fnm.name});
             try codegen.appendZigString(a, &spec, file_path);
             try spec.print(a, ", .handler = admin{d} }},\n", .{n});

@@ -318,7 +318,7 @@ test "the dev server's tools answer the developer at this computer, not the visi
         .{ "GET /_lyn/hmr", "Accept: text/event-stream\r\n" },
         .{ "GET /_lyn/admin", "" },
         .{ "GET /_lyn/admin/api/schema", "X-Lyn-Admin: 1\r\n" },
-        .{ "POST /_lyn/admin/api/dev-login", "Content-Length: 0\r\n" },
+        .{ "POST /_lyn/admin/api/dev-login", "X-Lyn-Admin: 1\r\nContent-Length: 0\r\n" },
     };
     const at_home = [_][]const u8{
         "Host: localhost:8080\r\n",
@@ -344,7 +344,8 @@ test "the dev server's tools answer the developer at this computer, not the visi
             errdefer std.debug.print("{s}\n", .{g[0]});
             for (at_home) |headers| {
                 const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "{s} HTTP/1.1\r\n{s}{s}Connection: close\r\n\r\n", .{ g[0], headers, g[1] }), &room);
-                try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+                // (the quick sign-in is asked for nobody in particular)
+                try std.testing.expect(std.mem.startsWith(u8, answer, if (std.mem.startsWith(u8, g[0], "POST")) "HTTP/1.1 422" else "HTTP/1.1 200"));
             }
             for (tunnels) |headers| {
                 errdefer std.debug.print("{s}\n", .{headers});
@@ -378,7 +379,7 @@ test "the dev server's tools answer the developer at this computer, not the visi
     {
         defer dev.stop();
         for (at_home ++ tunnels) |headers| {
-            const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "POST /_lyn/admin/api/dev-login HTTP/1.1\r\n{s}Content-Length: 0\r\nConnection: close\r\n\r\n", .{headers}), &room);
+            const answer = try overTheWire(port, try std.fmt.bufPrint(&line, "POST /_lyn/admin/api/dev-login HTTP/1.1\r\n{s}X-Lyn-Admin: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{headers}), &room);
             try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 403"));
         }
     }

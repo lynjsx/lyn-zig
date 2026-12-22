@@ -23,6 +23,7 @@ const trace = @import("../core/trace.zig");
 const files = @import("../core/files.zig");
 const project = @import("../compiler/project.zig");
 const codegen = @import("../compiler/codegen.zig");
+const directives = @import("../compiler/directives.zig");
 const graph_mod = @import("../compiler/graph.zig");
 const split_mod = @import("../service/split.zig");
 const uikit = @import("../ui/uikit.zig");
@@ -374,15 +375,8 @@ const Call = struct {
         return self.ok(.{ .pages = page_rows.items, .endpoints = endpoints.items, .serverFunctions = functions.items });
     }
 
-    /// The directives of a route or server function, as they are written.
     fn attributesOf(self: Call, e: anytype) ![]const []const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
-        if (e.auth_required) try out.append(self.a, try std.fmt.allocPrint(self.a, "//lyn:auth{s}{s}", .{ if (e.auth_ability != null) " " else "", e.auth_ability orelse "" }));
-        if (e.permission_key) |k| try out.append(self.a, try std.fmt.allocPrint(self.a, "//lyn:permission {s}", .{k}));
-        if (e.rate_limit_max > 0) try out.append(self.a, try std.fmt.allocPrint(self.a, "//lyn:ratelimit {d} {d}", .{ e.rate_limit_max, e.rate_limit_decay }));
-        for (e.middlewares) |m| try out.append(self.a, try std.fmt.allocPrint(self.a, "//lyn:middleware {s}", .{m}));
-        if (e.service_name) |n| try out.append(self.a, try std.fmt.allocPrint(self.a, "//lyn:service {s}", .{n}));
-        return out.items;
+        return directives.written(self.a, e);
     }
 
     fn graph(self: Call) anyerror!Response {
@@ -597,23 +591,7 @@ const Call = struct {
     /// The JSON of a job, or its text when it is none.
     fn parsed(self: Call, text: ?[]const u8) Value {
         const t = text orelse return .null;
-        return self.exact(std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t }) catch .{ .string = t };
-    }
-
-    /// Numbers that JavaScript would round go to the page as a text.
-    fn exact(self: Call, v: Value) error{OutOfMemory}!Value {
-        switch (v) {
-            .integer => |n| return inspect.wholeNumber(self.a, n),
-            .number_string => |n| return .{ .string = n },
-            .array => |l| for (l.items) |*x| {
-                x.* = try self.exact(x.*);
-            },
-            .object => |o| for (o.values()) |*x| {
-                x.* = try self.exact(x.*);
-            },
-            else => {},
-        }
-        return v;
+        return inspect.exact(self.a, std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t }) catch .{ .string = t };
     }
 
     fn jobs(self: Call) anyerror!Response {

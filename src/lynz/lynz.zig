@@ -586,37 +586,18 @@ pub fn callRpc(comptime f: anytype, allocator: std.mem.Allocator, req: *Request,
     return rpcResult(allocator, @call(.auto, f, call_args));
 }
 
-/// Calls the function of an Admin Console panel: parameters by name from the panel's input (an object), or in order
-/// (an array). What it returns is the panel's JSON (a `[]const u8` is JSON already).
-pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, input: std.json.Value, comptime names: []const []const u8) ![]u8 {
-    const info = comptime fnInfo(f);
-    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-    comptime var j: usize = 0;
-    inline for (info.param_types, 0..) |pt, i| {
-        const T = pt orelse @compileError("lyn: an admin function can't have generic parameters");
-        if (T == *Request) {
-            call_args[i] = req;
-        } else if (T == std.mem.Allocator) {
-            call_args[i] = allocator;
-        } else {
-            const v: ?std.json.Value = switch (input) {
-                .object => |o| o.get(names[i]),
-                .array => |arr| if (j < arr.items.len) arr.items[j] else null,
-                else => null,
-            };
-            if (v != null and v.? != .null) {
-                call_args[i] = try decodeArg(T, allocator, v.?);
-            } else if (comptime @typeInfo(T) == .optional) {
-                call_args[i] = null;
-            } else return error.InvalidArguments;
-            j += 1;
-        }
-    }
-    const r = @call(.auto, f, call_args);
-    const v = if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r;
-    if (comptime isString(@TypeOf(v))) return allocator.dupe(u8, v);
-    if (@TypeOf(v) == void) return allocator.dupe(u8, "null");
-    return rpc.encodeValue(allocator, v);
+/// Calls a function that only the Admin Console calls, with its arguments in order. As an endpoint's, a `[]const u8` that
+/// it returns is JSON already.
+pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, args: std.json.Value) !rpc.RpcResult {
+    const R = Ret(f);
+    if (comptime !isString(R)) return callRpc(f, allocator, req, args);
+    const said = try callRpc(f, allocator, req, args);
+    if (said != .ok_json) return said;
+    defer allocator.free(said.ok_json);
+    const v = try std.json.parseFromSlice([]const u8, allocator, said.ok_json, .{});
+    defer v.deinit();
+    const json = std.json.validate(allocator, v.value) catch false;
+    return if (json) .{ .ok_json = try allocator.dupe(u8, v.value) } else rpc.okValue(allocator, v.value);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

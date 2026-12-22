@@ -27,15 +27,15 @@ const key = "super-secret-signing-key-0123456789abcdef";
 
 const empty: struct {} = .{};
 
-const Header = [2][]const u8;
-const Got = struct {
+pub const Header = [2][]const u8;
+pub const Got = struct {
     status: u16,
     json: Value,
     text: []const u8,
     cookie: []const u8 = "",
     headers: []const Header = &.{},
 
-    fn at(self: Got, path: []const u8) Value {
+    pub fn at(self: Got, path: []const u8) Value {
         var v = self.json;
         var it = std.mem.tokenizeScalar(u8, path, '.');
         while (it.next()) |p| v = switch (v) {
@@ -49,32 +49,32 @@ const Got = struct {
         return v;
     }
 
-    fn say(self: Got) []const u8 {
+    pub fn say(self: Got) []const u8 {
         const e = self.at("error");
         return if (e == .string) e.string else self.text;
     }
 
-    fn str(self: Got, path: []const u8) []const u8 {
+    pub fn str(self: Got, path: []const u8) []const u8 {
         const v = self.at(path);
         return if (v == .string) v.string else "(no text)";
     }
 
-    fn int(self: Got, path: []const u8) i64 {
+    pub fn int(self: Got, path: []const u8) i64 {
         const v = self.at(path);
         return if (v == .integer) v.integer else -999;
     }
 
-    fn len(self: Got, path: []const u8) usize {
+    pub fn len(self: Got, path: []const u8) usize {
         const v = self.at(path);
         return if (v == .array) v.array.items.len else 999;
     }
 
-    fn is(self: Got, path: []const u8) bool {
+    pub fn is(self: Got, path: []const u8) bool {
         const v = self.at(path);
         return v == .bool and v.bool;
     }
 
-    fn header(self: Got, name: []const u8) []const u8 {
+    pub fn header(self: Got, name: []const u8) []const u8 {
         for (self.headers) |h| if (std.ascii.eqlIgnoreCase(h[0], name)) return h[1];
         return "";
     }

@@ -150,6 +150,22 @@ pub fn wholeNumber(a: Allocator, n: i64) !Value {
     return if (@abs(n) > (1 << 53) - 1) .{ .string = try std.fmt.allocPrint(a, "{d}", .{n}) } else .{ .integer = n };
 }
 
+/// The same for every number in a value.
+pub fn exact(a: Allocator, v: Value) error{OutOfMemory}!Value {
+    switch (v) {
+        .integer => |n| return wholeNumber(a, n),
+        .number_string => |n| return .{ .string = n },
+        .array => |l| for (l.items) |*x| {
+            x.* = try exact(a, x.*);
+        },
+        .object => |o| for (o.values()) |*x| {
+            x.* = try exact(a, x.*);
+        },
+        else => {},
+    }
+    return v;
+}
+
 /// `"name"`, whatever is in it.
 pub fn quoted(a: Allocator, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "\"{s}\"", .{try std.mem.replaceOwned(u8, a, name, "\"", "\"\"")});
