@@ -22,6 +22,10 @@ pub const Mutex = struct {
         }
     }
 
+    pub fn tryLock(self: *Mutex) bool {
+        return self.state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
+
     pub fn unlock(self: *Mutex) void {
         self.state.store(0, .release);
     }

@@ -65,9 +65,7 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.eql(u8, cmd, "split:plan")) return cmdSplitPlan(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "lsp")) return cmdLsp(allocator, io, environ);
     if (std.mem.eql(u8, cmd, "ui:list")) return cmdUiList(out);
-    if (std.mem.eql(u8, cmd, "ui:add")) return cmdUiAdd(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "ui:export")) return cmdUiExport(allocator, io, rest, out);
-    if (std.mem.eql(u8, cmd, "ui:install")) return cmdUiInstall(allocator, io, rest, out);
+    for ([_][]const u8{ "ui:add", "ui:export", "ui:install" }) |c| if (std.mem.eql(u8, cmd, c)) return cmdUi(allocator, io, ".", c, rest, out);
     if (std.mem.startsWith(u8, cmd, "make:")) return make_mod.run(allocator, io, ".", cmd, rest, out);
     if (std.mem.eql(u8, cmd, "make")) return cmdMake(allocator, io, cmd, rest, out);
     if (std.mem.startsWith(u8, cmd, "migrate")) return cmdMigrate(allocator, io, cmd, rest, out, environ);
@@ -752,54 +750,48 @@ fn cmdUiList(out: *std.Io.Writer) !u8 {
     return 0;
 }
 
-fn cmdUiAdd(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const name = firstPositional(args, "");
-    if (name.len == 0) {
-        try out.writeAll("Usage: lynz ui:add <ComponentName> [--force]\n");
+/// `ui:add`, `ui:export` and `ui:install`: what Studio's UI Components tab does too.
+fn cmdUi(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const what = firstPositional(args, "");
+    if (what.len == 0) {
+        try out.print("Usage: lynz {s} {s}\n", .{ cmd, if (std.mem.eql(u8, cmd, "ui:add"))
+            "<ComponentName> [--force]"
+        else if (std.mem.eql(u8, cmd, "ui:export"))
+            "<ComponentName or path/to/Component.lynz>"
+        else
+            "<bundle.lyn-ui.json> [--force]" });
         return 1;
     }
-    const force = hasFlag(args, "--force");
-    const dest = uikit.addComponent(allocator, io, ".", name, force) catch |err| {
-        try out.print("ui:add failed: {s}\n", .{@errorName(err)});
+    var refusal: uikit.Refusal = .{ .a = a };
+    const kit: uikit.Kit = .{ .a = a, .io = io, .dir = dir, .refusal = &refusal };
+    return uiCommand(&kit, cmd, what, hasFlag(args, "--force"), out) catch |err| {
+        try out.print("{s} failed: {s}\n", .{ cmd, if (err == error.Refused) refusal.message else @errorName(err) });
         return 1;
     };
-    defer allocator.free(dest);
-    try out.print("Installed {s} -> {s}\n", .{ name, dest });
-    return 0;
 }
 
-fn cmdUiExport(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const src_path = firstPositional(args, "");
-    if (src_path.len == 0) {
-        try out.writeAll("Usage: lynz ui:export <path/to/Component.lynz>\n");
-        return 1;
+fn uiCommand(kit: *const uikit.Kit, cmd: []const u8, what: []const u8, force: bool, out: *std.Io.Writer) !u8 {
+    if (std.mem.eql(u8, cmd, "ui:add")) {
+        try out.print("Installed {s} -> {s}\n", .{ what, try kit.add(what, force) });
+        return 0;
     }
-    const bundle = try uikit.exportBundle(allocator, io, src_path);
-    defer allocator.free(bundle);
-    const out_path = try std.fmt.allocPrint(allocator, "{s}.lyn-ui.json", .{std.fs.path.stem(src_path)});
-    defer allocator.free(out_path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = bundle });
-    try out.print("Exported bundle -> {s}\n", .{out_path});
-    return 0;
-}
-
-fn cmdUiInstall(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const bundle_path = firstPositional(args, "");
-    if (bundle_path.len == 0) {
-        try out.writeAll("Usage: lynz ui:install <bundle.lyn-ui.json> [--force]\n");
-        return 1;
+    if (std.mem.eql(u8, cmd, "ui:install")) {
+        const raw = try std.Io.Dir.cwd().readFileAlloc(kit.io, what, kit.a, .limited(uikit.max_bundle_bytes));
+        try out.print("Installed UI bundle -> {s}\n", .{try kit.installText(raw, force)});
+        return 0;
     }
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, bundle_path, allocator, .limited(uikit.max_bundle_bytes)) catch |err| {
-        try out.print("ui:install failed: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    defer allocator.free(raw);
-    const dest = uikit.installBundle(allocator, io, ".", raw, hasFlag(args, "--force")) catch |err| {
-        try out.print("ui:install failed: {s}{s}\n", .{ @errorName(err), if (err == error.FileAlreadyExists) " (use --force to replace it)" else "" });
-        return 1;
-    };
-    defer allocator.free(dest);
-    try out.print("Installed UI bundle -> {s}\n", .{dest});
+    const cfg = try kit.config();
+    const is_file = std.mem.endsWith(u8, what, ".lynz");
+    const bundle = if (!is_file and !try kit.isInstalled(&cfg, what))
+        try kit.exportBuiltin(uikit.findBuiltin(what) orelse return kit.refusal.no(404, "there is no component {s} in {s} or in the kit", .{ what, cfg.components_dir }))
+    else
+        try kit.exportOf(if (is_file) what else try kit.place(&cfg, what), .{});
+    const file = try std.fmt.allocPrint(kit.a, "{s}.lyn-ui.json", .{bundle.object.get("name").?.string});
+    try @import("../core/files.zig").replace(kit.io, try kit.path(file), try std.json.Stringify.valueAlloc(kit.a, bundle, .{ .whitespace = .indent_2 }));
+    try out.print("Exported bundle -> {s}\n", .{file});
     return 0;
 }
 

@@ -27,6 +27,8 @@ pub const RouteEntry = struct {
     rate_limit_decay: u32 = 60,
     service_name: ?[]const u8 = null,
     middlewares: []const []const u8 = &.{},
+    /// Of a page: the layouts around it, the outermost first (for Studio)
+    layouts: []const []const u8 = &.{},
 };
 
 pub const MatchResult = struct {

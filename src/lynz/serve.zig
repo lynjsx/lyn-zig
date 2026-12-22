@@ -14,6 +14,8 @@ const directives_mod = @import("../compiler/directives.zig");
 const project = @import("../compiler/project.zig");
 const hmr_mod = @import("../dev/hmr.zig");
 const studio_mod = @import("../dev/studio.zig");
+const people_mod = @import("../dev/people.zig");
+const codegen = @import("../compiler/codegen.zig");
 const perms_mod = @import("../auth/permissions.zig");
 const live_mod = @import("../live/live.zig");
 const queue_mod = @import("../queue/queue.zig");
@@ -81,7 +83,15 @@ pub const Setup = struct {
         self.app.authenticate = users_mod.authenticate;
         self.app.authenticate_ctx = self.auth;
     }
+
+    /// The app's accounts, when they are in no table that Studio finds by itself (`useUsers`, or a table `users`):
+    /// Account Impersonation and the Admin Console's quick sign-in list them. `list` gets an arena.
+    pub fn accounts(self: *Setup, list: people_mod.ListFn) void {
+        self.host.people.list = list;
+    }
 };
+
+pub const Account = people_mod.Account;
 
 pub const SetupFn = *const fn (s: *Setup) anyerror!void;
 
@@ -366,15 +376,17 @@ pub const Routes = struct {
     allocator: std.mem.Allocator,
     pages: std.ArrayList(PageCtx) = .empty,
     endpoints: std.ArrayList(EndpointCtx) = .empty,
+    arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Routes) void {
+        self.arena.deinit();
         self.pages.deinit(self.allocator);
         self.endpoints.deinit(self.allocator);
     }
 };
 
 pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const Spec, scan: *const project.ProjectScan, setup: *const lynz.PageSetup, app_name: []const u8) !Routes {
-    var r: Routes = .{ .allocator = allocator };
+    var r: Routes = .{ .allocator = allocator, .arena = .init(allocator) };
     errdefer r.deinit();
     // (the routes point at these: no growing after this)
     try r.pages.ensureTotalCapacity(allocator, scan.routes.items.len + 1);
@@ -385,6 +397,11 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
                 if (std.mem.eql(u8, p.symbol, route.symbol) and std.mem.eql(u8, p.file, route.source_file)) break p;
             } else continue;
             r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = pg.render, .layouts = pg.layouts });
+            const around: []const []const u8 = if (pg.layouts) |list| blk: {
+                const names = try r.arena.allocator().alloc([]const u8, list.len);
+                for (list, names) |l, *n| n.* = l.name;
+                break :blk names;
+            } else if (spec.layout != null) &.{"Layout"} else &.{};
             try app.routes.add(.{
                 .method = route.method,
                 .pattern = route.path,
@@ -393,6 +410,7 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
                 .source_file = route.source_file,
                 .handler = pageHandler,
                 .ctx = &r.pages.items[r.pages.items.len - 1],
+                .layouts = around,
             });
         } else {
             const ep = for (spec.endpoints) |e| {
@@ -410,13 +428,28 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
             });
         }
     }
-    for (spec.rpcs) |f| try app.rpc.register(.{ .name = f.name, .handler = f.handler });
+    for (spec.rpcs) |f| try app.rpc.register(.{ .name = f.name, .handler = f.handler, .param_names = try paramNames(r.arena.allocator(), scan, f.name) });
     applyDirectives(app, scan);
     if (spec.not_found) |nf| {
         r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = nf, .status = 404 });
         app.routes.setNotFound(pageHandler, &r.pages.items[r.pages.items.len - 1]);
     }
     return r;
+}
+
+/// The names of what a caller gives to a server function, in their order.
+fn paramNames(a: std.mem.Allocator, scan: *const project.ProjectScan, name: []const u8) !?[]const []const u8 {
+    for (scan.files.items) |f| for (f.functions.items) |x| {
+        if (x.is_component or !x.is_pub or !std.mem.eql(u8, x.name, name)) continue;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try codegen.parseParams(a, x.params_raw)) |p| {
+            const t = std.mem.trim(u8, p.type_src, " \t\r\n");
+            if (std.mem.endsWith(u8, t, "Allocator") or std.mem.endsWith(u8, t, "Request")) continue;
+            try out.append(a, p.name);
+        }
+        return out.items;
+    };
+    return null;
 }
 
 /// The scan of the project an app was built from (its `.lynz` files are in it): what `run` puts on its routes.
@@ -470,6 +503,7 @@ pub const Host = struct {
     mailer: mail_mod.Mailer,
     cache: cache_mod.Cache,
     db: ?*db_mod.Connection = null,
+    people: people_mod.People = .{},
     own_db: ?db_mod.Connection = null,
     split: ?split_mod.Split = null,
     stu: studio_mod.Studio,
@@ -494,6 +528,8 @@ pub const Host = struct {
         dir: []const u8 = ".",
         /// Say what lyn.json has wrong (`lynz serve` says it itself).
         tell: bool = true,
+        /// The `lynz` that serves the app (`--lynz`): it makes the demos of Studio's Online Explorer
+        lynz: ?[]const u8 = null,
         /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
         service: ?[]const u8 = null,
     };
@@ -577,7 +613,7 @@ pub const Host = struct {
             .stu = undefined,
             .access = undefined,
             .pages = undefined,
-            .routes = .{ .allocator = allocator },
+            .routes = .{ .allocator = allocator, .arena = .init(allocator) },
         };
         h.stu = studio_mod.Studio.init(allocator, &h.app, &h.profiler);
         h.access = .{ .admin = &h.adm, .auth = &h.auth };
@@ -649,6 +685,8 @@ pub const Host = struct {
         self.live_hub.bindDb(conn);
         self.db = conn;
         self.stu.db = conn;
+        self.people.db = conn;
+        self.stu.people = self.people;
         running.setDb(conn);
     }
 
@@ -723,10 +761,22 @@ pub const Host = struct {
         self.stu.env = &self.env;
         self.stu.live = &self.live_hub;
         self.stu.queue = &self.queue;
+        self.stu.cache = &self.cache;
         self.stu.project_dir = self.dir;
         self.stu.io = io;
-        self.stu.files_count = scan.files.items.len;
-        self.stu.services = self.services.items;
+        self.stu.scan = scan;
+        self.stu.secret = self.auth.secret;
+        self.stu.names.allowed = running.setting("LYN_STUDIO_HOSTS");
+        self.stu.lynz = opts.lynz;
+        self.stu.environ = opts.environ;
+        self.people = .{ .auth = &self.auth, .permissions = &self.perms };
+        self.profiler.registry = &app.rpc;
+        self.profiler.who = studio_mod.whoIs;
+        self.profiler.who_ctx = &self.people;
+        if (!self.production) {
+            app.act_as = studio_mod.actAs;
+            app.act_as_ctx = &self.stu;
+        }
         if (!self.production) app.mountStudio(studio_mod.Studio.handleHttp, &self.stu);
 
         const app_name = self.env.get("APP_NAME") orelse scan.config.name orelse "Lyn-Zig App";
@@ -790,6 +840,8 @@ pub const Host = struct {
                 return false;
             };
         }
+        self.stu.people = self.people;
+        self.stu.split = if (self.split) |*x| x else null;
         // After the project's own rules: those come first
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
         for (self.scheduler.tasks.items) |t| if (!(schedule_mod.CronExpression{ .expr = t.cron }).valid()) {
@@ -825,10 +877,6 @@ pub const Host = struct {
         var panels: usize = 0;
         for (self.scan.files.items) |f| {
             for (f.functions.items) |fnm| {
-                if (fnm.is_component) {
-                    self.stu.components_count += 1;
-                    if (fnm.is_interactive) self.stu.interactive_count += 1;
-                }
                 if (fnm.directives.service) |sv| {
                     const dup = for (self.services.items) |ex| {
                         if (std.mem.eql(u8, ex, sv)) break true;
@@ -995,6 +1043,36 @@ fn stopOnSignal(stop: *std.atomic.Value(bool)) void {
     std.posix.sigaction(.INT, &act, null);
 }
 
+/// `--render /path`: one page, on stdout, without a server (Studio's demos).
+fn renderOnce(h: *Host, target: []const u8, out: *std.Io.Writer) !u8 {
+    var req = try Request.init(h.allocator, "GET", target);
+    defer req.deinit();
+    req.remote_ip = "127.0.0.1";
+    var res = h.app.handle(&req) catch |err| {
+        std.debug.print("The page doesn't render: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer res.deinit();
+    if (res.status == 200) {
+        try out.writeAll(res.body);
+        return 0;
+    }
+    std.debug.print("The page answers {d}\n", .{res.status});
+    return 1;
+}
+
+/// Answers requests until the end; or says why it can't.
+fn listen(srv: *server_mod.HttpServer, port: u16, out: *std.Io.Writer) !u8 {
+    srv.listenAndServe() catch |err| switch (err) {
+        error.AddressInUse => {
+            try out.print("Port {d} is in use by another program: end that one, or take another port with --port {d}, APP_PORT or \"port\" in lyn.json.\n", .{ port, if (port < 65535) port + 1 else 8080 });
+            return 1;
+        },
+        else => return err,
+    };
+    return 0;
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
     const cmd: ?[]const u8 = if (args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) args[0] else null;
     const poll_mode = hasFlag(args, "--poll");
@@ -1008,10 +1086,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
         .service = flagValue(args, "--service"),
-        .tell = !hasFlag(args, "--supervised"),
+        .tell = !hasFlag(args, "--supervised") and flagValue(args, "--render") == null,
+        .lynz = flagValue(args, "--lynz"),
     }, out)) orelse return 1;
     defer h.destroy();
     if (cmd) |c| return command(h, c, args[1..], out);
+    if (flagValue(args, "--render")) |target| return renderOnce(h, target, out);
 
     const host = flagValue(args, "--host") orelse "127.0.0.1";
     const port_str: ?[]const u8 = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT");
@@ -1032,8 +1112,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         try out.print("Service {s} listening on http://{s}:{d}: it answers the app's main process only\n", .{ h.split.?.mesh.self_service.?, host, port });
         try out.flush();
         var service_srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
-        try service_srv.listenAndServe();
-        return 0;
+        return listen(&service_srv, port, out);
     }
 
     const hmr_str = if (!h.hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
@@ -1048,6 +1127,5 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     try out.flush();
 
     var srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
-    try srv.listenAndServe();
-    return 0;
+    return listen(&srv, port, out);
 }

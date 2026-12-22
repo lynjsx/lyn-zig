@@ -92,47 +92,48 @@ pub const ProjectScan = struct {
     }
 
     pub fn scan(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectScan {
-        const cfg = try ProjectConfig.loadOrDefault(allocator, io, project_root);
-        const src_root = std.fs.path.join(allocator, &.{ project_root, cfg.sources_dir }) catch |err| {
-            var c = cfg;
-            c.deinit(allocator);
+        return scanWith(allocator, io, project_root, null);
+    }
+
+    /// The scan as it would be with this file in the project, instead of the one that is there: what an install checks
+    /// before it writes.
+    pub fn scanWith(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8, extra: ?Embedded) !ProjectScan {
+        var cfg = try ProjectConfig.loadOrDefault(allocator, io, project_root);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const files = readSources(arena.allocator(), io, project_root, cfg.sources_dir, extra) catch |err| {
+            cfg.deinit(allocator);
             return err;
         };
-        defer allocator.free(src_root);
+        return scanFiles(allocator, project_root, cfg, files, true);
+    }
 
+    /// The `.lynz` files of the sources folder, by their paths in it. (Use an arena.)
+    fn readSources(a: std.mem.Allocator, io: std.Io, project_root: []const u8, sources_dir: []const u8, extra: ?Embedded) ![]Embedded {
         var files: std.ArrayList(Embedded) = .empty;
-        defer {
-            for (files.items) |f| {
-                allocator.free(f.rel);
-                allocator.free(f.content);
-            }
-            files.deinit(allocator);
-        }
+        const src_root = try std.fs.path.join(a, &.{ project_root, sources_dir });
         if (std.Io.Dir.cwd().openDir(io, src_root, .{ .iterate = true })) |dir_handle| {
             var dh = dir_handle;
             defer dh.close(io);
-            var walker = try dh.walk(allocator);
-            defer walker.deinit();
+            var walker = try dh.walk(a);
             while (try walker.next(io)) |entry| {
-                if (entry.kind != .file) continue;
-                if (!std.mem.endsWith(u8, entry.path, ".lynz")) continue;
-                const full_path = try std.fs.path.join(allocator, &.{ src_root, entry.path });
-                defer allocator.free(full_path);
-                const content = try std.Io.Dir.cwd().readFileAlloc(io, full_path, allocator, .limited(8 * 1024 * 1024));
-                errdefer allocator.free(content);
-                const rel = try allocator.dupe(u8, entry.path);
+                if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".lynz")) continue;
+                const rel = try a.dupe(u8, entry.path);
                 // '/' on every system: it is part of the route and of the generated imports
                 std.mem.replaceScalar(u8, rel, '\\', '/');
-                try files.append(allocator, .{ .rel = rel, .content = content });
+                if (extra) |x| if (std.mem.eql(u8, x.rel, rel)) continue;
+                const full_path = try std.fs.path.join(a, &.{ src_root, entry.path });
+                try files.append(a, .{ .rel = rel, .content = try std.Io.Dir.cwd().readFileAlloc(io, full_path, a, .limited(8 * 1024 * 1024)) });
             }
         } else |_| {}
+        if (extra) |x| try files.append(a, x);
         // The same order everywhere (the walk's order depends on the file system)
         std.mem.sort(Embedded, files.items, {}, struct {
             fn lt(_: void, x: Embedded, y: Embedded) bool {
                 return std.mem.lessThan(u8, x.rel, y.rel);
             }
         }.lt);
-        return scanFiles(allocator, project_root, cfg, files.items, true);
+        return files.items;
     }
 
     /// The scan of files given as they are (an app's own sources, embedded in it): `cfg` is the project's settings,

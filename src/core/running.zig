@@ -89,6 +89,15 @@ pub fn nowSec() i64 {
     return secondsOf(io orelse return 1700000000);
 }
 
+/// The number that the system gives this process.
+pub fn processId() u64 {
+    return switch (@import("builtin").os.tag) {
+        .windows => std.os.windows.GetCurrentProcessId(),
+        .linux => @intCast(std.os.linux.getpid()),
+        else => @intCast(std.c.getpid()),
+    };
+}
+
 pub fn secondsOf(i: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(i).nanoseconds, std.time.ns_per_s));
 }

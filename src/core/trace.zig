@@ -38,7 +38,9 @@ pub const Trace = struct {
 
     pub fn addContext(self: *Trace, name: []const u8, json: []const u8) void {
         for (self.contexts.items) |c| if (std.mem.eql(u8, c.name, name)) return;
-        self.contexts.append(self.allocator, .{ .name = name, .json = json }) catch {};
+        // (their owners may free them before the request is over)
+        const kept = self.allocator.dupe(u8, json) catch return;
+        self.contexts.append(self.allocator, .{ .name = self.allocator.dupe(u8, name) catch return, .json = kept }) catch {};
     }
 };
 

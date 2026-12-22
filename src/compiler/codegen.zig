@@ -250,7 +250,8 @@ fn matchParen(src: []const u8, i: usize) ?usize {
     return null;
 }
 
-fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
+/// `a: i64, b: []const u8` as names and types.
+pub fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
     var list: std.ArrayList(Param) = .empty;
     var depth: usize = 0;
     var start: usize = 0;

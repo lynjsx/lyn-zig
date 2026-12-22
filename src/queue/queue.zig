@@ -31,6 +31,7 @@ pub const JobProgress = struct {
     message: []u8,
     status: JobStatus = .pending,
     result_json: ?[]u8 = null,
+    updated_at: i64 = 0,
 
     pub fn deinit(self: *JobProgress, allocator: std.mem.Allocator) void {
         allocator.free(self.message);
@@ -52,6 +53,8 @@ pub const Job = struct {
     status: JobStatus = .pending,
     last_error: ?[]u8 = null,
     owner: ?[]u8 = null,
+    created_at_sec: i64 = 0,
+    reserved_at_sec: i64 = 0,
     /// Position among completed jobs, 0 until then.
     completed_seq: u64 = 0,
 
@@ -85,7 +88,7 @@ pub const JobContext = struct {
     pub fn progress(self: *JobContext, pct: u8, message: []const u8, result_json: ?[]const u8) !void {
         if (self.queue_mgr.db) |conn| {
             const changed = try conn.execute(
-                "UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result) WHERE id = ? AND claims = ? AND status = 'running'",
+                "UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result), updated_at = unixepoch() WHERE id = ? AND claims = ? AND status = 'running'",
                 &.{ .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(self.job_id) }, .{ .int = self.claim } },
             );
             // Another worker has the job by now: what this one says about it doesn't count
@@ -164,6 +167,14 @@ pub const Queue = struct {
         .{ "finished_at", "INTEGER NOT NULL DEFAULT 0" },
     };
 
+    /// What Studio shows of a job. (Jobs of an earlier version stay as they are: these say nothing about whether one ran.)
+    const later_columns = [_][2][]const u8{
+        .{ "created_at", "INTEGER NOT NULL DEFAULT 0" },
+        .{ "reserved_at", "INTEGER NOT NULL DEFAULT 0" },
+        .{ "reserved_by", "TEXT" },
+        .{ "updated_at", "INTEGER NOT NULL DEFAULT 0" },
+    };
+
     /// Keeps the jobs in this database's `_lyn_jobs` table from now on.
     pub fn attachDb(self: *Queue, conn: *db_mod.Connection) !void {
         try conn.begin(true);
@@ -179,12 +190,12 @@ pub const Queue = struct {
         var cols = try conn.query(self.allocator, "PRAGMA table_info(\"_lyn_jobs\")", &.{});
         defer cols.deinit();
         var old_layout = false;
-        inline for (added_columns) |c| {
+        inline for (added_columns ++ later_columns, 0..) |c, i| {
             const there = for (cols.rows.items) |*row| {
                 if (std.mem.eql(u8, row.getText("name") orelse "", c[0])) break true;
             } else false;
             if (!there) {
-                old_layout = true;
+                if (i < added_columns.len) old_layout = true;
                 try conn.exec("ALTER TABLE \"_lyn_jobs\" ADD COLUMN " ++ c[0] ++ " " ++ c[1]);
             }
         }
@@ -252,6 +263,7 @@ pub const Queue = struct {
                 .priority = opts.priority,
                 .max_attempts = opts.max_attempts,
                 .available_at_sec = now_sec +| opts.delay_sec,
+                .created_at_sec = now_sec,
             };
             errdefer job.deinit(self.allocator);
             job.queue = try self.allocator.dupe(u8, opts.queue);
@@ -274,8 +286,8 @@ pub const Queue = struct {
         while (true) : (tries += 1) {
             var res = try conn.query(
                 self.allocator,
-                "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at, owner, progress_msg) " ++
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Queued') ON CONFLICT DO NOTHING RETURNING id",
+                "INSERT INTO \"_lyn_jobs\" (queue, name, payload, unique_key, priority, max_attempts, available_at, owner, created_at, updated_at, progress_msg) " ++
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?9, ?9, 'Queued') ON CONFLICT DO NOTHING RETURNING id",
                 &.{
                     .{ .text = opts.queue },
                     .{ .text = name },
@@ -285,6 +297,7 @@ pub const Queue = struct {
                     .{ .int = @max(1, opts.max_attempts) },
                     .{ .int = now_sec +| opts.delay_sec },
                     optText(opts.owner),
+                    .{ .int = now_sec },
                 },
             );
             defer res.deinit();
@@ -345,7 +358,7 @@ pub const Queue = struct {
         result_json: ?[]const u8,
     ) !void {
         if (self.db) |conn| {
-            _ = try conn.execute("UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result) WHERE id = ?", &.{
+            _ = try conn.execute("UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result), updated_at = unixepoch() WHERE id = ?", &.{
                 .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(job_id) },
             });
         } else {
@@ -380,7 +393,7 @@ pub const Queue = struct {
         const msg = try allocator.dupe(u8, message);
         errdefer allocator.free(msg);
         const result = if (result_json) |r| try allocator.dupe(u8, r) else null;
-        return .{ .job_id = job_id, .percent = pct, .message = msg, .status = status, .result_json = result };
+        return .{ .job_id = job_id, .percent = pct, .message = msg, .status = status, .result_json = result, .updated_at = if (running.io) |io| running.secondsOf(io) else 0 };
     }
 
     /// The latest progress. `message` and `result_json` belong to the queue and are freed by the job's next update:
@@ -457,13 +470,14 @@ pub const Queue = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        const worker = try std.fmt.allocPrint(a, "process {d}", .{running.processId()});
         // `claims` goes up with every claim and never back: it tells this worker's hold on the job from any later one
         const res = try conn.query(
             a,
-            "UPDATE \"_lyn_jobs\" SET status = 'running', attempts = attempts + 1, claims = claims + 1, reserved_until = ? WHERE id = (" ++
-                "SELECT id FROM \"_lyn_jobs\" WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'running' AND reserved_until <= ?)) " ++
+            "UPDATE \"_lyn_jobs\" SET status = 'running', attempts = attempts + 1, claims = claims + 1, reserved_until = ?1, reserved_at = ?3, reserved_by = ?4, updated_at = ?3 WHERE id = (" ++
+                "SELECT id FROM \"_lyn_jobs\" WHERE queue = ?2 AND ((status = 'pending' AND available_at <= ?3) OR (status = 'running' AND reserved_until <= ?3)) " ++
                 "ORDER BY priority DESC, id ASC LIMIT 1) RETURNING id, name, payload, attempts, max_attempts, claims, owner",
-            &.{ .{ .int = now_sec + self.lease_sec }, q, now, now },
+            &.{ .{ .int = now_sec + self.lease_sec }, q, now, .{ .text = worker } },
         );
         if (res.rows.items.len == 0) return false;
         const row = &res.rows.items[0];
@@ -503,7 +517,7 @@ pub const Queue = struct {
         const end = if (running.io) |io| running.secondsOf(io) else now_sec;
         if (outcome) |_| {
             const changed = try conn.execute(
-                "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?, progress_pct = 100, progress_msg = 'Completed' WHERE id = ? AND claims = ? AND status = 'running'",
+                "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?1, updated_at = ?1, progress_pct = 100, progress_msg = 'Completed' WHERE id = ?2 AND claims = ?3 AND status = 'running'",
                 &.{ .{ .int = end }, .{ .int = id }, .{ .int = claim } },
             );
             if (changed == 0) return lostLease(name, id);
@@ -519,13 +533,14 @@ pub const Queue = struct {
             const backoff: i64 = @as(i64, 1) << @intCast(@min(attempts, 10));
             const msg: []const u8 = if (again) "Retrying with backoff" else "Failed";
             const changed = try conn.execute(
-                "UPDATE \"_lyn_jobs\" SET status = ?, reserved_until = 0, available_at = ?, last_error = ?, finished_at = ?, progress_pct = 0, progress_msg = ? WHERE id = ? AND claims = ? AND status = 'running'",
+                "UPDATE \"_lyn_jobs\" SET status = ?, reserved_until = 0, available_at = ?, last_error = ?, finished_at = ?, progress_pct = 0, progress_msg = ?, updated_at = ? WHERE id = ? AND claims = ? AND status = 'running'",
                 &.{
                     .{ .text = if (again) "pending" else "failed" },
                     .{ .int = end + (if (again) backoff else 0) },
                     .{ .text = if (missing) "No handler registered" else @errorName(err) },
                     .{ .int = if (again) 0 else end },
                     .{ .text = msg },
+                    .{ .int = end },
                     .{ .int = id },
                     .{ .int = claim },
                 },
@@ -632,6 +647,7 @@ pub const Queue = struct {
         const job = &self.jobs.items[idx];
         job.status = .running;
         job.attempts += 1;
+        job.reserved_at_sec = now_sec;
         job.reserved_until_sec = now_sec +| self.max_runtime_sec; // a thread of this process has it, or nobody
 
         const job_id = job.id;
@@ -752,39 +768,76 @@ pub const Queue = struct {
         attempts: u32,
         max_attempts: u32,
         available_at: i64,
+        created_at: i64,
+        reserved_at: ?i64,
+        reserved_by: ?[]const u8,
+        unique_key: ?[]const u8,
         payload_json: []const u8,
         last_error: []const u8,
         percent: u8,
         message: []const u8,
+        result_json: ?[]const u8,
+        updated_at: i64,
     };
+
+    /// Which jobs to list: all, those that wait or run, those that failed, or those that a worker has said something about
+    /// (the last it was about first).
+    pub const Which = enum { any, waiting, failed, progress };
 
     /// The newest jobs of any status. Use an arena: the strings are copies.
     pub fn recentJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]ListedJob {
+        return self.listJobs(arena, .any, limit);
+    }
+
+    pub fn listJobs(self: *Queue, arena: std.mem.Allocator, which: Which, limit: usize) ![]ListedJob {
         var out: std.ArrayList(ListedJob) = .empty;
         if (self.db) |conn| {
-            const res = try conn.query(arena, "SELECT * FROM \"_lyn_jobs\" ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
-            for (res.rows.items) |*r| try out.append(arena, .{
-                .id = @intCast(r.getInt("id") orelse 0),
-                .queue = r.getText("queue") orelse "",
-                .name = r.getText("name") orelse "",
-                .status = std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse .failed,
-                .priority = std.math.lossyCast(i32, r.getInt("priority") orelse 0),
-                .attempts = std.math.lossyCast(u32, r.getInt("attempts") orelse 0),
-                .max_attempts = std.math.lossyCast(u32, r.getInt("max_attempts") orelse 0),
-                .available_at = r.getInt("available_at") orelse 0,
-                .payload_json = r.getText("payload") orelse "",
-                .last_error = r.getText("last_error") orelse "",
-                .percent = std.math.lossyCast(u8, r.getInt("progress_pct") orelse 0),
-                .message = r.getText("progress_msg") orelse "",
-            });
+            const from = "SELECT * FROM \"_lyn_jobs\" ";
+            const args: []const db_mod.Value = &.{.{ .int = @intCast(limit) }};
+            const res = try switch (which) {
+                .any => conn.query(arena, from ++ "ORDER BY id DESC LIMIT ?", args),
+                .waiting => conn.query(arena, from ++ "WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?", args),
+                .failed => conn.query(arena, from ++ "WHERE status = 'failed' ORDER BY id DESC LIMIT ?", args),
+                .progress => conn.query(arena, from ++ "WHERE status <> 'pending' OR attempts > 0 ORDER BY updated_at DESC, id DESC LIMIT ?", args),
+            };
+            for (res.rows.items) |*r| {
+                const reserved = r.getInt("reserved_at") orelse 0;
+                const is_running = std.mem.eql(u8, r.getText("status") orelse "", "running");
+                try out.append(arena, .{
+                    .id = @intCast(r.getInt("id") orelse 0),
+                    .queue = r.getText("queue") orelse "",
+                    .name = r.getText("name") orelse "",
+                    .status = std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse .failed,
+                    .priority = std.math.lossyCast(i32, r.getInt("priority") orelse 0),
+                    .attempts = std.math.lossyCast(u32, r.getInt("attempts") orelse 0),
+                    .max_attempts = std.math.lossyCast(u32, r.getInt("max_attempts") orelse 0),
+                    .available_at = r.getInt("available_at") orelse 0,
+                    .created_at = r.getInt("created_at") orelse 0,
+                    .reserved_at = if (is_running and reserved > 0) reserved else null,
+                    .reserved_by = if (is_running) r.getText("reserved_by") else null,
+                    .unique_key = r.getText("unique_key"),
+                    .payload_json = r.getText("payload") orelse "",
+                    .last_error = r.getText("last_error") orelse "",
+                    .percent = std.math.lossyCast(u8, r.getInt("progress_pct") orelse 0),
+                    .message = r.getText("progress_msg") orelse "",
+                    .result_json = r.getText("result"),
+                    .updated_at = r.getInt("updated_at") orelse 0,
+                });
+            }
             return out.items;
         }
         self.mu.lock();
         defer self.mu.unlock();
         var i = self.jobs.items.len;
-        while (i > 0 and out.items.len < limit) {
+        while (i > 0 and (out.items.len < limit or which == .progress)) {
             i -= 1;
             const j = &self.jobs.items[i];
+            switch (which) {
+                .any => {},
+                .waiting => if (j.status != .pending and j.status != .running) continue,
+                .failed => if (j.status != .failed) continue,
+                .progress => if (j.status == .pending and j.attempts == 0) continue,
+            }
             const p = self.progress_map.get(j.id);
             try out.append(arena, .{
                 .id = j.id,
@@ -795,12 +848,55 @@ pub const Queue = struct {
                 .attempts = j.attempts,
                 .max_attempts = j.max_attempts,
                 .available_at = j.available_at_sec,
+                .created_at = j.created_at_sec,
+                .reserved_at = if (j.status == .running) j.reserved_at_sec else null,
+                .reserved_by = if (j.status == .running) "this process" else null,
+                .unique_key = if (j.unique_key) |k| try arena.dupe(u8, k) else null,
                 .payload_json = try arena.dupe(u8, j.payload_json),
                 .last_error = try arena.dupe(u8, j.last_error orelse ""),
                 .percent = if (p) |x| x.percent else 0,
                 .message = if (p) |x| try arena.dupe(u8, x.message) else "",
+                .result_json = if (p) |x| (if (x.result_json) |t| try arena.dupe(u8, t) else null) else null,
+                .updated_at = if (p) |x| x.updated_at else j.created_at_sec,
             });
         }
+        if (which == .progress) {
+            std.mem.sort(ListedJob, out.items, {}, struct {
+                fn f(_: void, x: ListedJob, y: ListedJob) bool {
+                    return if (x.updated_at != y.updated_at) x.updated_at > y.updated_at else x.id > y.id;
+                }
+            }.f);
+            out.shrinkRetainingCapacity(@min(out.items.len, limit));
+        }
+        return out.items;
+    }
+
+    pub const QueueCount = struct { name: []const u8, jobs: usize };
+
+    /// How many jobs wait or run in each queue that has any, by name.
+    pub fn queueCounts(self: *Queue, arena: std.mem.Allocator) ![]QueueCount {
+        var out: std.ArrayList(QueueCount) = .empty;
+        if (self.db) |conn| {
+            const res = try conn.query(arena, "SELECT queue, COUNT(*) AS n FROM \"_lyn_jobs\" WHERE status IN ('pending', 'running') GROUP BY queue ORDER BY queue", &.{});
+            for (res.rows.items) |*r| try out.append(arena, .{ .name = r.getText("queue") orelse "", .jobs = @intCast(r.getInt("n") orelse 0) });
+            return out.items;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.jobs.items) |j| {
+            if (j.status != .pending and j.status != .running) continue;
+            for (out.items) |*c| {
+                if (std.mem.eql(u8, c.name, j.queue)) {
+                    c.jobs += 1;
+                    break;
+                }
+            } else try out.append(arena, .{ .name = try arena.dupe(u8, j.queue), .jobs = 1 });
+        }
+        std.mem.sort(QueueCount, out.items, {}, struct {
+            fn f(_: void, x: QueueCount, y: QueueCount) bool {
+                return std.mem.lessThan(u8, x.name, y.name);
+            }
+        }.f);
         return out.items;
     }
 

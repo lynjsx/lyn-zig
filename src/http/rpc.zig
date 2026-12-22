@@ -59,6 +59,8 @@ pub const RpcEntry = struct {
     admin_only: bool = false,
     description: []const u8 = "",
     params_sig: []const u8 = "",
+    /// The names of what a call's `args` are, in their order (Studio's Profiler hides a `password` by it)
+    param_names: ?[]const []const u8 = null,
 };
 
 pub const ServerRegistry = struct {
@@ -205,6 +207,7 @@ pub const ServerRegistry = struct {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid 'fn' field\"}");
         }
         const fn_name = fn_val.string;
+        if (@import("../core/trace.zig").current) |t| t.handler = if (t.handler.len == 0) try t.allocator.dupe(u8, fn_name) else "(several)";
         const args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
         if (args_val != .array) {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");

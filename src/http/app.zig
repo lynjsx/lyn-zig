@@ -13,6 +13,7 @@ const context_mod = @import("../core/context.zig");
 const security = @import("security.zig");
 const node_mod = @import("../core/node.zig");
 const sync_mod = @import("../core/sync.zig");
+const trace_mod = @import("../core/trace.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -33,8 +34,15 @@ pub const RequestProfile = struct {
     path: []const u8,
     status: u16,
     duration_us: u64,
+    /// "page", "endpoint", "rpc", "static", "studio"...
     kind: []const u8,
     timestamp_sec: i64,
+    /// Only during the call: `on_request` copies what it keeps.
+    req: *const Request,
+    /// Null when the handler failed: the server answers 500 then
+    res: ?*const Response = null,
+    trace: ?*const trace_mod.Trace = null,
+    err: ?[]const u8 = null,
 };
 
 pub const ProfilerFn = *const fn (ctx: ?*anyopaque, rec: RequestProfile) void;
@@ -78,6 +86,9 @@ pub const App = struct {
     /// Finds out who asks (sets `req.user_id`) before anything else looks at the request.
     authenticate: ?*const fn (ctx: ?*anyopaque, req: *Request) void = null,
     authenticate_ctx: ?*anyopaque = null,
+    /// Development only: the account that the developer acts as (Studio's Account Impersonation), after `authenticate`.
+    act_as: ?*const fn (ctx: ?*anyopaque, req: *Request) void = null,
+    act_as_ctx: ?*anyopaque = null,
 
     on_request: ?ProfilerFn = null,
     on_request_ctx: ?*anyopaque = null,
@@ -185,48 +196,60 @@ pub const App = struct {
         const outer_scope = node_mod.enterScope(nodes.allocator());
         defer node_mod.leaveScope(outer_scope);
 
+        // What the request does, for Studio's Profiler (nobody listens in production)
+        var notes: trace_mod.Trace = .{ .allocator = nodes.allocator() };
+        const outer_trace = trace_mod.current;
+        if (self.on_request != null) trace_mod.current = &notes;
+        defer trace_mod.current = outer_trace;
+
+        const res = self.answer(req, &kind) catch |err| {
+            self.recordProfile(req, null, kind, start_ns, &notes, @errorName(err));
+            return err;
+        };
+        self.recordProfile(req, &res, kind, start_ns, &notes, null);
+        return res;
+    }
+
+    fn answer(self: *App, req: *Request, kind: *[]const u8) !Response {
         if (self.service) |sv| {
+            kind.* = "rpc";
             var res = try sv.handler(sv.ctx, req);
             errdefer res.deinit();
             for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
             try defaultCacheControl(req, &res, "rpc");
-            self.recordProfile(req, res.status, "rpc", start_ns);
             return res;
         }
 
         if (self.authenticate) |f| if (req.user_id == null) f(self.authenticate_ctx, req);
 
-        var res = try self.handleInner(req, start_ns, &kind);
+        if (!self.production) if (self.act_as) |f| f(self.act_as_ctx, req);
+
+        var res = try self.handleInner(req, kind);
         errdefer res.deinit();
         for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
-        try defaultCacheControl(req, &res, kind);
+        try defaultCacheControl(req, &res, kind.*);
         if (self.security_headers) |*sh| try sh.apply(req, &res);
         return res;
     }
 
-    fn handleInner(self: *App, req: *Request, start_ns: i96, kind: *[]const u8) !Response {
+    fn handleInner(self: *App, req: *Request, kind: *[]const u8) !Response {
         // Admin Console & Studio bypass global CORS middleware (Admin strips CORS & sets DENY)
         if (self.admin) |adm| {
             if (matchesPrefix(req.path, adm.prefix)) {
-                const res = try adm.handler(adm.ctx, req);
-                self.recordProfile(req, res.status, "admin", start_ns);
-                return res;
+                kind.* = "admin";
+                return adm.handler(adm.ctx, req);
             }
         }
         // Studio is development tooling: never served in production (H-01/H-02)
         if (self.studio) |stu| {
             if (matchesPrefix(req.path, stu.prefix) and !self.production) {
                 kind.* = "studio";
-                const res = try stu.handler(stu.ctx, req);
-                self.recordProfile(req, res.status, "studio", start_ns);
-                return res;
+                return stu.handler(stu.ctx, req);
             }
         }
 
         var dispatch_ctx = DispatchCtx{ .app = self, .kind = kind };
-        const res = try self.pipeline.run(req, dispatchCore, &dispatch_ctx);
-        self.recordProfile(req, res.status, kind.*, start_ns);
-        return res;
+        return self.pipeline.run(req, dispatchCore, &dispatch_ctx);
     }
 
     /// H-39: a response for one user must not be kept by a shared cache. Without a `Cache-Control` a cache may store
@@ -242,17 +265,21 @@ pub const App = struct {
         try res.setHeader("Cache-Control", value);
     }
 
-    fn recordProfile(self: *App, req: *const Request, status: u16, kind: []const u8, start_ns: i96) void {
+    fn recordProfile(self: *App, req: *const Request, res: ?*const Response, kind: []const u8, start_ns: i96, notes: *const trace_mod.Trace, err: ?[]const u8) void {
         const hook = self.on_request orelse return;
         const end_ns: i96 = if (self.io) |io| std.Io.Clock.awake.now(io).nanoseconds else start_ns;
         const dur_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
         hook(self.on_request_ctx, .{
             .method = req.method,
             .path = req.path,
-            .status = status,
+            .status = if (res) |x| x.status else 500,
             .duration_us = dur_us,
             .kind = kind,
             .timestamp_sec = self.currentEpochSec(),
+            .req = req,
+            .res = res,
+            .trace = notes,
+            .err = err,
         });
     }
 
@@ -318,6 +345,10 @@ pub const App = struct {
 
             const route = matched.route;
             dctx.kind.* = if (route.kind == .page) "page" else "endpoint";
+            if (trace_mod.current) |t| {
+                t.handler = route.name;
+                t.pattern = route.pattern;
+            }
 
             // Copy matched params onto Request
             var pit = matched.params.iterator();

@@ -9,6 +9,7 @@ pub const sync = @import("core/sync.zig");
 pub const node = @import("core/node.zig");
 pub const page = @import("core/page.zig");
 pub const context = @import("core/context.zig");
+pub const files = @import("core/files.zig");
 pub const running = @import("core/running.zig");
 pub const zindex = @import("ui/zindex.zig");
 
@@ -23,6 +24,7 @@ pub const http = @import("http/client.zig");
 pub const outbound = @import("core/outbound.zig");
 pub const wire = @import("http/wire.zig");
 pub const security = @import("http/security.zig");
+pub const fields = @import("http/fields.zig");
 
 pub const jsx_parser = @import("compiler/jsx_parser.zig");
 pub const directives = @import("compiler/directives.zig");
@@ -52,10 +54,16 @@ pub const split = @import("service/split.zig");
 
 pub const admin = @import("admin/admin.zig");
 pub const hmr = @import("dev/hmr.zig");
+pub const profiler = @import("dev/profiler.zig");
 pub const redact = @import("dev/redact.zig");
+pub const dev_pages = @import("dev/pages.zig");
+pub const people = @import("dev/people.zig");
+pub const studio_demo = @import("dev/demo.zig");
 pub const studio = @import("dev/studio.zig");
 pub const lsp = @import("lsp/server.zig");
 pub const uikit = @import("ui/uikit.zig");
+pub const ui_remote = @import("ui/remote.zig");
+pub const crud = @import("ui/crud.zig");
 pub const demo = @import("demo/demo_runtime.zig");
 pub const testing = @import("testing/tester.zig");
 pub const cli = @import("cli/cli.zig");

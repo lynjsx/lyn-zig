@@ -249,6 +249,10 @@ pub const Request = struct {
     user_role: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     impersonated_by: ?[]const u8 = null,
+    /// The developer acts as `user_id` (Studio's Account Impersonation); development only.
+    acting_as: bool = false,
+    /// Then `user_id` is this text, and `impersonated_by` who the request is from otherwise
+    acting_id: ?[]u8 = null,
     /// `Set-Cookie` values for the response, whatever the handler answers with: see `setCookie`.
     out_cookies: std.ArrayList([]u8) = .empty,
     /// `user_id` when this request owns the text.
@@ -318,6 +322,7 @@ pub const Request = struct {
     }
 
     pub fn deinit(self: *Request) void {
+        if (self.acting_id) |t| self.allocator.free(t);
         self.headers.deinit(self.allocator);
         self.params.deinit(self.allocator);
         for (self.query_pairs.items) |pair| {

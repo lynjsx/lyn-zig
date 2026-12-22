@@ -13,6 +13,9 @@ pub const CacheEntry = struct {
     tag: ?[]u8 = null,
 };
 
+/// An entry as Studio lists it: its key, and never its value, which may be what one visitor saw.
+pub const Item = struct { key: []const u8, bytes: usize, expires_at: ?i64 };
+
 /// Safe to use from all request threads. `get` returns a slice of the cache itself, which another thread can free:
 /// in a request handler use `getAlloc`.
 pub const MemoryCache = struct {
@@ -126,6 +129,30 @@ pub const MemoryCache = struct {
         if (self.entries.fetchRemove(key)) |old| self.freeEntry(old.key, old.value);
     }
 
+    /// Up to `limit` entries that are still good, by key. (Use an arena.)
+    pub fn items(self: *MemoryCache, arena: std.mem.Allocator, limit: usize, now_sec: i64) ![]Item {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var out: std.ArrayList(Item) = .empty;
+        var it = self.entries.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.expires_at_sec) |t| if (now_sec > t) continue;
+            try out.append(arena, .{ .key = e.key_ptr.*, .bytes = e.value_ptr.value.len, .expires_at = e.value_ptr.expires_at_sec });
+        }
+        std.mem.sort(Item, out.items, {}, byKey);
+        const kept = out.items[0..@min(out.items.len, limit)];
+        for (kept) |*i| i.key = try arena.dupe(u8, i.key);
+        return kept;
+    }
+
+    pub fn flush(self: *MemoryCache) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var it = self.entries.iterator();
+        while (it.next()) |e| self.freeEntry(e.key_ptr.*, e.value_ptr.*);
+        self.entries.clearRetainingCapacity();
+    }
+
     pub fn flushTag(self: *MemoryCache, tag: []const u8) usize {
         self.mu.lock();
         defer self.mu.unlock();
@@ -160,6 +187,10 @@ pub const MemoryCache = struct {
         return next;
     }
 };
+
+fn byKey(_: void, x: Item, y: Item) bool {
+    return std.mem.lessThan(u8, x.key, y.key);
+}
 
 pub const DatabaseCache = struct {
     conn: *db_mod.Connection,
@@ -197,6 +228,19 @@ pub const DatabaseCache = struct {
     pub fn forget(self: DatabaseCache, key: []const u8) !void {
         try self.ensureTable();
         _ = try self.conn.execute("DELETE FROM \"_lyn_cache\" WHERE k = ?", &.{.{ .text = key }});
+    }
+
+    pub fn items(self: DatabaseCache, arena: std.mem.Allocator, limit: usize, now_sec: i64) ![]Item {
+        try self.ensureTable();
+        const res = try self.conn.query(arena, "SELECT k, LENGTH(CAST(v AS BLOB)) AS n, expires_at FROM \"_lyn_cache\" WHERE expires_at IS NULL OR expires_at >= ? ORDER BY k LIMIT ?", &.{ .{ .int = now_sec }, .{ .int = @intCast(limit) } });
+        const out = try arena.alloc(Item, res.rows.items.len);
+        for (res.rows.items, out) |*r, *i| i.* = .{ .key = r.getText("k") orelse "", .bytes = @intCast(r.getInt("n") orelse 0), .expires_at = r.getInt("expires_at") };
+        return out;
+    }
+
+    pub fn flush(self: DatabaseCache) !void {
+        try self.ensureTable();
+        _ = try self.conn.execute("DELETE FROM \"_lyn_cache\"", &.{});
     }
 
     /// Adds to a counter in one step, also between processes. An existing counter keeps its expiry.
@@ -326,6 +370,19 @@ pub const FileCache = struct {
     pub fn forget(self: FileCache, key: []const u8) !void {
         var buf: [1024]u8 = undefined;
         std.Io.Dir.cwd().deleteFile(self.io, try self.pathOf(&buf, key, "")) catch |err| if (err != error.FileNotFound) return err;
+    }
+
+    /// Every entry's file. What else is in the folder stays.
+    pub fn flush(self: FileCache) !void {
+        var dir = std.Io.Dir.cwd().openDir(self.io, self.dir, .{ .iterate = true }) catch |err| if (err == error.FileNotFound) return else return err;
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (try it.next(self.io)) |e| {
+            if (e.kind != .file or e.name.len != 64) continue;
+            for (e.name) |c| {
+                if (!std.ascii.isHex(c)) break;
+            } else dir.deleteFile(self.io, e.name) catch |err| if (err != error.FileNotFound) return err;
+        }
     }
 
     pub fn increment(self: FileCache, key: []const u8, delta: i64, ttl_sec: ?i64, now_sec: i64) !i64 {
@@ -470,6 +527,21 @@ pub const RedisCache = struct {
         try drop(allocator, try self.command(allocator, &.{ "DEL", k }));
     }
 
+    /// Forgets what is under `prefix`.
+    pub fn flush(self: RedisCache, allocator: std.mem.Allocator) !void {
+        if (self.prefix.len == 0) return error.SharedCache;
+        // (the characters that a pattern gives a meaning)
+        var pattern: std.ArrayList(u8) = .empty;
+        defer pattern.deinit(allocator);
+        for (self.prefix) |c| {
+            if (std.mem.indexOfScalar(u8, "*?[]\\^-", c) != null) try pattern.append(allocator, '\\');
+            try pattern.append(allocator, c);
+        }
+        try pattern.append(allocator, '*');
+        const script = "local n = '0' repeat local r = redis.call('SCAN', n, 'MATCH', ARGV[1], 'COUNT', 1000) n = r[1] for _, k in ipairs(r[2]) do redis.call('DEL', k) end until n == '0' return 1";
+        try drop(allocator, try self.command(allocator, &.{ "EVAL", script, "0", pattern.items }));
+    }
+
     pub fn increment(self: RedisCache, allocator: std.mem.Allocator, key: []const u8, delta: i64, ttl_sec: ?i64) !i64 {
         const k = try self.name(allocator, key);
         defer allocator.free(k);
@@ -550,6 +622,37 @@ pub const Cache = struct {
             .file => |f| try f.forget(key),
             .database => try (try database()).forget(key),
             .redis => |r| try r.forget(self.allocator, key),
+        }
+    }
+
+    /// Which kind of store it is.
+    pub fn storeName(self: *const Cache) []const u8 {
+        return switch (self.store) {
+            .memory => "Memory",
+            .file => "File",
+            .database => "Database",
+            .redis => "Redis",
+        };
+    }
+
+    /// Up to `limit` entries, without their values. Null for a store that can't list them: files are named by a hash of the
+    /// key, and a Redis server may hold millions of keys that aren't the app's. (Use an arena.)
+    pub fn items(self: *Cache, arena: std.mem.Allocator, limit: usize) !?[]Item {
+        const now = running.nowSec();
+        return switch (self.store) {
+            .memory => |*m| try m.items(arena, limit, now),
+            .database => try (try database()).items(arena, limit, now),
+            .file, .redis => null,
+        };
+    }
+
+    /// Forgets everything. `error.SharedCache` for Redis without a `CACHE_PREFIX`: nobody can say which keys are the app's.
+    pub fn flush(self: *Cache) !void {
+        switch (self.store) {
+            .memory => |*m| m.flush(),
+            .file => |f| try f.flush(),
+            .database => try (try database()).flush(),
+            .redis => |r| try r.flush(self.allocator),
         }
     }
 
@@ -640,6 +743,19 @@ fn exerciseStore(c: *Cache, a: std.mem.Allocator) !void {
     try t.expectEqual(@as(u32, 1), load.calls);
     try c.put("rate", "[not this]", 60);
     try t.expectEqualStrings("USD", (try c.remember(Rate, a, "rate", 60, load.f, .{"USD"})).code);
+
+    // What Studio shows: keys and sizes, not what is over
+    try c.put("a <b> \u{1fad6}", "12345", null);
+    try c.put("over", "x", -5);
+    if (try c.items(a, 200)) |list| {
+        try t.expectEqual(@as(usize, 4), list.len);
+        try t.expectEqualStrings("a <b> \u{1fad6}", list[0].key);
+        try t.expect(list[0].bytes == 5 and list[0].expires_at == null and list[1].expires_at != null);
+        try t.expectEqual(@as(usize, 1), (try c.items(a, 1)).?.len);
+    } else try t.expectEqualStrings("File", c.storeName());
+    try c.flush();
+    try c.flush();
+    try t.expect(try c.get(a, "rate") == null and try c.get(a, "a <b> \u{1fad6}") == null);
 }
 
 test "one cache over memory, files and the database" {
@@ -651,6 +767,10 @@ test "one cache over memory, files and the database" {
     try exerciseStore(&mem, a);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // (a file of somebody else stays, also when the store is emptied)
+    try tmp.dir.createDirPath(std.testing.io, "c");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "c/notes.txt", .data = "mine" });
+    defer tmp.dir.access(std.testing.io, "c/notes.txt", .{}) catch @panic("the file is gone");
     var file: Cache = .{ .allocator = a, .store = .{ .file = .{ .io = std.testing.io, .dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/c", .{tmp.sub_path}) } } };
     try exerciseStore(&file, a);
     if (comptime !db_mod.sqlite_enabled) return;
