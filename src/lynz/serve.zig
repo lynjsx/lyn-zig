@@ -49,7 +49,7 @@ pub const Setup = struct {
     io: std.Io,
     app: *app_mod.App,
     env: *const env_mod.Env,
-    /// The database at `DB_PATH` (.env), open. Null without `DB_PATH`.
+    /// The app's database, open: the file that `DB_PATH` (.env) names, or else lyn.json's `database`. Null without them.
     db: ?*db_mod.Connection,
     queue: *queue_mod.Queue,
     scheduler: *schedule_mod.Scheduler,
@@ -63,7 +63,7 @@ pub const Setup = struct {
     production: bool,
     host: *Host,
 
-    /// Makes `conn` the app's database instead of the one at `DB_PATH`: jobs, sessions, schedules and live channels are
+    /// Makes `conn` the app's database instead of the one that is open already: jobs, sessions, schedules and live channels are
     /// kept there. It must live as long as the app (allocate it with `s.allocator`).
     pub fn useDb(self: *Setup, conn: *db_mod.Connection) !void {
         try self.host.attachDb(conn);
@@ -110,29 +110,48 @@ pub const ServeMode = struct {
     admin_password: ?[]const u8,
     admin_password_hash: ?[]const u8,
 
+    /// The first of the older names that is still used, and what it is called now.
+    old_name: ?[2][]const u8 = null,
+
     pub fn resolve(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env) ServeMode {
-        const lookup = struct {
-            fn f(e: ?*const std.process.Environ.Map, file: *const env_mod.Env, key: []const u8) ?[]const u8 {
-                if (e) |m| if (m.get(key)) |v| return v;
-                return file.get(key);
-            }
-        }.f;
-        const production = security.isProductionValue(lookup(environ, env, "LYN_ENV")) or
-            security.isProductionValue(lookup(environ, env, "APP_ENV"));
-        return .{
-            .production = production,
-            .secret = lookup(environ, env, "APP_SECRET"),
-            .admin_password = lookup(environ, env, "ADMIN_PASSWORD"),
-            .admin_password_hash = lookup(environ, env, "ADMIN_PASSWORD_HASH"),
+        var out: ServeMode = .{
+            .production = security.isProductionValue(lookupEnv(environ, env, "LYN_ENV")) or security.isProductionValue(lookupEnv(environ, env, "APP_ENV")),
+            .secret = null,
+            .admin_password = null,
+            .admin_password_hash = null,
         };
+        out.secret = out.named(environ, env, "APP_KEY", "APP_SECRET");
+        out.admin_password = out.named(environ, env, "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD");
+        out.admin_password_hash = out.named(environ, env, "LYN_ADMIN_PASSWORD_HASH", "ADMIN_PASSWORD_HASH");
+        return out;
     }
 
-    /// Production refuses to start without a strong APP_SECRET.
+    /// A setting that lyn-zig called something else before. What the process was started with comes first, whatever the name.
+    fn named(self: *ServeMode, environ: ?*const std.process.Environ.Map, env: *const env_mod.Env, now: []const u8, before: []const u8) ?[]const u8 {
+        for ([_]?*const std.process.Environ.Map{ environ, null }) |from| for ([_][]const u8{ now, before }) |key| {
+            const v = (if (from) |m| m.get(key) else env.get(key)) orelse continue;
+            if (v.len == 0) continue;
+            if (key.ptr == before.ptr and self.old_name == null) self.old_name = .{ before, now };
+            return v;
+        };
+        return null;
+    }
+
+    pub const weak_key = "APP_KEY must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n";
+
+    /// Production refuses to start without a strong APP_KEY.
     pub fn check(self: ServeMode) !void {
         if (!self.production) return;
         try security.requireSecret(self.secret orelse return error.WeakSecret);
     }
 };
+
+/// What there is to say about the settings, once: what lyn.json has wrong, and the older names and folders that are used.
+pub fn tellAboutSettings(cfg: *const project.ProjectConfig, mode: *const ServeMode, out: *std.Io.Writer) !void {
+    for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
+    for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
+    if (mode.old_name) |n| try out.print("{s} is now {s} (both work)\n", .{ n[0], n[1] });
+}
 
 /// The file `lynz serve` writes after each build: "ok <id>", or "error\n<what failed>". The app shows a failed build
 /// on its pages (with the HMR overlay) until a build succeeds and `lynz serve` starts the new app.
@@ -414,6 +433,16 @@ fn lookupEnv(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env, 
     return env.get(key);
 }
 
+/// The file of the app's database, in a folder that is there: `DB_PATH`, or else what lyn.json says. Null for none.
+pub fn databaseFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const project.ProjectConfig, env_path: ?[]const u8) !?[]const u8 {
+    const given = cfg.databasePath(env_path) orelse return null;
+    if (std.mem.startsWith(u8, given, ":memory:") or std.mem.startsWith(u8, given, "file:")) return given;
+    const path = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(a, &.{ dir, given });
+    // (a new project has no database/ yet, and SQLite makes the file but not its folder)
+    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    return path;
+}
+
 /// The app of a project, put together and not yet listening: what `run`, the queue worker, the scheduler and tests
 /// (`lyn.testing.start`) all begin with. One at a time in a process: `lyn.db.default()`, `lyn.queue.dispatch` and the
 /// like are about this one.
@@ -421,6 +450,8 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     spec: *const Spec,
+    /// The project's folder
+    dir: []const u8,
     env: env_mod.Env,
     mode: ServeMode,
     production: bool,
@@ -455,8 +486,14 @@ pub const Host = struct {
         hot: bool = false,
         poll: bool = false,
         status_path: []const u8 = status_file,
-        /// The folder of migrations to apply to the database first (tests do).
-        migrate: ?[]const u8 = null,
+        /// Apply the project's migrations to the database first (tests do).
+        migrate: bool = false,
+        /// Another folder of migrations than the one that lyn.json names.
+        migrations: ?[]const u8 = null,
+        /// The project's folder: `.env`, `public/` and the database are in it.
+        dir: []const u8 = ".",
+        /// Say what lyn.json has wrong (`lynz serve` says it itself).
+        tell: bool = true,
         /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
         service: ?[]const u8 = null,
     };
@@ -465,10 +502,12 @@ pub const Host = struct {
     pub fn create(allocator: std.mem.Allocator, io: std.Io, spec: *const Spec, opts: Options, out: *std.Io.Writer) !?*Host {
         var env = env_mod.Env.init(allocator);
         errdefer env.deinit();
-        if (opts.env_text) |t| try env.parse(t) else try env.loadFile(io, ".env");
+        const env_path = try std.fs.path.join(allocator, &.{ opts.dir, ".env" });
+        defer allocator.free(env_path);
+        if (opts.env_text) |t| try env.parse(t) else try env.loadFile(io, env_path);
         const mode = ServeMode.resolve(opts.environ, &env);
         mode.check() catch {
-            try out.writeAll("APP_SECRET must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n");
+            try out.writeAll(ServeMode.weak_key);
             env.deinit();
             return null;
         };
@@ -476,6 +515,14 @@ pub const Host = struct {
 
         var scan = try scanOf(allocator, spec);
         errdefer scan.deinit();
+        try scan.config.findOldFolders(io, opts.dir);
+        if (opts.tell) try tellAboutSettings(&scan.config, &mode, out);
+        if (scan.config.fatal) {
+            try out.writeAll("Not starting: without what lyn.json says there, the app would run without its pages or its setup.\n");
+            scan.deinit();
+            env.deinit();
+            return null;
+        }
         if (production and scan.hasDirectiveErrors()) {
             const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
             defer allocator.free(report);
@@ -486,7 +533,7 @@ pub const Host = struct {
             return null;
         }
 
-        // In development an app without a (long enough) APP_SECRET gets one for this run
+        // In development an app without a (long enough) APP_KEY gets one for this run
         const random_secret = try auth_mod.randomSecretHex(io);
         const given = mode.secret orelse "";
         var auth = try auth_mod.AuthManager.init(allocator, if (security.requireSecret(given)) |_| given else |_| &random_secret);
@@ -494,6 +541,8 @@ pub const Host = struct {
 
         const has_admin_pw = (mode.admin_password != null and mode.admin_password.?.len > 0) or
             (mode.admin_password_hash != null and mode.admin_password_hash.?.len > 0);
+        const cfg_arena = scan.config.arena.allocator();
+        const title = if (scan.config.name) |n| try std.fmt.allocPrint(cfg_arena, "{s} Admin", .{n}) else "Lyn Admin";
         const h = try allocator.create(Host);
         errdefer allocator.destroy(h);
         h.* = .{
@@ -512,8 +561,9 @@ pub const Host = struct {
             .status = .{ .io = io, .path = opts.status_path },
             .perms = perms_mod.Permissions.init(allocator),
             .auth = auth,
+            .dir = opts.dir,
             .adm = admin_mod.AdminPanel.init(allocator, .{
-                .title = "Lyn-Zig Admin",
+                .title = title,
                 .production = production,
                 .allow_loopback_dev = !production and !has_admin_pw,
                 .admin_password = mode.admin_password,
@@ -609,7 +659,7 @@ pub const Host = struct {
         const app = &self.app;
         self.pages = .{};
         app.io = io;
-        app.base_dir = ".";
+        app.base_dir = self.dir;
         app.public_dir = scan.config.public_dir;
         app.spa = std.mem.eql(u8, scan.config.navigation, "spa");
         app.hot = self.hot;
@@ -644,7 +694,7 @@ pub const Host = struct {
         // HMR: CSS in the public folder, and the status of the last build (`lynz serve` writes it)
         self.hmr_hub.poll_only = opts.poll;
         if (self.hot) {
-            var w = try hmr_mod.Watcher.init(allocator, ".");
+            var w = try hmr_mod.Watcher.init(allocator, self.dir);
             try w.addCodeDir(std.fs.path.dirname(opts.status_path) orelse ".");
             w.code_exts = &.{".txt"};
             try w.addCssDir(scan.config.public_dir);
@@ -673,15 +723,15 @@ pub const Host = struct {
         self.stu.env = &self.env;
         self.stu.live = &self.live_hub;
         self.stu.queue = &self.queue;
-        self.stu.project_dir = ".";
+        self.stu.project_dir = self.dir;
         self.stu.io = io;
         self.stu.files_count = scan.files.items.len;
         self.stu.services = self.services.items;
         if (!self.production) app.mountStudio(studio_mod.Studio.handleHttp, &self.stu);
 
-        const app_name = self.env.get("APP_NAME") orelse "Lyn-Zig App";
+        const app_name = self.env.get("APP_NAME") orelse scan.config.name orelse "Lyn-Zig App";
         self.pages = .{
-            .stylesheet_href = detectStylesheetHref(allocator, io, ".", scan.config.public_dir),
+            .stylesheet_href = detectStylesheetHref(allocator, io, self.dir, scan.config.public_dir),
             .spa = app.spa,
             .hot = self.hot,
             .layout = self.spec.layout,
@@ -698,23 +748,23 @@ pub const Host = struct {
         if (!try self.joinSplit(opts.service orelse running.setting("LYN_SERVICE"), out)) return false;
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
-        if (db_mod.sqlite_enabled) if (self.envValue(opts.environ, "DB_PATH")) |path| if (path.len > 0) {
+        if (db_mod.sqlite_enabled) if (try databaseFile(scan.config.arena.allocator(), io, self.dir, &scan.config, self.envValue(opts.environ, "DB_PATH"))) |path| {
             if (db_mod.Connection.openSqlite(allocator, path, true)) |c| {
                 self.own_db = c;
-                if (opts.migrate) |dir| {
+                if (opts.migrate) {
                     var m = db_mod.Migrator.init(allocator, &self.own_db.?);
                     defer m.deinit();
-                    try m.addDir(io, dir);
+                    try m.addDir(io, opts.migrations orelse try std.fs.path.join(scan.config.arena.allocator(), &.{ self.dir, scan.config.migrations_dir }));
                     _ = m.migrate() catch |err| {
                         try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", self.own_db.?.lastError(), @errorName(err) });
                         return false;
                     };
                 }
                 self.attachDb(&self.own_db.?) catch |err| {
-                    try out.print("the database {s} (DB_PATH) can't be used: {s}\n", .{ path, @errorName(err) });
+                    try out.print("the database {s} can't be used: {s}\n", .{ path, @errorName(err) });
                     return false;
                 };
-            } else |err| try out.print("warning: the database {s} (DB_PATH) could not be opened: {s}\n", .{ path, @errorName(err) });
+            } else |err| try out.print("warning: the database {s} could not be opened: {s}\n", .{ path, @errorName(err) });
         };
 
         if (self.spec.setup) |f| {
@@ -846,7 +896,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
 
     if (std.mem.startsWith(u8, cmd, "queue:")) {
         if (h.db == null) {
-            try out.writeAll("This app has no database, so its jobs are in the memory of the server, which runs them itself.\nSet DB_PATH in .env to keep jobs on disk and run them with queue:work.\n");
+            try out.writeAll("This app has no database, so its jobs are in the memory of the server, which runs them itself.\nName one in lyn.json (\"database\": \"database/app.sqlite\") or with DB_PATH in .env to keep jobs on disk and run them with queue:work.\n");
             return 1;
         }
         const of: ?[]const u8 = flagValue(args, "--queue");
@@ -958,16 +1008,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
         .service = flagValue(args, "--service"),
+        .tell = !hasFlag(args, "--supervised"),
     }, out)) orelse return 1;
     defer h.destroy();
     if (cmd) |c| return command(h, c, args[1..], out);
 
     const host = flagValue(args, "--host") orelse "127.0.0.1";
-    const port_str = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT") orelse "8080";
-    const port = std.fmt.parseInt(u16, port_str, 10) catch {
-        try out.print("not a port: {s}\n", .{port_str});
+    const port_str: ?[]const u8 = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT");
+    const port = if (port_str) |p| std.fmt.parseInt(u16, p, 10) catch {
+        try out.print("not a port: {s}\n", .{p});
         return 1;
-    };
+    } else h.scan.config.port;
     if (!h.production and !security.isLoopbackHost(host)) {
         try out.print("warning: the server is bound to {s}; Studio, HMR and the admin dev login only answer loopback requests\n", .{host});
     }

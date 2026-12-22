@@ -28,6 +28,7 @@ const queue_mod = @import("../queue/queue.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
 const make_mod = @import("make.zig");
+const scaffold = @import("scaffold.zig");
 const auth_mod = @import("../auth/auth.zig");
 const security = @import("../http/security.zig");
 
@@ -35,7 +36,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     return runWithEnv(allocator, io, args, out, null);
 }
 
-/// Like `run`, with the process environment (for `LYN_ENV`/`APP_ENV`, `APP_SECRET`, `ADMIN_PASSWORD...`).
+/// Like `run`, with the process environment (for `LYN_ENV`/`APP_ENV`, `APP_KEY`, `LYN_ADMIN_PASSWORD...`).
 /// `main` passes `init.environ_map`; values in the project's `.env` file are used when a variable is unset.
 pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     if (args.len < 2) {
@@ -54,7 +55,7 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         try out.print("lynz v{s} (Zig {s})\n", .{ build_options.version, @import("builtin").zig_version_string });
         return 0;
     }
-    if (std.mem.eql(u8, cmd, "new")) return cmdNew(allocator, io, rest, out);
+    if (std.mem.eql(u8, cmd, "new")) return scaffold.run(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "check")) return cmdCheck(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "list")) return cmdList(allocator, io, rest, out);
     if (std.mem.eql(u8, cmd, "compile") or std.mem.eql(u8, cmd, "cache")) return cmdCompile(allocator, io, rest, out, environ);
@@ -86,7 +87,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  lynz <command> [target] [options]
         \\
         \\Commands:
-        \\  new <dir> [--minimal|--api|--saas] [--force]   Scaffold a new Lyn-Zig application
+        \\  new <dir> [--minimal|--api|--saas] [--force]   Make a new app, in the standard folders
         \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--work]
         \\        [--split [--replicas 1]] [--service name]
         \\                                                 Build the project's app, run it, rebuild on changes:
@@ -100,7 +101,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  test [target] [--filter name]                  Run the static checks and the project's tests/*.zig
         \\  migrate[:status|:rollback] [target]            Run, inspect, or roll back SQLite migrations
         \\  queue:work [target] [--queue a,b] [--threads N] [--stop-when-empty]
-        \\                                                 Run the app's background jobs (in its DB_PATH database)
+        \\                                                 Run the app's background jobs (in its database)
         \\  queue:status|failed|retry|forget [target] [id|--all]
         \\                                                 Count jobs; list, run again or delete the failed ones
         \\  schedule:work|list [target], schedule:run [target] [name]
@@ -156,136 +157,6 @@ fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8
     return default_val;
 }
 
-fn cmdNew(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
-    const dir = firstPositional(args, "");
-    if (dir.len == 0) {
-        try out.writeAll("Usage: lynz new <dir> [--minimal|--api|--saas] [--force]\n");
-        return 1;
-    }
-    const force = hasFlag(args, "--force");
-    const preset: []const u8 = if (hasFlag(args, "--minimal"))
-        "minimal"
-    else if (hasFlag(args, "--api"))
-        "api"
-    else if (hasFlag(args, "--saas"))
-        "saas"
-    else
-        "fullstack";
-
-    const dirs = [_][]const u8{ "ui/pages", "ui/components", "ui/api", "public", "migrations", "app", "tests" };
-    for (dirs) |sub| {
-        const p = try std.fs.path.join(allocator, &.{ dir, sub });
-        defer allocator.free(p);
-        try std.Io.Dir.cwd().createDirPath(io, p);
-    }
-
-    try writeScaffoldFile(allocator, io, dir, "lyn.json",
-        \\{
-        \\  "sources": "ui",
-        \\  "bootstrap": "app/setup.zig",
-        \\  "cache": ".lyn-cache",
-        \\  "pages": "ui/pages",
-        \\  "public": "public",
-        \\  "navigation": "spa"
-        \\}
-        \\
-    , force);
-
-    // A fresh random APP_SECRET per project (H-03), never a shared placeholder; .env is gitignored below
-    const app_secret = try auth_secretHex(io);
-    const env_file = try std.fmt.allocPrint(allocator,
-        \\APP_NAME="My Lyn-Zig App"
-        \\APP_ENV=development
-        \\APP_PORT=8080
-        \\DB_PATH=app.db
-        \\APP_SECRET={s}
-        \\
-    , .{&app_secret});
-    defer allocator.free(env_file);
-    try writeScaffoldFile(allocator, io, dir, ".env", env_file, force);
-
-    try writeScaffoldFile(allocator, io, dir, ".gitignore",
-        \\.env
-        \\.env.*
-        \\!.env.example
-        \\.lyn-cache/
-        \\dist/
-        \\*.db
-        \\*.sqlite*
-        \\storage/
-        \\
-    , force);
-
-    try writeScaffoldFile(allocator, io, dir, "public/app.css",
-        \\:root{--bg:#0f172a;--fg:#f8fafc;--accent:#f59e0b}
-        \\body{margin:0;font:15px/1.6 ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--fg);padding:32px}
-        \\main{max-width:780px;margin:0 auto}button{background:var(--accent);color:#0f172a;border:0;border-radius:6px;padding:8px 14px;font-weight:700;cursor:pointer}
-        \\
-    , force);
-
-    try writeScaffoldFile(allocator, io, dir, "ui/pages/index.lynz",
-        \\const std = @import("std");
-        \\const lyn = @import("lyn");
-        \\
-        \\// A server function: called from the browser below, it runs here, on the server
-        \\pub fn greetServer(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-        \\    return std.fmt.allocPrint(allocator, "Hello from Zig, {s}!", .{name});
-        \\}
-        \\
-        \\//lyn:route GET /
-        \\pub fn Index() lyn.Node {
-        \\    var count = lyn.state(0);
-        \\    var greeting = lyn.state("Not called yet");
-        \\    return (
-        \\        <main>
-        \\            <h1>Welcome to Lyn-Zig!</h1>
-        \\            <p>Count: {count}</p>
-        \\            <button onClick={() => count += 1}>Increment</button>
-        \\            <button onClick={() => greeting = greetServer("Zig")}>Ping Server RPC</button>
-        \\            <p>Server says: {greeting}</p>
-        \\        </main>
-        \\    );
-        \\}
-        \\
-    , force);
-
-    try writeScaffoldFile(allocator, io, dir, "app/setup.zig", make_mod.setup_template, force);
-    try writeScaffoldFile(allocator, io, dir, "tests/app_test.zig",
-        \\const std = @import("std");
-        \\const lyn = @import("lyn");
-        \\
-        \\// `lynz test` runs this: the whole app, with a database of its own in memory
-        \\test "the home page" {
-        \\    var t = try lyn.testing.start(&@import("app").spec, .{});
-        \\    defer t.deinit();
-        \\    var home = try t.http.get("/");
-        \\    defer home.deinit();
-        \\    _ = try (try home.assertOk()).assertSee("Welcome to Lyn-Zig!");
-        \\}
-        \\
-    , force);
-
-    try writeScaffoldFile(allocator, io, dir, "ui/api/health.lynz",
-        \\const lyn = @import("lyn");
-        \\
-        \\//lyn:route GET /api/health
-        \\//lyn:admin group=System type=stats title="Service Health" order=1
-        \\pub fn healthStats() ![]const u8 {
-        \\    return "{\"ok\":true,\"engine\":\"lyn-zig\"}";
-        \\}
-        \\
-    , force);
-
-    try out.print("Scaffolded Lyn-Zig ({s}) project in ./{s}\nRun:\n  cd {s}\n  lynz check\n  lynz serve\n", .{ preset, dir, dir });
-    return 0;
-}
-
-fn auth_secretHex(io: std.Io) ![64]u8 {
-    var raw: [32]u8 = undefined;
-    try io.randomSecure(&raw);
-    return std.fmt.bytesToHex(raw, .lower);
-}
-
 /// The HMR compile-error page. The error text quotes source code, so it is HTML-escaped (H-27).
 pub fn devErrorHtml(allocator: std.mem.Allocator, err_text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -299,19 +170,10 @@ pub fn devErrorHtml(allocator: std.mem.Allocator, err_text: []const u8) ![]u8 {
 /// How the app runs, decided from the process environment first, then the project's `.env` (H-02).
 pub const ServeMode = serve_mod.ServeMode;
 
-fn writeScaffoldFile(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8, data: []const u8, force: bool) !void {
-    const full = try std.fs.path.join(allocator, &.{ dir, rel });
-    defer allocator.free(full);
-    if (!force) {
-        if (std.Io.Dir.cwd().access(io, full, .{})) |_| return else |_| {}
-    }
-    // .env holds the project's secret: for its owner only
-    const secret = std.mem.eql(u8, rel, ".env") and std.Io.File.Permissions.has_executable_bit;
-    try std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = full,
-        .data = data,
-        .flags = .{ .permissions = if (comptime std.Io.File.Permissions.has_executable_bit) (if (secret) .fromMode(0o600) else .default_file) else .default_file },
-    });
+/// What lyn.json has wrong, and the older names and folders that still work: once per command, not once per build.
+fn tellAboutSettings(cfg: *const project.ProjectConfig, mode: ?*const ServeMode, out: *std.Io.Writer) !void {
+    const none: ServeMode = .{ .production = false, .secret = null, .admin_password = null, .admin_password_hash = null };
+    try serve_mod.tellAboutSettings(cfg, mode orelse &none, out);
 }
 
 fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
@@ -326,10 +188,14 @@ fn cmdCheck(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 
     var scan = try project.ProjectScan.scan(allocator, io, target);
     defer scan.deinit();
+    const settings_path = try std.fs.path.join(allocator, &.{ target, "lyn.json" });
+    defer allocator.free(settings_path);
+    for (scan.config.problems.items) |p| try scan.diagnostics.append(allocator, .{ .file = settings_path, .line = p.line, .col = 1, .code = "LYNZ040", .message = p.message });
 
     const formatted = try project.formatDiagnostics(allocator, scan.diagnostics.items, fmt);
     defer allocator.free(formatted);
     try out.writeAll(formatted);
+    if (fmt != .json) for (scan.config.notices.items) |n| try out.print("{s}\n", .{n});
     return if (scan.hasErrors()) 1 else 0;
 }
 
@@ -508,6 +374,10 @@ const AppBuild = struct {
         const allocator = self.allocator;
         var scan = try project.ProjectScan.scan(allocator, self.io, self.target);
         defer scan.deinit();
+        if (scan.config.fatal) {
+            for (scan.config.problems.items) |p| try failure.print(allocator, "{s}\n", .{p.message});
+            return null;
+        }
         if (scan.hasErrors()) {
             const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
             defer allocator.free(report);
@@ -637,7 +507,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     try env.loadFile(io, env_path);
     const mode = ServeMode.resolve(environ, &env);
     mode.check() catch {
-        try out.writeAll("APP_SECRET must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n");
+        try out.writeAll(ServeMode.weak_key);
         return 1;
     };
     const hot = !mode.production and !hasFlag(args, "--no-hot");
@@ -647,6 +517,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 
     var cfg = try project.ProjectConfig.loadOrDefault(allocator, io, target);
     defer cfg.deinit(allocator);
+    try tellAboutSettings(&cfg, &mode, out);
     const abs_target = std.Io.Dir.cwd().realPathFileAlloc(io, target, allocator) catch {
         try out.print("no such folder: {s}\n", .{target});
         return 1;
@@ -671,9 +542,15 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     defer if (app_dir_path) |p| allocator.free(p);
     if (app_dir_path) |p| try app_code.addCodeDir(p);
 
+    var port_buf: [8]u8 = undefined;
+    const app_port: ?[]const u8 = blk: {
+        if (environ) |e| if (e.get("APP_PORT")) |p| break :blk p;
+        break :blk env.get("APP_PORT");
+    };
+    const port_text = port_arg orelse app_port orelse try std.fmt.bufPrint(&port_buf, "{d}", .{cfg.port});
     var split: Split = .{ .allocator = allocator, .io = io, .environ = environ };
     defer split.deinit();
-    if (hasFlag(args, "--split")) if (!try split.plan(target, args, port_arg orelse env.get("APP_PORT") orelse "8080", mode.production, &env, out)) return 1;
+    if (hasFlag(args, "--split")) if (!try split.plan(target, args, port_text, mode.production, &env, out)) return 1;
 
     var child: ?std.process.Child = null;
     defer if (child) |*c| c.kill(io);
@@ -936,8 +813,13 @@ fn cmdMake(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []co
 
     if (std.mem.eql(u8, cmd, "make")) {
         const is_island = hasFlag(args, "--island");
-        try std.Io.Dir.cwd().createDirPath(io, "ui/components");
-        const file = try std.fmt.allocPrint(allocator, "ui/{s}.lynz", .{name});
+        var cfg = try project.ProjectConfig.loadOrDefault(allocator, io, ".");
+        defer cfg.deinit(allocator);
+        const file = componentPath(allocator, &cfg, name) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try out.print("{s} is not a component's name: letters, digits, _ and /, like Card or Admin/Card\n", .{name});
+            return 1;
+        };
         defer allocator.free(file);
         if (std.fs.path.dirname(file)) |p| try std.Io.Dir.cwd().createDirPath(io, p);
         const stem = std.fs.path.basename(name);
@@ -961,12 +843,30 @@ fn cmdMake(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []co
                 \\
             , .{ stem, stem });
         defer allocator.free(tpl);
-        try writeScaffoldFile(allocator, io, ".", file, tpl, force);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = tpl, .flags = .{ .exclusive = !force } }) catch |err| {
+            try out.print("{s}: {s}\n", .{ file, if (err == error.PathAlreadyExists) "it is there already: not changed (--force overwrites it)" else @errorName(err) });
+            return 1;
+        };
         try out.print("Created {s}\n", .{file});
         return 0;
     }
 
     return 1;
+}
+
+/// Where `lynz make Admin/Card` goes: `Card` and `Admin/Card` into the components folder, `pages/x` and `components/x`
+/// into those of the sources folder.
+fn componentPath(allocator: std.mem.Allocator, cfg: *const project.ProjectConfig, name: []const u8) ![]u8 {
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0) return error.BadName;
+        for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.BadName;
+    }
+    const stem = std.fs.path.basename(name);
+    if (!std.ascii.isAlphabetic(stem[0]) or std.mem.indexOfScalar(u8, stem, '-') != null) return error.BadName;
+    if (std.mem.startsWith(u8, name, "components/")) return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ cfg.components_dir, name["components/".len..] });
+    if (std.mem.startsWith(u8, name, "pages/")) if (cfg.pages_dir) |d| return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ d, name["pages/".len..] });
+    return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ cfg.components_dir, name });
 }
 
 /// Starts the project's own program with a command of its own (`queue:work`, `schedule:run`...): builds the app first,
@@ -1039,12 +939,22 @@ fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const
     const target = firstPositional(args, ".");
     var env = env_mod.Env.init(a);
     try env.loadFile(io, try std.fs.path.join(a, &.{ target, ".env" }));
-    const given = blk: {
-        if (environ) |e| if (e.get("DB_PATH")) |p| if (p.len > 0) break :blk p;
-        const p = env.get("DB_PATH") orelse "";
-        break :blk if (p.len > 0) p else "app.db";
+    const cfg = try project.ProjectConfig.loadOrDefault(a, io, target);
+    try tellAboutSettings(&cfg, null, out);
+    const env_db: ?[]const u8 = blk: {
+        if (environ) |e| if (e.get("DB_PATH")) |p| break :blk p;
+        break :blk env.get("DB_PATH");
     };
-    const db_path = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(a, &.{ target, given });
+    const db_path = try serve_mod.databaseFile(a, io, target, &cfg, env_db) orelse blk: {
+        // (before lyn.json had a "database", this command made one of its own)
+        const old = try std.fs.path.join(a, &.{ target, "app.db" });
+        std.Io.Dir.cwd().access(io, old, .{}) catch {
+            try out.writeAll("This project has no database: name one in lyn.json (\"database\": \"database/app.sqlite\") or with DB_PATH in .env.\n");
+            return 1;
+        };
+        try out.writeAll("app.db is used as neither lyn.json nor DB_PATH names a database: add \"database\": \"app.db\" to lyn.json\n");
+        break :blk old;
+    };
     var conn = db_mod.Connection.openSqlite(gpa, db_path, true) catch |err| {
         try out.print("could not open the database {s}: {s}\n", .{ db_path, @errorName(err) });
         return 1;
@@ -1052,7 +962,7 @@ fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const
     defer conn.deinit();
     var mig = db_mod.Migrator.init(gpa, &conn);
     defer mig.deinit();
-    const dir = try std.fs.path.join(a, &.{ target, "migrations" });
+    const dir = try std.fs.path.join(a, &.{ target, cfg.migrations_dir });
     try mig.addDir(io, dir);
 
     if (std.mem.eql(u8, cmd, "migrate:status")) {
@@ -1130,7 +1040,7 @@ test "cli version, help, ui:list, and check commands" {
     defer w.deinit();
 
     try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "version" }, &w.writer));
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "lynz v0.7.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "lynz v" ++ build_options.version) != null);
 
     w.clearRetainingCapacity();
     try std.testing.expectEqual(@as(u8, 0), try run(allocator, std.testing.io, &.{ "lynz", "ui:list" }, &w.writer));

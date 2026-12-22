@@ -176,8 +176,10 @@ pub const AppTester = struct {
 pub const StartOptions = struct {
     /// Lines of a `.env` for the test, on top of `DB_PATH=:memory:`. The project's own `.env` isn't read.
     env: []const u8 = "",
-    /// The folder of the project's migrations; "" to apply none.
-    migrations: []const u8 = "migrations",
+    /// Another folder of migrations than the project's own; "" to apply none.
+    migrations: ?[]const u8 = null,
+    /// The project's folder.
+    dir: []const u8 = ".",
 };
 
 /// A project's whole app, without a port: its pages, server functions, setup, and an empty database in memory with the
@@ -208,7 +210,12 @@ pub fn start(spec: *const serve.Spec, opts: StartOptions) !TestApp {
     defer a.free(env);
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    const host = try serve.Host.create(a, std.testing.io, spec, .{ .env_text = env, .migrate = if (opts.migrations.len > 0) opts.migrations else null }, &out.writer);
+    const host = try serve.Host.create(a, std.testing.io, spec, .{
+        .env_text = env,
+        .migrate = opts.migrations == null or opts.migrations.?.len > 0,
+        .migrations = opts.migrations,
+        .dir = opts.dir,
+    }, &out.writer);
     if (out.written().len > 0) std.debug.print("{s}", .{out.written()});
     const h = host orelse return error.AppDidNotStart;
     var http = AppTester.init(a, &h.app);

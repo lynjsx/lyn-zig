@@ -1,6 +1,7 @@
 //! Shareable UI Component Kit (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`)
 //! and `.lyn-ui.json` bundle export/install for `lynz ui:list|ui:add|ui:export|ui:install`.
 const std = @import("std");
+const settings = @import("../compiler/settings.zig");
 
 pub const UiComponentDef = struct {
     name: []const u8,
@@ -129,10 +130,17 @@ pub fn findBuiltin(name: []const u8) ?UiComponentDef {
     return null;
 }
 
+/// The project's folder of components, as lyn.json says. The caller frees it.
+pub fn componentsDir(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8) ![]u8 {
+    var cfg = try settings.ProjectConfig.loadOrDefault(allocator, io, project_dir);
+    defer cfg.deinit(allocator);
+    return std.fs.path.join(allocator, &.{ project_dir, cfg.components_dir });
+}
+
 /// Installs a built-in component into `<project>/ui/components/<Name>.lynz` (never overwrites without `force`).
 pub fn addComponent(allocator: std.mem.Allocator, io: std.Io, project_dir: []const u8, name: []const u8, force: bool) ![]u8 {
     const def = findBuiltin(name) orelse return error.UnknownUiComponent;
-    const comp_dir = try std.fs.path.join(allocator, &.{ project_dir, "ui", "components" });
+    const comp_dir = try componentsDir(allocator, io, project_dir);
     defer allocator.free(comp_dir);
     try std.Io.Dir.cwd().createDirPath(io, comp_dir);
 
@@ -164,7 +172,7 @@ pub fn installBundle(allocator: std.mem.Allocator, io: std.Io, project_dir: []co
     const source = parsed.value.object.get("source") orelse return error.InvalidUiBundle;
     if (filename != .string or source != .string or !isComponentFilename(filename.string)) return error.InvalidUiBundle;
 
-    const comp_dir = try std.fs.path.join(allocator, &.{ project_dir, "ui", "components" });
+    const comp_dir = try componentsDir(allocator, io, project_dir);
     defer allocator.free(comp_dir);
     try std.Io.Dir.cwd().createDirPath(io, comp_dir);
     const dest = try std.fs.path.join(allocator, &.{ comp_dir, filename.string });

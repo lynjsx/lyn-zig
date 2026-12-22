@@ -14,102 +14,7 @@ fn isSpecial(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "Layout") or std.ascii.eqlIgnoreCase(name, "NotFound");
 }
 
-pub const ProjectConfig = struct {
-    sources_dir: []u8,
-    cache_dir: []u8,
-    pages_dir: []u8,
-    public_dir: []u8,
-    navigation: []u8, // "spa" or "ssr"
-    bootstrap: ?[]u8 = null,
-
-    pub fn deinit(self: *ProjectConfig, allocator: std.mem.Allocator) void {
-        allocator.free(self.sources_dir);
-        allocator.free(self.cache_dir);
-        allocator.free(self.pages_dir);
-        allocator.free(self.public_dir);
-        allocator.free(self.navigation);
-        if (self.bootstrap) |b| allocator.free(b);
-    }
-
-    pub fn loadOrDefault(allocator: std.mem.Allocator, io: std.Io, project_root: []const u8) !ProjectConfig {
-        const cfg_path = try std.fs.path.join(allocator, &.{ project_root, "lyn.json" });
-        defer allocator.free(cfg_path);
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, allocator, .limited(1024 * 1024)) catch null;
-        defer if (bytes) |b| allocator.free(b);
-        return parse(allocator, bytes);
-    }
-
-    /// The settings of a lyn.json file's contents (null: no lyn.json): the defaults where it says nothing.
-    pub fn parse(allocator: std.mem.Allocator, bytes: ?[]const u8) !ProjectConfig {
-        var cfg = ProjectConfig{
-            .sources_dir = try allocator.dupe(u8, "ui"),
-            .cache_dir = try allocator.dupe(u8, ".lyn-cache"),
-            .pages_dir = try allocator.dupe(u8, "ui/pages"),
-            .public_dir = try allocator.dupe(u8, "public"),
-            .navigation = try allocator.dupe(u8, "spa"),
-            .bootstrap = null,
-        };
-        errdefer cfg.deinit(allocator);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes orelse return cfg, .{}) catch return cfg;
-        defer parsed.deinit();
-
-        if (parsed.value != .object) return cfg;
-        const obj = parsed.value.object;
-        if (obj.get("cache")) |v| if (v == .string) {
-            allocator.free(cfg.cache_dir);
-            cfg.cache_dir = try allocator.dupe(u8, v.string);
-        };
-        if (obj.get("pages")) |v| if (v == .string) {
-            allocator.free(cfg.pages_dir);
-            cfg.pages_dir = try allocator.dupe(u8, v.string);
-        };
-        if (obj.get("public")) |v| if (v == .string) {
-            allocator.free(cfg.public_dir);
-            cfg.public_dir = try allocator.dupe(u8, v.string);
-        };
-        if (obj.get("navigation")) |v| if (v == .string) {
-            allocator.free(cfg.navigation);
-            cfg.navigation = try allocator.dupe(u8, v.string);
-        };
-        if (obj.get("bootstrap")) |v| if (v == .string) {
-            cfg.bootstrap = try allocator.dupe(u8, v.string);
-        };
-        if (obj.get("sources")) |sv| {
-            if (sv == .string) {
-                allocator.free(cfg.sources_dir);
-                cfg.sources_dir = try allocator.dupe(u8, sv.string);
-            } else if (sv == .object) {
-                var it = sv.object.iterator();
-                if (it.next()) |first| {
-                    allocator.free(cfg.sources_dir);
-                    cfg.sources_dir = try allocator.dupe(u8, first.key_ptr.*);
-                }
-            }
-        }
-        return cfg;
-    }
-};
-
-test "lyn.json sources: a string is the folder, in an object the key is (DC-29)" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    for ([_][2][]const u8{
-        .{ "{\"sources\": \"app\"}", "app" },
-        .{ "{\"sources\": {\"ui\": \"app\"}}", "ui" },
-        .{ "{\"sources\": {\"web\": \"does-not-exist\"}}", "web" },
-        .{ "{}", "ui" },
-    }) |c| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        try tmp.dir.writeFile(io, .{ .sub_path = "lyn.json", .data = c[0] });
-        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-        defer a.free(root);
-        var cfg = try ProjectConfig.loadOrDefault(a, io, root);
-        defer cfg.deinit(a);
-        try std.testing.expectEqualStrings(c[1], cfg.sources_dir);
-    }
-}
+pub const ProjectConfig = @import("settings.zig").ProjectConfig;
 
 pub const AppOptions = struct {
     /// The lyn-zig checkout the app builds against (the `.path` of its build.zig.zon dependency)
@@ -271,8 +176,9 @@ pub const ProjectScan = struct {
             }
 
             // Routes: //lyn:route, and the page of each file in pages/
-            const is_in_pages = std.mem.startsWith(u8, file.rel, "pages/") or std.mem.startsWith(u8, file.rel, "Pages/");
-            const is_special = is_in_pages and (std.mem.eql(u8, std.fs.path.basename(file.rel), "layout.lynz") or std.mem.eql(u8, file.rel[6..], "not_found.lynz"));
+            const page_rel = result.config.inPages(file.rel);
+            const is_in_pages = page_rel != null;
+            const is_special = is_in_pages and (std.mem.eql(u8, std.fs.path.basename(file.rel), "layout.lynz") or std.mem.eql(u8, page_rel.?, "not_found.lynz"));
             // The page of a page file: the one component with //lyn:route marks the file's pages itself; else its
             // one pub component (DC-08: a helper component never takes the page's route)
             var routed = false;
@@ -303,7 +209,7 @@ pub const ProjectScan = struct {
                     path_owned = try allocator.dupe(u8, rd.path);
                 } else if (infer and f.is_component and f.is_pub and !isSpecial(f.name)) {
                     method = "GET";
-                    path_owned = try router.RouteTable.filePathToRoute(allocator, file.rel[6..]);
+                    path_owned = try router.RouteTable.filePathToRoute(allocator, page_rel.?);
                 } else {
                     if (f.is_component and guarded(&f.directives)) {
                         try result.diagnostics.append(allocator, .{
@@ -593,12 +499,12 @@ pub const ProjectScan = struct {
         var layouts: std.ArrayList(FoundLayout) = .empty;
         var nested = false;
         for (self.rels.items, 0..) |rel, fi| {
-            if (!std.mem.startsWith(u8, rel, "pages/") or !std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
+            const page_rel = self.config.inPages(rel) orelse continue;
+            if (!std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
             const d = self.fnDecl(fi, "Layout") orelse continue;
-            const dir = rel[0 .. rel.len - "layout.lynz".len];
-            const root = std.mem.eql(u8, dir, "pages/");
-            if (!root) nested = true;
-            try layouts.append(a, .{ .dir = dir, .file = fi, .name = if (root) "Layout" else try std.fmt.allocPrint(a, "{s}Layout", .{dir["pages/".len..]}) });
+            const dir = page_rel[0 .. page_rel.len - "layout.lynz".len];
+            if (dir.len > 0) nested = true;
+            try layouts.append(a, .{ .dir = dir, .file = fi, .name = if (dir.len == 0) "Layout" else try std.fmt.allocPrint(a, "{s}Layout", .{dir}) });
             try body.print(a, "fn layout{d}(children: lyn.Node) lyn.Node {{\n    return file{d}.Layout(children)", .{ fi, fi });
             if (d.returnsError()) try body.appendSlice(a, " catch |err| lyn.lynz.failed(\"Layout\", err)");
             try body.appendSlice(a, ";\n}\n");
@@ -621,7 +527,7 @@ pub const ProjectScan = struct {
                 if (nested) {
                     try pages.appendSlice(a, ", .layouts = &.{");
                     var many = false;
-                    for (layouts.items) |l| if (std.mem.startsWith(u8, self.rels.items[fi], l.dir)) {
+                    for (layouts.items) |l| if (std.mem.startsWith(u8, self.config.inPages(self.rels.items[fi]) orelse continue, l.dir)) {
                         try pages.print(a, "{s}.{{ .name = ", .{if (many) ", " else " "});
                         try codegen.appendZigString(a, &pages, l.name);
                         try pages.print(a, ", .render = layout{d} }}", .{l.file});
@@ -662,8 +568,9 @@ pub const ProjectScan = struct {
 
         // Layout and NotFound of the pages folder
         for (self.rels.items, 0..) |rel, fi| {
-            if (std.mem.eql(u8, rel, "pages/layout.lynz") and self.fnDecl(fi, "Layout") != null) try spec.print(a, "    .layout = layout{d},\n", .{fi});
-            if (std.mem.eql(u8, rel, "pages/not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
+            const page_rel = self.config.inPages(rel) orelse continue;
+            if (std.mem.eql(u8, page_rel, "layout.lynz") and self.fnDecl(fi, "Layout") != null) try spec.print(a, "    .layout = layout{d},\n", .{fi});
+            if (std.mem.eql(u8, page_rel, "not_found.lynz")) if (self.fnDecl(fi, "NotFound")) |d| {
                 try body.print(a, "fn notFound(req: *lyn.Request) anyerror!lyn.Node {{\n    return lyn.lynz.callWithRequest(file{d}.NotFound, req, {s});\n}}\n", .{ fi, try paramNames(a, d) });
                 try spec.appendSlice(a, "    .not_found = notFound,\n");
             };

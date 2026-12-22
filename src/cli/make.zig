@@ -42,6 +42,7 @@ const Make = struct {
     dir: []const u8,
     out: *std.Io.Writer,
     force: bool,
+    cfg: *const project.ProjectConfig,
 
     fn path(self: *const Make, rel: []const u8) ![]const u8 {
         return std.fs.path.join(self.a, &.{ self.dir, rel });
@@ -66,9 +67,10 @@ const Make = struct {
 
     /// The path of the setup file, made when the project has none.
     fn setupFile(self: *const Make) ![]const u8 {
+        // (read again: the first of two files made together adds it)
         const cfg = try project.ProjectConfig.loadOrDefault(self.a, self.io, self.dir);
         if (cfg.bootstrap) |b| return b;
-        const rel = "app/setup.zig";
+        const rel = boot_file;
         if (try self.read(rel) == null) {
             const full = try self.path(rel);
             try std.Io.Dir.cwd().createDirPath(self.io, std.fs.path.dirname(full).?);
@@ -127,7 +129,7 @@ const Make = struct {
         var sec: u64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
         // (two made in one second would run in the order of their names)
         while (try self.migrationWith(&stamp(sec), true)) sec += 1;
-        const rel = try std.fmt.allocPrint(self.a, "migrations/{s}_{s}.sql", .{ stamp(sec), name });
+        const rel = try std.fmt.allocPrint(self.a, "{s}/{s}_{s}.sql", .{ self.cfg.migrations_dir, stamp(sec), name });
         var sql: std.ArrayList(u8) = .empty;
         if (table) |t| {
             try sql.print(self.a, "-- up\nCREATE TABLE {s} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n", .{t});
@@ -149,7 +151,7 @@ const Make = struct {
 
     /// Whether there is a migration whose file name starts or ends like this.
     fn migrationWith(self: *const Make, part: []const u8, at_start: bool) !bool {
-        var d = std.Io.Dir.cwd().openDir(self.io, try self.path("migrations"), .{ .iterate = true }) catch return false;
+        var d = std.Io.Dir.cwd().openDir(self.io, try self.path(self.cfg.migrations_dir), .{ .iterate = true }) catch return false;
         defer d.close(self.io);
         var it = d.iterate();
         while (try it.next(self.io)) |e| if (if (at_start) std.mem.startsWith(u8, e.name, part) else std.mem.endsWith(u8, e.name, part)) return true;
@@ -245,7 +247,7 @@ const Make = struct {
             else => try t.print(a, " {s} = r.{s};", .{ f.name, f.name }),
         };
         try t.print(a, " }}}}>Edit</button> <button type=\"button\" onClick={{() => rows = remove{s}(r.id)}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
-        if (try self.write(try std.fmt.allocPrint(a, "ui/pages/{s}.lynz", .{table}), t.items))
+        if (try self.write(try std.fmt.allocPrint(a, "{s}/{s}.lynz", .{ self.cfg.pages_dir orelse self.cfg.sources_dir, table }), t.items))
             try self.out.print("Next: lynz migrate, then open /{s}. Its functions and page ask for a signed-in user (//lyn:auth).\n", .{table});
     }
 
@@ -303,6 +305,9 @@ const Make = struct {
         try self.join(name, rel, false);
     }
 };
+
+/// The file of the app's setup in projects that have none.
+pub const boot_file = "app/boot.zig";
 
 pub const setup_template =
     \\const lyn = @import("lyn");
@@ -380,7 +385,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
         };
         try fields.append(a, f);
     }
-    const m: Make = .{ .a = a, .io = io, .dir = dir, .out = out, .force = force };
+    const cfg = try project.ProjectConfig.loadOrDefault(a, io, dir);
+    for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
+    for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
+    const m: Make = .{ .a = a, .io = io, .dir = dir, .out = out, .force = force, .cfg = &cfg };
     const given = words.items[0];
     if (what == .migration) {
         const snake = try snakeOf(a, given);
@@ -428,11 +436,11 @@ test "make: names, and files that join the app's setup once" {
     const again = w.written().len;
     try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer));
     try t.expect(std.mem.indexOf(u8, w.written()[again..], "exists: not changed") != null);
-    const setup = try tmp.dir.readFileAlloc(t.io, "app/setup.zig", a, .limited(10_000));
+    const setup = try tmp.dir.readFileAlloc(t.io, "app/boot.zig", a, .limited(10_000));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, setup, "try s.queue.on(SendReport.name, SendReport.run);"));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, setup, "pub const Note = @import(\"models/Note.zig\");"));
     try t.expect(std.mem.indexOf(u8, setup, "_ = s;") == null);
     const cfg = try tmp.dir.readFileAlloc(t.io, "lyn.json", a, .limited(10_000));
-    try t.expectEqualStrings("app/setup.zig", (try std.json.parseFromSliceLeaky(struct { bootstrap: []const u8, sources: []const u8 }, a, cfg, .{})).bootstrap);
+    try t.expectEqualStrings("app/boot.zig", (try std.json.parseFromSliceLeaky(struct { bootstrap: []const u8, sources: []const u8 }, a, cfg, .{})).bootstrap);
     try t.expectEqual(@as(u8, 1), try run(a, t.io, dir, "make:model", &.{"../evil"}, &w.writer));
 }

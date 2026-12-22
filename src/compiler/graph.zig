@@ -292,9 +292,10 @@ pub fn build(a: std.mem.Allocator, scan: *const project.ProjectScan, bootstrap: 
     const FoundLayout = struct { dir: []const u8, id: []const u8 };
     var layouts: std.ArrayList(FoundLayout) = .empty;
     for (scan.rels.items, 0..) |rel, fi| {
-        if (!std.mem.startsWith(u8, rel, "pages/") or !std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
+        const page_rel = scan.config.inPages(rel) orelse continue;
+        if (!std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
         for (decls[fi]) |d| if (std.mem.eql(u8, d.name, "Layout") and d.returnsNode()) {
-            try layouts.append(a, .{ .dir = rel[0 .. rel.len - "layout.lynz".len], .id = try b.idOf(fi, "Layout") });
+            try layouts.append(a, .{ .dir = page_rel[0 .. page_rel.len - "layout.lynz".len], .id = try b.idOf(fi, "Layout") });
         };
     }
     std.mem.sort(FoundLayout, layouts.items, {}, struct {
@@ -307,6 +308,7 @@ pub fn build(a: std.mem.Allocator, scan: *const project.ProjectScan, bootstrap: 
     for (scan.files.items, 0..) |file, fi| {
         const src = scan.sources_owned.items[fi];
         const rel = scan.rels.items[fi];
+        const page_rel = scan.config.inPages(rel);
         const shown = try b.display(fi);
         for (decls[fi]) |d| {
             const id = try b.idOf(fi, d.name);
@@ -322,9 +324,9 @@ pub fn build(a: std.mem.Allocator, scan: *const project.ProjectScan, bootstrap: 
             }
             var around: std.ArrayList([]const u8) = .empty;
             if (route != null) for (layouts.items) |l| {
-                if (std.mem.eql(u8, l.dir, "pages/") or std.mem.startsWith(u8, rel, l.dir)) try around.append(a, l.id);
+                if (l.dir.len == 0 or (page_rel != null and std.mem.startsWith(u8, page_rel.?, l.dir))) try around.append(a, l.id);
             };
-            const is_layout = std.mem.eql(u8, d.name, "Layout") and std.mem.startsWith(u8, rel, "pages/") and std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz");
+            const is_layout = std.mem.eql(u8, d.name, "Layout") and page_rel != null and std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz");
 
             var props: std.ArrayList(Prop) = .empty;
             for (d.params) |p| {
