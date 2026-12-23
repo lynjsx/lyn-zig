@@ -1334,6 +1334,40 @@ test "a worker runs every job with several threads and stops when there are none
     _ = allocator;
 }
 
+test "jobs that got somewhere: the one that said something last is first, and none that hasn't begun" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var conn: ?db_mod.Connection = if (comptime build_options.enable_sqlite) try .openSqlite(T.allocator, ":memory:", false) else null;
+    defer if (conn) |*c| c.deinit();
+    for ([_]bool{ false, true }) |in_db| {
+        if (in_db and conn == null) continue;
+        errdefer std.debug.print("in a database: {}\n", .{in_db});
+        var q = Queue.init(T.allocator);
+        defer q.deinit();
+        if (in_db) try q.attachDb(&conn.?);
+        try q.on("report", reportJob);
+        var ids: [4]u64 = undefined;
+        for (&ids) |*id| {
+            id.* = try q.dispatch("report", "{\"week\":2}", .{}, 1000);
+            if (id != &ids[3]) try T.expect(try q.workNext("default", 1000));
+        }
+        try q.reportProgress(ids[0], 10, "Again", .running, null);
+        if (in_db) {
+            for ([_][2]i64{ .{ 0, 9000 }, .{ 1, 8000 }, .{ 2, 8000 } }) |x| _ = try conn.?.execute("UPDATE \"_lyn_jobs\" SET updated_at = ? WHERE id = ?", &.{ .{ .int = x[1] }, .{ .int = @intCast(ids[@intCast(x[0])]) } });
+        } else for (ids[0..3], [_]i64{ 9000, 8000, 8000 }) |id, at| {
+            q.progress_map.getPtr(id).?.updated_at = at;
+        }
+        const all = try q.listJobs(a, .progress, 10);
+        try T.expectEqual(3, all.len);
+        for (all, [_]u64{ ids[0], ids[2], ids[1] }) |j, id| try T.expectEqual(id, j.id);
+        const two = try q.listJobs(a, .progress, 2);
+        try T.expectEqual(2, two.len);
+        try T.expectEqual(ids[0], two[0].id);
+    }
+}
+
 test "a job number that no job can have, and rows with odd numbers, are answered" {
     const allocator = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);

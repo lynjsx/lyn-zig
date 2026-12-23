@@ -696,14 +696,15 @@ test "a repository without a list has its components in folders" {
             \\ {"type":"blob","path":"components/data-tables/Grid/component/Grid.lynz"}, {"type":"blob","path":"components/data-tables/Grid/demo/Demo.lynz"},
             \\ {"type":"blob","path":"components/data-tables/Grid/docs/README.md"}, {"type":"blob","path":"components/data-tables/Grid/faq/FAQ.md"}, {"type":"blob","path":"components/data-tables/Grid/preview/Grid.PNG"},
             \\ {"type":"blob","path":"components/Bell/component/Bell.lyn-ui.json"}, {"type":"blob","path":"Hat/component/Hat.lzig"}, {"type":"blob","path":"Hat/component/Other.lynz"},
-            \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lzig"}, {"type":"blob","path":"README.md"}, 7
+            \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lzig"}, {"type":"blob","path":"README.md"}, 7,
+            \\ {"type":"blob","path":"components/a.b/component/Dot.lynz"}, {"type":"blob","path":"components/Set/Deep/extra/Far.lynz"}, {"type":"blob","path":"lib/parts/Bolt.lynz"}
             \\]}
         },
     } };
     hub.attach(&r);
     const l = try r.list(kit, "acme/ui", "main", false);
     try T.expectEqualStrings("github-tree", l.source);
-    try T.expectEqual(@as(usize, 5), l.items.len);
+    try T.expectEqual(@as(usize, 8), l.items.len);
     const g = l.items[0];
     try T.expectEqualStrings("Grid", g.name);
     try T.expectEqualStrings("Data Tables", g.category);
@@ -715,6 +716,12 @@ test "a repository without a list has its components in folders" {
     try T.expectEqualStrings("Loose", l.items[3].category);
     try T.expectEqualStrings("General", l.items[4].category);
     try T.expectEqualStrings("Top", l.items[4].name);
+    // Folders that aren't named that way: each file is a component of its own
+    for (l.items[5..], [_][2][]const u8{ .{ "Dot", "Component" }, .{ "Far", "Extra" }, .{ "Bolt", "Parts" } }) |x, want| {
+        try T.expectEqualStrings(want[0], x.name);
+        try T.expectEqualStrings(want[1], x.category);
+        try T.expect(x.demo == null and x.file.len > 0);
+    }
 }
 
 test "GitHub away, busy, or saying nonsense: a text, and nothing is written" {

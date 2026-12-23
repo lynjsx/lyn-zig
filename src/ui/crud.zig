@@ -583,7 +583,11 @@ test "a page for a table that isn't there: with its migration, once, and a datab
     try T.expectEqual(@as(usize, 3), c.files.len);
     try T.expect(c.migrate and std.mem.startsWith(u8, c.files[1], "db/changes/"));
     try T.expect(std.mem.indexOf(u8, try box.read("lyn.json"), "\"database\": \"database/app.sqlite\"") != null);
-    try T.expect(std.mem.indexOf(u8, try box.read(c.page), "//lyn:auth") == null);
+    const first = try box.read(c.page);
+    try T.expect(std.mem.indexOf(u8, first, "//lyn:auth") == null);
+    // A row has values; a form has what was typed, and a box that is ticked or not
+    for ([_][]const u8{ "    price: f64,\n    count: i64,\n", "    price: []const u8,\n    count: []const u8,\n" }) |part| try T.expectEqual(1, std.mem.count(u8, first, part));
+    try T.expectEqual(2, std.mem.count(u8, first, "    done: bool,\n"));
     // A second time: it is there, and with force it is written again, with the same migration
     try box.expectRefused(409, "already there", generate(k, "OrderItem", &.{}, .{}));
     try box.expectRefused(409, "already there", generate(k, "order items", &.{}, .{}));
