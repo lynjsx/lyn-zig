@@ -147,7 +147,7 @@ fn percentDecoded(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
     var i: usize = 0;
     while (i < s.len) : (i += 1) {
         if (s[i] == '%' and i + 2 < s.len) if (std.fmt.charToDigit(s[i + 1], 16) catch null) |high| if (std.fmt.charToDigit(s[i + 2], 16) catch null) |low| {
-            out.appendAssumeCapacity(high << 4 | low);
+            out.appendAssumeCapacity((high << 4) | low);
             i += 2;
             continue;
         };
