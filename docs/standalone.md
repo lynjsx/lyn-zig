@@ -472,6 +472,7 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **A value in quotes in a directive** may have `\"` and `\\` in it, for a quote and a backslash. They were shown as written before. | Nothing, unless a title counted on the backslash. |
 | **`Queue.countsOf` and `Queue.runAgain`** are `stats` and `retryFailed` with the database's error, where those answer `0`. | Use them where `0` and "can't tell" differ. |
 | **What went wrong is shown at this computer only.** In development, the error's name on a failed page, in the answer of a server function or an endpoint and in the Admin Console, and the page with the errors of a build that failed, are for local requests, as Studio is. Everybody else gets what production answers. Passwords in the text of a build's errors are hidden. | Open the app at `localhost`, or read the terminal. An error page of your own asks `app.showsErrorsTo(req)`. |
+| **The rule `url`** wants a host and refuses spaces and line breaks, where `http://` at the start was enough. The rule `int` refuses `1_000`. | Trim what is pasted before you validate it. |
 | **A page over its `//lyn:ratelimit`** answers `429` in words. It was JSON before. Endpoints and requests that ask for JSON get JSON as before. | Nothing. |
 | **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
 

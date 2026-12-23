@@ -107,11 +107,11 @@ if (!outcome.ok()) {
 | `required` | Rejects `null`, empty, or whitespace-only values. |
 | `nullable` | Allows missing/empty values and skips remaining rules when empty. |
 | `string` | Validates string field presence. |
-| `int` / `integer` | Parses as base-10 `i64`; switches `min`/`max`/`between` to numeric comparison. |
+| `int` / `integer` | A whole number in digits that an `i64` holds; switches `min`/`max`/`between` to numeric comparison. |
 | `numeric` | Plain finite decimal (`-12`, `3.5`, `1e3`); `nan`, `inf`, hex and `_` are refused. Switches `min`/`max`/`between` to numeric comparison. |
 | `bool` / `boolean` | Accepts `true`, `false`, `1`, `0` (case-insensitive). |
 | `email` | At most 254 bytes, valid UTF-8. Local part 1-64 bytes with no spaces, control characters (NUL, CR, LF, tab), `"(),:;<>@[\]`, or leading, trailing or double dots; then one `@` and a domain of at least two labels, each 1-63 letters, digits or hyphens (not at either end; non-ASCII letters allowed). |
-| `url` | Requires `http://` or `https://` prefix. |
+| `url` | `http://` or `https://` with a host, and no space or line break. |
 | `alpha` / `alpha_num` | ASCII letters only, or ASCII letters and digits only. |
 | `uuid` | Validates 36-character canonical hex UUID (`8-4-4-4-12`). |
 | `date` | ISO `YYYY-MM-DD` that exists on the calendar: `year >= 1900`, month `1..12`, and a day that month has (`2025-02-30` and `2025-02-29` are refused, `2024-02-29` passes). |
