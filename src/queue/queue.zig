@@ -132,6 +132,10 @@ fn number(comptime N: type, row: *const db_mod.Row, column: []const u8) N {
     return std.math.lossyCast(N, row.getInt(column) orelse 0);
 }
 
+fn percentOf(row: *const db_mod.Row) u8 {
+    return @min(100, number(u8, row, "progress_pct"));
+}
+
 /// A job that a handler of this process is working on now, so that its lease can be renewed.
 const Active = struct { id: i64, claim: i64, until_sec: i64 };
 
@@ -430,8 +434,7 @@ pub const Queue = struct {
             if (res.rows.items.len == 0) return null;
             const row = &res.rows.items[0];
             const status = std.meta.stringToEnum(JobStatus, row.getText("status") orelse "") orelse .pending;
-            const pct: u8 = @intCast(std.math.clamp(row.getInt("progress_pct") orelse 0, 0, 100));
-            return try newProgress(allocator, job_id, pct, row.getText("progress_msg") orelse "", status, row.getText("result"));
+            return try newProgress(allocator, job_id, percentOf(row), row.getText("progress_msg") orelse "", status, row.getText("result"));
         }
         self.mu.lock();
         defer self.mu.unlock();
@@ -535,7 +538,7 @@ pub const Queue = struct {
             self.completions += 1;
             const prune = self.completions % 100 == 1;
             self.mu.unlock();
-            if (prune) _ = conn.execute("DELETE FROM \"_lyn_jobs\" WHERE status = 'completed' AND id <= (SELECT id FROM \"_lyn_jobs\" WHERE status = 'completed' ORDER BY id DESC LIMIT 1 OFFSET ?)", &.{.{ .int = @intCast(self.keep_completed) }}) catch {};
+            if (prune) _ = conn.execute("DELETE FROM \"_lyn_jobs\" WHERE status = 'completed' AND id <= (SELECT id FROM \"_lyn_jobs\" WHERE status = 'completed' ORDER BY id DESC LIMIT 1 OFFSET ?)", &.{.{ .int = std.math.lossyCast(i64, self.keep_completed) }}) catch {};
             self.notifyProgress(job_id, 100, "Completed");
         } else |err| {
             const missing = err == error.NoHandlerRegistered and handler == null;
@@ -808,7 +811,7 @@ pub const Queue = struct {
         var out: std.ArrayList(ListedJob) = .empty;
         if (self.db) |conn| {
             const from = "SELECT * FROM \"_lyn_jobs\" ";
-            const args: []const db_mod.Value = &.{.{ .int = @intCast(limit) }};
+            const args: []const db_mod.Value = &.{.{ .int = std.math.lossyCast(i64, limit) }};
             const res = try switch (which) {
                 .any => conn.query(arena, from ++ "ORDER BY id DESC LIMIT ?", args),
                 .waiting => conn.query(arena, from ++ "WHERE status IN ('pending', 'running') ORDER BY id DESC LIMIT ?", args),
@@ -833,7 +836,7 @@ pub const Queue = struct {
                     .unique_key = r.getText("unique_key"),
                     .payload_json = r.getText("payload") orelse "",
                     .last_error = r.getText("last_error") orelse "",
-                    .percent = number(u8, r, "progress_pct"),
+                    .percent = percentOf(r),
                     .message = r.getText("progress_msg") orelse "",
                     .result_json = r.getText("result"),
                     .updated_at = r.getInt("updated_at") orelse 0,
@@ -919,7 +922,7 @@ pub const Queue = struct {
     pub fn failedJobs(self: *Queue, arena: std.mem.Allocator, limit: usize) ![]FailedJob {
         var out: std.ArrayList(FailedJob) = .empty;
         if (self.db) |conn| {
-            const res = try conn.query(arena, "SELECT id, queue, name, attempts, COALESCE(last_error, '') AS e FROM \"_lyn_jobs\" WHERE status = 'failed' ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
+            const res = try conn.query(arena, "SELECT id, queue, name, attempts, COALESCE(last_error, '') AS e FROM \"_lyn_jobs\" WHERE status = 'failed' ORDER BY id DESC LIMIT ?", &.{.{ .int = std.math.lossyCast(i64, limit) }});
             for (res.rows.items) |*r| try out.append(arena, .{
                 .id = number(u64, r, "id"),
                 .queue = r.getText("queue") orelse "",
@@ -1325,4 +1328,84 @@ test "a worker runs every job with several threads and stops when there are none
     try std.testing.expectEqual(@as(usize, 20), try q.runWorker(std.testing.io, .{ .queues = &.{ "high", "default" }, .stop_when_empty = true, .threads = 4 }));
     try std.testing.expectEqual(@as(usize, 20), q.stats(now).completed);
     _ = allocator;
+}
+
+test "a job number that no job can have, and rows with odd numbers, are answered" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var conn: ?db_mod.Connection = if (comptime build_options.enable_sqlite) try .openSqlite(allocator, ":memory:", false) else null;
+    defer if (conn) |*c| c.deinit();
+    for ([_]bool{ false, true }) |in_db| {
+        if (in_db and conn == null) continue;
+        errdefer std.debug.print("in a database: {}\n", .{in_db});
+        var q = Queue.init(allocator);
+        defer q.deinit();
+        if (in_db) try q.attachDb(&conn.?);
+        try q.on("report", reportJob);
+        const one = try q.dispatch("nobody", "{}", .{ .owner = "7" }, 1000);
+        try std.testing.expect(try q.workNext("default", 1000));
+        for ([_]u64{ 0, one + 1, std.math.maxInt(i64), std.math.maxInt(i64) + 1, std.math.maxInt(u64) }) |id| {
+            errdefer std.debug.print("{d}\n", .{id});
+            try std.testing.expectEqual(@as(usize, 0), try q.runAgain(id, 1001));
+            try std.testing.expectEqual(@as(usize, 0), q.retryFailed(id, 1001));
+            try std.testing.expectEqual(@as(usize, 0), try q.forgetFailed(id));
+            try std.testing.expectEqual(@as(?JobProgress, null), try q.jobProgressAlloc(allocator, id));
+            try std.testing.expectEqual(@as(?JobProgress, null), q.jobProgress(id));
+            try std.testing.expectEqual(@as(?[]u8, null), try q.ownerOf(allocator, id));
+        }
+        for ([_]usize{ 1, std.math.maxInt(usize) }) |limit| {
+            try std.testing.expectEqual(@as(usize, 1), (try q.failedJobs(a, limit)).len);
+            for ([_]Queue.Which{ .any, .failed, .progress }) |w| try std.testing.expectEqual(@as(usize, 1), (try q.listJobs(a, w, limit)).len);
+            try std.testing.expectEqual(@as(usize, 0), (try q.listJobs(a, .waiting, limit)).len);
+        }
+        try std.testing.expectEqual(@as(usize, 0), (try q.recentJobs(a, 0)).len + (try q.failedJobs(a, 0)).len);
+        try std.testing.expectEqual(@as(usize, 1), try q.runAgain(one, 1001));
+        // As late as a number goes
+        const far = try q.dispatch("report", "{\"week\":2}", .{ .delay_sec = std.math.maxInt(i64), .priority = std.math.minInt(i32), .max_attempts = 0 }, 1001);
+        try std.testing.expectEqual(@as(usize, 1), (try q.countsOf("default", 1001)).delayed);
+        if (!in_db) continue;
+        // Written by hand, or by another program
+        _ = try conn.?.execute("UPDATE \"_lyn_jobs\" SET attempts = -5, max_attempts = 99999999999, priority = 99999999999, progress_pct = 900, status = 'odd', reserved_at = -1, updated_at = 'x' WHERE id = ?", &.{.{ .int = @intCast(far) }});
+        const listed = (try q.recentJobs(a, 1))[0];
+        try std.testing.expectEqual(far, listed.id);
+        try std.testing.expectEqual(JobStatus.failed, listed.status);
+        try std.testing.expectEqual(@as(u32, 0), listed.attempts);
+        try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), listed.max_attempts);
+        try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), listed.priority);
+        try std.testing.expectEqual(@as(u8, 100), listed.percent);
+        try std.testing.expectEqual(@as(u8, 100), (try q.jobProgressAlloc(a, far)).?.percent);
+        _ = try conn.?.execute("UPDATE \"_lyn_jobs\" SET attempts = -5, max_attempts = -5, available_at = -1, status = 'pending', payload = 'no JSON' WHERE id = ?", &.{.{ .int = @intCast(far) }});
+        try std.testing.expect(try q.workNext("default", 1001));
+        try std.testing.expect(try q.workNext("default", 1001));
+        try std.testing.expect(!try q.workNext("default", 1001));
+        try std.testing.expectEqual(@as(usize, 2), (try q.countsOf(null, 1001)).failed);
+    }
+}
+
+test "a queue whose database is away says so, or counts nothing" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var conn = try db_mod.Connection.openLater(allocator, "/nowhere/at/all.sqlite", false);
+    defer conn.deinit();
+    var q = Queue.init(allocator);
+    defer q.deinit();
+    try std.testing.expectError(error.SqliteOpenFailed, q.attachDb(&conn));
+    try std.testing.expect(q.db == null);
+    q.db = &conn;
+    try std.testing.expectError(error.SqliteOpenFailed, q.dispatch("report", "{}", .{}, 1000));
+    try std.testing.expectError(error.SqliteOpenFailed, q.workNext("default", 1000));
+    try std.testing.expectError(error.SqliteOpenFailed, q.runAgain(null, 1000));
+    try std.testing.expectError(error.SqliteOpenFailed, q.forgetFailed(1));
+    try std.testing.expectError(error.SqliteOpenFailed, q.countsOf(null, 1000));
+    try std.testing.expectError(error.SqliteOpenFailed, q.queueCounts(allocator));
+    try std.testing.expectError(error.SqliteOpenFailed, q.listJobs(allocator, .any, 5));
+    try std.testing.expectError(error.SqliteOpenFailed, q.failedJobs(allocator, 5));
+    try std.testing.expectError(error.SqliteOpenFailed, q.jobProgressAlloc(allocator, 1));
+    try std.testing.expectError(error.SqliteOpenFailed, q.ownerOf(allocator, 1));
+    try std.testing.expectError(error.SqliteOpenFailed, q.reportProgress(1, 5, "x", .running, null));
+    try std.testing.expectEqual(@as(usize, 0), q.retryFailed(null, 1000));
+    try std.testing.expectEqual(QueueStats{}, q.stats(1000));
+    try std.testing.expectEqual(@as(?JobProgress, null), q.jobProgress(1));
 }

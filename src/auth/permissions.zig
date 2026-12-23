@@ -870,3 +870,252 @@ test "roles, groups and assignments come back from the database" {
     defer left.deinit();
     try std.testing.expectEqual(@as(usize, 0), left.rows.items.len);
 }
+
+/// Everything that `perms` and its database have, as text: to see whether a change left something behind.
+fn everything(a: std.mem.Allocator, perms: *Permissions, conn: ?*db_mod.Connection) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    for (perms.defs.values()) |d| try w.print("def {s} {s} {s} {s} {s}\n", .{ d.key, d.label, d.category, d.description, d.source });
+    for (perms.roles.values()) |r| {
+        try w.print("role {s} {s} {s}:", .{ r.id, r.name, r.description });
+        for (r.permissions.items) |k| try w.print(" {s}", .{k});
+        try w.writeAll("\n");
+    }
+    for (perms.groups.values()) |g| {
+        try w.print("group {s} {s} {s}:", .{ g.id, g.name, g.description });
+        for (g.role_ids.items) |k| try w.print(" r={s}", .{k});
+        for (g.member_ids.items) |k| try w.print(" m={s}", .{k});
+        try w.writeAll("\n");
+    }
+    for (perms.user_roles.keys(), perms.user_roles.values()) |uid, list| {
+        try w.print("user {s}:", .{uid});
+        for (list.items) |k| try w.print(" {s}", .{k});
+        try w.writeAll("\n");
+    }
+    const c = conn orelse return out.written();
+    inline for (.{ TABLE_PERMISSIONS, TABLE_ROLES, TABLE_ROLE_PERMISSIONS, TABLE_GROUPS, TABLE_GROUP_MEMBERS, TABLE_GROUP_ROLES, TABLE_USER_ROLES }) |t| {
+        const res = try c.query(a, "SELECT * FROM " ++ t ++ " ORDER BY 1, 2", &.{});
+        try w.print("{s} {s}\n", .{ t, try res.toJson(a) });
+    }
+    return out.written();
+}
+
+test "a change that can't be saved changes nothing, here or in the database, and works once it can" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try db_mod.Connection.openSqlite(std.testing.allocator, ":memory:", false);
+    defer conn.deinit();
+    var p = Permissions.init(std.testing.allocator);
+    defer p.deinit();
+    try p.attachDb(&conn);
+    try p.define("notes.view", "See", "Notes", "");
+    try p.saveRole("editor", "Editor", "", &.{ "notes.*", "tags.view" });
+    try p.saveUserGroup("staff", "Staff", "", &.{"editor"}, &.{"8"});
+    try p.assignRoleToUser("7", "editor");
+
+    const Change = struct {
+        name: []const u8,
+        /// Where the last thing that it writes goes, and how
+        table: []const u8,
+        how: []const u8 = "INSERT",
+        f: *const fn (*Permissions) anyerror!void,
+    };
+    const F = struct {
+        fn role(x: *Permissions) !void {
+            try x.saveRole("editor", "Chief", "new", &.{"*"});
+        }
+        fn newRole(x: *Permissions) !void {
+            try x.saveRole("new", "New", "", &.{"*"});
+        }
+        fn named(x: *Permissions) !void {
+            try x.createRole("editor", "Chief", "");
+        }
+        fn grants(x: *Permissions) !void {
+            try x.setRolePermissions("editor", &.{"notes.*"});
+        }
+        fn gone(x: *Permissions) !void {
+            try x.deleteRole("editor");
+        }
+        fn group(x: *Permissions) !void {
+            try x.saveUserGroup("staff", "All", "", &.{ "editor", "other" }, &.{ "8", "9" });
+        }
+        fn newGroup(x: *Permissions) !void {
+            try x.saveUserGroup("new", "New", "", &.{"editor"}, &.{"9"});
+        }
+        fn groupRoles(x: *Permissions) !void {
+            try x.setGroupRoles("staff", &.{"other"});
+        }
+        fn members(x: *Permissions) !void {
+            try x.setGroupMembers("staff", &.{"9"});
+        }
+        fn groupRole(x: *Permissions) !void {
+            try x.assignRoleToGroup("staff", "other");
+        }
+        fn member(x: *Permissions) !void {
+            try x.addUserToGroup("staff", "9");
+        }
+        fn groupGone(x: *Permissions) !void {
+            _ = try x.deleteUserGroup("staff");
+        }
+        fn give(x: *Permissions) !void {
+            try x.assignRoleToUser("9", "editor");
+        }
+        fn take(x: *Permissions) !void {
+            try x.removeRoleFromUser("7", "editor");
+        }
+        fn define(x: *Permissions) !void {
+            try x.define("notes.new", "", "", "");
+        }
+        fn undefine(x: *Permissions) !void {
+            _ = try x.undefine("notes.view");
+        }
+    };
+    // (those that take something away come last)
+    for ([_]Change{
+        .{ .name = "name a role", .table = TABLE_ROLES, .how = "UPDATE", .f = F.named },
+        .{ .name = "save a role", .table = TABLE_ROLE_PERMISSIONS, .f = F.role },
+        .{ .name = "a new role", .table = TABLE_ROLE_PERMISSIONS, .f = F.newRole },
+        .{ .name = "its permissions", .table = TABLE_ROLE_PERMISSIONS, .how = "DELETE", .f = F.grants },
+        .{ .name = "add a member", .table = TABLE_GROUP_MEMBERS, .f = F.member },
+        .{ .name = "add a role to a group", .table = TABLE_GROUP_ROLES, .f = F.groupRole },
+        .{ .name = "the roles of a group", .table = TABLE_GROUP_ROLES, .f = F.groupRoles },
+        .{ .name = "the members of a group", .table = TABLE_GROUP_MEMBERS, .f = F.members },
+        .{ .name = "save a group", .table = TABLE_GROUP_MEMBERS, .f = F.group },
+        .{ .name = "a new group", .table = TABLE_GROUP_MEMBERS, .f = F.newGroup },
+        .{ .name = "give a role", .table = TABLE_USER_ROLES, .f = F.give },
+        .{ .name = "define", .table = TABLE_PERMISSIONS, .f = F.define },
+        .{ .name = "undefine", .table = TABLE_PERMISSIONS, .how = "DELETE", .f = F.undefine },
+        .{ .name = "take a role", .table = TABLE_USER_ROLES, .how = "DELETE", .f = F.take },
+        .{ .name = "delete a group", .table = TABLE_GROUPS, .how = "DELETE", .f = F.groupGone },
+        .{ .name = "delete a role", .table = TABLE_ROLES, .how = "DELETE", .f = F.gone },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.name});
+        const before = try everything(a, &p, &conn);
+        try conn.exec(try std.fmt.allocPrint(a, "CREATE TRIGGER full BEFORE {s} ON {s} BEGIN SELECT RAISE(ABORT, 'the disk is full'); END", .{ c.how, c.table }));
+        try std.testing.expectError(error.SqlStepFailed, c.f(&p));
+        try std.testing.expect(!conn.inTransaction());
+        try std.testing.expectEqualStrings(before, try everything(a, &p, &conn));
+        try conn.exec("DROP TRIGGER full");
+        try c.f(&p);
+        const after = try everything(a, &p, &conn);
+        try std.testing.expect(!std.mem.eql(u8, before, after));
+        // What is here now is what the next process reads
+        var next = Permissions.init(std.testing.allocator);
+        defer next.deinit();
+        try next.attachDb(&conn);
+        try next.loadDb();
+        for (p.roles.values()) |r| for ([_][]const u8{ "7", "8", "9" }) |uid| for ([_][]const u8{ "notes.view", "tags.view", "x" }) |key| {
+            errdefer std.debug.print("{s} {s} {s}\n", .{ r.id, uid, key });
+            try std.testing.expectEqual(p.allowed(uid, key), next.allowed(uid, key));
+        };
+        try std.testing.expectEqual(p.roles.count(), next.roles.count());
+        try std.testing.expectEqual(p.groups.count(), next.groups.count());
+    }
+    // A database that is away altogether
+    var away = try db_mod.Connection.openLater(std.testing.allocator, "/nowhere/at/all.sqlite", false);
+    defer away.deinit();
+    p.db = &away;
+    p.tables_ready = false;
+    const before = try everything(a, &p, null);
+    for ([_]*const fn (*Permissions) anyerror!void{ F.role, F.gone, F.newGroup, F.groupGone, F.give, F.take, F.define, F.undefine }) |f| try std.testing.expectError(error.SqliteOpenFailed, f(&p));
+    try std.testing.expectEqualStrings(before, try everything(a, &p, null));
+}
+
+test "rows of a role or a group that isn't there count for nobody, and a new one doesn't get them (H-45)" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var conn = try db_mod.Connection.openSqlite(std.testing.allocator, ":memory:", false);
+    defer conn.deinit();
+    var first = Permissions.init(std.testing.allocator);
+    defer first.deinit();
+    try first.attachDb(&conn);
+    try first.createUserGroup("staff", "Staff", "");
+    for ([_][]const u8{
+        "INSERT INTO lyn_role_permissions VALUES ('ghost', '*')",
+        "INSERT INTO lyn_user_roles VALUES ('mallory', 'ghost')",
+        "INSERT INTO lyn_group_roles VALUES ('staff', 'ghost')",
+        "INSERT INTO lyn_user_group_members VALUES ('staff', 'trent'), ('nobodys', 'mallory')",
+        "INSERT INTO lyn_group_roles VALUES ('nobodys', 'ghost')",
+    }) |sql| try conn.exec(sql);
+
+    var p = Permissions.init(std.testing.allocator);
+    defer p.deinit();
+    try p.attachDb(&conn);
+    try p.loadDb();
+    try std.testing.expect(!p.allowed("mallory", "x") and !p.allowed("trent", "x"));
+    try std.testing.expectEqual(@as(usize, 0), p.user_roles.count() + p.roles.count());
+    // Given in code before the role was made: that stays
+    try p.assignRoleToUser("ada", "ghost");
+    try p.saveRole("ghost", "Ghost", "", &.{"x"});
+    try p.saveUserGroup("nobodys", "Nobody's", "", &.{"ghost"}, null);
+    for ([_]bool{ false, true }) |again| {
+        var next = Permissions.init(std.testing.allocator);
+        defer next.deinit();
+        try next.attachDb(&conn);
+        try next.loadDb();
+        const q = if (again) &next else &p;
+        try std.testing.expect(q.allowed("ada", "x") and !q.allowed("ada", "y"));
+        try std.testing.expect(!q.allowed("mallory", "x") and !q.allowed("trent", "x"));
+    }
+    // The same role again keeps what it has
+    try p.saveRole("ghost", "Ghost 2", "", null);
+    try p.saveUserGroup("nobodys", "Nobody's 2", "", null, &.{"trent"});
+    try std.testing.expect(p.allowed("ada", "x") and p.allowed("trent", "x"));
+}
+
+test "a database that comes back gets what the setup made after it, and has the last word about the rest" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var conn = try db_mod.Connection.openSqlite(std.testing.allocator, ":memory:", false);
+    defer conn.deinit();
+    {
+        var earlier = Permissions.init(std.testing.allocator);
+        defer earlier.deinit();
+        try earlier.attachDb(&conn);
+        try earlier.saveRole("editor", "Changed in the console", "", &.{"notes.edit"});
+        try earlier.saveRole("own", "Own", "", &.{"own.key"});
+        try earlier.assignRoleToUser("7", "own");
+        try earlier.saveUserGroup("staff", "Staff", "", &.{"editor"}, &.{"8"});
+    }
+    // As an app's setup does it: two roles, then the database, then another role and a group
+    var p = Permissions.init(std.testing.allocator);
+    defer p.deinit();
+    try p.saveRole("editor", "Editor", "", &.{"notes.*"});
+    const from = p.count();
+    try std.testing.expectEqual(Permissions.Count{ .roles = 1, .groups = 0 }, from);
+    try p.saveRole("later", "Later", "", &.{"later.key"});
+    try p.saveUserGroup("team", "Team", "", &.{"later"}, &.{"9"});
+    try p.assignRoleToUser("5", "later");
+    const to = p.count();
+    try p.saveRole("console", "Made while it was away", "", &.{"x"});
+
+    // It can fail halfway: nothing of it is there then, and the next try has it all
+    const before = blk: {
+        const res = try conn.query(arena.allocator(), "SELECT id FROM lyn_roles ORDER BY id", &.{});
+        break :blk try res.toJson(arena.allocator());
+    };
+    try conn.exec("CREATE TRIGGER full BEFORE INSERT ON lyn_user_groups BEGIN SELECT RAISE(ABORT, 'full'); END");
+    try std.testing.expectError(error.SqlStepFailed, p.catchUp(&conn, from, to));
+    try std.testing.expect(p.db == null and !conn.inTransaction());
+    const res = try conn.query(arena.allocator(), "SELECT id FROM lyn_roles ORDER BY id", &.{});
+    try std.testing.expectEqualStrings(before, try res.toJson(arena.allocator()));
+    try conn.exec("DROP TRIGGER full");
+
+    try p.catchUp(&conn, from, to);
+    try std.testing.expect(p.db == &conn);
+    for ([_]bool{ false, true }) |again| {
+        var next = Permissions.init(std.testing.allocator);
+        defer next.deinit();
+        try next.attachDb(&conn);
+        try next.loadDb();
+        const q = if (again) &next else &p;
+        try std.testing.expect(q.allowed("8", "notes.edit") and !q.allowed("8", "notes.delete")); // the console's word
+        try std.testing.expect(q.allowed("7", "own.key") and q.allowed("9", "later.key") and q.allowed("5", "later.key"));
+        try std.testing.expectEqualStrings("Changed in the console", q.roles.get("editor").?.name);
+        try std.testing.expectEqual(!again, q.roles.contains("console"));
+    }
+}

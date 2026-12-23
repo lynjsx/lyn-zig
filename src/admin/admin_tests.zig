@@ -1347,3 +1347,92 @@ test "the same change at once, by many" {
     try T.expectEqual(@as(usize, 40), got.len("roles"));
     for (got.at("roles").array.items) |r| try T.expectEqual(@as(i64, 2), r.object.get("permissionCount").?.integer);
 }
+
+test "the database is away: nobody gets in for that, everything says why, and all is well once it is back" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.init(.{});
+    defer b.deinit();
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "app.sqlite";
+    try tmp.dir.createDir(T.io, name, .default_dir); // a folder can't be opened as a database
+    b.conn = try db_mod.Connection.openLater(T.allocator, try std.fs.path.join(b.a(), &.{ try tmp.dir.realPathFileAlloc(T.io, ".", b.a()), name }), false);
+    const conn = &b.conn.?;
+    b.mgr.db = conn;
+    b.mgr.users = .{};
+    b.adm.sessions.db = conn;
+    b.adm.people.db = conn;
+    b.perms.db = conn;
+    try b.withProject(&.{.{ .rel = "pages/index.lynz", .content =
+        \\const lyn = @import("lyn");
+        \\//lyn:admin
+        \\//lyn:get /api/admin/plain
+        \\pub fn Plain() lyn.Node {
+        \\    return (<p>x</p>);
+        \\}
+        \\
+    }}, &.{});
+    const why = "unable to open database file";
+    const stale = "_lyn_admin=" ++ @as([64]u8, @splat('a'));
+
+    // Whether anybody needs to sign in is a question to the database, so the developer of this computer is no exception
+    for ([_]?[]const u8{ null, stale }) |cookie| {
+        for ([_][2][]const u8{
+            .{ "schema", "GET" },      .{ "docs", "GET" },         .{ "rbac", "GET" },              .{ "rbac/inspect?userId=7", "GET" },
+            .{ "rbac/roles", "POST" }, .{ "rbac/groups", "POST" }, .{ "rbac/permissions", "POST" }, .{ "rbac/roles", "DELETE" },
+            .{ "invoke", "POST" },
+        }) |x| {
+            const got = try b.send(try std.fmt.allocPrint(b.a(), "/api/{s}", .{x[0]}), .{ .method = x[1], .cookie = cookie, .body = "{\"id\":\"x\",\"name\":\"x\",\"key\":\"x\"}" });
+            errdefer std.debug.print("{s} {s}: {d} {s}\n", .{ x[1], x[0], got.status, got.text });
+            try T.expectEqual(@as(u16, if (cookie == null) 401 else 500), got.status);
+            try T.expectEqualStrings(if (cookie == null) "Unauthenticated" else why, got.say());
+        }
+    }
+    const shown = try b.send("/login", .{});
+    try T.expectEqual(@as(u16, 200), shown.status);
+    try T.expect(std.mem.indexOf(u8, shown.text, "\"devAccounts\":[]") != null);
+    try T.expectEqual(@as(u16, 200), (try b.send("", .{})).status); // (the sign-in page)
+    try T.expectEqual(@as(u16, 500), (try b.send("", .{ .cookie = stale })).status);
+    for ([_]Got{ try b.signIn("ada@x.test", password), try b.post("dev-login", .{ .id = "7" }) }) |got| {
+        try T.expectEqual(@as(u16, 500), got.status);
+        try T.expectEqualStrings(why, got.say());
+        try T.expectEqualStrings("", got.cookie);
+    }
+    try T.expectEqual(@as(u16, 200), (try b.send("/api/logout", .{ .method = "POST", .cookie = stale })).status);
+    try T.expectEqual(@as(usize, 0), b.perms.roles.count() + b.perms.groups.count() + b.perms.defs.count());
+
+    // A password lets its owner in all the same. What is in the database can't be shown or changed
+    b.adm.opts.admin_password = password;
+    b.cookie = (try b.signIn("admin", password)).cookie;
+    try T.expect(b.cookie.len > 0);
+    _ = try b.read("schema");
+    for ([_][]const u8{ "/api/docs", "" }) |x| try T.expectEqual(@as(u16, 200), try b.status(x, .{}));
+    for ([_][2][]const u8{ .{ "rbac", "GET" }, .{ "rbac/inspect?userId=7", "GET" }, .{ "rbac/roles", "POST" }, .{ "rbac/groups", "POST" }, .{ "rbac/permissions", "POST" }, .{ "rbac/roles", "DELETE" }, .{ "rbac/groups", "DELETE" }, .{ "rbac/permissions", "DELETE" } }) |x| {
+        const got = try b.send(try std.fmt.allocPrint(b.a(), "/api/{s}", .{x[0]}), .{ .method = x[1], .body = "{\"id\":\"x\",\"name\":\"x\",\"key\":\"x\"}" });
+        errdefer std.debug.print("{s} {s}: {d} {s}\n", .{ x[1], x[0], got.status, got.text });
+        try T.expectEqual(@as(u16, 500), got.status);
+        try T.expectEqualStrings(why, got.say());
+    }
+    try T.expectEqual(@as(usize, 0), b.perms.roles.count() + b.perms.groups.count() + b.perms.defs.count());
+    // In production it doesn't say what the database said
+    b.adm.opts.production = true;
+    const quiet = try b.send("/api/rbac", .{});
+    try T.expectEqual(@as(u16, 500), quiet.status);
+    try T.expect(std.mem.indexOf(u8, quiet.text, "database") == null);
+    b.adm.opts.production = false;
+
+    // Back, without a restart
+    try tmp.dir.deleteDir(T.io, name);
+    try T.expect((try b.read("rbac")).is("dbAvailable"));
+    try T.expectEqualStrings("x", (try b.done("rbac/roles", .{ .name = "x" })).str("role.id"));
+    b.adm.opts.admin_password = null;
+    b.cookie = "";
+    try T.expectEqual(@as(u16, 401), (try b.send("/api/schema", .{})).status);
+    try conn.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, email TEXT, role TEXT, password TEXT)");
+    _ = try conn.execute("INSERT INTO users VALUES ('7', 'Ada', 'ada@x.test', 'owner', ?)", &.{.{ .text = try auth_mod.hashPasswordDefault(b.a(), T.io, password) }});
+    try b.mgr.attachDb(conn); // (the server does this when the database is back)
+    b.cookie = (try b.signIn("ada@x.test", password)).cookie;
+    _ = try b.read("schema");
+    try T.expect(std.mem.indexOf(u8, (try b.send("/login", .{ .cookie = "" })).text, "\"devAccounts\":[{\"id\":\"7\"") != null);
+}

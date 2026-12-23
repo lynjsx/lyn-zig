@@ -448,7 +448,9 @@ pub const Call = struct {
         const p = self.p;
         const quick = p.mayUseQuickLogin(self.req) and self.req.header("host") != null;
         var accounts = std.json.Array.init(self.a);
-        if (quick) for (try signin.administrators(p, self.a)) |one| try accounts.append(try people_mod.toJson(self.a, one));
+        // (the page is there without them too, when they can't be read: whoever signs in is told why)
+        const them = if (quick) signin.administrators(p, self.a) catch |err| if (err == error.OutOfMemory) return err else &.{} else &.{};
+        for (them) |one| try accounts.append(try people_mod.toJson(self.a, one));
         return Response.html(self.req.allocator, 200, try pages.loginPage(self.a, p.opts.prefix, p.opts.title, .{
             .studioUrl = if (p.opts.production) null else p.opts.studio_url,
             .devAccounts = .{ .array = accounts },
