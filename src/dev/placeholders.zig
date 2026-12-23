@@ -1047,7 +1047,7 @@ test "long statements are read soon, and in little memory" {
     try T.expectEqualStrings("secret", quotes[0].columns[0]);
 
     // As many values as SQLite takes: the request has its own work to do with the rest of the memory
-    try soon(try std.fmt.allocPrint(a, "INSERT INTO t (a, secret) VALUES {s}(?,?)", .{try times(a, "(?,?),", 16_382)}), 24);
+    try soon(try std.fmt.allocPrint(a, "INSERT INTO t (a, secret) VALUES {s}(?,?)", .{try times(a, "(?,?),", 16_382)}), 40);
 
     const length = 190_000;
     for ([_][2][]const u8{

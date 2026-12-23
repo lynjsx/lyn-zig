@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const placeholders = @import("placeholders.zig");
 const redact = @import("redact.zig");
+const mask = @import("../core/mask.zig");
 const texts = @import("../core/texts.zig");
 const trace = @import("../core/trace.zig");
 const sync = @import("../core/sync.zig");
@@ -197,7 +198,7 @@ pub const Profiler = struct {
             try list.append(try queryValue(a, q, places, &secrets));
         }
         try out.put("queries", .{ .array = list });
-        try out.put("error", if (r.err) |e| str(try secrets.redact(e)) else .null);
+        try out.put("error", if (r.err) |e| str(try mask.message(a, .ofApp(), try secrets.redact(e))) else .null);
         return out.value();
     }
 

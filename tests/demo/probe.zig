@@ -3,7 +3,7 @@
 //! isn't on the list. This is about what the sandbox does when that list has a hole.)
 const std = @import("std");
 const builtin = @import("builtin");
-/// `outside` and `inside` are folders with a file.txt, `port` is one that somebody listens to.
+/// `outside` and `inside` are folders with a file.txt, `port` is one that somebody listens to, `somebody` a process.
 const here = @import("here.zig");
 
 pub fn main(init: std.process.Init) !void {
@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     try out.print(a, "system reads: {s}\n", .{if (cwd.readFileAlloc(io, "/etc/hosts", a, .unlimited)) |_| "THE HOSTS" else |err| @errorName(err)});
     try out.print(a, "tcp: {s}\nudp: {s}\n", .{ connects(std.posix.SOCK.STREAM), connects(std.posix.SOCK.DGRAM) });
     try out.print(a, "starts: {s}\n", .{if (std.process.run(a, io, .{ .argv = &.{ "/bin/echo", "x" } })) |r| (if (r.stdout.len > 0) "STARTED" else "nothing") else |err| @errorName(err)});
-    try out.print(a, "signals: {s}\n", .{if (std.posix.kill(std.posix.getppid(), @fromBackingInt(0))) |_| "REACHED" else |err| @errorName(err)});
+    try out.print(a, "signals: {s}\n", .{if (std.posix.kill(here.somebody, @fromBackingInt(0))) |_| "REACHED" else |err| @errorName(err)});
     try out.print(a, "knows:", .{});
     for (init.environ_map.keys()) |k| try out.print(a, " {s}", .{k});
     try std.Io.File.stdout().writeStreamingAll(io, out.items);

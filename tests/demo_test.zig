@@ -66,7 +66,7 @@ test "the sandboxes of a demo: its files, the network, other programs and other 
     try p.write("demo/file.txt", "its own");
     try p.write("demo/app/main.zig", @embedFile("demo/probe.zig"));
     try p.write("demo/app/options.zig", "pub const enable_sqlite: bool = false;\npub const version: []const u8 = \"0\";\n");
-    try p.write("demo/app/here.zig", try std.fmt.allocPrint(p.a(), "pub const outside = \"{0s}/outside\";\npub const inside = \"{0s}/demo\";\npub const port: u16 = {1d};\n", .{ p.dir, listener_port }));
+    try p.write("demo/app/here.zig", try std.fmt.allocPrint(p.a(), "pub const outside = \"{0s}/outside\";\npub const inside = \"{0s}/demo\";\npub const port: u16 = {1d};\npub const somebody: i32 = {2d};\n", .{ p.dir, listener_port, std.posix.system.getpid() }));
     // (as `lynz demo:render` starts them)
     const everything = p.env;
     p.env = .init(p.a());
