@@ -104,4 +104,10 @@ test "a lock is for one at a time" {
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Shared.run, .{&s});
     for (threads) |t| t.join();
     try T.expect(!s.both.load(.acquire));
+
+    // Given back once, however often it is said
+    var again = try Lock.take(T.io, at);
+    again.release(T.io);
+    try T.expect(again.file == null);
+    again.release(T.io);
 }

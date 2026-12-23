@@ -644,6 +644,9 @@ test "the profiler leaves what is no secret, and cuts what is long" {
 
     try T.expectEqualStrings("4 bytes", (try preview(a, "\x89\xff\xfe\x01", "image/png", &none)).string);
     try T.expectEqualStrings("{\"a\":", (try preview(a, "{\"a\":", "application/json", &none)).string);
+    // An object or a list is one whatever its type says
+    for ([_][3][]const u8{ .{ " {\"a\":1}", "text/plain", "{\"a\":1}" }, .{ "[1]", "", "[1]" }, .{ "7", "application/json", "\"7\"" } }) |x|
+        try T.expectEqualStrings(x[2], try c.json(try preview(a, x[0], x[1], &none)));
     try T.expect(std.mem.endsWith(u8, (try preview(a, long, "text/html", &none)).string, "\u{2026}"));
 }
 

@@ -220,6 +220,8 @@ pub const Scheduler = struct {
         scheduler: *Scheduler,
         io: std.Io,
         owner: Owner,
+        /// A lock of the caller's for this run, given back with the scheduler's own
+        turn: ?*?std.Io.File = null,
         thread: ?std.Thread = null,
         ended: std.atomic.Value(bool) = .init(false),
         result: Result = .{},
@@ -252,7 +254,12 @@ pub const Scheduler = struct {
                 defer s.mu.unlock();
                 t.last = .{ .started_at = started_at, .duration_ms = self.result.duration_ms, .failed = self.result.failed != null, .said = self.said, .len = if (self.result.failed) |x| x.len else 0 };
             }
+            // (before anybody is told that it ended: they may start it again at once)
             s.unlockTask(t, &self.owner);
+            if (self.turn) |turn| if (turn.*) |f| {
+                f.close(self.io);
+                turn.* = null;
+            };
             if (store) |x| x.runEnded(mark, if (self.result.failed == null) .ran else .failed, self.result.duration_ms, self.result.failed, all);
             self.ended.store(true, .release);
         }
@@ -350,12 +357,12 @@ pub const Scheduler = struct {
 
     /// Gives back what `lockTask` took for this owner.
     pub fn unlockTask(self: *Scheduler, t: *ScheduledTask, owner: *const Owner) void {
+        self.releaseRow(t, owner);
         self.mu.lock();
+        defer self.mu.unlock();
         t.going -|= 1;
         t.running = t.going > 0;
         t.runs += 1;
-        self.mu.unlock();
-        self.releaseRow(t, owner);
     }
 
     /// Ends the lock in the database that `owner` has, if it still has it: this process, or one that crashed.
@@ -442,10 +449,11 @@ pub const Scheduler = struct {
 
     /// Runs a task once, now, and waits until it ended: Studio's Run now. It isn't asked whether it is due, and this
     /// doesn't count as the run of the minute. Of the scheduler's locks only the one of `noOverlap` is taken, in the name of
-    /// `owner`. Null when it runs already. `failed` is of `a`.
-    pub fn runOne(self: *Scheduler, a: std.mem.Allocator, io: std.Io, t: *ScheduledTask, owner: *const Owner) !?Result {
+    /// `owner`. Null when it runs already. `failed` is of `a`. A file in `turn` is closed (and null) when the locks are given
+    /// back.
+    pub fn runOne(self: *Scheduler, a: std.mem.Allocator, io: std.Io, t: *ScheduledTask, owner: *const Owner, turn: ?*?std.Io.File) !?Result {
         if (!try self.lockTask(t, owner, null, running.secondsOf(io))) return null;
-        var r: Run = .{ .task = t, .scheduler = self, .io = io, .owner = owner.* };
+        var r: Run = .{ .task = t, .scheduler = self, .io = io, .owner = owner.*, .turn = turn };
         // (in a thread of its own, as from the scheduler, so that this one can renew the lock)
         const thread = std.Thread.spawn(.{}, Run.go, .{&r}) catch |err| {
             self.unlockTask(t, owner);
@@ -653,6 +661,38 @@ test "two schedulers with one database run a task once a minute, and never at th
     one.finish(io);
 }
 
+test "a run gives back its lock before it shows as ended" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const T = std.testing;
+    const io = T.io;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try db_mod.Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    var sched = Scheduler.init(std.heap.smp_allocator);
+    defer sched.deinit();
+    try sched.attachDb(&conn);
+    var flags = [2]std.atomic.Value(u32){ .init(0), .init(0) };
+    const t = (try sched.call("slow", "* * * * *", slowTask, &flags)).noOverlap();
+    try T.expect(try sched.runNow(io, "slow", 6000));
+    while (flags[0].load(.acquire) == 0) sync_mod.sleepMs(1);
+    // The database is somebody else's for a moment, just when the task ends
+    try conn.begin(true);
+    flags[1].store(1, .release);
+    while ((try sched.stateOf(a, t)).last == null) sync_mod.sleepMs(1);
+    for (0..20) |_| {
+        try T.expect((try sched.stateOf(a, t)).running);
+        sync_mod.sleepMs(1);
+    }
+    try conn.commit();
+    while ((try sched.stateOf(a, t)).running) sync_mod.sleepMs(1);
+    const next = try Scheduler.newOwner(io);
+    try T.expect(try sched.lockTask(t, &next, null, 6001));
+    sched.unlockTask(t, &next);
+    sched.finish(io);
+}
+
 test "dailyAt and the check of cron expressions" {
     var sched = Scheduler.init(std.testing.allocator);
     defer sched.deinit();
@@ -785,10 +825,10 @@ test "Run now: once, whatever the minute; what the task said, and nothing it lef
         flags[1].store(1, .release);
         try T.expectEqual(@as(usize, 2), try sched.tick(io, now));
         sched.finish(io);
-        for (0..2) |_| try T.expect((try sched.runOne(a, io, count, &owner)).?.failed == null);
+        for (0..2) |_| try T.expect((try sched.runOne(a, io, count, &owner, null)).?.failed == null);
         try T.expectEqual(@as(usize, 3), runs);
         try T.expect(count.last_slot < now); // it is not the minute's run
-        const said = (try sched.runOne(a, io, broken, &owner)).?;
+        const said = (try sched.runOne(a, io, broken, &owner, null)).?;
         try T.expectEqualStrings("Broken", said.failed.?);
         try T.expect(said.duration_ms >= 0 and said.duration_ms < 10_000);
 
@@ -797,7 +837,7 @@ test "Run now: once, whatever the minute; what the task said, and nothing it lef
         flags[0].store(0, .release);
         const Other = struct {
             fn f(s: *Scheduler, t: *ScheduledTask, o: *const Scheduler.Owner, ok: *bool) void {
-                ok.* = (s.runOne(std.heap.smp_allocator, T.io, t, o) catch return) != null;
+                ok.* = (s.runOne(std.heap.smp_allocator, T.io, t, o, null) catch return) != null;
             }
         };
         var ok = false;
@@ -805,23 +845,23 @@ test "Run now: once, whatever the minute; what the task said, and nothing it lef
         while (flags[0].load(.acquire) == 0) sync_mod.sleepMs(1);
         try T.expect(slow.running and slow.going == 1);
         const second = try Scheduler.newOwner(io);
-        try T.expect(try sched.runOne(a, io, slow, &second) == null);
+        try T.expect(try sched.runOne(a, io, slow, &second, null) == null);
         try T.expectEqual(@as(usize, 1), try sched.tick(io, now + 60)); // only "count"
         flags[1].store(1, .release);
         thread.join();
         sched.finish(io);
         try T.expect(ok and !slow.running and slow.going == 0);
-        try T.expect((try sched.runOne(a, io, slow, &second)).?.failed == null);
+        try T.expect((try sched.runOne(a, io, slow, &second, null)).?.failed == null);
 
         const leaves = try sched.call("leaves", "* * * * *", Leaves.open, null);
-        try T.expect((try sched.runOne(a, io, leaves, &owner)).?.failed == null);
+        try T.expect((try sched.runOne(a, io, leaves, &owner, null)).?.failed == null);
         if (with_db) { // (else nobody knows of this connection)
             var left = try conn.query(T.allocator, "SELECT * FROM notes", &.{});
             defer left.deinit();
             try T.expectEqual(@as(usize, 0), left.rows.items.len);
         }
         const mistake = try sched.call("mistake", "* * * * *", Leaves.mistake, null);
-        if (with_db) try T.expectEqualStrings("no such table: nowhere", (try sched.runOne(a, io, mistake, &owner)).?.failed.?);
+        if (with_db) try T.expectEqualStrings("no such table: nowhere", (try sched.runOne(a, io, mistake, &owner, null)).?.failed.?);
     }
 }
 

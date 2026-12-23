@@ -214,10 +214,11 @@ pub fn perform(a: Allocator, io: std.Io, s: *Scheduler, asked: *const Asked) All
     const t = for (try s.keys(a), s.tasks.items) |*key, t| {
         if (std.mem.eql(u8, key, &asked.key)) break t;
     } else return .failed("The command schedule:run doesn't know this task: register it in the setup function (\"bootstrap\" in lyn.json), which runs in every process of the app");
-    const turn: activity.Store.Turn = if (running.activity()) |store| store.takeTurn(&asked.key) else .{ .mine = null };
-    if (turn == .taken) return busy;
-    defer if (turn.mine) |f| f.close(io);
-    const ended = s.runOne(a, io, t, &asked.owner) catch |err| return .failed(try a.dupe(u8, db_mod.explain(err)));
+    const taken: activity.Store.Turn = if (running.activity()) |store| store.takeTurn(&asked.key) else .{ .mine = null };
+    if (taken == .taken) return busy;
+    var turn = taken.mine;
+    defer if (turn) |f| f.close(io);
+    const ended = s.runOne(a, io, t, &asked.owner, &turn) catch |err| return .failed(try a.dupe(u8, db_mod.explain(err)));
     const done = ended orelse return busy;
     return .{
         .ok = done.failed == null,
@@ -458,6 +459,30 @@ test "a task that another process runs for Studio isn't run twice" {
     try T.expectEqual(.ran, (try f.now(t)).status);
     try T.expectEqual(.ran, (try f.now(t)).status);
     try T.expect((try store.runs(a)).get(&key).?.last.?.status == .ran);
+
+    // Whoever sees that it ended can start it again: its turn is over before that. Here noting the end takes a while (but
+    // not for ever: on a busy computer this may look too late)
+    const slow_disk = try tmp.dir.openFile(T.io, "studio/schedule.lock", .{ .mode = .read_write });
+    defer slow_disk.close(T.io);
+    const before_the_end = for (0..20) |_| {
+        try slow_disk.lock(T.io, .exclusive);
+        f.began.store(0, .release);
+        var other: Fixture.Other = .{ .f = &f, .t = t };
+        try other.start();
+        while (f.began.load(.acquire) == 0) sync.sleepMs(1);
+        const again = while (true) switch (store.takeTurn(&key)) {
+            .mine => |x| break x.?,
+            .taken => sync.sleepMs(1),
+        };
+        const shown = store.runs(a);
+        slow_disk.unlock(T.io);
+        again.close(T.io);
+        other.thread.join();
+        try T.expectEqual(.ran, other.answer.status);
+        try T.expect(!(try store.runs(a)).get(&key).?.running);
+        if ((try shown).get(&key).?.running) break true;
+    } else false;
+    try T.expect(before_the_end);
     var unknown: Asked = .{ .key = key, .owner = @splat('0') };
     unknown.key[0] = if (key[0] == '0') '1' else '0';
     const got = try perform(a, T.io, &f.s, &unknown);

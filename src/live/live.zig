@@ -754,6 +754,72 @@ test "a payload for the pages is JSON that they can read" {
     try T.expect(isPattern("orders:*") and isPattern("*") and !isPattern("a*b") and !isPattern("orders"));
 }
 
+test "an event is kept where the pages read, after the COMMIT of the write and never after its ROLLBACK" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest; // -Dsqlite=false (B5)
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = std.testing;
+    // Two databases: the events in the one that is written to, in the other one, and in memory
+    for ([_]enum { same, other, memory }{ .same, .other, .memory }) |kept| {
+        errdefer std.debug.print("{s}\n", .{@tagName(kept)});
+        var written = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+        defer written.deinit();
+        var other = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+        defer other.deinit();
+        for ([_]*db_mod.Connection{ &written, &other }) |c| try c.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT)");
+        var hub = LiveHub.init(T.allocator);
+        defer hub.deinit();
+        try hub.channel("orders", null, null);
+        try hub.watch("orders");
+        switch (kept) {
+            .same => try hub.useDb(&written),
+            .other => try hub.useDb(&other),
+            .memory => {},
+        }
+        hub.bindDb(&written);
+        const write = struct {
+            fn f(c: *db_mod.Connection) !void {
+                var qb = c.table("orders");
+                defer qb.deinit();
+                _ = try qb.insertGetId(&.{"item"}, &.{.{ .text = "tea" }});
+            }
+        }.f;
+        var seen: u64 = 0;
+        const Way = struct { begins: enum { not, by_lyn, by_itself } = .not, kept: bool = true, says: bool = false };
+        for ([_]Way{
+            .{},
+            .{ .begins = .by_lyn },
+            .{ .begins = .by_lyn, .kept = false },
+            // A transaction that the app began with SQL of its own
+            .{ .begins = .by_itself },
+            .{ .begins = .by_itself, .kept = false },
+            // ...and in which it says itself that something changed: that is an event of now, or of the transaction it is in
+            .{ .begins = .by_itself, .says = true },
+            .{ .begins = .by_lyn, .says = true },
+        }) |way| {
+            switch (way.begins) {
+                .not => {},
+                .by_lyn => try written.begin(false),
+                .by_itself => try written.exec("BEGIN"),
+            }
+            if (way.says) try hub.notify("orders", "{}") else try write(&written);
+            if (way.begins != .not) {
+                if (!way.says) try T.expectEqual(0, (try hears(a, &hub, "orders", seen, "")).events.len);
+                switch (way.begins) {
+                    .not => unreachable,
+                    .by_lyn => if (way.kept) try written.commit() else try written.rollback(),
+                    .by_itself => try written.exec(if (way.kept) "COMMIT" else "ROLLBACK"),
+                }
+            }
+            const now = try hears(a, &hub, "orders", seen, "");
+            try T.expectEqual(@intFromBool(way.kept), now.events.len);
+            if (way.kept) try T.expect(now.cursor > seen) else try T.expectEqual(seen, now.cursor);
+            seen = now.cursor;
+        }
+    }
+}
+
 test "events on two channels at the same moment: a page that follows both hears of both" {
     if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
     const T = std.testing;
