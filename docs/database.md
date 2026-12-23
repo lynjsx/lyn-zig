@@ -322,7 +322,7 @@ const id = try tasks_repo.create(
     &.{ .{ .text = "Study Zig" }, .{ .text = "high" }, .{ .int = 0 }, .{ .text = "ignored" } },
 );
 
-// Automatically adds `WHERE deleted_at IS NULL` when soft_deletes = true
+// Automatically adds `WHERE deleted_at IS NULL` when soft_deletes = true, around your own conditions, so an `orWhere` brings no deleted row back
 // Returns `error.ModelNotFound` if missing or soft-deleted
 var row_res = try tasks_repo.findOrFail(allocator, id);
 defer row_res.deinit();
