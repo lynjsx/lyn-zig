@@ -765,6 +765,17 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     const uses = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<Badge label=\"a\" /><Pill label=\"b\" /><Fresh />");
     defer a.free(uses);
 
+    // What only looks like a source, on the disk and in the editor: nobody reads it
+    const junk = "const lyn = @import(\"lyn\");\npub fn Junk() lyn.Node {\n    return (<b>x</i>);\n}\n";
+    try fx.tmp.dir.createDirPath(io, "ui/folder.lynz");
+    for ([_][]const u8{ "ui/components/Junk.lzig.txt", "ui/Junk.zig.orig", "ui/README.md" }) |file| try fx.tmp.dir.writeFile(io, .{ .sub_path = file, .data = junk });
+    for ([_][]const u8{ "ui/notes.md", "ui/components/Junk.lynz~", "uix/Junk.lynz", "ui.lynz", "lib/ui/Junk.lzig" }) |file| {
+        const uri = try std.fmt.allocPrint(a, "file://{s}/{s}", .{ fx.root, file });
+        defer a.free(uri);
+        var d = try send(&fx.lsp, "textDocument/didOpen", uri, junk);
+        d.deinit();
+    }
+
     // Pill is in no file yet: a mistake Lyn finds in the project (and so Zig isn't asked)
     var before = try fx.open(uses);
     defer before.deinit();
