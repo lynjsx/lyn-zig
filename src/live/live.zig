@@ -31,6 +31,8 @@ pub const LiveHub = struct {
     watched_tables: std.StringHashMapUnmanaged(void) = .empty,
     versions: std.StringArrayHashMapUnmanaged(u64) = .empty,
     last_payloads: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Writes that were committed while their thread had a transaction open on `shared` (see `hold`).
+    held: std.DoublyLinkedList = .{},
     /// The number of the newest event. A page asks for what has a higher one than what it has seen, so the numbers never
     /// start over, not when the app does either: each is the clock's (milliseconds), or the next one.
     global_seq: u64 = 0,
@@ -64,6 +66,7 @@ pub const LiveHub = struct {
             self.allocator.free(e.value_ptr.*);
         }
         self.last_payloads.deinit(self.allocator);
+        while (self.held.popFirst()) |node| @as(*Held, @alignCast(@fieldParentPtr("node", node))).free();
     }
 
     /// Registers an authorized channel pattern (deny-by-default unless matched here).
@@ -81,24 +84,101 @@ pub const LiveHub = struct {
 
     /// Installs a DB write hook so any insert/update/delete on watched tables automatically bumps live versions.
     pub fn bindDb(self: *LiveHub, conn: *db_mod.Connection) void {
-        conn.setWriteHook(onDbWrite, self);
+        conn.setWriteHooks(onDbWrite, onDbWrites, self);
     }
 
     fn onDbWrite(raw_ctx: ?*anyopaque, ev: db_mod.WriteEvent) void {
+        onDbWrites(raw_ctx, &.{ev});
+    }
+
+    /// Writes that are committed: each of their channels hears once, however many there were.
+    fn onDbWrites(raw_ctx: ?*anyopaque, evs: []const db_mod.WriteEvent) void {
         const self: *LiveHub = @ptrCast(@alignCast(raw_ctx.?));
-        const watched = blk: {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const channels = self.channelsOf(arena.allocator(), evs) catch |err| return lost(evs[0].table, err);
+        if (channels.len > 0) self.written(channels);
+    }
+
+    fn channelsOf(self: *LiveHub, a: std.mem.Allocator, evs: []const db_mod.WriteEvent) ![]const []const u8 {
+        var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (evs) |ev| {
+            if (!self.watched_tables.contains(ev.table)) continue;
+            try out.put(a, ev.table, {});
+            if (ev.row_id) |rid| try out.put(a, try std.fmt.allocPrint(a, "{s}:{d}", .{ ev.table, rid }), {});
+        }
+        return out.keys();
+    }
+
+    /// Nobody waits for an error of these events: it is one line in the log.
+    fn written(self: *LiveHub, channels: []const []const u8) void {
+        self.tellAll(channels) catch |err| lost(channels[0], err);
+    }
+
+    fn lost(ch_name: []const u8, err: anyerror) void {
+        std.log.warn("live: an event of {s} is lost: {s}", .{ ch_name, @errorName(err) });
+    }
+
+    fn tellAll(self: *LiveHub, channels: []const []const u8) !void {
+        const conn = self.shared orelse {
+            for (channels) |ch| try self.notify(ch, "{}");
+            return;
+        };
+        if (conn.inTransaction()) return self.hold(conn, channels);
+        if (channels.len == 1) return self.notify(channels[0], "{}");
+        // (each on its own would wait for the disk)
+        try conn.begin(true);
+        errdefer conn.rollback() catch {};
+        for (channels) |ch| try self.notify(ch, "{}");
+        try conn.commit();
+    }
+
+    /// The writes were made on another connection than the events', on which this thread has a transaction open: the
+    /// events would be gone with its ROLLBACK, though the writes stay. They wait for the end, whichever way that goes.
+    fn hold(self: *LiveHub, conn: *db_mod.Connection, channels: []const []const u8) !void {
+        const held = try self.allocator.create(Held);
+        held.* = .{ .arena = .init(self.allocator), .hub = self };
+        errdefer held.free();
+        const a = held.arena.allocator();
+        const copy = try a.alloc([]const u8, channels.len);
+        for (channels, copy) |ch, *c| c.* = try a.dupe(u8, ch);
+        held.channels = copy;
+        {
             self.mu.lock();
             defer self.mu.unlock();
-            break :blk self.watched_tables.contains(ev.table);
-        };
-        if (!watched) return;
-        self.notify(ev.table, "{}") catch {};
-        if (ev.row_id) |rid| {
-            var buf: [96]u8 = undefined;
-            const row_ch = std.fmt.bufPrint(&buf, "{s}:{d}", .{ ev.table, rid }) catch return;
-            self.notify(row_ch, "{}") catch {};
+            self.held.append(&held.node);
         }
+        errdefer self.unhold(held);
+        try conn.afterTransaction(Held.over, held, 0);
     }
+
+    fn unhold(self: *LiveHub, held: *Held) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.held.remove(&held.node);
+    }
+
+    const Held = struct {
+        arena: std.heap.ArenaAllocator,
+        hub: *LiveHub,
+        channels: []const []const u8 = &.{},
+        node: std.DoublyLinkedList.Node = .{},
+
+        fn over(ctx: ?*anyopaque, _: u64, _: bool) void {
+            const self: *Held = @ptrCast(@alignCast(ctx.?));
+            self.hub.unhold(self);
+            defer self.free();
+            self.hub.written(self.channels);
+        }
+
+        fn free(self: *Held) void {
+            const allocator = self.hub.allocator;
+            self.arena.deinit();
+            allocator.destroy(self);
+        }
+    };
 
     /// Keeps the channels' versions in table `_lyn_live` of this database. Every process that does so with the same
     /// database shares them.
@@ -115,7 +195,10 @@ pub const LiveHub = struct {
         );
         // Those of yesterday, but never the newest: the numbers must not start again
         if (self.shared_writes.fetchAdd(1, .monotonic) % 1000 == 999)
-            _ = try conn.execute("DELETE FROM \"_lyn_live\" WHERE at < CAST(strftime('%s','now') AS INTEGER) - 86400 AND seq < (SELECT seq FROM \"_lyn_live\" ORDER BY seq DESC LIMIT 1 OFFSET ?)", &.{.{ .int = @intCast(self.max_channels) }});
+            _ = conn.execute("DELETE FROM \"_lyn_live\" WHERE at < CAST(strftime('%s','now') AS INTEGER) - 86400 AND seq < (SELECT seq FROM \"_lyn_live\" ORDER BY seq DESC LIMIT 1 OFFSET ?)", &.{.{ .int = @intCast(self.max_channels) }}) catch |err| {
+                // (the event is there: who told of it has nothing to do with this)
+                std.log.warn("live: old events stay: {s}", .{@errorName(err)});
+            };
     }
 
     /// An event that is kept: the last one of its channel.
@@ -818,6 +901,83 @@ test "an event is kept where the pages read, after the COMMIT of the write and n
             seen = now.cursor;
         }
     }
+}
+
+test "a write on one connection while a transaction is open on the events' own: its event outlives that one" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer app.deinit();
+    var events = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer events.deinit();
+    try app.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT)");
+    var hub = LiveHub.init(T.allocator);
+    defer hub.deinit();
+    for ([_][]const u8{ "orders", "said" }) |name| try hub.channel(name, null, null);
+    try hub.watch("orders");
+    try hub.useDb(&events);
+    hub.bindDb(&app);
+    const add = struct {
+        fn f(c: *db_mod.Connection) !void {
+            var qb = c.table("orders");
+            defer qb.deinit();
+            _ = try qb.insertGetId(&.{"item"}, &.{.{ .text = "tea" }});
+        }
+    }.f;
+    var seen: u64 = 0;
+    for ([_]enum { rolled_back, committed, by_itself }{ .rolled_back, .committed, .by_itself }) |end| {
+        errdefer std.debug.print("{s}\n", .{@tagName(end)});
+        if (end == .by_itself) try events.exec("BEGIN") else try events.begin(false);
+        try add(&app);
+        // What the app itself says in this transaction belongs to it
+        try hub.notify("said", "{}");
+        switch (end) {
+            .rolled_back => try events.rollback(),
+            .committed => try events.commit(),
+            .by_itself => try events.exec("ROLLBACK"),
+        }
+        const now = try hears(a, &hub, "orders,said", seen, "");
+        try T.expectEqual(@as(usize, if (end == .committed) 2 else 1), now.events.len);
+        try T.expectEqual(0, hub.held.len());
+        seen = now.cursor;
+    }
+    // One that never ends: nothing is left over with the hub
+    try events.begin(false);
+    try add(&app);
+    try T.expectEqual(1, hub.held.len());
+}
+
+test "a transaction of many writes tells each channel once, and an event is there though the old ones can't go" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    var hub = LiveHub.init(T.allocator);
+    defer hub.deinit();
+    for ([_][]const u8{ "orders", "stock", "orders:*" }) |name| try hub.channel(name, null, null);
+    for ([_][]const u8{ "orders", "stock" }) |name| try hub.watch(name);
+    try hub.useDb(&conn);
+    hub.bindDb(&conn);
+    try conn.begin(false);
+    // (three rows, a hundred times each, and one of another table)
+    for (0..300) |i| conn.notifyWrite(.{ .table = if (i == 7) "stock" else "orders", .action = "update", .row_id = @intCast(i % 3) });
+    try T.expectEqual(0, hub.shared_writes.load(.monotonic));
+    try conn.commit();
+    try T.expectEqual(5, (try hears(a, &hub, "orders,stock,orders:0,orders:1,orders:2", 0, "")).events.len);
+    try T.expectEqual(2 + 3 + 1, hub.shared_writes.load(.monotonic));
+    // Yesterday's events can't be deleted: this one is there all the same
+    try conn.exec("CREATE TRIGGER no_way BEFORE DELETE ON _lyn_live BEGIN SELECT RAISE(ABORT, 'no'); END; UPDATE _lyn_live SET at = 0");
+    hub.max_channels = 0;
+    hub.shared_writes.store(999, .monotonic);
+    try hub.notify("stock", "{\"n\":1}");
+    try T.expect(std.mem.indexOf(u8, (try hub.newest(a, 1, 100))[0].payload, "1") != null);
+    try T.expectEqual(1000, hub.shared_writes.load(.monotonic));
 }
 
 test "events on two channels at the same moment: a page that follows both hears of both" {

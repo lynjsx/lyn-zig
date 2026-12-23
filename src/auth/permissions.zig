@@ -235,7 +235,8 @@ pub const Permissions = struct {
         const conn = self.db orelse return;
         if (self.tables_ready) return;
         try makeTables(conn);
-        self.tables_ready = true;
+        // (in a transaction they may be gone again)
+        self.tables_ready = !conn.inTransaction();
     }
 
     fn makeTables(conn: *db_mod.Connection) !void {
@@ -1035,6 +1036,20 @@ test "a change that can't be saved changes nothing, here or in the database, and
     const before = try everything(a, &p, null);
     for ([_]*const fn (*Permissions) anyerror!void{ F.role, F.gone, F.newGroup, F.groupGone, F.give, F.take, F.define, F.undefine }) |f| try std.testing.expectError(error.SqliteOpenFailed, f(&p));
     try std.testing.expectEqualStrings(before, try everything(a, &p, null));
+}
+
+test "tables that a ROLLBACK took away are made again" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var conn = try db_mod.Connection.openSqlite(std.testing.allocator, ":memory:", false);
+    defer conn.deinit();
+    var p = Permissions.init(std.testing.allocator);
+    defer p.deinit();
+    try p.keepIn(&conn);
+    try conn.begin(true);
+    try p.ensureTables();
+    try conn.rollback();
+    try p.createUserGroup("staff", "Staff", "");
+    try std.testing.expect(p.tables_ready);
 }
 
 test "rows of a role or a group that isn't there count for nobody, and a new one doesn't get them (H-45)" {

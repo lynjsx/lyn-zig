@@ -334,6 +334,8 @@ pub const WriteEvent = struct {
 
 pub const ReadHookFn = *const fn (ctx: ?*anyopaque, ev: ReadEvent) void;
 pub const WriteHookFn = *const fn (ctx: ?*anyopaque, ev: WriteEvent) void;
+/// The writes of a transaction that was committed, all at once and in their order.
+pub const WritesHookFn = *const fn (ctx: ?*anyopaque, evs: []const WriteEvent) void;
 /// Called once the transaction an action was taken in ends: `committed` is false after a rollback.
 pub const TxCallbackFn = *const fn (ctx: ?*anyopaque, token: u64, committed: bool) void;
 
@@ -444,6 +446,7 @@ pub const Connection = struct {
     read_hook: ?ReadHookFn = null,
     read_hook_ctx: ?*anyopaque = null,
     write_hook: ?WriteHookFn = null,
+    writes_hook: ?WritesHookFn = null,
     write_hook_ctx: ?*anyopaque = null,
     /// Write events and callbacks from inside a transaction, run on the outermost COMMIT, dropped on ROLLBACK (B1).
     tx_pending: std.ArrayList(TxPending) = .empty,
@@ -641,13 +644,24 @@ pub const Connection = struct {
     /// `committed=false`.
     fn finishPending(self: *Connection, items: []TxPending, committed: bool) void {
         defer self.allocator.free(items);
+        const told = committed and self.tellTogether(items);
         for (items) |item| switch (item) {
             .write => |w| {
-                if (committed) if (self.write_hook) |hook| hook(self.write_hook_ctx, .{ .table = w.table, .action = w.action, .row_id = w.row_id });
+                if (committed and !told) if (self.write_hook) |hook| hook(self.write_hook_ctx, .{ .table = w.table, .action = w.action, .row_id = w.row_id });
                 self.allocator.free(w.table);
             },
             .callback => |c| c.cb(c.ctx, c.token, committed),
         };
+    }
+
+    /// Tells `writes_hook` of the writes of a transaction. False when it has none, or there is no memory for the list.
+    fn tellTogether(self: *Connection, items: []const TxPending) bool {
+        const hook = self.writes_hook orelse return false;
+        var evs: std.ArrayList(WriteEvent) = .empty;
+        defer evs.deinit(self.allocator);
+        for (items) |item| if (item == .write) evs.append(self.allocator, .{ .table = item.write.table, .action = item.write.action, .row_id = item.write.row_id }) catch return false;
+        if (evs.items.len > 0) hook(self.write_hook_ctx, evs.items);
+        return true;
     }
 
     const Ended = struct { items: []TxPending = &.{}, committed: bool = true };
@@ -667,6 +681,14 @@ pub const Connection = struct {
 
     pub fn setWriteHook(self: *Connection, hook: ?WriteHookFn, ctx: ?*anyopaque) void {
         self.write_hook = hook;
+        self.writes_hook = null;
+        self.write_hook_ctx = ctx;
+    }
+
+    /// A write hook that hears of the writes of a transaction together (`many`), and of others one by one.
+    pub fn setWriteHooks(self: *Connection, one: WriteHookFn, many: WritesHookFn, ctx: ?*anyopaque) void {
+        self.write_hook = one;
+        self.writes_hook = many;
         self.write_hook_ctx = ctx;
     }
 
