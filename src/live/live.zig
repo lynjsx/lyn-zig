@@ -796,5 +796,7 @@ test "events on two channels at the same moment: a page that follows both hears 
             try T.expectEqual(hub.versionOf("orders"), orders);
             try T.expectEqual(hub.versionOf("stock"), stock);
         }
+        // Commas alone are no channels
+        try T.expectEqual(0, (try hears(arena.allocator(), &hub, ",,", 0, "")).events.len);
     }
 }

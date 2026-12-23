@@ -908,6 +908,7 @@ test "which columns each placeholder belongs to" {
         .{ "SELECT * FROM t WHERE secret IS NOT DISTINCT FROM ? AND SUBSTRING(secret FROM ? FOR 2) = b", "secret b+secret" },
         .{ "SELECT * FROM t WHERE ? = (SELECT secret FROM u WHERE id = ? LIMIT 1) AND a = ?", "secret id a" },
         .{ "SELECT * FROM t WHERE (SELECT secret FROM u WHERE id = 1) = ?", "secret" },
+        .{ "SELECT secret || b, secret c FROM t WHERE b = ? AND c = ?", "b c+secret" }, // (only a name after a value is another one for it)
         .{ "SELECT * FROM t WHERE CASE secret WHEN ? THEN 1 WHEN ? THEN ? ELSE ? END = b", "b+secret b+secret b b" },
         .{ "SELECT * FROM t WHERE CASE ? WHEN 1 THEN 2 WHEN secret THEN a END = b", "b+secret" },
         .{ "SELECT CASE WHEN secret = ? AND c = ? THEN b WHEN c = ? THEN ? END, CASE a WHEN 1 THEN 2 WHEN ? END FROM t", "secret c c - a" },

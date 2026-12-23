@@ -320,13 +320,13 @@ test "a value that was taken out once is taken out wherever it is repeated" {
     const a = arena.allocator();
     var s: Secrets = .{ .a = a };
     const secret = "hunter2-Zo\u{eb} \"x\" & y";
-    try s.collect(try parsed(a, "{\"user\":{\"Token\":{\"value\":\"in there\"}},\"pwd\":[12345,7,null,true,\"\"],\"cvv\":\"123\",\"name\":\"Ann\",\"deep\":[[[{\"secret\":\"far down\"}]]],\"passwd\":1234.5}"), "");
+    try s.collect(try parsed(a, "{\"user\":{\"Token\":{\"value\":\"in there\"}},\"pwd\":[12345,4321,7,null,true,\"\"],\"cvv\":\"123\",\"name\":\"Ann\",\"deep\":[[[{\"secret\":\"far down\"}]]],\"passwd\":1234.5}"), "");
     try s.collect(.{ .string = secret }, "password");
     for ([_][]const u8{ secret, "hunter2-Zo%C3%AB%20%22x%22%20%26%20y", "hunter2-Zo%C3%AB+%22x%22+%26+y", "hunter2-Zo\u{eb} \\\"x\\\" & y", "hunter2-Zo\u{eb} &quot;x&quot; &amp; y" }) |form| {
         const text = try std.fmt.allocPrint(a, "no {s}, or {s}", .{ form, form });
         try T.expectEqualStrings("no " ++ mask ++ ", or " ++ mask, try s.forget(text));
     }
-    try T.expectEqualStrings(mask ++ ", " ++ mask ++ ", " ++ mask ++ ", 123, 7, Ann, true", try s.forget("in there, far down, 12345, 123, 7, Ann, true"));
+    try T.expectEqualStrings(mask ++ ", " ++ mask ++ ", " ++ mask ++ ", " ++ mask ++ ", 123, 7, Ann, true", try s.forget("in there, far down, 12345, 4321, 123, 7, Ann, true"));
     for ([_]Value{ .{ .string = "123" }, .{ .integer = 12345 }, .{ .float = 1234.5 }, .{ .string = "$2b$12$x" } }) |v| try T.expect(try s.has(v));
     for ([_]Value{ .{ .integer = 7 }, .{ .string = "" }, .null, .{ .bool = true }, .{ .array = .init(a) } }) |v| try T.expect(!try s.has(v));
 }
