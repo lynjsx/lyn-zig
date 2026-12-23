@@ -11,6 +11,7 @@ const codegen = @import("../compiler/codegen.zig");
 const compiler = @import("../compiler/compiler.zig");
 const directives = @import("../compiler/directives.zig");
 const project = @import("../compiler/project.zig");
+const db_mod = @import("../db/db.zig");
 const inspect = @import("../db/inspect.zig");
 const trace = @import("../core/trace.zig");
 const pages = @import("../dev/pages.zig");
@@ -649,7 +650,7 @@ pub fn answer(c: *Call) anyerror!Response {
             .params = it.params,
         };
     }
-    const who: Value = if (c.session) |s| try people_mod.toJson(c.a, s.account()) else if (c.req.user_id) |id| try people_mod.toJson(c.a, p.people.find(c.a, id) orelse .{ .id = id }) else .null;
+    const who: Value = if (c.session) |s| try people_mod.toJson(c.a, s.account()) else if (c.req.user_id) |id| try people_mod.toJson(c.a, try p.people.find(c.a, id) orelse .{ .id = id }) else .null;
     var summary: struct { permissions: usize = 0, roles: usize = 0, groups: usize = 0 } = .{};
     if (p.permissions) |x| {
         x.lock();
@@ -711,7 +712,7 @@ pub fn invoke(c: *Call) anyerror!Response {
         if (err == error.OutOfMemory or err == error.Refused) return err;
         const status: u16 = if (err == error.InvalidArguments) 422 else 500;
         if (!@import("builtin").is_test) std.log.err("admin: {s} failed: {s}", .{ it.id, @errorName(err) });
-        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (c.p.opts.production) "Internal Server Error" else try c.reasonOf(err);
+        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (c.p.opts.production) "Internal Server Error" else try c.shown(db_mod.explain(err));
         return Response.jsonValue(c.req.allocator, status, .{ .ok = false, .status = status, .@"error" = message, .durationMs = msSince(start) });
     };
     defer res.deinit();
@@ -816,7 +817,8 @@ fn asText(a: Allocator, v: Value) ![]const u8 {
 
 /// What the function answered, as the page reads it.
 fn result(c: *const Call, it: *const Item, res: *const Response, ms: f64) !Response {
-    const parsed: ?Value = std.json.parseFromSliceLeaky(Value, c.a, res.body, .{}) catch null;
+    // (one that is nested deeper can't be a part of the answer: it is shown as a text)
+    const parsed: ?Value = if (try rpc_mod.isSendable(c.a, res.body, 200)) std.json.parseFromSliceLeaky(Value, c.a, res.body, .{}) catch null else null;
     const good = res.status < 400;
     var out = blk: {
         if (good) {
@@ -826,7 +828,7 @@ fn result(c: *const Call, it: *const Item, res: *const Response, ms: f64) !Respo
             break :blk try c.ok(.{ .ok = true, .status = res.status, .result = try inspect.exact(c.a, value), .durationMs = ms });
         }
         const o: std.json.ObjectMap = if (parsed != null and parsed.? == .object) parsed.?.object else .empty;
-        const message: []const u8 = if (o.get("error")) |e| (if (e == .string) e.string else Response.statusPhrase(res.status)) else Response.statusPhrase(res.status);
+        const message = try c.shown(if (o.get("error")) |e| (if (e == .string) e.string else Response.statusPhrase(res.status)) else Response.statusPhrase(res.status));
         var errors: Missing = .{};
         if (o.get("errors")) |e| if (e == .object) for (e.object.keys(), e.object.values()) |k, v| {
             var list: std.ArrayList([]const u8) = .empty;

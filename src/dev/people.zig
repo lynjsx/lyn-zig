@@ -41,33 +41,39 @@ pub fn isAdministrator(role: []const u8) bool {
 }
 
 /// Where the app has its accounts: what `s.accounts()` lists, or else the table of `s.useUsers()`, or a table `users`.
+/// When they can't be read (the database is away), that is an error: nobody is taken for a stranger, or let in, for that.
 pub const People = struct {
     list: ?ListFn = null,
     auth: ?*auth_mod.AuthManager = null,
     db: ?*db_mod.Connection = null,
     permissions: ?*perms_mod.Permissions = null,
 
-    /// Up to `limit` accounts. (Use an arena.) None when they can't be read.
-    pub fn accounts(self: *const People, a: Allocator, limit: usize) []const Account {
-        return self.read(a, null, limit) catch |err| {
-            std.log.warn("the app's accounts can't be listed: {s}", .{@errorName(err)});
-            return &.{};
-        };
+    /// Up to `limit` accounts. (Use an arena.)
+    pub fn accounts(self: *const People, a: Allocator, limit: usize) anyerror![]const Account {
+        return self.read(a, null, limit);
     }
 
-    pub fn find(self: *const People, a: Allocator, id: []const u8) ?Account {
-        const found = self.read(a, id, 1) catch return null;
+    pub fn find(self: *const People, a: Allocator, id: []const u8) anyerror!?Account {
+        const found = try self.read(a, id, 1);
         return if (found.len > 0) found[0] else null;
     }
 
-    pub fn findByEmail(self: *const People, a: Allocator, email: []const u8) ?Account {
-        for (self.accounts(a, 100_000)) |p| if (std.ascii.eqlIgnoreCase(p.email, email)) return p;
+    pub fn findByEmail(self: *const People, a: Allocator, email: []const u8) anyerror!?Account {
+        for (try self.accounts(a, 100_000)) |p| if (std.ascii.eqlIgnoreCase(p.email, email)) return p;
         return null;
     }
 
     /// Whether there is anybody to look an id up in.
-    pub fn known(self: *const People, a: Allocator) bool {
-        return self.list != null or (self.source(a) catch null) != null;
+    pub fn known(self: *const People, a: Allocator) anyerror!bool {
+        return self.list != null or (try self.source(a)) != null;
+    }
+
+    /// Fails when the app has a database and it can't be reached. (Its roles and groups are in there.)
+    pub fn reach(self: *const People) anyerror!void {
+        if (comptime db_mod.sqlite_enabled) if (self.db) |conn| {
+            var res = try conn.query(conn.allocator, "SELECT 1", &.{});
+            res.deinit();
+        };
     }
 
     /// `role`, or else the roles that `s.permissions` has for the account.
@@ -87,6 +93,7 @@ pub const People = struct {
         const users: ?auth_mod.UserTable = if (self.auth) |m| m.users else null;
         const conn = (if (users != null) self.auth.?.db else self.db) orelse return null;
         const t = try inspect.table(a, conn, if (users) |u| u.table else "users");
+        if (t.broken) return error.SqlStepFailed;
         const id = if (users) |u| u.id else "id";
         if (t.columnNamed(id) == null) return null;
         return .{ .conn = conn, .table = t, .id = id, .email = if (users) |u| u.login else "email", .active = if (users) |u| u.active else null };
@@ -202,16 +209,16 @@ test "the accounts of a list, a table of the app's own, and a table users" {
     var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
     defer conn.deinit();
     var people: People = .{ .db = &conn };
-    try T.expect(!people.known(a) and people.accounts(a, 50).len == 0);
+    try T.expect(!try people.known(a) and (try people.accounts(a, 50)).len == 0);
     try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT, password TEXT)");
-    try T.expect(people.known(a) and people.accounts(a, 50).len == 0);
+    try T.expect(try people.known(a) and (try people.accounts(a, 50)).len == 0);
     try conn.exec("INSERT INTO users VALUES (1,'Ada','ada@x.test','admin','secret'), (2,NULL,'bo@x.test',NULL,'s'), (3,'\u{1fad6} \"q\"','c@x.test','x','s')");
-    try T.expectEqual(@as(usize, 2), people.accounts(a, 2).len);
-    try T.expectEqualStrings("Ada", people.find(a, "1").?.name);
-    try T.expect(people.find(a, "1x") == null and people.find(a, "01") == null and people.find(a, "9") == null and people.find(a, "a\x00b") == null);
-    try T.expectEqualStrings("3", people.findByEmail(a, "C@X.test").?.id);
-    try T.expect(people.findByEmail(a, "nobody") == null);
-    const j = try toJson(a, people.find(a, "2").?);
+    try T.expectEqual(@as(usize, 2), (try people.accounts(a, 2)).len);
+    try T.expectEqualStrings("Ada", (try people.find(a, "1")).?.name);
+    try T.expect(try people.find(a, "1x") == null and try people.find(a, "01") == null and try people.find(a, "9") == null and try people.find(a, "a\x00b") == null);
+    try T.expectEqualStrings("3", (try people.findByEmail(a, "C@X.test")).?.id);
+    try T.expect(try people.findByEmail(a, "nobody") == null);
+    const j = try toJson(a, (try people.find(a, "2")).?);
     try T.expect(j.object.get("name").? == .null and j.object.get("role").? == .null and j.object.get("password") == null);
 
     var perms = perms_mod.Permissions.init(T.allocator);
@@ -219,7 +226,7 @@ test "the accounts of a list, a table of the app's own, and a table users" {
     try perms.createRole("editor", "Editor", "");
     try perms.assignRoleToUser("2", "editor");
     people.permissions = &perms;
-    try T.expectEqualStrings("editor", people.find(a, "2").?.role);
+    try T.expectEqualStrings("editor", (try people.find(a, "2")).?.role);
 
     // The app's own names, and one that is switched off
     try conn.exec("CREATE TABLE members (nr TEXT PRIMARY KEY, username TEXT, enabled INTEGER)");
@@ -229,25 +236,38 @@ test "the accounts of a list, a table of the app's own, and a table users" {
     mgr.db = &conn;
     mgr.users = .{ .table = "members", .id = "nr", .login = "username", .active = "enabled" };
     people.auth = &mgr;
-    const all = people.accounts(a, 50);
+    const all = try people.accounts(a, 50);
     try T.expectEqual(@as(usize, 1), all.len);
     try T.expectEqualStrings("ada", all[0].email);
     mgr.users.?.table = "gone";
-    try T.expect(!people.known(a) and people.accounts(a, 50).len == 0);
+    try T.expect(!try people.known(a) and (try people.accounts(a, 50)).len == 0);
 
     people.list = struct {
         fn f(_: Allocator) ![]const Account {
             return &.{ .{ .id = "u1", .name = "One" }, .{ .id = "2", .role = "owner" } };
         }
     }.f;
-    try T.expect(people.known(a));
-    try T.expectEqual(@as(usize, 2), people.accounts(a, 50).len);
-    try T.expectEqualStrings("owner", people.find(a, "2").?.role);
-    try T.expect(people.find(a, "3") == null);
+    try T.expect(try people.known(a));
+    try T.expectEqual(@as(usize, 2), (try people.accounts(a, 50)).len);
+    try T.expectEqualStrings("owner", (try people.find(a, "2")).?.role);
+    try T.expect(try people.find(a, "3") == null);
     people.list = struct {
         fn f(_: Allocator) ![]const Account {
             return error.Away;
         }
     }.f;
-    try T.expectEqual(@as(usize, 0), people.accounts(a, 50).len);
+    // Not "nobody": it can't be told
+    try T.expectError(error.Away, people.accounts(a, 50));
+    try T.expectError(error.Away, people.find(a, "2"));
+    try T.expectError(error.Away, people.findByEmail(a, "x"));
+    people.list = null;
+    var away = try db_mod.Connection.openLater(T.allocator, "/nowhere/at/all.sqlite", true);
+    defer away.deinit();
+    mgr.db = &away;
+    people.db = &away;
+    try T.expectError(error.SqliteOpenFailed, people.known(a));
+    try T.expectError(error.SqliteOpenFailed, people.find(a, "2"));
+    try T.expectError(error.SqliteOpenFailed, people.reach());
+    people.db = &conn;
+    try people.reach();
 }

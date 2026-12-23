@@ -89,7 +89,7 @@ pub const JobContext = struct {
         if (self.queue_mgr.db) |conn| {
             const changed = try conn.execute(
                 "UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result), updated_at = unixepoch() WHERE id = ? AND claims = ? AND status = 'running'",
-                &.{ .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(self.job_id) }, .{ .int = self.claim } },
+                &.{ .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), idParam(self.job_id), .{ .int = self.claim } },
             );
             // Another worker has the job by now: what this one says about it doesn't count
             if (changed == 0) return error.LeaseLost;
@@ -120,6 +120,16 @@ pub const FailedJob = struct {
 
 fn optText(t: ?[]const u8) db_mod.Value {
     return if (t) |v| .{ .text = v } else .{ .null_val = {} };
+}
+
+/// The id of a job in a statement. One that no row can have is no row's.
+fn idParam(id: u64) db_mod.Value {
+    return if (std.math.cast(i64, id)) |n| .{ .int = n } else .{ .null_val = {} };
+}
+
+/// A number of a row, as near as `N` has it: rows can be written by others too.
+fn number(comptime N: type, row: *const db_mod.Row, column: []const u8) N {
+    return std.math.lossyCast(N, row.getInt(column) orelse 0);
 }
 
 /// A job that a handler of this process is working on now, so that its lease can be renewed.
@@ -302,7 +312,7 @@ pub const Queue = struct {
             );
             defer res.deinit();
             if (res.rows.items.len > 0) {
-                const id: u64 = @intCast(res.rows.items[0].getInt("id") orelse return error.SqlStepFailed);
+                const id = std.math.cast(u64, res.rows.items[0].getInt("id") orelse -1) orelse return error.SqlStepFailed;
                 // Tells the listener once the transaction has committed (right away outside one)
                 try conn.afterTransaction(onTransactionEnd, self, id);
                 return id;
@@ -310,7 +320,7 @@ pub const Queue = struct {
             // A job with this key is waiting or running
             var dup = try conn.query(self.allocator, "SELECT id FROM \"_lyn_jobs\" WHERE unique_key = ? AND status IN ('pending', 'running')", &.{optText(opts.unique_key)});
             defer dup.deinit();
-            if (dup.rows.items.len > 0) return @intCast(dup.rows.items[0].getInt("id") orelse return error.SqlStepFailed);
+            if (dup.rows.items.len > 0) return std.math.cast(u64, dup.rows.items[0].getInt("id") orelse -1) orelse error.SqlStepFailed;
             // It ended in between
             if (tries > 10) return error.DatabaseBusy;
         }
@@ -359,7 +369,7 @@ pub const Queue = struct {
     ) !void {
         if (self.db) |conn| {
             _ = try conn.execute("UPDATE \"_lyn_jobs\" SET progress_pct = ?, progress_msg = ?, result = COALESCE(?, result), updated_at = unixepoch() WHERE id = ?", &.{
-                .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), .{ .int = @intCast(job_id) },
+                .{ .int = @min(pct, 100) }, .{ .text = message }, optText(result_json), idParam(job_id),
             });
         } else {
             self.mu.lock();
@@ -415,7 +425,7 @@ pub const Queue = struct {
     /// A copy of the latest progress. Free it with `progress.deinit(allocator)`.
     pub fn jobProgressAlloc(self: *Queue, allocator: std.mem.Allocator, job_id: u64) !?JobProgress {
         if (self.db) |conn| {
-            var res = try conn.query(self.allocator, "SELECT status, progress_pct, progress_msg, result FROM \"_lyn_jobs\" WHERE id = ?", &.{.{ .int = @intCast(job_id) }});
+            var res = try conn.query(self.allocator, "SELECT status, progress_pct, progress_msg, result FROM \"_lyn_jobs\" WHERE id = ?", &.{idParam(job_id)});
             defer res.deinit();
             if (res.rows.items.len == 0) return null;
             const row = &res.rows.items[0];
@@ -483,10 +493,10 @@ pub const Queue = struct {
         const row = &res.rows.items[0];
         const id = row.getInt("id") orelse return error.SqlStepFailed;
         const claim = row.getInt("claims") orelse 0;
-        const attempts = row.getInt("attempts") orelse 1;
-        const max_attempts = row.getInt("max_attempts") orelse 1;
+        const attempts = number(u32, row, "attempts");
+        const max_attempts = number(u32, row, "max_attempts");
         const name = row.getText("name") orelse "";
-        const job_id: u64 = @intCast(id);
+        const job_id = number(u64, row, "id");
 
         self.mu.lock();
         const handler = self.handlers.get(name);
@@ -500,8 +510,8 @@ pub const Queue = struct {
                 .job_id = job_id,
                 .payload_json = row.getText("payload") orelse "",
                 .allocator = a,
-                .attempt = @intCast(attempts),
-                .max_attempts = @intCast(max_attempts),
+                .attempt = attempts,
+                .max_attempts = max_attempts,
                 .owner = row.getText("owner"),
                 .claim = claim,
             };
@@ -718,7 +728,7 @@ pub const Queue = struct {
     /// A copy of the job's `owner`; null when it has none.
     pub fn ownerOf(self: *Queue, allocator: std.mem.Allocator, job_id: u64) !?[]u8 {
         if (self.db) |conn| {
-            var res = try conn.query(self.allocator, "SELECT owner FROM \"_lyn_jobs\" WHERE id = ?", &.{.{ .int = @intCast(job_id) }});
+            var res = try conn.query(self.allocator, "SELECT owner FROM \"_lyn_jobs\" WHERE id = ?", &.{idParam(job_id)});
             defer res.deinit();
             if (res.rows.items.len == 0) return null;
             return try allocator.dupe(u8, res.rows.items[0].getText("owner") orelse return null);
@@ -734,16 +744,21 @@ pub const Queue = struct {
         return null;
     }
 
-    /// Failed jobs run again, from their first attempt: one of them, or all.
+    /// Failed jobs run again, from their first attempt: one of them, or all. 0 also when the database can't be reached:
+    /// `runAgain` says so.
     pub fn retryFailed(self: *Queue, job_id: ?u64, now_sec: i64) usize {
+        return self.runAgain(job_id, now_sec) catch 0;
+    }
+
+    /// `retryFailed` with the database's error.
+    pub fn runAgain(self: *Queue, job_id: ?u64, now_sec: i64) !usize {
         if (self.db) |conn| {
             // OR IGNORE: a job with the same unique key was queued since, so this one stays as it is
             const base = "UPDATE OR IGNORE \"_lyn_jobs\" SET status = 'pending', attempts = 0, available_at = ?, finished_at = 0, progress_pct = 0, progress_msg = 'Queued' WHERE status = 'failed'";
-            const changed = (if (job_id) |id|
-                conn.execute(base ++ " AND id = ?", &.{ .{ .int = now_sec }, .{ .int = @intCast(id) } })
+            return @intCast(if (job_id) |id|
+                try conn.execute(base ++ " AND id = ?", &.{ .{ .int = now_sec }, idParam(id) })
             else
-                conn.execute(base, &.{.{ .int = now_sec }})) catch return 0;
-            return @intCast(@max(0, changed));
+                try conn.execute(base, &.{.{ .int = now_sec }}));
         }
         self.mu.lock();
         defer self.mu.unlock();
@@ -804,13 +819,13 @@ pub const Queue = struct {
                 const reserved = r.getInt("reserved_at") orelse 0;
                 const is_running = std.mem.eql(u8, r.getText("status") orelse "", "running");
                 try out.append(arena, .{
-                    .id = @intCast(r.getInt("id") orelse 0),
+                    .id = number(u64, r, "id"),
                     .queue = r.getText("queue") orelse "",
                     .name = r.getText("name") orelse "",
                     .status = std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse .failed,
-                    .priority = std.math.lossyCast(i32, r.getInt("priority") orelse 0),
-                    .attempts = std.math.lossyCast(u32, r.getInt("attempts") orelse 0),
-                    .max_attempts = std.math.lossyCast(u32, r.getInt("max_attempts") orelse 0),
+                    .priority = number(i32, r, "priority"),
+                    .attempts = number(u32, r, "attempts"),
+                    .max_attempts = number(u32, r, "max_attempts"),
                     .available_at = r.getInt("available_at") orelse 0,
                     .created_at = r.getInt("created_at") orelse 0,
                     .reserved_at = if (is_running and reserved > 0) reserved else null,
@@ -818,7 +833,7 @@ pub const Queue = struct {
                     .unique_key = r.getText("unique_key"),
                     .payload_json = r.getText("payload") orelse "",
                     .last_error = r.getText("last_error") orelse "",
-                    .percent = std.math.lossyCast(u8, r.getInt("progress_pct") orelse 0),
+                    .percent = number(u8, r, "progress_pct"),
                     .message = r.getText("progress_msg") orelse "",
                     .result_json = r.getText("result"),
                     .updated_at = r.getInt("updated_at") orelse 0,
@@ -878,7 +893,7 @@ pub const Queue = struct {
         var out: std.ArrayList(QueueCount) = .empty;
         if (self.db) |conn| {
             const res = try conn.query(arena, "SELECT queue, COUNT(*) AS n FROM \"_lyn_jobs\" WHERE status IN ('pending', 'running') GROUP BY queue ORDER BY queue", &.{});
-            for (res.rows.items) |*r| try out.append(arena, .{ .name = r.getText("queue") orelse "", .jobs = @intCast(r.getInt("n") orelse 0) });
+            for (res.rows.items) |*r| try out.append(arena, .{ .name = r.getText("queue") orelse "", .jobs = number(usize, r, "n") });
             return out.items;
         }
         self.mu.lock();
@@ -906,10 +921,10 @@ pub const Queue = struct {
         if (self.db) |conn| {
             const res = try conn.query(arena, "SELECT id, queue, name, attempts, COALESCE(last_error, '') AS e FROM \"_lyn_jobs\" WHERE status = 'failed' ORDER BY id DESC LIMIT ?", &.{.{ .int = @intCast(limit) }});
             for (res.rows.items) |*r| try out.append(arena, .{
-                .id = @intCast(r.getInt("id") orelse 0),
+                .id = number(u64, r, "id"),
                 .queue = r.getText("queue") orelse "",
                 .name = r.getText("name") orelse "",
-                .attempts = @intCast(r.getInt("attempts") orelse 0),
+                .attempts = number(u32, r, "attempts"),
                 .last_error = r.getText("e") orelse "",
             });
             return out.items;
@@ -930,7 +945,7 @@ pub const Queue = struct {
     pub fn forgetFailed(self: *Queue, job_id: ?u64) !usize {
         if (self.db) |conn| {
             const base = "DELETE FROM \"_lyn_jobs\" WHERE status = 'failed'";
-            return @intCast(if (job_id) |id| try conn.execute(base ++ " AND id = ?", &.{.{ .int = @intCast(id) }}) else try conn.execute(base, &.{}));
+            return @intCast(if (job_id) |id| try conn.execute(base ++ " AND id = ?", &.{idParam(id)}) else try conn.execute(base, &.{}));
         }
         self.mu.lock();
         defer self.mu.unlock();
@@ -956,14 +971,19 @@ pub const Queue = struct {
         return self.statsOf(null, now_sec);
     }
 
-    /// The counts of one queue, or of all of them.
+    /// The counts of one queue, or of all of them. Zeros also when the database can't be reached: `countsOf` says so.
     pub fn statsOf(self: *Queue, queue_name: ?[]const u8, now_sec: i64) QueueStats {
+        return self.countsOf(queue_name, now_sec) catch .{};
+    }
+
+    /// `statsOf` with the database's error.
+    pub fn countsOf(self: *Queue, queue_name: ?[]const u8, now_sec: i64) !QueueStats {
         if (self.db) |conn| {
             var out = QueueStats{};
-            var res = conn.query(self.allocator, "SELECT status, available_at > ? AS later, COUNT(*) AS n FROM \"_lyn_jobs\" WHERE ? IS NULL OR queue = ? GROUP BY 1, 2", &.{ .{ .int = now_sec }, optText(queue_name), optText(queue_name) }) catch return out;
+            var res = try conn.query(self.allocator, "SELECT status, available_at > ? AS later, COUNT(*) AS n FROM \"_lyn_jobs\" WHERE ? IS NULL OR queue = ? GROUP BY 1, 2", &.{ .{ .int = now_sec }, optText(queue_name), optText(queue_name) });
             defer res.deinit();
             for (res.rows.items) |*r| {
-                const n: usize = @intCast(r.getInt("n") orelse 0);
+                const n = number(usize, r, "n");
                 switch (std.meta.stringToEnum(JobStatus, r.getText("status") orelse "") orelse continue) {
                     .pending => if ((r.getInt("later") orelse 0) != 0) {
                         out.delayed += n;

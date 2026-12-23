@@ -373,6 +373,25 @@ pub const ServerRegistry = struct {
 /// The deepest JSON `encodeValue` writes: std.json.Stringify's own limit, past which it panics.
 pub const max_json_output_depth: usize = 256;
 
+/// Whether `text` is JSON that can be read and sent on: nested no deeper than `deepest`, and without a number that becomes
+/// infinite on the way.
+pub fn isSendable(allocator: std.mem.Allocator, text: []const u8, deepest: usize) error{OutOfMemory}!bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var tokens: std.json.Scanner = .initCompleteInput(arena.allocator(), text);
+    var depth: usize = 0;
+    while (true) switch (tokens.nextAlloc(arena.allocator(), .alloc_if_needed) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false) {
+        .end_of_document => return true,
+        .object_begin, .array_begin => {
+            depth += 1;
+            if (depth > deepest) return false;
+        },
+        .object_end, .array_end => depth -= 1,
+        inline .number, .allocated_number => |n| if (!std.math.isFinite(std.fmt.parseFloat(f64, n) catch return false)) return false,
+        else => {},
+    };
+}
+
 pub const EncodeError = error{ OutOfMemory, WriteFailed, JsonTooDeep };
 
 /// `value` as JSON for the browser (an RPC result, island state, an endpoint's body), as `std.json.Stringify` writes it

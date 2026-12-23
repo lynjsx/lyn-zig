@@ -15,6 +15,8 @@ const directives_mod = @import("../compiler/directives.zig");
 const project = @import("../compiler/project.zig");
 const hmr_mod = @import("../dev/hmr.zig");
 const studio_mod = @import("../dev/studio.zig");
+const activity_mod = @import("../dev/activity.zig");
+const tasks_mod = @import("../dev/tasks.zig");
 const people_mod = @import("../dev/people.zig");
 const codegen = @import("../compiler/codegen.zig");
 const perms_mod = @import("../auth/permissions.zig");
@@ -52,7 +54,8 @@ pub const Setup = struct {
     io: std.Io,
     app: *app_mod.App,
     env: *const env_mod.Env,
-    /// The app's database, open: the file that `DB_PATH` (.env) names, or else lyn.json's `database`. Null without them.
+    /// The app's database: the file that `DB_PATH` (.env) names, or else lyn.json's `database`. Null without them. When the
+    /// file can't be opened, each statement fails until it can (`db.isOpen()`).
     db: ?*db_mod.Connection,
     queue: *queue_mod.Queue,
     scheduler: *schedule_mod.Scheduler,
@@ -78,8 +81,13 @@ pub const Setup = struct {
     /// about who may use the Admin Console.
     pub fn useUsers(self: *Setup, table: auth_mod.UserTable) !void {
         const conn = self.db orelse return error.NoDatabase;
-        try self.permissions.attachDb(conn);
-        try self.permissions.loadDb();
+        if (conn.isOpen()) {
+            try self.permissions.attachDb(conn);
+            try self.permissions.loadDb();
+        } else {
+            // The roles that the setup makes from here on are saved once the database is back (`Host.readRoles`)
+            self.host.roles_from = self.permissions.count();
+        }
         self.auth.users = table;
         self.app.authenticate = users_mod.authenticate;
         self.app.authenticate_ctx = self.auth;
@@ -494,6 +502,12 @@ pub const Host = struct {
     db: ?*db_mod.Connection = null,
     people: people_mod.People = .{},
     own_db: ?db_mod.Connection = null,
+    /// Where the last mails and runs are kept for Studio
+    store: ?activity_mod.Store = null,
+    /// Of a database that was away during the setup: the roles that were made before `useUsers`, and after the setup
+    roles_from: ?perms_mod.Permissions.Count = null,
+    roles_to: perms_mod.Permissions.Count = .{},
+    set_up: std.atomic.Value(bool) = .init(false),
     split: ?split_mod.Split = null,
     stu: studio_mod.Studio,
     services: std.ArrayList([]const u8) = .empty,
@@ -521,6 +535,9 @@ pub const Host = struct {
         lynz: ?[]const u8 = null,
         /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
         service: ?[]const u8 = null,
+        /// Keep the last mails and the last runs of scheduled tasks for Studio, in development: the app's server and its
+        /// commands do, tests don't
+        keep: bool = false,
     };
 
     /// Null when the app can't start: the reason is in `out`.
@@ -619,6 +636,15 @@ pub const Host = struct {
         running.setQueue(&h.queue);
         running.setLive(&h.live_hub);
         running.setAuth(&h.auth);
+        if (opts.keep and !production) {
+            h.store = .{
+                .allocator = allocator,
+                .io = io,
+                .dir = try std.fs.path.join(cfg_arena, &.{ opts.dir, h.scan.config.cache_dir, "studio" }),
+                .settings = .{ .env = &h.env, .environ = opts.environ },
+            };
+            running.setActivity(&h.store.?);
+        }
         if (!try h.assemble(opts, out)) {
             h.destroy();
             return null;
@@ -627,6 +653,8 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        self.stu.deinit(); // (waits for a task that somebody started there)
+        running.setActivity(null);
         running.env = null;
         running.environ = null;
         running.setMailer(null);
@@ -644,7 +672,6 @@ pub const Host = struct {
         self.queue.deinit();
         self.routes.deinit();
         if (self.pages.stylesheet_href) |x| self.allocator.free(x);
-        self.stu.deinit();
         self.services.deinit(self.allocator);
         self.adm.deinit();
         self.auth.deinit();
@@ -663,12 +690,13 @@ pub const Host = struct {
         return lookupEnv(environ, &self.env, key);
     }
 
-    /// The app's database from now on.
+    /// The app's database from now on. One that is away gets the tables for this once it can be opened.
     pub fn attachDb(self: *Host, conn: *db_mod.Connection) !void {
-        try self.queue.attachDb(conn);
-        try self.scheduler.attachDb(conn);
-        try self.auth.attachDb(conn);
-        try self.live_hub.useDb(conn);
+        if (conn.isOpen()) try self.makeTables(conn) else conn.whenOpen(isBack, self);
+        self.queue.db = conn;
+        self.scheduler.db = conn;
+        self.auth.db = conn;
+        self.live_hub.shared = conn;
         // A page that follows "notes" with lyn.live is told when the app writes to the table notes
         for (self.live_hub.rules.items) |r| if (std.mem.indexOfScalar(u8, r.pattern, '*') == null) try self.live_hub.watch(r.pattern);
         self.live_hub.bindDb(conn);
@@ -679,6 +707,54 @@ pub const Host = struct {
         self.stu.people = self.people;
         self.adm.people = self.people;
         running.setDb(conn);
+    }
+
+    fn makeTables(self: *Host, conn: *db_mod.Connection) !void {
+        try self.queue.attachDb(conn);
+        try self.scheduler.attachDb(conn);
+        try self.auth.attachDb(conn);
+        try self.live_hub.useDb(conn);
+    }
+
+    fn isBack(raw: ?*anyopaque, conn: *db_mod.Connection) anyerror!void {
+        const self: *Host = @ptrCast(@alignCast(raw.?));
+        try self.makeTables(conn);
+        if (self.set_up.load(.acquire)) try self.readRoles(conn);
+    }
+
+    /// What the Console changed stays, on top of what the setup has just said.
+    fn readRoles(self: *Host, conn: *db_mod.Connection) !void {
+        if (self.roles_from) |from| try self.perms.catchUp(conn, from, self.roles_to) else try self.perms.keepIn(conn);
+    }
+
+    /// The file that `DB_PATH` or lyn.json names. The app starts without it too, and says so: Studio then shows what is
+    /// wrong, and every statement tries the file again.
+    fn openOwnDb(self: *Host, path: []const u8, opts: Options, out: *std.Io.Writer) !bool {
+        if (db_mod.Connection.openSqlite(self.allocator, path, true)) |c| {
+            self.own_db = c;
+            const conn = &self.own_db.?;
+            if (opts.migrate) {
+                var m = db_mod.Migrator.init(self.allocator, conn);
+                defer m.deinit();
+                try m.addDir(self.io, opts.migrations orelse try std.fs.path.join(self.scan.config.arena.allocator(), &.{ self.dir, self.scan.config.migrations_dir }));
+                _ = m.migrate() catch |err| {
+                    try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", db_mod.explain(err), @errorName(err) });
+                    return false;
+                };
+            }
+            if (self.attachDb(conn)) |_| return true else |err| {
+                if (err == error.OutOfMemory) return err;
+                try out.print("warning: the database {s} can't be used: {s}\n", .{ path, db_mod.explain(err) });
+                conn.deinit();
+                self.own_db = null;
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+            try out.print("warning: the database {s} could not be opened: {s}\n", .{ path, db_mod.explain(err) });
+        }
+        self.own_db = try .openLater(self.allocator, path, true);
+        try self.attachDb(&self.own_db.?);
+        return true;
     }
 
     fn assemble(self: *Host, opts: Options, out: *std.Io.Writer) !bool {
@@ -759,6 +835,8 @@ pub const Host = struct {
         self.stu.env = &self.env;
         self.stu.live = &self.live_hub;
         self.stu.queue = &self.queue;
+        self.stu.scheduler = &self.scheduler;
+        self.stu.activity = if (self.store) |*x| x else null;
         self.stu.cache = &self.cache;
         self.stu.project_dir = self.dir;
         self.stu.io = io;
@@ -798,22 +876,7 @@ pub const Host = struct {
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
         if (db_mod.sqlite_enabled) if (try databaseFile(scan.config.arena.allocator(), io, self.dir, &scan.config, self.envValue(opts.environ, "DB_PATH"))) |path| {
-            if (db_mod.Connection.openSqlite(allocator, path, true)) |c| {
-                self.own_db = c;
-                if (opts.migrate) {
-                    var m = db_mod.Migrator.init(allocator, &self.own_db.?);
-                    defer m.deinit();
-                    try m.addDir(io, opts.migrations orelse try std.fs.path.join(scan.config.arena.allocator(), &.{ self.dir, scan.config.migrations_dir }));
-                    _ = m.migrate() catch |err| {
-                        try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", self.own_db.?.lastError(), @errorName(err) });
-                        return false;
-                    };
-                }
-                self.attachDb(&self.own_db.?) catch |err| {
-                    try out.print("the database {s} can't be used: {s}\n", .{ path, @errorName(err) });
-                    return false;
-                };
-            } else |err| try out.print("warning: the database {s} could not be opened: {s}\n", .{ path, @errorName(err) });
+            if (!try self.openOwnDb(path, opts, out)) return false;
         };
 
         if (self.spec.setup) |f| {
@@ -835,21 +898,27 @@ pub const Host = struct {
                 .host = self,
             };
             f(&s) catch |err| {
-                try out.print("the project's setup failed: {s}\n", .{@errorName(err)});
+                try out.print("the project's setup failed: {s}\n", .{db_mod.explain(err)});
                 return false;
             };
         }
-        // What the Console changes stays, on top of what the setup has just said
-        if (self.db) |conn| if (self.perms.db == null) try self.perms.keepIn(conn);
+        if (self.db) |conn| {
+            self.roles_to = self.perms.count();
+            self.set_up.store(true, .release);
+            if (!conn.isOpen()) {
+                self.perms.db = conn; // (a change that can't be saved is an error from now on)
+            } else if (self.perms.db == null) self.readRoles(conn) catch |err| {
+                try out.print("the roles in the database can't be read: {s}\n", .{db_mod.explain(err)});
+                return false;
+            };
+        }
         self.stu.people = self.people;
         self.adm.people = self.people;
         self.stu.split = if (self.split) |*x| x else null;
         // After the project's own rules: those come first
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
-        for (self.scheduler.tasks.items) |t| if (!(schedule_mod.CronExpression{ .expr = t.cron }).valid()) {
-            try out.print("the scheduled task \"{s}\" has no valid cron expression: \"{s}\" (minute hour day month weekday)\n", .{ t.name, t.cron });
-            return false;
-        };
+        // The others still run
+        try self.scheduler.tellBroken(out);
         return true;
     }
 
@@ -923,7 +992,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
             return 0;
         }
         if (std.mem.eql(u8, cmd, "queue:status")) {
-            const st = h.queue.statsOf(of, now);
+            const st = try h.queue.countsOf(of, now);
             try out.print("Queue {s}: pending={d} delayed={d} running={d} completed={d} failed={d}\n", .{ of orelse "(all)", st.pending, st.delayed, st.running, st.completed, st.failed });
             return 0;
         }
@@ -944,7 +1013,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
                 return 1;
             }
             const retry = std.mem.eql(u8, cmd, "queue:retry");
-            const n = if (retry) h.queue.retryFailed(id, now) else try h.queue.forgetFailed(id);
+            const n = if (retry) try h.queue.runAgain(id, now) else try h.queue.forgetFailed(id);
             try out.print("{s} {d} failed job(s).\n", .{ if (retry) "Queued again" else "Deleted", n });
             return if (n == 0 and id != null) 1 else 0;
         }
@@ -969,12 +1038,20 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
                 return 1;
             }
             h.scheduler.finish(h.io);
+            runJobsInMemory(h);
+            if (h.scheduler.failures.load(.monotonic) > 0) {
+                try out.print("{s} failed: the log says why.\n", .{n});
+                return 1;
+            }
             try out.print("Ran {s}.\n", .{n});
             return 0;
         }
         const n = try h.scheduler.tick(h.io, now);
         h.scheduler.finish(h.io);
+        runJobsInMemory(h);
         try out.print("Ran {d} task(s) due this minute.\n", .{n});
+        const failed = h.scheduler.failures.load(.monotonic);
+        if (failed > 0) try out.print("{d} failed: the log says why.\n", .{failed});
         return 0;
     }
     if (std.mem.eql(u8, cmd, "schedule:work")) {
@@ -986,6 +1063,41 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
     }
     try out.print("unknown command: {s}\n", .{cmd});
     return 1;
+}
+
+/// Without a database, the jobs that a task queued are in this process, and nobody else runs them.
+fn runJobsInMemory(h: *Host) void {
+    if (h.db != null) return;
+    _ = h.queue.runWorker(h.io, .{ .stop_when_empty = true }) catch |err| std.log.err("the jobs of the task didn't run: {s}", .{@errorName(err)});
+}
+
+/// `schedule:run --studio=...`: the app's server has one task run here (`dev/tasks.zig`), and is told how it ended.
+fn runForStudio(allocator: std.mem.Allocator, io: std.Io, asked_for: []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
+    const asked = tasks_mod.Asked.parse(asked_for) orelse {
+        try out.writeAll("--studio is what Run now of Lyn Studio uses. To run a task by hand: lynz schedule:run <name>\n");
+        return 1;
+    };
+    const to = tasks_mod.takePipe();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const h = (Host.create(allocator, io, spec, .{ .environ = environ, .keep = true }, out) catch |err| blk: {
+        try out.print("the app doesn't start: {s}\n", .{db_mod.explain(err)});
+        break :blk null;
+    }) orelse {
+        try tasks_mod.report(arena.allocator(), io, to, .failed("The app doesn't start: the server's log says why"));
+        return 1;
+    };
+    defer h.destroy();
+    try tasks_mod.report(arena.allocator(), io, to, try tasks_mod.perform(arena.allocator(), io, &h.scheduler, &asked));
+    runJobsInMemory(h);
+    return 0;
+}
+
+/// The app's program, for a task in a process of its own. Null where the system doesn't say which it is.
+fn ownProgram(h: *Host) ?tasks_mod.Program {
+    // (the file may have been replaced since)
+    if (@import("builtin").os.tag == .linux) return .{ .path = "/proc/self/exe" };
+    return .{ .path = std.process.executablePathAlloc(h.io, h.scan.config.arena.allocator()) catch return null };
 }
 
 var signal_stop: ?*std.atomic.Value(bool) = null;
@@ -1057,6 +1169,7 @@ pub fn portIsFree(io: std.Io, host: []const u8, port: u16, out: *std.Io.Writer) 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
     const cmd: ?[]const u8 = if (args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) args[0] else null;
     const poll_mode = hasFlag(args, "--poll");
+    if (cmd) |c| if (std.mem.eql(u8, c, "schedule:run")) if (flagValue(args, tasks_mod.flag)) |x| return runForStudio(allocator, io, x, out, environ, spec);
     if (hasFlag(args, "--supervised")) {
         const t = try std.Thread.spawn(.{}, exitOnStdinEof, .{});
         t.detach();
@@ -1069,10 +1182,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .service = flagValue(args, "--service"),
         .tell = !hasFlag(args, "--supervised") and flagValue(args, "--render") == null,
         .lynz = flagValue(args, "--lynz"),
+        .keep = flagValue(args, "--render") == null,
     }, out)) orelse return 1;
     defer h.destroy();
-    if (cmd) |c| return command(h, c, args[1..], out);
+    if (cmd) |c| return command(h, c, args[1..], out) catch |err| {
+        if (!db_mod.isDatabaseError(err)) return err;
+        try out.print("the database can't be used: {s}\n", .{db_mod.explain(err)});
+        return 1;
+    };
     if (flagValue(args, "--render")) |target| return renderOnce(h, target, out);
+    if (h.store) |*store| {
+        store.renew();
+        store.tidy();
+    }
+    h.stu.tasks.program = ownProgram(h);
+    h.stu.tasks.environ = environ;
 
     const host = flagValue(args, "--host") orelse "127.0.0.1";
     const port_str: ?[]const u8 = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT");

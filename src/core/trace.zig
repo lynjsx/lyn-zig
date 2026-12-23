@@ -29,10 +29,14 @@ pub const Trace = struct {
     /// Statements of one request that are kept
     pub const max_queries = 50;
 
+    pub fn isFull(self: *const Trace) bool {
+        return self.queries.items.len >= max_queries;
+    }
+
     pub fn addQuery(self: *Trace, q: Query) void {
         self.query_count += 1;
         self.sql_us += q.duration_us;
-        if (self.queries.items.len >= max_queries) return;
+        if (self.isFull()) return;
         self.queries.append(self.allocator, q) catch {};
     }
 

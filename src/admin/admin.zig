@@ -17,6 +17,7 @@ const auth_mod = @import("../auth/auth.zig");
 const perms_mod = @import("../auth/permissions.zig");
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
+const mask = @import("../core/mask.zig");
 const project = @import("../compiler/project.zig");
 const pages = @import("../dev/pages.zig");
 const people_mod = @import("../dev/people.zig");
@@ -295,9 +296,9 @@ pub const AdminPanel = struct {
             if (err == error.OutOfMemory) return err;
             if (err != error.Refused) {
                 if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {s}", .{ security.logSafe(a, req.method), security.logSafe(a, req.path), @errorName(err) });
-                if (!self.opts.production) refusal.message = try call.reasonOf(err);
+                if (!self.opts.production) refusal.message = db_mod.explain(err);
             }
-            var out = try Response.jsonValue(req.allocator, refusal.status, .{ .ok = false, .@"error" = refusal.message });
+            var out = try Response.jsonValue(req.allocator, refusal.status, .{ .ok = false, .@"error" = try call.shown(refusal.message) });
             errdefer out.deinit();
             if (refusal.allow) |m| try out.setHeader("Allow", m);
             if (refusal.retry_after) |s| try out.setHeader("Retry-After", try std.fmt.allocPrint(a, "{d}", .{s}));
@@ -346,10 +347,9 @@ pub const Call = struct {
         return fields_mod.Fields.of(self.req, self.refusal);
     }
 
-    /// What went wrong, for the developer.
-    pub fn reasonOf(self: *const Call, err: anyerror) ![]const u8 {
-        const said = if (self.p.people.db) |c| (if (err == error.SqliteError or err == error.QueryFailed) c.lastError() else "") else "";
-        return if (said.len > 0) self.a.dupe(u8, said) else @errorName(err);
+    /// A message as the Console shows it: without secrets.
+    pub fn shown(self: *const Call, said: []const u8) ![]const u8 {
+        return mask.message(self.a, .ofApp(), said);
     }
 
     /// The user of the app who uses the Console: who is signed in to the app, or to the Console with an account of it.

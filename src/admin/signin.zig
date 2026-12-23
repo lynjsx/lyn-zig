@@ -128,7 +128,8 @@ pub const Sessions = struct {
         }
         if (data == null) if (self.db) |conn| {
             // (no table before the first sign-in)
-            const rows = conn.query(a, "SELECT data FROM \"" ++ table ++ "\" WHERE id_hash = ?", &.{.{ .text = &id }}) catch return null;
+            if (!try conn.tableExists(table)) return null;
+            const rows = try conn.query(a, "SELECT data FROM \"" ++ table ++ "\" WHERE id_hash = ?", &.{.{ .text = &id }});
             if (rows.rows.items.len > 0) data = rows.rows.items[0].getText("data");
         };
         const s = std.json.parseFromSliceLeaky(Session, a, data orelse return null, .{}) catch return null;
@@ -199,7 +200,7 @@ fn stillCounts(p: *AdminPanel, a: Allocator, req: *const Request, s: Session) !b
         },
         .picked => blk: {
             if (!p.mayUseQuickLogin(req)) return false;
-            const one = p.people.find(a, s.id) orelse return false;
+            const one = try p.people.find(a, s.id) orelse return false;
             if (!p.isAdministrator(one.id, one.role)) return false;
             break :blk try accountMark(p, a, .picked, s.id) orelse return false;
         },
@@ -210,14 +211,14 @@ fn stillCounts(p: *AdminPanel, a: Allocator, req: *const Request, s: Session) !b
 /// Having an account of the app isn't being an admin of it.
 fn maySignIn(p: *AdminPanel, a: Allocator, id: []const u8) !bool {
     if (p.opts.ability) |ab| return p.can(id, ab);
-    const one = p.people.find(a, id) orelse return false;
+    const one = try p.people.find(a, id) orelse return false;
     return p.isAdministrator(id, one.role);
 }
 
 /// Up to 50 accounts whose role is an administrator's, for signing in with one click in development.
 pub fn administrators(p: *AdminPanel, a: Allocator) ![]const people_mod.Account {
     var out: std.ArrayList(people_mod.Account) = .empty;
-    for (p.people.accounts(a, 5000)) |one| {
+    for (try p.people.accounts(a, 5000)) |one| {
         if (out.items.len == 50) break;
         if (p.isAdministrator(one.id, one.role)) try out.append(a, one);
     }
@@ -280,7 +281,7 @@ fn check(c: *Call, name: []const u8, password: []const u8) !Session {
             if (p.opts.ability) |ab| return c.no(403, "Account does not have the required '{s}' permission.", .{ab});
             return c.no(403, "This account isn't an administrator's (a role admin, super, superadmin, super_admin or owner). To let others in, set s.admin.opts.ability to an ability of theirs.", .{});
         }
-        const one = p.people.find(c.a, id) orelse people_mod.Account{ .id = id };
+        const one = try p.people.find(c.a, id) orelse people_mod.Account{ .id = id };
         return .{ .how = .account, .id = id, .name = one.name, .email = one.email, .role = one.role };
     }
     auth_mod.verifyDummy(password);
@@ -298,7 +299,7 @@ pub fn quickLogin(c: *Call) anyerror!Response {
     }
     const fields = try c.body();
     const id = try fields.id("id") orelse return c.no(422, "Specify an admin account id", .{});
-    const one = c.p.people.find(c.a, id) orelse return c.no(403, "Admin account not found or does not have an admin role", .{});
+    const one = try c.p.people.find(c.a, id) orelse return c.no(403, "Admin account not found or does not have an admin role", .{});
     if (!c.p.isAdministrator(one.id, one.role)) return c.no(403, "Admin account not found or does not have an admin role", .{});
     return begin(c, .{ .how = .picked, .id = one.id, .name = one.name, .email = one.email, .role = one.role });
 }

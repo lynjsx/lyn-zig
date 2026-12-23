@@ -166,7 +166,7 @@ test "an answer that is almost right is wrong" {
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try T.expectEqual(@as(usize, 39), (try actions(a)).len);
+    try T.expectEqual(@as(usize, 52), (try actions(a)).len);
     for ([_][3][]const u8{
         .{ "cache/forget", "{\"ok\":true}", "" },
         .{ "profiler/clear", "{\"ok\":false}", "profiler/clear.ok is false, not yes" },

@@ -9,6 +9,7 @@ const mail_mod = @import("../mail/mail.zig");
 const cache_mod = @import("../cache/cache.zig");
 const env_mod = @import("../config/env.zig");
 const auth_mod = @import("../auth/auth.zig");
+const activity_mod = @import("../dev/activity.zig");
 
 pub var io: ?std.Io = null;
 pub var allocator: ?std.mem.Allocator = null;
@@ -23,6 +24,16 @@ var auth_ptr: std.atomic.Value(?*auth_mod.AuthManager) = .init(null);
 
 var mail_ptr: std.atomic.Value(?*mail_mod.Mailer) = .init(null);
 var cache_ptr: std.atomic.Value(?*cache_mod.Cache) = .init(null);
+var activity_ptr: std.atomic.Value(?*const activity_mod.Store) = .init(null);
+
+/// What keeps the last mails and runs for Studio: in the app's server and its commands in development, else null.
+pub fn activity() ?*const activity_mod.Store {
+    return activity_ptr.load(.acquire);
+}
+
+pub fn setActivity(p: ?*const activity_mod.Store) void {
+    activity_ptr.store(p, .release);
+}
 
 pub fn mailer() ?*mail_mod.Mailer {
     return mail_ptr.load(.acquire);

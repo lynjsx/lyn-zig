@@ -35,6 +35,7 @@ extern "c" fn sqlite3_column_text(s: *Stmt, i: c_int) ?[*]const u8;
 extern "c" fn sqlite3_column_bytes(s: *Stmt, i: c_int) c_int;
 extern "c" fn sqlite3_total_changes(db: *Db) c_int;
 extern "c" fn sqlite3_errmsg(db: *Db) [*:0]const u8;
+extern "c" fn sqlite3_errcode(db: *Db) c_int;
 extern "c" fn sqlite3_exec(db: *Db, sql: [*:0]const u8, cb: ?*const anyopaque, arg: ?*anyopaque, err: ?*?[*:0]u8) c_int;
 
 pub const max_rows = 200;
@@ -65,6 +66,8 @@ pub const Outcome = union(enum) {
     /// Not run at all: it isn't a read
     refused: []const u8,
     failed: []const u8,
+    /// Not the statement's fault: the database can't be read, or is locked. (`db.explain` says it too.)
+    broken: []const u8,
 };
 
 /// Pragmas that tell something, and those that need the name of a table or an index for it.
@@ -202,7 +205,7 @@ pub fn run(a: Allocator, conn: *Connection, sql: []const u8, opts: Options) !Out
         };
         if (rc != OK) {
             if (judge.why) |why| return .{ .refused = why };
-            return stopped(a, h, outside);
+            return stopped(a, conn, h, outside);
         }
         const s = stmt orelse break; // only spaces and comments are left
         rest = rest[@intFromPtr(tail) - @intFromPtr(rest.ptr) ..];
@@ -222,7 +225,7 @@ pub fn run(a: Allocator, conn: *Connection, sql: []const u8, opts: Options) !Out
                 undo(h, outside);
                 return .{ .failed = try std.fmt.allocPrint(a, "stopped after {d} seconds", .{opts.limit_ms / 1000}) };
             }
-            if (step != ROW) return stopped(a, h, outside);
+            if (step != ROW) return stopped(a, conn, h, outside);
             if (rows.items.len >= opts.max_rows) {
                 out.more = true;
                 break;
@@ -251,10 +254,12 @@ pub fn run(a: Allocator, conn: *Connection, sql: []const u8, opts: Options) !Out
     return .{ .ok = out };
 }
 
-fn stopped(a: Allocator, h: *Db, outside: bool) !Outcome {
+fn stopped(a: Allocator, conn: *const Connection, h: *Db, outside: bool) !Outcome {
     const why = try a.dupe(u8, std.mem.span(sqlite3_errmsg(h)));
+    const code = sqlite3_errcode(h);
     undo(h, outside);
-    return .{ .failed = why };
+    conn.noteFailure(code, why);
+    return if (db.isAboutDatabase(code)) .{ .broken = why } else .{ .failed = why };
 }
 
 /// Ends a transaction that a script began and left open.
@@ -301,6 +306,8 @@ pub const Table = struct {
     name: []const u8,
     rows: ?i64 = null,
     @"error": ?[]const u8 = null,
+    /// It is the database that can't be read, and `error` says why (as `db.explain(error.SqlStepFailed)` does)
+    broken: bool = false,
     columns: []const Column = &.{},
     /// Rows can be found by `rowid` (not in a view or a table WITHOUT ROWID)
     has_rowid: bool = true,
@@ -328,20 +335,19 @@ pub fn names(a: Allocator, conn: *Connection) ![]const []const u8 {
 pub fn table(a: Allocator, conn: *Connection, name: []const u8) !Table {
     var out: Table = .{ .name = name };
     const q = try quoted(a, name);
-    const info = switch (try run(a, conn, try std.fmt.allocPrint(a, "PRAGMA table_xinfo({s})", .{q}), .{ .max_rows = 2000 })) {
-        .ok => |x| x,
-        .refused, .failed => |why| {
-            out.@"error" = why;
-            return out;
-        },
-    };
-    const count = switch (try run(a, conn, try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM {s}", .{q}), .{})) {
-        .ok => |x| x,
-        .refused, .failed => |why| {
-            out.@"error" = why;
-            return out;
-        },
-    };
+    var answers: [2]Answer = undefined;
+    inline for (.{ "PRAGMA table_xinfo({s})", "SELECT count(*) AS n FROM {s}" }, &answers) |sql, *into| {
+        const outcome = try run(a, conn, try std.fmt.allocPrint(a, sql, .{q}), .{ .max_rows = 2000 });
+        switch (outcome) {
+            .ok => |x| into.* = x,
+            .refused, .failed, .broken => |why| {
+                out.@"error" = why;
+                out.broken = outcome == .broken;
+                return out;
+            },
+        }
+    }
+    const info, const count = answers;
     out.rows = if (count.rows.?[0].object.get("n")) |n| (if (n == .integer) n.integer else 0) else 0;
     var columns: std.ArrayList(Column) = .empty;
     for (info.rows.?) |r| {
@@ -359,7 +365,7 @@ pub fn table(a: Allocator, conn: *Connection, name: []const u8) !Table {
     out.columns = columns.items;
     out.has_rowid = switch (try run(a, conn, try std.fmt.allocPrint(a, "SELECT rowid FROM {s} LIMIT 0", .{q}), .{})) {
         .ok => true,
-        .refused, .failed => false,
+        .refused, .failed, .broken => false,
     };
     return out;
 }

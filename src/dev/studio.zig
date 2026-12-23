@@ -3,7 +3,10 @@
 //!
 //! It is only there in development, for requests of this computer (`security.devRequestRefusal`). What changes something
 //! needs a POST with `X-Lyn-Studio: 1` from Studio's own page. What fetches code from elsewhere needs the header too: an
-//! `<img>` of any page can send a GET. A demo runs that code, in a frame of Studio alone (`demo.zig`).
+//! `<img>` of any page can send a GET. So does what the app sent to people: events and mails. A demo runs that code, in a
+//! frame of Studio alone (`demo.zig`).
+//!
+//! What it only shows it leaves as it is: no table is made for it. Every message goes through `core/mask.zig`.
 const std = @import("std");
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
@@ -17,10 +20,14 @@ const inspect = @import("../db/inspect.zig");
 const queue_mod = @import("../queue/queue.zig");
 const cache_mod = @import("../cache/cache.zig");
 const live_mod = @import("../live/live.zig");
+const schedule_mod = @import("../schedule/schedule.zig");
 const auth_mod = @import("../auth/auth.zig");
 const sync = @import("../core/sync.zig");
 const trace = @import("../core/trace.zig");
 const files = @import("../core/files.zig");
+const mask = @import("../core/mask.zig");
+const texts = @import("../core/texts.zig");
+const rpc = @import("../http/rpc.zig");
 const project = @import("../compiler/project.zig");
 const codegen = @import("../compiler/codegen.zig");
 const directives = @import("../compiler/directives.zig");
@@ -32,6 +39,8 @@ const remote_mod = @import("../ui/remote.zig");
 const pages = @import("pages.zig");
 const people_mod = @import("people.zig");
 const demo = @import("demo.zig");
+const activity_mod = @import("activity.zig");
+const tasks_mod = @import("tasks.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -44,11 +53,19 @@ pub const Profiler = @import("profiler.zig").Profiler;
 const prefix = "/_lyn/studio";
 const no_db = "Database is not connected";
 
+/// Of the Live Hub page: events, and how much of a payload; channels, and among how many events those are looked for; how
+/// much can be sent.
+const most_events = 50;
+const most_shown = 8 * 1024;
+const most_channels = 200;
+const most_looked_at = 1000;
+const most_sent = 64 * 1024;
+
 /// What changes something: a POST of Studio's page
 const changes = [_][]const u8{
     "impersonation/start", "impersonation/stop", "env/reveal",   "db/query",    "migrations/run", "migrations/rollback", "queue/work",
     "queue/retry",         "queue/forget",       "cache/forget", "cache/flush", "profiler/clear", "ui/remote/install",   "ui/add",
-    "ui/crud",             "ui/export",          "ui/install",
+    "ui/crud",             "ui/export",          "ui/install",   "live/send",   "schedules/run",  "mail/clear",
 };
 
 pub const Studio = struct {
@@ -60,6 +77,11 @@ pub const Studio = struct {
     queue: ?*queue_mod.Queue = null,
     cache: ?*cache_mod.Cache = null,
     live: ?*live_mod.LiveHub = null,
+    scheduler: ?*schedule_mod.Scheduler = null,
+    /// Run now of the scheduled tasks
+    tasks: tasks_mod.Runs,
+    /// Where the last mails and runs are kept (`lynz serve` sets it)
+    activity: ?*const activity_mod.Store = null,
     split: ?*const split_mod.Split = null,
     people: people_mod.People = .{},
     /// Signs the cookie of who acts as an account
@@ -78,29 +100,43 @@ pub const Studio = struct {
     changing: sync.Mutex = .{},
 
     pub fn init(allocator: Allocator, app: *App, profiler: *Profiler) Studio {
-        return .{ .allocator = allocator, .app = app, .profiler = profiler, .remote = .init(allocator) };
+        return .{ .allocator = allocator, .app = app, .profiler = profiler, .remote = .init(allocator), .tasks = .{ .allocator = allocator } };
     }
 
+    /// Before the scheduler's: a task that somebody started here may still run.
     pub fn deinit(self: *Studio) void {
+        self.tasks.deinit();
         self.remote.deinit();
+    }
+
+    fn settings(self: *const Studio) mask.Settings {
+        return .{ .env = self.env, .environ = self.environ };
     }
 
     pub fn handleHttp(raw: ?*anyopaque, req: *Request) anyerror!Response {
         const self: *Studio = @ptrCast(@alignCast(raw.?));
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        var res = try self.respond(req, arena.allocator());
+        errdefer res.deinit();
+        if (res.getHeader("Cache-Control") == null) try res.setHeader("Cache-Control", "no-store");
+        return res;
+    }
+
+    fn respond(self: *Studio, req: *Request, a: Allocator) anyerror!Response {
         // Development only, and only for local requests (H-01, H-02). `App` never comes here in production.
         if (self.app.production or security.devRequestRefusalAs(req, self.names) != null) {
             return security.devRefusalResponseAs(req, self.names, "Lyn Studio is restricted to localhost in development mode");
         }
         if (!security.isOwnOrigin(req)) return problem(req, 403, "Cross-origin requests to Lyn Studio are not allowed");
+        // Somebody looks at Studio: mails and runs are kept for the next 24 hours
+        if (self.activity) |store| store.renew();
 
-        var arena = std.heap.ArenaAllocator.init(req.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
         const sub = if (std.mem.startsWith(u8, req.path, prefix)) req.path[prefix.len..] else "";
         if (sub.len == 0 or std.mem.eql(u8, sub, "/")) {
             var res = try Response.html(req.allocator, 200, try pages.studioPage(a));
             errdefer res.deinit();
-            for ([_][2][]const u8{ .{ "Cache-Control", "no-store" }, .{ "X-Content-Type-Options", "nosniff" }, .{ "X-Frame-Options", "DENY" }, .{ "Referrer-Policy", "no-referrer" } }) |h| try res.setHeader(h[0], h[1]);
+            for ([_][2][]const u8{ .{ "X-Content-Type-Options", "nosniff" }, .{ "X-Frame-Options", "DENY" }, .{ "Referrer-Policy", "no-referrer" } }) |h| try res.setHeader(h[0], h[1]);
             return res;
         }
         if (!std.mem.startsWith(u8, sub, "/api/")) return problem(req, 404, "Not Found");
@@ -112,12 +148,12 @@ pub const Studio = struct {
         const call: Call = .{ .s = self, .a = a, .req = req, .refusal = &refusal, .kit = kit };
         var res = call.answer(action) catch |err| blk: {
             if (err == error.OutOfMemory) return err;
-            const status, const message = if (err == error.Refused) .{ refusal.status, refusal.message } else .{ 500, try call.reasonOf(err) };
+            const status, const said = if (err == error.Refused) .{ refusal.status, refusal.message } else .{ 500, db_mod.explain(err) };
+            const message = try call.shown(said);
             break :blk if (is_demo) try Response.text(req.allocator, status, message) else try problem(req, status, message);
         };
         errdefer res.deinit();
         if (is_demo) for (demo.headers) |h| try res.setHeader(h[0], h[1]);
-        if (res.getHeader("Cache-Control") == null) try res.setHeader("Cache-Control", "no-store");
         return res;
     }
 };
@@ -130,7 +166,8 @@ pub fn actAs(raw: ?*anyopaque, req: *Request) void {
     defer arena.deinit();
     const a = arena.allocator();
     const id = people_mod.actingAs(a, self.secret, req, self.app.currentEpochSec()) orelse return;
-    if (self.people.known(a) and self.people.find(a, id) == null) return;
+    // (nor when it can't be looked up)
+    if ((self.people.known(a) catch return) and (self.people.find(a, id) catch return) == null) return;
     const kept = req.allocator.dupe(u8, id) catch return;
     if (req.acting_id) |old| req.allocator.free(old);
     req.acting_id = kept;
@@ -142,7 +179,7 @@ pub fn actAs(raw: ?*anyopaque, req: *Request) void {
 /// `Profiler.who`
 pub fn whoIs(raw: ?*anyopaque, a: Allocator, id: []const u8) ?Value {
     const people: *const people_mod.People = @ptrCast(@alignCast(raw.?));
-    return people_mod.toJson(a, people.find(a, id) orelse return null) catch null;
+    return people_mod.toJson(a, (people.find(a, id) catch return null) orelse return null) catch null;
 }
 
 fn problem(req: *const Request, status: u16, message: []const u8) !Response {
@@ -165,10 +202,18 @@ const Call = struct {
         return Response.jsonValue(self.req.allocator, 200, value);
     }
 
-    /// What went wrong, for the developer: the database says more than the name of an error.
-    fn reasonOf(self: Call, err: anyerror) ![]const u8 {
-        const said = if (self.s.db) |c| (if (err == error.SqliteError or err == error.QueryFailed) c.lastError() else "") else "";
-        return if (said.len > 0) self.a.dupe(u8, said) else @errorName(err);
+    /// A message as Studio shows it: without secrets, and not longer than somebody reads.
+    fn shown(self: Call, said: []const u8) ![]const u8 {
+        return mask.message(self.a, self.s.settings(), said);
+    }
+
+    fn shownIf(self: Call, said: ?[]const u8) !?[]const u8 {
+        return try self.shown(said orelse return null);
+    }
+
+    /// The same of a job, whole: what it says may be long, and is looked at for its end.
+    fn ofJob(self: Call, said: []const u8) !?[]const u8 {
+        return if (said.len > 0) try mask.secrets(self.a, self.s.settings(), said) else null;
     }
 
     fn answer(self: Call, action: []const u8) anyerror!Response {
@@ -188,7 +233,8 @@ const Call = struct {
             .{ "db/tables", dbTables },          .{ "db/rows", dbRows },          .{ "migrations", migrations },
             .{ "queue", jobs },                  .{ "cache", cached },            .{ "profiler", profiled },
             .{ "ui/catalog", uiCatalog },        .{ "ui/remote", uiRemote },      .{ "ui/remote/preview", uiRemotePreview },
-            .{ "ui/remote/demo", uiRemoteDemo }, .{ "diagnostics", diagnostics }, .{ "live", liveChannels },
+            .{ "ui/remote/demo", uiRemoteDemo }, .{ "diagnostics", diagnostics }, .{ "live", live },
+            .{ "schedules", schedules },         .{ "mail", mails },              .{ "mail/message", mail },
         };
         inline for (reads) |r| if (std.mem.eql(u8, action, r[0])) return r[1](self);
         return self.no(404, "Unknown studio endpoint", .{});
@@ -219,8 +265,8 @@ const Call = struct {
             return self.ok(.{ .key = key, .value = value });
         }
         if (is(action, "db/query")) return self.dbQuery(body);
-        if (is(action, "migrations/run")) return self.migrate(true);
-        if (is(action, "migrations/rollback")) return self.migrate(false);
+        if (is(action, "migrations/run")) return self.migrate(true, body);
+        if (is(action, "migrations/rollback")) return self.migrate(false, body);
         if (std.mem.startsWith(u8, action, "queue/")) return self.queueDo(action["queue/".len..], body);
         if (is(action, "cache/forget")) {
             const key = try body.raw("key");
@@ -237,6 +283,12 @@ const Call = struct {
         }
         if (is(action, "profiler/clear")) {
             self.s.profiler.clear();
+            return self.ok(.{ .ok = true });
+        }
+        if (is(action, "live/send")) return self.sendEvent(body);
+        if (is(action, "schedules/run")) return self.runTask(body);
+        if (is(action, "mail/clear")) {
+            if (self.s.activity) |store| store.clearMails();
             return self.ok(.{ .ok = true });
         }
         if (is(action, "ui/remote/install")) return self.uiRemoteInstall(body);
@@ -272,14 +324,15 @@ const Call = struct {
         const EnvRow = struct { key: []const u8, value: []const u8, masked: bool };
         var env: std.ArrayList(EnvRow) = .empty;
         if (s.env) |e| for (e.vars.keys(), e.vars.values()) |key, value| {
-            const shown = try env_mod.Env.partlyMaskedValue(self.a, key, value);
-            try env.append(self.a, .{ .key = key, .value = shown.value, .masked = shown.masked });
+            const masked = try env_mod.Env.partlyMaskedValue(self.a, key, value);
+            try env.append(self.a, .{ .key = key, .value = masked.value, .masked = masked.masked });
         };
         const seen = s.profiler.counts();
         const root = std.Io.Dir.cwd().realPathFileAlloc(self.kit.io, s.project_dir, self.a) catch s.project_dir;
         const last = files.read(self.a, self.kit.io, try self.kit.path(try std.fmt.allocPrint(self.a, "{s}/{s}", .{ scan.config.cache_dir, compile_file })), 4096) catch "";
         const compiled: Value = if (std.json.parseFromSliceLeaky(LastCompile, self.a, last, .{})) |_| try std.json.parseFromSliceLeaky(Value, self.a, last, .{}) else |_| .null;
-        const driver: ?[]const u8 = if (s.db != null) "sqlite" else null;
+        // Studio asks for this first, and shows nothing without it: also when the database is away
+        const tables: ?usize = if (s.db) |c| (if (inspect.names(self.a, c)) |all| all.len else |err| if (err == error.OutOfMemory) return err else null) else null;
         return self.ok(.{
             .root = root,
             .navigation = scan.config.navigation,
@@ -290,9 +343,9 @@ const Call = struct {
             .pagesCount = page_count,
             .endpointsCount = s.app.routes.routes.items.len - page_count,
             .serverFunctionsCount = s.app.rpc.entries.count(),
-            .dbConnected = s.db != null,
-            .dbDriver = driver,
-            .tablesCount = if (s.db) |c| (try inspect.names(self.a, c)).len else 0,
+            .dbConnected = tables != null,
+            .dbDriver = @as(?[]const u8, if (s.db != null) "sqlite" else null),
+            .tablesCount = tables orelse 0,
             .recentRequests = seen.requests,
             .recentErrors = seen.errors,
             .lastCompile = compiled,
@@ -425,7 +478,7 @@ const Call = struct {
     const Identity = struct { currentUser: Value, isImpersonating: bool, impersonatorId: ?[]const u8 };
 
     fn person(self: Call, id: ?[]const u8) !Value {
-        const p = self.s.people.find(self.a, id orelse return .null) orelse people_mod.Account{ .id = id.? };
+        const p = try self.s.people.find(self.a, id orelse return .null) orelse people_mod.Account{ .id = id.? };
         return people_mod.toJson(self.a, p);
     }
 
@@ -441,7 +494,7 @@ const Call = struct {
 
     fn impersonation(self: Call) anyerror!Response {
         var accounts: std.ArrayList(Value) = .empty;
-        for (self.s.people.accounts(self.a, 50)) |p| try accounts.append(self.a, try people_mod.toJson(self.a, p));
+        for (try self.s.people.accounts(self.a, 50)) |p| try accounts.append(self.a, try people_mod.toJson(self.a, p));
         const now = try self.identity();
         return self.ok(.{ .currentUser = now.currentUser, .isImpersonating = now.isImpersonating, .impersonatorId = now.impersonatorId, .accounts = accounts.items });
     }
@@ -451,9 +504,9 @@ const Call = struct {
         const email = try body.text("email");
         if (id.len == 0 and email.len == 0) return self.no(400, "Specify an account id or email to impersonate", .{});
         if (self.s.secret.len == 0) return self.no(409, "This app has no key to sign with, so Studio can't act as an account of it", .{});
-        const found = if (id.len > 0) self.s.people.find(self.a, id) else self.s.people.findByEmail(self.a, email);
+        const found = try if (id.len > 0) self.s.people.find(self.a, id) else self.s.people.findByEmail(self.a, email);
         // (an app that doesn't list its accounts knows what the id is)
-        const free = id.len > 0 and id.len <= 200 and !self.s.people.known(self.a) and for (id) |c| {
+        const free = id.len > 0 and id.len <= 200 and !try self.s.people.known(self.a) and for (id) |c| {
             if (std.ascii.isControl(c)) break false;
         } else true;
         const target = if (found) |p| p.id else if (free) id else return self.no(404, "There is no account \"{s}\"", .{if (id.len > 0) id else email});
@@ -476,7 +529,22 @@ const Call = struct {
         return self.s.db orelse self.no(400, no_db, .{});
     }
 
+    /// The app has one database, which is called `default`.
+    fn isDefault(self: Call, name: []const u8) !void {
+        if (name.len == 0 or std.mem.eql(u8, name, "default")) return;
+        return self.no(404, "No connection is called \"{s}\"", .{try texts.short(self.a, name, 100)});
+    }
+
+    /// A parameter of the address, exactly as it was sent. A list (`?id[]=...`) isn't "none".
+    fn asked(self: Call, name: []const u8) ![]const u8 {
+        for (self.req.query_pairs.items) |pair| {
+            if (pair[0].len > name.len and pair[0][name.len] == '[' and std.mem.startsWith(u8, pair[0], name)) return self.no(422, "\"{s}\" must be text", .{name});
+        }
+        return self.req.query(name) orelse "";
+    }
+
     fn dbTables(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
         const conn = self.s.db orelse return self.ok(.{ .connected = false, .tables = &[_]Value{} });
         var tables: std.ArrayList(Value) = .empty;
         for (try inspect.names(self.a, conn)) |name| {
@@ -484,7 +552,7 @@ const Call = struct {
             var row: std.json.ObjectMap = .empty;
             try row.put(self.a, "name", .{ .string = t.name });
             try row.put(self.a, "rows", if (t.rows) |n| .{ .integer = n } else .null);
-            if (t.@"error") |why| try row.put(self.a, "error", .{ .string = why });
+            if (t.@"error") |why| try row.put(self.a, "error", .{ .string = try self.shown(why) });
             try row.put(self.a, "columns", try self.valueOf(t.columns));
             try tables.append(self.a, .{ .object = row });
         }
@@ -492,10 +560,11 @@ const Call = struct {
     }
 
     fn valueOf(self: Call, v: anytype) !Value {
-        return std.json.parseFromSliceLeaky(Value, self.a, try @import("../http/rpc.zig").encodeValue(self.a, v), .{});
+        return std.json.parseFromSliceLeaky(Value, self.a, try rpc.encodeValue(self.a, v), .{});
     }
 
     fn dbRows(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
         const conn = try self.needDb();
         const name = self.req.query("table") orelse "";
         for (try inspect.names(self.a, conn)) |n| {
@@ -508,7 +577,7 @@ const Call = struct {
         const total: usize = @intCast(t.rows orelse 0);
         const rows = switch (try inspect.page(self.a, conn, &t, (page - 1) * per, per)) {
             .ok => |x| x.rows orelse &.{},
-            .refused, .failed => |why| return self.no(500, "{s}", .{why}),
+            .refused, .failed, .broken => |why| return self.no(500, "{s}", .{why}),
         };
         const last = @max(1, (total + per - 1) / per);
         return self.ok(.{ .items = rows, .total = total, .page = page, .perPage = per, .lastPage = last, .hasMore = page < last, .columns = t.columns });
@@ -521,6 +590,7 @@ const Call = struct {
     }
 
     fn dbQuery(self: Call, body: Fields) anyerror!Response {
+        try self.isDefault(try body.raw("connection"));
         const conn = try self.needDb();
         const sql = try body.text("sql");
         const writes = try body.flag("allowWrite");
@@ -529,6 +599,7 @@ const Call = struct {
             .ok => |x| x,
             .refused => |why| return self.no(403, "Not run, because {s}. To run it anyway, enable \"Allow write queries\"", .{why}),
             .failed => |why| return self.no(422, "{s}", .{why}),
+            .broken => |why| return self.no(500, "{s}", .{why}),
         };
         const ms = hundredths(@as(f64, @floatFromInt(done.duration_us)) / 1000);
         if (done.rows) |rows| return self.ok(.{ .type = "select", .rows = rows, .count = rows.len, .durationMs = ms });
@@ -552,12 +623,14 @@ const Call = struct {
     }
 
     fn migrations(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
         const conn = self.s.db orelse return self.ok(.{ .connected = false, .migrations = &[_]Value{} });
         var it = try self.migrator(conn);
         return self.ok(.{ .connected = true, .directory = it.dir, .migrations = try self.states(&it.m) });
     }
 
-    fn migrate(self: Call, up: bool) anyerror!Response {
+    fn migrate(self: Call, up: bool, body: Fields) anyerror!Response {
+        try self.isDefault(try body.raw("connection"));
         const conn = try self.needDb();
         var it = try self.migrator(conn);
         _ = (if (up) it.m.migrate() else it.m.rollback(1)) catch |err| {
@@ -565,7 +638,7 @@ const Call = struct {
             const why = switch (err) {
                 error.MigrationMissing => "its file isn't there any more",
                 error.MigrationNotReversible => "it has no \"-- down\" part",
-                else => try self.a.dupe(u8, conn.lastError()),
+                else => try self.a.dupe(u8, db_mod.explain(err)),
             };
             return self.no(500, "The migration {s} failed: {s}", .{ it.m.failed orelse "that ran last", why });
         };
@@ -579,7 +652,7 @@ const Call = struct {
 
     fn stats(self: Call) !Value {
         const q = self.s.queue.?;
-        const n = q.statsOf(null, self.s.app.currentEpochSec());
+        const n = try q.countsOf(null, self.s.app.currentEpochSec());
         var o: std.json.ObjectMap = .empty;
         for ([_][]const u8{ "pending", "delayed", "reserved", "failed" }, [_]usize{ n.pending, n.delayed, n.running, n.failed }) |k, v| try o.put(self.a, k, .{ .integer = @intCast(v) });
         var by: std.json.ObjectMap = .empty;
@@ -588,10 +661,11 @@ const Call = struct {
         return .{ .object = o };
     }
 
-    /// The JSON of a job, or its text when it is none.
-    fn parsed(self: Call, text: ?[]const u8) Value {
+    /// The JSON of a job, or its text when it is none that can be sent on. (100: it stands inside of the answer.)
+    fn parsed(self: Call, text: ?[]const u8) !Value {
         const t = text orelse return .null;
-        return inspect.exact(self.a, std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t }) catch .{ .string = t };
+        if (!try rpc.isSendable(self.a, t, 100)) return .{ .string = t };
+        return inspect.exact(self.a, std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t });
     }
 
     fn jobs(self: Call) anyerror!Response {
@@ -603,19 +677,14 @@ const Call = struct {
         var waiting: std.ArrayList(Job) = .empty;
         var failed: std.ArrayList(Failed) = .empty;
         var progress: std.ArrayList(Progress) = .empty;
-        const text = struct {
-            fn f(t: []const u8) ?[]const u8 {
-                return if (t.len > 0) t else null;
-            }
-        }.f;
-        for (try q.listJobs(self.a, .waiting, 50)) |j| try waiting.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = self.parsed(j.payload_json), .attempts = j.attempts, .maxAttempts = j.max_attempts, .priority = j.priority, .availableAt = j.available_at, .reservedAt = j.reserved_at, .reservedBy = j.reserved_by, .uniqueKey = j.unique_key, .lastError = text(j.last_error), .createdAt = j.created_at });
-        for (try q.listJobs(self.a, .failed, 50)) |j| try failed.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = j.payload_json, .attempts = j.attempts, .exception_class = "error", .error_message = j.last_error, .failed_at = j.updated_at });
-        for (try q.listJobs(self.a, .progress, 25)) |j| try progress.append(self.a, .{ .jobId = j.id, .queue = j.queue, .name = j.name, .status = @tagName(j.status), .progress = j.percent, .message = j.message, .result = self.parsed(j.result_json), .@"error" = text(j.last_error), .updatedAt = j.updated_at });
+        for (try q.listJobs(self.a, .waiting, 50)) |j| try waiting.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = try self.parsed(j.payload_json), .attempts = j.attempts, .maxAttempts = j.max_attempts, .priority = j.priority, .availableAt = j.available_at, .reservedAt = j.reserved_at, .reservedBy = j.reserved_by, .uniqueKey = j.unique_key, .lastError = try self.ofJob(j.last_error), .createdAt = j.created_at });
+        for (try q.listJobs(self.a, .failed, 50)) |j| try failed.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = j.payload_json, .attempts = j.attempts, .exception_class = "error", .error_message = try self.ofJob(j.last_error) orelse "", .failed_at = j.updated_at });
+        for (try q.listJobs(self.a, .progress, 25)) |j| try progress.append(self.a, .{ .jobId = j.id, .queue = j.queue, .name = j.name, .status = @tagName(j.status), .progress = j.percent, .message = try self.ofJob(j.message) orelse "", .result = try self.parsed(j.result_json), .@"error" = try self.ofJob(j.last_error), .updatedAt = j.updated_at });
         return self.ok(.{ .connected = true, .initialized = true, .stats = try self.stats(), .jobs = waiting.items, .failed = failed.items, .progress = progress.items });
     }
 
     fn queueDo(self: Call, what: []const u8, body: Fields) anyerror!Response {
-        const q = self.s.queue orelse return self.no(400, "The app has no job queue", .{});
+        const q = self.s.queue orelse return self.no(400, no_db, .{});
         const now = self.s.app.currentEpochSec();
         if (std.mem.eql(u8, what, "work")) {
             const most = try body.number("maxJobs", 25, 1, 100);
@@ -635,7 +704,7 @@ const Call = struct {
         if (!all and id == null) return self.no(400, "Specify a failed job id or all=true", .{});
         const row: ?u64 = if (all) null else if (fields_mod.rowId(id.?)) |n| @intCast(n) else return self.no(404, "There is no failed job {s}", .{id.?});
         const retry = std.mem.eql(u8, what, "retry");
-        const n = if (retry) q.retryFailed(row, now) else try q.forgetFailed(row);
+        const n = if (retry) try q.runAgain(row, now) else try q.forgetFailed(row);
         if (row != null and n == 0) return self.no(404, "There is no failed job {s}", .{id.?});
         if (!retry) return self.ok(.{ .ok = true, .removed = n, .stats = try self.stats() });
         if (all) return self.ok(.{ .ok = true, .retried = n, .stats = try self.stats() });
@@ -652,7 +721,8 @@ const Call = struct {
             listed = items != null;
             if (items) |all| for (all) |i| try rows.append(self.a, .{ .key = i.key, .bytes = i.bytes, .expiresAt = i.expires_at });
         } else |err| {
-            why = if (err == error.NoDatabase) "CACHE_STORE is database, and the app has none" else try self.reasonOf(err);
+            if (err == error.OutOfMemory) return err;
+            why = if (err == error.NoDatabase) "CACHE_STORE is database, and the app has none" else try self.shown(db_mod.explain(err));
         };
         return self.ok(.{ .store = if (self.s.cache) |c| c.storeName() else "None", .listed = listed, .entries = rows.items, .now = self.s.app.currentEpochSec(), .@"error" = why });
     }
@@ -661,12 +731,125 @@ const Call = struct {
         return Response.jsonRaw(self.req.allocator, 200, try self.s.profiler.toJson(self.a));
     }
 
-    /// (Studio's page has no view of the live channels; this is for whoever debugs them.)
-    fn liveChannels(self: Call) anyerror!Response {
-        const lv = self.s.live orelse return self.ok(.{ .channels = &[_][]const u8{} });
-        lv.mu.lock();
-        defer lv.mu.unlock();
-        return self.ok(.{ .channels = lv.versions.keys() });
+    // --- Activity -----------------------------------------------------------------------------------------------------------
+
+    /// The channels that pages can follow, and the last event of each. What the app sends is for people, so only Studio's
+    /// page gets it.
+    fn live(self: Call) anyerror!Response {
+        try self.isStudios();
+        const Channel = struct { name: []const u8, pattern: bool, subscribers: ?usize = null };
+        const Event = struct { id: u64, channel: []const u8, event: ?[]const u8 = null, payload: []const u8, createdAt: ?i64 };
+        var channels: std.ArrayList(Channel) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var events: std.ArrayList(Event) = .empty;
+        var why: ?[]const u8 = null;
+        const hub = self.s.live;
+        const shared = if (hub) |h| h.shared != null else false;
+        if (hub) |h| {
+            for (h.rules.items) |rule| if (!(try seen.getOrPut(self.a, rule.pattern)).found_existing) {
+                try channels.append(self.a, .{ .name = rule.pattern, .pattern = live_mod.isPattern(rule.pattern) });
+            };
+            if (self.recent(h)) |all| {
+                for (all[0]) |e| try events.append(self.a, .{ .id = e.seq, .channel = e.channel, .payload = e.payload, .createdAt = e.at });
+                for (all[1]) |e| if (!(try seen.getOrPut(self.a, e.channel)).found_existing) try channels.append(self.a, .{ .name = e.channel, .pattern = false });
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                why = try self.shown(db_mod.explain(err));
+            }
+        }
+        return self.ok(.{
+            .transport = @as([]const u8, if (shared) "database" else "memory"),
+            .scope = @as([]const u8, if (shared) "shared" else "process"),
+            .history = "latest",
+            .payloads = true,
+            .@"error" = why,
+            .channels = channels.items[0..@min(channels.items.len, most_channels)],
+            .events = @as(?[]const Event, if (why == null) events.items else null),
+        });
+    }
+
+    /// The events to show, and those with the names of the channels.
+    fn recent(self: Call, hub: *live_mod.LiveHub) ![2][]const live_mod.LiveHub.Kept {
+        const first = try hub.newest(self.a, most_events, most_shown);
+        return .{ first, if (first.len < most_events) first else try hub.newest(self.a, most_looked_at, 0) };
+    }
+
+    /// Sends an event as the app does: `hub.notify`.
+    fn sendEvent(self: Call, body: Fields) anyerror!Response {
+        const channel = try body.text("channel");
+        const text = try body.raw("payload");
+        if (channel.len == 0) return self.no(400, "A channel is required", .{});
+        if (live_mod.isPattern(channel)) return self.no(422, "\"{s}\" stands for many channels: write the name of one", .{try texts.short(self.a, channel, 100)});
+        if (std.mem.indexOfScalar(u8, channel, 0) != null) return self.no(422, "A channel's name has no NUL in it", .{});
+        if (text.len > most_sent) return self.no(422, "\"payload\" is longer than 64 KiB", .{});
+        const payload = if (std.mem.trim(u8, text, " \t\r\n").len == 0) "null" else text;
+        if (!try live_mod.isPayload(self.a, payload)) return self.no(422, "\"payload\" isn't valid JSON", .{});
+        const hub = self.s.live orelse return self.no(409, "This app has no live channels", .{});
+        try hub.notify(channel, payload);
+        return self.ok(.{ .ok = true, .registered = hub.isRegistered(channel) });
+    }
+
+    /// Where a task is among the app's, and its name: another task that takes its place isn't found by it.
+    fn taskId(self: Call, i: usize, t: *const schedule_mod.ScheduledTask) ![]const u8 {
+        return std.fmt.allocPrint(self.a, "{d}:{s}", .{ i, try texts.utf8(self.a, t.name) });
+    }
+
+    fn schedules(self: Call) anyerror!Response {
+        const Row = struct { id: []const u8, name: []const u8, description: ?[]const u8, expression: []const u8, timezone: []const u8 = "UTC", problem: ?[]const u8, nextRun: ?i64, running: bool, lastRun: ?activity_mod.Last };
+        var rows: std.ArrayList(Row) = .empty;
+        const store = self.s.activity;
+        if (self.s.scheduler) |s| {
+            const known: std.StringArrayHashMapUnmanaged(activity_mod.Known) = if (store) |x| try x.runs(self.a) else .empty;
+            const now = self.s.app.currentEpochSec();
+            for (s.tasks.items, try s.keys(self.a), 0..) |t, *key, i| {
+                const cron: schedule_mod.CronExpression = .{ .expr = t.cron };
+                const of = known.get(key) orelse activity_mod.Known{};
+                const here = try s.stateOf(self.a, t);
+                var last = of.last orelse here.last;
+                if (last) |*x| x.@"error" = try self.shownIf(x.@"error");
+                try rows.append(self.a, .{
+                    .id = try self.taskId(i, t),
+                    .name = t.name,
+                    .description = if (t.description.len > 0) t.description else null,
+                    .expression = t.cron,
+                    .problem = if (cron.valid()) null else try self.shown(try std.fmt.allocPrint(self.a, "\"{s}\" is no cron expression (minute hour day month weekday)", .{t.cron})),
+                    .nextRun = cron.next(now),
+                    .running = of.running or here.running or self.s.tasks.isGoing(t),
+                    .lastRun = last,
+                });
+            }
+        }
+        return self.ok(.{ .scope = @as([]const u8, if (store != null) "shared" else "process"), .tasks = rows.items });
+    }
+
+    /// Runs one task now, as the scheduler's command would.
+    fn runTask(self: Call, body: Fields) anyerror!Response {
+        const id = try body.id("id") orelse return self.no(400, "An id is required", .{});
+        const s = self.s.scheduler orelse return self.no(404, "No task has this id", .{});
+        const t = for (s.tasks.items, 0..) |t, i| {
+            if (std.mem.eql(u8, try self.taskId(i, t), id)) break t;
+        } else return self.no(404, "No task has this id", .{});
+        var answer_ = try self.s.tasks.now(self.a, self.kit.io, s, t);
+        answer_.@"error" = try self.shownIf(answer_.@"error");
+        return self.ok(answer_);
+    }
+
+    fn mails(self: Call) anyerror!Response {
+        try self.isStudios();
+        const store = self.s.activity orelse return self.ok(.{ .scope = "process", .messages = &[_]activity_mod.Summary{} });
+        return self.ok(.{ .scope = "shared", .messages = try store.mails(self.a) });
+    }
+
+    fn mail(self: Call) anyerror!Response {
+        try self.isStudios();
+        const id = try self.asked("id");
+        if (id.len == 0) return self.no(400, "An id is required", .{});
+        const m = (if (self.s.activity) |store| try store.mail(self.a, id) else null) orelse return self.no(404, "This mail is no longer kept", .{});
+        var out: std.json.ObjectMap = .empty;
+        try out.put(self.a, "id", .{ .string = id });
+        const all = try self.valueOf(m);
+        for (all.object.keys(), all.object.values()) |k, v| try out.put(self.a, k, v);
+        return self.ok(Value{ .object = out });
     }
 
     // --- UI kit -------------------------------------------------------------------------------------------------------------
@@ -689,7 +872,9 @@ const Call = struct {
         var rows: std.ArrayList(Row) = .empty;
         for (uikit.BUILTINS) |b| try rows.append(self.a, .{ .name = b.name, .version = b.version, .category = b.category, .description = b.summary, .tags = b.tags, .installed = try self.kit.isInstalled(&cfg, b.name) });
         var tables: std.ArrayList([]const u8) = .empty;
-        if (self.s.db) |c| for (try inspect.names(self.a, c)) |n| if (!std.mem.startsWith(u8, n, "_lyn_")) try tables.append(self.a, n);
+        // (only offered for a page of rows: components can be added while the database is away)
+        const names: []const []const u8 = if (self.s.db) |c| inspect.names(self.a, c) catch |err| (if (err == error.OutOfMemory) return err else &.{}) else &.{};
+        for (names) |n| if (!std.mem.startsWith(u8, n, "_lyn_")) try tables.append(self.a, n);
         // (a component is found by its name, wherever its file is: there is no namespace)
         return self.ok(.{ .catalog = rows.items, .componentsDir = cfg.components_dir, .componentsNamespace = "", .tables = tables.items, .files = try self.sources(&cfg) });
     }
@@ -767,13 +952,29 @@ const Call = struct {
         return self.ok(.{ .ok = true, .bundle = try self.kit.exportOf(file, about) });
     }
 
+    /// What the compiler says of the project's files as they are now, and which files it looked at.
     fn diagnostics(self: Call) anyerror!Response {
-        const Row = struct { message: []const u8, file: []const u8, line: usize, column: usize };
+        const Row = struct { message: []const u8, file: []const u8, line: usize, column: usize, severity: []const u8 = "error" };
+        const Checked = struct { file: []const u8, errors: usize = 0, warnings: usize = 0 };
         const scan = try project.ProjectScan.scan(self.a, self.kit.io, self.s.project_dir);
         var rows: std.ArrayList(Row) = .empty;
         for (scan.config.problems.items) |p| try rows.append(self.a, .{ .message = p.message, .file = "lyn.json", .line = 1, .column = 1 });
-        for (scan.diagnostics.items) |d| try rows.append(self.a, .{ .message = d.message, .file = d.file, .line = d.line, .column = d.col });
-        return self.ok(.{ .files = scan.files.items.len, .problems = rows.items });
+        for (scan.diagnostics.items) |d| try rows.append(self.a, .{ .message = d.message, .file = d.file, .line = d.line, .column = d.col, .severity = if (d.severity == .err) "error" else "warning" });
+        var checked: std.StringArrayHashMapUnmanaged(Checked) = .empty;
+        for (scan.files.items) |*f| try checked.put(self.a, f.source_path, .{ .file = f.source_path });
+        for (rows.items) |r| if (r.file.len > 0) {
+            // (also one that is no component: lyn.json)
+            const of = try checked.getOrPutValue(self.a, r.file, .{ .file = r.file });
+            if (std.mem.eql(u8, r.severity, "error")) of.value_ptr.errors += 1 else of.value_ptr.warnings += 1;
+        };
+        std.mem.sort(Checked, checked.values(), {}, struct {
+            fn before(_: void, x: Checked, y: Checked) bool {
+                if (x.errors != y.errors) return x.errors > y.errors;
+                if (x.warnings != y.warnings) return x.warnings > y.warnings;
+                return std.mem.lessThan(u8, x.file, y.file);
+            }
+        }.before);
+        return self.ok(.{ .files = scan.files.items.len, .checked = checked.values(), .problems = rows.items });
     }
 };
 
@@ -845,4 +1046,5 @@ pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name_raw: []const u8
 
 test {
     _ = @import("studio_tests.zig");
+    _ = @import("studio_activity_tests.zig");
 }

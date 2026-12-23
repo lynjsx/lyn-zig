@@ -19,11 +19,13 @@ pub const login_html = @embedFile("ui/admin-login.html");
 pub const forbidden_html = @embedFile("ui/admin-forbidden.html");
 const admin_docs = @embedFile("admin-docs.json");
 
-/// Every section of Studio (tab.section). The page hides those that a port leaves out.
+/// The sections of Studio (tab.section) that this port has. The page hides the others: an app has one database here
+/// (`db.connections`), and there are no workflows or traces.
 pub const studio_features = [_][]const u8{
-    "overview.summary", "overview.env",       "overview.cache", "routes.pages", "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
-    "graph",            "auth.impersonation", "auth.matrix",    "auth.global",  "auth.builtin",     "db.tables",  "db.sql",          "db.migrations",
-    "db.queue",         "ui.catalog",         "ui.remote",      "ui.crud",      "ui.export",        "ui.install", "profiler",        "diagnostics",
+    "overview.summary", "overview.env",       "overview.cache",     "routes.pages",      "routes.endpoints", "routes.rpc", "routes.services", "routes.playground",
+    "graph",            "auth.impersonation", "auth.matrix",        "auth.global",       "auth.builtin",     "db.tables",  "db.sql",          "db.migrations",
+    "db.queue",         "activity.live",      "activity.schedules", "activity.mail",     "ui.catalog",       "ui.remote",  "ui.crud",         "ui.export",
+    "ui.install",       "profiler",           "diagnostics",        "diagnostics.files",
 };
 
 pub const admin_features = [_][]const u8{ "groups", "login", "devLogin", "rbac", "rbac.inspect", "docs", "csv.import", "csv.export" };
@@ -155,6 +157,11 @@ pub const StudioText = struct {
     dbNotConnected: []const u8 = "No database connected. Set <code>\"database\": \"database/app.sqlite\"</code> in lyn.json or <code>DB_PATH</code> in .env, or call <code>s.useDb(conn)</code> in app/boot.zig.",
     queueEmpty: []const u8 = "No active or delayed jobs in queue. Dispatch jobs with <code>lyn.queue.dispatch(allocator, \"send_email\", .{ .to = email }, .{})</code>.",
     queueProgressEmpty: []const u8 = "No tracked progress yet. Call <code>job.progress(40, \"Half way\", null)</code> inside a job handler.",
+    liveEmpty: []const u8 = "No channels. Pages may follow one after <code>try s.live.channel(\"orders\", null, null);</code> in app/boot.zig, or with <code>lyn.live(\"orders\", load())</code> in a component.",
+    liveEventsEmpty: []const u8 = "No events yet. The app sends one with <code>try lyn.live.notify(\"orders\", \"{\\\"id\\\":1}\");</code>. The newest of each channel is kept.",
+    schedulesEmpty: []const u8 = "No scheduled tasks. Add one with <code>_ = try s.scheduler.call(\"clean-up\", \"0 3 * * *\", cleanUp, null);</code> in app/boot.zig.",
+    schedulesNote: []const u8 = "Due tasks run while <code>lynz schedule:work</code> runs, when cron calls <code>lynz schedule:run</code> every minute, or in the server itself with <code>lynz serve --work</code>. Times are UTC. Run now runs a task in a process of its own: <code>noOverlap()</code> keeps it from running beside one of the scheduler's only in an app with a database, or when the server itself runs the tasks.",
+    mailEmpty: []const u8 = "No mail yet. Mail sent with <code>try lyn.mail.send(.{ .to = \"ann@example.com\", .subject = \"Hello\", .text_body = \"Welcome\" });</code> shows here; queued mail does once <code>lynz queue:work</code> has sent it.",
     crudAuthLabel: []const u8 = "Protect with <code>//lyn:auth</code>",
     bundlePlaceholder: []const u8 = "{\"schema\":\"lyn-ui/v1\",\"name\":\"MyCard\",\"source\":\"const lyn = @import(\\\"lyn\\\"); ...\"}",
 };
@@ -219,11 +226,11 @@ const T = std.testing;
 
 /// Of lyn-php's files, in the same order as `pages`: a copy that was edited here, or that is older, fails.
 pub const hashes = [_][]const u8{
-    "04cc6107cf1c3238d978b1d9bfcdb471a52253e23639d1922503d72c4b33a1e2",
-    "69291bbca5b3c031b65b1c10d7aaad0e07db6b8586d3515fb286b7e72dd87d3c",
-    "9db13d259400e20d6bf354fabc84efa76c0f2383d833af903db3b1ad12124925",
-    "6bf88d207a20a44813e0b7640e2326c5bbe7a8d5819b4a17a820387a6501e530",
-    "c0b658c5f8856905640bf945a088e5dd4a6d3075995d7f436e794ab0940e8bcc",
+    "1af507295f019ce5d2013dccbcea52c4df0565350ab44c1b7bfd67b395355c7c",
+    "7fa92d536a4584e9d39c6a51505d993c2cf44e47338fc7f1133c532c4e035125",
+    "f9b534977f4673dbffa9e72bfd425f4fba7b3fb0e84acf7d586c30bf368269ec",
+    "5220f7b6c6574481085bf999c6433bf12d7172de22af5c00d9eecd8f4c4ddc14",
+    "0bed1b8ecdfe8ff33415ce8d042afc007ca486075eadeed1a5bd02b8ab32e16a",
 };
 const files = [_][]const u8{ studio_html, graph_js, admin_html, login_html, forbidden_html };
 
@@ -299,7 +306,7 @@ test "every text and every section of the docs is there" {
         }
     }
     inline for (.{ StudioText{}, AdminText{} }) |t| inline for (@typeInfo(@TypeOf(t)).@"struct".field_names) |f| try T.expect(@field(t, f).len > 0);
-    try T.expectEqual(@as(usize, 24), studio_features.len);
+    try T.expectEqual(@as(usize, 28), studio_features.len);
     const f: Framework = .{};
     for (f.keywords) |k| for (k) |c| try T.expect(std.ascii.isAlphanumeric(c) or c == '_');
 }

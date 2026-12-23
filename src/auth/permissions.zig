@@ -58,6 +58,9 @@ pub const UserGroup = struct {
 
 /// Safe to use from all request threads: every method takes `mu`. Code that reads `defs`, `roles`, `groups` or
 /// `user_roles` itself while requests are served does so between `lock()` and `unlock()`, calling no methods there.
+///
+/// With a database, a change is saved first, all of it or nothing, and only then counts here: when it can't be saved,
+/// nothing changes. No lock is held while it is saved.
 pub const Permissions = struct {
     allocator: std.mem.Allocator,
     mu: sync_mod.Mutex = .{},
@@ -121,10 +124,15 @@ pub const Permissions = struct {
     }
 
     /// Reads the roles, groups and assignments that the database has (after `attachDb`), so that what was set in the
-    /// Admin Console is there after a restart. What was set in code before stays.
+    /// Admin Console is there after a restart. What was set in code before stays. A row for a role or a group that isn't
+    /// there (of an earlier version, or written by hand) counts for nobody.
     pub fn loadDb(self: *Permissions) !void {
         const conn = self.db orelse return error.NoDatabase;
         try self.ensureTables();
+        try self.load(conn);
+    }
+
+    fn load(self: *Permissions, conn: *db_mod.Connection) !void {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -136,21 +144,71 @@ pub const Permissions = struct {
         const user_roles = try conn.query(a, "SELECT user_id, role_id FROM " ++ TABLE_USER_ROLES, &.{});
         // (those of the app's code are defined by it, or gone with it)
         const customs = try conn.query(a, "SELECT perm_key, label, category, description FROM " ++ TABLE_PERMISSIONS ++ " WHERE source = 'custom'", &.{});
-        // Into memory only: it is in the database already
-        self.db = null;
-        defer self.db = conn;
         for (roles.rows.items) |*r| {
             const role = text(r, "id");
-            try self.createRole(role, text(r, "name"), text(r, "description"));
             var keys: std.ArrayList([]const u8) = .empty;
             for (role_perms.rows.items) |*p| if (std.mem.eql(u8, text(p, "role_id"), role)) try keys.append(a, text(p, "perm_key"));
-            try self.setRolePermissions(role, keys.items);
+            try self.keepRole(role, text(r, "name"), text(r, "description"), keys.items);
         }
-        for (groups.rows.items) |*g| try self.createUserGroup(text(g, "id"), text(g, "name"), text(g, "description"));
-        for (group_roles.rows.items) |*g| self.assignRoleToGroup(text(g, "group_id"), text(g, "role_id")) catch |err| if (err != error.GroupNotFound) return err;
-        for (members.rows.items) |*m| self.addUserToGroup(text(m, "group_id"), text(m, "user_id")) catch |err| if (err != error.GroupNotFound) return err;
-        for (user_roles.rows.items) |*u| try self.assignRoleToUser(text(u, "user_id"), text(u, "role_id"));
-        for (customs.rows.items) |*c| if (!self.isDefined(text(c, "perm_key"))) try self.defineWithSource(text(c, "perm_key"), text(c, "label"), text(c, "category"), text(c, "description"), "custom");
+        for (groups.rows.items) |*g| try self.keepGroup(text(g, "id"), text(g, "name"), text(g, "description"), null, null);
+        for (group_roles.rows.items) |*g| if (self.hasRole(text(g, "role_id"))) self.keepInGroup("role_ids", text(g, "group_id"), text(g, "role_id")) catch |err| if (err != error.GroupNotFound) return err;
+        for (members.rows.items) |*m| self.keepInGroup("member_ids", text(m, "group_id"), text(m, "user_id")) catch |err| if (err != error.GroupNotFound) return err;
+        for (user_roles.rows.items) |*u| if (self.hasRole(text(u, "role_id"))) try self.keepUserRole(text(u, "user_id"), text(u, "role_id"));
+        for (customs.rows.items) |*c| if (!self.isDefined(text(c, "perm_key"))) try self.keepDef(text(c, "perm_key"), text(c, "label"), text(c, "category"), text(c, "description"), "custom");
+    }
+
+    /// How many roles and groups there are, in the order they were made.
+    pub const Count = struct { roles: usize = 0, groups: usize = 0 };
+
+    pub fn count(self: *const Permissions) Count {
+        self.lock();
+        defer self.unlock();
+        return .{ .roles = self.roles.count(), .groups = self.groups.count() };
+    }
+
+    /// For a database that was away while the app's setup ran: does then what `attachDb` and `loadDb` would have done where
+    /// the setup asked for it. The roles and groups that it made after that place, from `from` up to `to`, go to the
+    /// database as they are here; for those before it the database has the last word.
+    pub fn catchUp(self: *Permissions, conn: *db_mod.Connection, from: Count, to: Count) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var roles: std.ArrayList(Role) = .empty;
+        var groups: std.ArrayList(UserGroup) = .empty;
+        var given: std.ArrayList([2][]u8) = .empty;
+        {
+            self.lock();
+            defer self.unlock();
+            for (self.roles.values()[@min(from.roles, self.roles.count())..@min(to.roles, self.roles.count())]) |*r| {
+                try roles.append(a, .{ .id = try a.dupe(u8, r.id), .name = try a.dupe(u8, r.name), .description = try a.dupe(u8, r.description), .permissions = try copyOf(a, r.permissions.items) });
+            }
+            for (self.groups.values()[@min(from.groups, self.groups.count())..@min(to.groups, self.groups.count())]) |*g| {
+                try groups.append(a, .{ .id = try a.dupe(u8, g.id), .name = try a.dupe(u8, g.name), .description = try a.dupe(u8, g.description), .role_ids = try copyOf(a, g.role_ids.items), .member_ids = try copyOf(a, g.member_ids.items) });
+            }
+            for (self.user_roles.keys(), self.user_roles.values()) |uid, list| for (list.items) |rid| try given.append(a, .{ try a.dupe(u8, uid), try a.dupe(u8, rid) });
+        }
+        try makeTables(conn);
+        try self.load(conn);
+        try conn.begin(true);
+        errdefer conn.rollback() catch {};
+        for (roles.items) |*r| {
+            try storeRole(conn, r.id, r.name, r.description, r.permissions.items);
+            try self.keepRole(r.id, r.name, r.description, r.permissions.items);
+        }
+        for (groups.items) |*g| {
+            try storeGroup(conn, g.id, g.name, g.description, g.role_ids.items, g.member_ids.items);
+            try self.keepGroup(g.id, g.name, g.description, g.role_ids.items, g.member_ids.items);
+        }
+        for (given.items) |x| try storePair(conn, TABLE_USER_ROLES, "user_id, role_id", x[0], x[1]);
+        try conn.commit();
+        self.db = conn;
+        self.tables_ready = true;
+    }
+
+    fn copyOf(a: std.mem.Allocator, items: []const []u8) !std.ArrayList([]u8) {
+        var out: std.ArrayList([]u8) = .empty;
+        for (items) |x| try appendCopy(a, &out, x);
+        return out;
     }
 
     /// Keeps what changes from now on in this database, and reads what it has already. An app that gives nobody a role
@@ -176,14 +234,29 @@ pub const Permissions = struct {
     pub fn ensureTables(self: *Permissions) !void {
         const conn = self.db orelse return;
         if (self.tables_ready) return;
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_PERMISSIONS ++ " (perm_key TEXT PRIMARY KEY, label TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'code')");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_ROLES ++ " (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '')");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_ROLE_PERMISSIONS ++ " (role_id TEXT NOT NULL, perm_key TEXT NOT NULL, PRIMARY KEY(role_id, perm_key))");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_GROUPS ++ " (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '')");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_GROUP_MEMBERS ++ " (group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id))");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_GROUP_ROLES ++ " (group_id TEXT NOT NULL, role_id TEXT NOT NULL, PRIMARY KEY(group_id, role_id))");
-        try conn.exec("CREATE TABLE IF NOT EXISTS " ++ TABLE_USER_ROLES ++ " (user_id TEXT NOT NULL, role_id TEXT NOT NULL, PRIMARY KEY(user_id, role_id))");
+        try makeTables(conn);
         self.tables_ready = true;
+    }
+
+    fn makeTables(conn: *db_mod.Connection) !void {
+        const tables = .{
+            .{ TABLE_PERMISSIONS, "perm_key TEXT PRIMARY KEY, label TEXT NOT NULL, category TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'code'" },
+            .{ TABLE_ROLES, "id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT ''" },
+            .{ TABLE_ROLE_PERMISSIONS, "role_id TEXT NOT NULL, perm_key TEXT NOT NULL, PRIMARY KEY(role_id, perm_key)" },
+            .{ TABLE_GROUPS, "id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT ''" },
+            .{ TABLE_GROUP_MEMBERS, "group_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(group_id, user_id)" },
+            .{ TABLE_GROUP_ROLES, "group_id TEXT NOT NULL, role_id TEXT NOT NULL, PRIMARY KEY(group_id, role_id)" },
+            .{ TABLE_USER_ROLES, "user_id TEXT NOT NULL, role_id TEXT NOT NULL, PRIMARY KEY(user_id, role_id)" },
+        };
+        inline for (tables) |t| try conn.exec("CREATE TABLE IF NOT EXISTS " ++ t[0] ++ " (" ++ t[1] ++ ")");
+    }
+
+    /// The database, in a transaction for one change. Null without one. The caller commits, or rolls back.
+    fn saving(self: *Permissions) !?*db_mod.Connection {
+        const conn = self.db orelse return null;
+        try self.ensureTables();
+        try conn.begin(true);
+        return conn;
     }
 
     pub fn define(self: *Permissions, key: []const u8, label: []const u8, category: []const u8, description: []const u8) !void {
@@ -197,27 +270,6 @@ pub const Permissions = struct {
         const lbl = if (label.len > 0) label else clean;
         const cat = if (category.len > 0) category else inferCategory(clean);
 
-        {
-            const def: PermissionDef = .{
-                .key = try self.allocator.dupe(u8, clean),
-                .label = try self.allocator.dupe(u8, lbl),
-                .category = try self.allocator.dupe(u8, cat),
-                .description = try self.allocator.dupe(u8, description),
-                .source = try self.allocator.dupe(u8, source),
-            };
-            self.lock();
-            defer self.unlock();
-            if (self.defs.getPtr(clean)) |existing| {
-                const old = existing.*;
-                existing.* = def;
-                existing.key = old.key; // the map's key
-                self.freeDef(.{ .key = def.key, .label = old.label, .category = old.category, .description = old.description, .source = old.source });
-            } else {
-                errdefer self.freeDef(def);
-                try self.defs.put(self.allocator, def.key, def);
-            }
-        }
-
         if (self.db) |conn| {
             try self.ensureTables();
             _ = try conn.execute(
@@ -226,6 +278,24 @@ pub const Permissions = struct {
                 &.{ .{ .text = clean }, .{ .text = lbl }, .{ .text = cat }, .{ .text = description }, .{ .text = source } },
             );
         }
+        try self.keepDef(clean, lbl, cat, description, source);
+    }
+
+    fn keepDef(self: *Permissions, key: []const u8, label: []const u8, category: []const u8, description: []const u8, source: []const u8) !void {
+        var def: PermissionDef = .{ .key = &.{}, .label = &.{}, .category = &.{}, .description = &.{}, .source = &.{} };
+        errdefer self.freeDef(def);
+        def.key = try self.allocator.dupe(u8, key);
+        def.label = try self.allocator.dupe(u8, label);
+        def.category = try self.allocator.dupe(u8, category);
+        def.description = try self.allocator.dupe(u8, description);
+        def.source = try self.allocator.dupe(u8, source);
+        self.lock();
+        defer self.unlock();
+        const existing = self.defs.getPtr(key) orelse return self.defs.put(self.allocator, def.key, def);
+        const old = existing.*;
+        existing.* = def;
+        existing.key = old.key; // the map's key
+        self.freeDef(.{ .key = def.key, .label = old.label, .category = old.category, .description = old.description, .source = old.source });
     }
 
     fn freeDef(self: *Permissions, d: PermissionDef) void {
@@ -234,242 +304,313 @@ pub const Permissions = struct {
 
     /// Removes a permission from the catalog. Roles that grant the key keep it. Returns whether it was there.
     pub fn undefine(self: *Permissions, key: []const u8) !bool {
-        const found = blk: {
-            self.lock();
-            defer self.unlock();
-            const kv = self.defs.fetchOrderedRemove(key) orelse break :blk false;
-            self.freeDef(kv.value);
-            break :blk true;
-        };
         if (self.db) |conn| {
             try self.ensureTables();
             _ = try conn.execute("DELETE FROM " ++ TABLE_PERMISSIONS ++ " WHERE perm_key = ?", &.{.{ .text = key }});
         }
-        return found;
+        self.lock();
+        defer self.unlock();
+        const kv = self.defs.fetchOrderedRemove(key) orelse return false;
+        self.freeDef(kv.value);
+        return true;
     }
 
+    fn hasRole(self: *const Permissions, id: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        return self.roles.contains(id);
+    }
+
+    fn hasGroup(self: *const Permissions, id: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        return self.groups.contains(id);
+    }
+
+    /// Makes a role, or gives the one that has this id another name and description.
     pub fn createRole(self: *Permissions, id: []const u8, name: []const u8, description: []const u8) !void {
+        return self.saveRole(id, name, description, null);
+    }
+
+    /// The same in one with the permissions that the role grants, unless `perm_keys` is null: those stay then.
+    pub fn saveRole(self: *Permissions, id: []const u8, name: []const u8, description: []const u8, perm_keys: ?[]const []const u8) !void {
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            if (!try isStored(conn, TABLE_ROLES, id)) try self.dropLoose(conn, id);
+            try storeRole(conn, id, name, description, perm_keys);
+            try conn.commit();
+        }
+        try self.keepRole(id, name, description, perm_keys);
+    }
+
+    fn storeRole(conn: *db_mod.Connection, id: []const u8, name: []const u8, description: []const u8, perm_keys: ?[]const []const u8) !void {
+        _ = try conn.execute(
+            "INSERT INTO " ++ TABLE_ROLES ++ " (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description",
+            &.{ .{ .text = id }, .{ .text = name }, .{ .text = description } },
+        );
+        if (perm_keys) |keys| try storeList(conn, TABLE_ROLE_PERMISSIONS, "role_id", "perm_key", id, keys);
+    }
+
+    fn isStored(conn: *db_mod.Connection, comptime table: []const u8, id: []const u8) !bool {
+        var res = try conn.query(conn.allocator, "SELECT 1 FROM " ++ table ++ " WHERE id = ?", &.{.{ .text = id }});
+        defer res.deinit();
+        return res.rows.items.len > 0;
+    }
+
+    /// Rows of a role that isn't there: a new one under this id must not come with them (H-45). What the app's code gave
+    /// somebody before it made the role stays.
+    fn dropLoose(self: *Permissions, conn: *db_mod.Connection, role_id: []const u8) !void {
+        inline for (.{ TABLE_ROLE_PERMISSIONS, TABLE_GROUP_ROLES, TABLE_USER_ROLES }) |t| {
+            _ = try conn.execute("DELETE FROM " ++ t ++ " WHERE role_id = ?", &.{.{ .text = role_id }});
+        }
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var groups: std.ArrayList([]u8) = .empty;
+        var users: std.ArrayList([]u8) = .empty;
         {
-            const name_copy = try self.allocator.dupe(u8, name);
-            errdefer self.allocator.free(name_copy);
-            const desc_copy = try self.allocator.dupe(u8, description);
-            errdefer self.allocator.free(desc_copy);
             self.lock();
             defer self.unlock();
-            if (self.roles.getPtr(id)) |existing| {
-                self.allocator.free(existing.name);
-                self.allocator.free(existing.description);
-                existing.name = name_copy;
-                existing.description = desc_copy;
-            } else {
-                const id_copy = try self.allocator.dupe(u8, id);
-                errdefer self.allocator.free(id_copy);
-                try self.roles.put(self.allocator, id_copy, .{ .id = id_copy, .name = name_copy, .description = desc_copy });
-            }
+            for (self.groups.values()) |*g| if (containsStr(g.role_ids.items, role_id)) try appendCopy(a, &groups, g.id);
+            for (self.user_roles.keys(), self.user_roles.values()) |uid, list| if (containsStr(list.items, role_id)) try appendCopy(a, &users, uid);
         }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute(
-                "INSERT INTO " ++ TABLE_ROLES ++ " (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description",
-                &.{ .{ .text = id }, .{ .text = name }, .{ .text = description } },
-            );
+        for (groups.items) |g| try storePair(conn, TABLE_GROUP_ROLES, "group_id, role_id", g, role_id);
+        for (users.items) |u| try storePair(conn, TABLE_USER_ROLES, "user_id, role_id", u, role_id);
+    }
+
+    fn storePair(conn: *db_mod.Connection, comptime table: []const u8, comptime columns: []const u8, x: []const u8, y: []const u8) !void {
+        _ = try conn.execute("INSERT OR IGNORE INTO " ++ table ++ " (" ++ columns ++ ") VALUES (?, ?)", &.{ .{ .text = x }, .{ .text = y } });
+    }
+
+    /// The rows of one role or group, instead of those it had.
+    fn storeList(conn: *db_mod.Connection, comptime table: []const u8, comptime key: []const u8, comptime column: []const u8, id: []const u8, items: []const []const u8) !void {
+        _ = try conn.execute("DELETE FROM " ++ table ++ " WHERE " ++ key ++ " = ?", &.{.{ .text = id }});
+        for (items) |raw| {
+            const x = if (comptime std.mem.eql(u8, column, "perm_key")) std.mem.trim(u8, raw, " \t\r\n") else raw;
+            if (x.len > 0) try storePair(conn, table, key ++ ", " ++ column, id, x);
         }
+    }
+
+    fn keepRole(self: *Permissions, id: []const u8, name: []const u8, description: []const u8, perm_keys: ?[]const []const u8) !void {
+        const a = self.allocator;
+        var new: Role = .{ .id = &.{}, .name = &.{}, .description = &.{} };
+        errdefer new.deinit(a);
+        new.id = try a.dupe(u8, id);
+        new.name = try a.dupe(u8, name);
+        new.description = try a.dupe(u8, description);
+        if (perm_keys) |keys| new.permissions = try keyList(a, keys);
+        self.lock();
+        defer self.unlock();
+        const role = self.roles.getPtr(id) orelse return self.roles.put(a, new.id, new);
+        std.mem.swap([]u8, &role.name, &new.name);
+        std.mem.swap([]u8, &role.description, &new.description);
+        if (perm_keys != null) std.mem.swap(std.ArrayList([]u8), &role.permissions, &new.permissions);
+        new.deinit(a); // what it had before
+    }
+
+    fn keyList(a: std.mem.Allocator, keys: []const []const u8) !std.ArrayList([]u8) {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer freeList(a, &out);
+        for (keys) |raw| {
+            const key = std.mem.trim(u8, raw, " \t\r\n");
+            if (key.len > 0 and !containsStr(out.items, key)) try appendCopy(a, &out, key);
+        }
+        return out;
     }
 
     pub fn deleteRole(self: *Permissions, id: []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            // Its assignments go too: a role created later under the same id must not come with the old members
-            for (self.groups.values()) |*g| removeStr(self.allocator, &g.role_ids, id);
-            for (self.user_roles.values()) |*list| removeStr(self.allocator, list, id);
-            if (self.roles.fetchOrderedRemove(id)) |kv| {
-                var r = kv.value;
-                r.deinit(self.allocator);
-            }
-        }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute("DELETE FROM " ++ TABLE_ROLE_PERMISSIONS ++ " WHERE role_id = ?", &.{.{ .text = id }});
-            _ = try conn.execute("DELETE FROM " ++ TABLE_GROUP_ROLES ++ " WHERE role_id = ?", &.{.{ .text = id }});
-            _ = try conn.execute("DELETE FROM " ++ TABLE_USER_ROLES ++ " WHERE role_id = ?", &.{.{ .text = id }});
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            inline for (.{ TABLE_ROLE_PERMISSIONS, TABLE_GROUP_ROLES, TABLE_USER_ROLES }) |t| _ = try conn.execute("DELETE FROM " ++ t ++ " WHERE role_id = ?", &.{.{ .text = id }});
             _ = try conn.execute("DELETE FROM " ++ TABLE_ROLES ++ " WHERE id = ?", &.{.{ .text = id }});
+            try conn.commit();
+        }
+        self.lock();
+        defer self.unlock();
+        // Its assignments go too: a role created later under the same id must not come with the old members
+        for (self.groups.values()) |*g| removeStr(self.allocator, &g.role_ids, id);
+        for (self.user_roles.values()) |*list| removeStr(self.allocator, list, id);
+        if (self.roles.fetchOrderedRemove(id)) |kv| {
+            var r = kv.value;
+            r.deinit(self.allocator);
         }
     }
 
     pub fn setRolePermissions(self: *Permissions, role_id: []const u8, perm_keys: []const []const u8) !void {
-        {
-            var list: std.ArrayList([]u8) = .empty;
-            errdefer freeList(self.allocator, &list);
-            for (perm_keys) |pk| {
-                const clean = std.mem.trim(u8, pk, " \t\r\n");
-                if (clean.len > 0 and !containsStr(list.items, clean)) try appendCopy(self.allocator, &list, clean);
-            }
-            self.lock();
-            defer self.unlock();
-            const role = self.roles.getPtr(role_id) orelse return error.RoleNotFound;
-            freeList(self.allocator, &role.permissions);
-            role.permissions = list;
+        if (!self.hasRole(role_id)) return error.RoleNotFound;
+        var list = try keyList(self.allocator, perm_keys);
+        errdefer freeList(self.allocator, &list);
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            try storeList(conn, TABLE_ROLE_PERMISSIONS, "role_id", "perm_key", role_id, perm_keys);
+            try conn.commit();
         }
-
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute("DELETE FROM " ++ TABLE_ROLE_PERMISSIONS ++ " WHERE role_id = ?", &.{.{ .text = role_id }});
-            for (perm_keys) |pk| {
-                const clean = std.mem.trim(u8, pk, " \t\r\n");
-                if (clean.len == 0) continue;
-                _ = try conn.execute(
-                    "INSERT OR IGNORE INTO " ++ TABLE_ROLE_PERMISSIONS ++ " (role_id, perm_key) VALUES (?, ?)",
-                    &.{ .{ .text = role_id }, .{ .text = clean } },
-                );
-            }
-        }
+        self.lock();
+        defer self.unlock();
+        const role = self.roles.getPtr(role_id) orelse return error.RoleNotFound;
+        freeList(self.allocator, &role.permissions);
+        role.permissions = list;
     }
 
+    /// Makes a user group, or gives the one that has this id another name and description.
     pub fn createUserGroup(self: *Permissions, id: []const u8, name: []const u8, description: []const u8) !void {
-        {
-            const name_copy = try self.allocator.dupe(u8, name);
-            errdefer self.allocator.free(name_copy);
-            const desc_copy = try self.allocator.dupe(u8, description);
-            errdefer self.allocator.free(desc_copy);
-            self.lock();
-            defer self.unlock();
-            if (self.groups.getPtr(id)) |existing| {
-                self.allocator.free(existing.name);
-                self.allocator.free(existing.description);
-                existing.name = name_copy;
-                existing.description = desc_copy;
-            } else {
-                const id_copy = try self.allocator.dupe(u8, id);
-                errdefer self.allocator.free(id_copy);
-                try self.groups.put(self.allocator, id_copy, .{ .id = id_copy, .name = name_copy, .description = desc_copy });
-            }
+        return self.saveUserGroup(id, name, description, null, null);
+    }
+
+    /// The same in one with the group's roles and members. Those that are null stay as they are.
+    pub fn saveUserGroup(self: *Permissions, id: []const u8, name: []const u8, description: []const u8, role_ids: ?[]const []const u8, member_ids: ?[]const []const u8) !void {
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            // (rows of a group that isn't there: a new one must not come with them)
+            if (!try isStored(conn, TABLE_GROUPS, id)) inline for (.{ TABLE_GROUP_ROLES, TABLE_GROUP_MEMBERS }) |t| {
+                _ = try conn.execute("DELETE FROM " ++ t ++ " WHERE group_id = ?", &.{.{ .text = id }});
+            };
+            try storeGroup(conn, id, name, description, role_ids, member_ids);
+            try conn.commit();
         }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute(
-                "INSERT INTO " ++ TABLE_GROUPS ++ " (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description",
-                &.{ .{ .text = id }, .{ .text = name }, .{ .text = description } },
-            );
-        }
+        try self.keepGroup(id, name, description, role_ids, member_ids);
+    }
+
+    fn storeGroup(conn: *db_mod.Connection, id: []const u8, name: []const u8, description: []const u8, role_ids: ?[]const []const u8, member_ids: ?[]const []const u8) !void {
+        _ = try conn.execute(
+            "INSERT INTO " ++ TABLE_GROUPS ++ " (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description",
+            &.{ .{ .text = id }, .{ .text = name }, .{ .text = description } },
+        );
+        if (role_ids) |list| try storeList(conn, TABLE_GROUP_ROLES, "group_id", "role_id", id, list);
+        if (member_ids) |list| try storeList(conn, TABLE_GROUP_MEMBERS, "group_id", "user_id", id, list);
+    }
+
+    fn keepGroup(self: *Permissions, id: []const u8, name: []const u8, description: []const u8, role_ids: ?[]const []const u8, member_ids: ?[]const []const u8) !void {
+        const a = self.allocator;
+        var new: UserGroup = .{ .id = &.{}, .name = &.{}, .description = &.{} };
+        errdefer new.deinit(a);
+        new.id = try a.dupe(u8, id);
+        new.name = try a.dupe(u8, name);
+        new.description = try a.dupe(u8, description);
+        if (role_ids) |list| new.role_ids = try idList(a, list);
+        if (member_ids) |list| new.member_ids = try idList(a, list);
+        self.lock();
+        defer self.unlock();
+        const grp = self.groups.getPtr(id) orelse return self.groups.put(a, new.id, new);
+        std.mem.swap([]u8, &grp.name, &new.name);
+        std.mem.swap([]u8, &grp.description, &new.description);
+        if (role_ids != null) std.mem.swap(std.ArrayList([]u8), &grp.role_ids, &new.role_ids);
+        if (member_ids != null) std.mem.swap(std.ArrayList([]u8), &grp.member_ids, &new.member_ids);
+        new.deinit(a);
+    }
+
+    fn idList(a: std.mem.Allocator, ids: []const []const u8) !std.ArrayList([]u8) {
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer freeList(a, &out);
+        for (ids) |x| if (x.len > 0 and !containsStr(out.items, x)) try appendCopy(a, &out, x);
+        return out;
     }
 
     /// Deletes a user group with its memberships and role assignments. Returns whether it was there.
     pub fn deleteUserGroup(self: *Permissions, id: []const u8) !bool {
-        const found = blk: {
-            self.lock();
-            defer self.unlock();
-            const kv = self.groups.fetchOrderedRemove(id) orelse break :blk false;
-            var g = kv.value;
-            g.deinit(self.allocator);
-            break :blk true;
-        };
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute("DELETE FROM " ++ TABLE_GROUP_MEMBERS ++ " WHERE group_id = ?", &.{.{ .text = id }});
-            _ = try conn.execute("DELETE FROM " ++ TABLE_GROUP_ROLES ++ " WHERE group_id = ?", &.{.{ .text = id }});
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            inline for (.{ TABLE_GROUP_MEMBERS, TABLE_GROUP_ROLES }) |t| _ = try conn.execute("DELETE FROM " ++ t ++ " WHERE group_id = ?", &.{.{ .text = id }});
             _ = try conn.execute("DELETE FROM " ++ TABLE_GROUPS ++ " WHERE id = ?", &.{.{ .text = id }});
+            try conn.commit();
         }
-        return found;
+        self.lock();
+        defer self.unlock();
+        const kv = self.groups.fetchOrderedRemove(id) orelse return false;
+        var g = kv.value;
+        g.deinit(self.allocator);
+        return true;
     }
 
     /// Replaces the roles of a user group.
     pub fn setGroupRoles(self: *Permissions, group_id: []const u8, role_ids: []const []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
-            freeList(self.allocator, &grp.role_ids);
-        }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute("DELETE FROM " ++ TABLE_GROUP_ROLES ++ " WHERE group_id = ?", &.{.{ .text = group_id }});
-        }
-        for (role_ids) |r| try self.assignRoleToGroup(group_id, r);
+        return self.setGroupList("role_ids", group_id, role_ids);
     }
 
     /// Replaces the members of a user group.
     pub fn setGroupMembers(self: *Permissions, group_id: []const u8, user_ids: []const []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
-            freeList(self.allocator, &grp.member_ids);
+        return self.setGroupList("member_ids", group_id, user_ids);
+    }
+
+    fn setGroupList(self: *Permissions, comptime which: []const u8, group_id: []const u8, ids: []const []const u8) !void {
+        if (!self.hasGroup(group_id)) return error.GroupNotFound;
+        var list = try idList(self.allocator, ids);
+        errdefer freeList(self.allocator, &list);
+        if (try self.saving()) |conn| {
+            errdefer conn.rollback() catch {};
+            const table, const column = comptime of(which);
+            try storeList(conn, table, "group_id", column, group_id, ids);
+            try conn.commit();
         }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute("DELETE FROM " ++ TABLE_GROUP_MEMBERS ++ " WHERE group_id = ?", &.{.{ .text = group_id }});
-        }
-        for (user_ids) |u| try self.addUserToGroup(group_id, u);
+        self.lock();
+        defer self.unlock();
+        const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
+        freeList(self.allocator, &@field(grp, which));
+        @field(grp, which) = list;
+    }
+
+    /// Where a list of a group is in the database.
+    fn of(comptime which: []const u8) [2][]const u8 {
+        return if (std.mem.eql(u8, which, "role_ids")) .{ TABLE_GROUP_ROLES, "role_id" } else .{ TABLE_GROUP_MEMBERS, "user_id" };
     }
 
     pub fn assignRoleToGroup(self: *Permissions, group_id: []const u8, role_id: []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
-            if (!containsStr(grp.role_ids.items, role_id)) try appendCopy(self.allocator, &grp.role_ids, role_id);
-        }
-        if (self.db) |conn| {
-            try self.ensureTables();
-            _ = try conn.execute(
-                "INSERT OR IGNORE INTO " ++ TABLE_GROUP_ROLES ++ " (group_id, role_id) VALUES (?, ?)",
-                &.{ .{ .text = group_id }, .{ .text = role_id } },
-            );
-        }
+        return self.addToGroup("role_ids", group_id, role_id);
     }
 
     pub fn addUserToGroup(self: *Permissions, group_id: []const u8, user_id: []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
-            if (!containsStr(grp.member_ids.items, user_id)) try appendCopy(self.allocator, &grp.member_ids, user_id);
-        }
+        return self.addToGroup("member_ids", group_id, user_id);
+    }
+
+    fn addToGroup(self: *Permissions, comptime which: []const u8, group_id: []const u8, id: []const u8) !void {
+        if (!self.hasGroup(group_id)) return error.GroupNotFound;
         if (self.db) |conn| {
             try self.ensureTables();
-            _ = try conn.execute(
-                "INSERT OR IGNORE INTO " ++ TABLE_GROUP_MEMBERS ++ " (group_id, user_id) VALUES (?, ?)",
-                &.{ .{ .text = group_id }, .{ .text = user_id } },
-            );
+            const table, const column = comptime of(which);
+            try storePair(conn, table, "group_id, " ++ column, group_id, id);
         }
+        try self.keepInGroup(which, group_id, id);
+    }
+
+    fn keepInGroup(self: *Permissions, comptime which: []const u8, group_id: []const u8, id: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
+        if (!containsStr(@field(grp, which).items, id)) try appendCopy(self.allocator, &@field(grp, which), id);
     }
 
     pub fn assignRoleToUser(self: *Permissions, user_id: []const u8, role_id: []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            if (self.user_roles.getPtr(user_id)) |list| {
-                if (!containsStr(list.items, role_id)) try appendCopy(self.allocator, list, role_id);
-            } else {
-                const ucopy = try self.allocator.dupe(u8, user_id);
-                errdefer self.allocator.free(ucopy);
-                var list: std.ArrayList([]u8) = .empty;
-                errdefer freeList(self.allocator, &list);
-                try appendCopy(self.allocator, &list, role_id);
-                try self.user_roles.put(self.allocator, ucopy, list);
-            }
-        }
         if (self.db) |conn| {
             try self.ensureTables();
-            _ = try conn.execute(
-                "INSERT OR IGNORE INTO " ++ TABLE_USER_ROLES ++ " (user_id, role_id) VALUES (?, ?)",
-                &.{ .{ .text = user_id }, .{ .text = role_id } },
-            );
+            try storePair(conn, TABLE_USER_ROLES, "user_id, role_id", user_id, role_id);
         }
+        try self.keepUserRole(user_id, role_id);
+    }
+
+    fn keepUserRole(self: *Permissions, user_id: []const u8, role_id: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        if (self.user_roles.getPtr(user_id)) |list| {
+            if (!containsStr(list.items, role_id)) try appendCopy(self.allocator, list, role_id);
+            return;
+        }
+        const ucopy = try self.allocator.dupe(u8, user_id);
+        errdefer self.allocator.free(ucopy);
+        var list: std.ArrayList([]u8) = .empty;
+        errdefer freeList(self.allocator, &list);
+        try appendCopy(self.allocator, &list, role_id);
+        try self.user_roles.put(self.allocator, ucopy, list);
     }
 
     /// Takes a directly assigned role away from a user.
     pub fn removeRoleFromUser(self: *Permissions, user_id: []const u8, role_id: []const u8) !void {
-        {
-            self.lock();
-            defer self.unlock();
-            if (self.user_roles.getPtr(user_id)) |list| removeStr(self.allocator, list, role_id);
-        }
         if (self.db) |conn| {
             try self.ensureTables();
             _ = try conn.execute("DELETE FROM " ++ TABLE_USER_ROLES ++ " WHERE user_id = ? AND role_id = ?", &.{ .{ .text = user_id }, .{ .text = role_id } });
         }
+        self.lock();
+        defer self.unlock();
+        if (self.user_roles.getPtr(user_id)) |list| removeStr(self.allocator, list, role_id);
     }
 
     /// For tests: checks made by the calling thread see these grants, whoever the user is. `null` ends it. It doesn't

@@ -12,7 +12,6 @@ const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
 const queue_mod = @import("../queue/queue.zig");
 const cache_mod = @import("../cache/cache.zig");
-const live_mod = @import("../live/live.zig");
 const split_mod = @import("../service/split.zig");
 const project = @import("../compiler/project.zig");
 const middleware = @import("../http/middleware.zig");
@@ -81,7 +80,7 @@ pub const Got = struct {
 };
 
 /// An app with Studio, in a folder of its own.
-const Bench = struct {
+pub const Bench = struct {
     box: uikit.Sandbox,
     app: App,
     profiler: studio_mod.Profiler,
@@ -92,7 +91,7 @@ const Bench = struct {
     cache: cache_mod.Cache,
     cookie: []const u8 = "",
 
-    fn init(self: *Bench) !void {
+    pub fn init(self: *Bench) !void {
         self.* = .{ .box = undefined, .app = App.init(T.allocator), .profiler = .init(T.allocator), .env = .init(T.allocator), .stu = undefined, .queue = .init(T.allocator), .cache = .{ .allocator = T.allocator, .store = .{ .memory = .init(T.allocator) } } };
         _ = try self.box.init();
         self.stu = Studio.init(T.allocator, &self.app, &self.profiler);
@@ -106,7 +105,7 @@ const Bench = struct {
         self.app.act_as_ctx = &self.stu;
     }
 
-    fn deinit(self: *Bench) void {
+    pub fn deinit(self: *Bench) void {
         self.stu.deinit();
         self.queue.deinit();
         self.cache.deinit();
@@ -117,11 +116,11 @@ const Bench = struct {
         self.box.deinit();
     }
 
-    fn a(self: *Bench) std.mem.Allocator {
+    pub fn a(self: *Bench) std.mem.Allocator {
         return self.box.arena.allocator();
     }
 
-    fn open(self: *Bench, sql: []const u8) !void {
+    pub fn open(self: *Bench, sql: []const u8) !void {
         if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
         self.conn = try db_mod.Connection.openSqlite(T.allocator, try std.fs.path.join(self.a(), &.{ self.box.dir, "app.sqlite" }), true);
         try self.conn.?.exec(sql);
@@ -129,7 +128,7 @@ const Bench = struct {
         self.stu.people.db = &self.conn.?;
     }
 
-    fn send(self: *Bench, method: []const u8, action: []const u8, headers: []const Header, body: []const u8) !Got {
+    pub fn send(self: *Bench, method: []const u8, action: []const u8, headers: []const Header, body: []const u8) !Got {
         var req = try Request.init(T.allocator, method, try std.fmt.allocPrint(self.a(), "/_lyn/studio{s}{s}", .{ if (action.len > 0) "/api/" else "", action }));
         defer req.deinit();
         req.remote_ip = "127.0.0.1";
@@ -155,25 +154,26 @@ const Bench = struct {
         return got;
     }
 
-    fn get(self: *Bench, action: []const u8) !Got {
+    pub fn get(self: *Bench, action: []const u8) !Got {
         return self.send("GET", action, &.{.{ "X-Lyn-Studio", "1" }}, "");
     }
 
     /// A read that has to be what the contract says.
-    fn read(self: *Bench, action: []const u8) !Got {
+    pub fn read(self: *Bench, action: []const u8) !Got {
         const got = try self.get(action);
         errdefer std.debug.print("{s}: {d} {s}\n", .{ action, got.status, got.text });
         try T.expectEqual(@as(u16, 200), got.status);
+        try T.expectEqualStrings("no-store", got.header("Cache-Control"));
         const end = std.mem.indexOfScalar(u8, action, '?') orelse action.len;
         try contract.check(self.a(), action[0..end], got.json);
         return got;
     }
 
-    fn post(self: *Bench, action: []const u8, body: []const u8) !Got {
+    pub fn post(self: *Bench, action: []const u8, body: []const u8) !Got {
         return self.send("POST", action, &.{.{ "X-Lyn-Studio", "1" }}, body);
     }
 
-    fn done(self: *Bench, action: []const u8, value: anytype) !Got {
+    pub fn done(self: *Bench, action: []const u8, value: anytype) !Got {
         const got = try self.post(action, try std.json.Stringify.valueAlloc(self.a(), value, .{}));
         errdefer std.debug.print("{s}: {d} {s}\n", .{ action, got.status, got.text });
         try T.expectEqual(@as(u16, 200), got.status);
@@ -181,17 +181,19 @@ const Bench = struct {
         return got;
     }
 
-    fn refused(self: *Bench, status: u16, words: []const u8, action: []const u8, body: []const u8) !void {
+    pub fn refused(self: *Bench, status: u16, words: []const u8, action: []const u8, body: []const u8) !void {
         const got = try self.post(action, body);
         errdefer std.debug.print("{s} {s}: {d} {s}\n", .{ action, body, got.status, got.text });
         try T.expectEqual(status, got.status);
+        try T.expectEqualStrings("no-store", got.header("Cache-Control"));
         try T.expect(got.at("error") == .string and std.mem.indexOf(u8, got.say(), words) != null);
     }
 };
 
 const changing = [_][]const u8{
     "impersonation/start", "impersonation/stop", "env/reveal",     "db/query",          "migrations/run", "migrations/rollback", "queue/work", "queue/retry", "queue/forget",
-    "cache/forget",        "cache/flush",        "profiler/clear", "ui/remote/install", "ui/add",         "ui/crud",             "ui/export",  "ui/install",
+    "cache/forget",        "cache/flush",        "profiler/clear", "ui/remote/install", "ui/add",         "ui/crud",             "ui/export",  "ui/install",  "live/send",
+    "schedules/run",       "mail/clear",
 };
 
 test "an app with nothing: every section answers" {
@@ -201,7 +203,7 @@ test "an app with nothing: every section answers" {
     const o = try b.read("overview");
     for ([_][]const u8{ "filesCount", "componentsCount", "pagesCount", "tablesCount", "recentRequests", "recentErrors" }) |k| try T.expectEqual(@as(i64, 0), o.int(k));
     try T.expect(o.at("lastCompile") == .null and o.at("dbDriver") == .null);
-    try T.expectEqual(@as(usize, 24), o.len("features"));
+    try T.expectEqual(@as(usize, 28), o.len("features"));
     try T.expectEqualStrings("lyn-zig", o.str("framework.id"));
     for ([_][2][]const u8{
         .{ "routes", "{\"pages\":[],\"endpoints\":[],\"serverFunctions\":[]}" },
@@ -212,15 +214,17 @@ test "an app with nothing: every section answers" {
         .{ "migrations", "{\"connected\":false,\"migrations\":[]}" },
         .{ "queue", "{\"connected\":false,\"initialized\":false,\"stats\":null,\"jobs\":[],\"failed\":[],\"progress\":[]}" },
         .{ "profiler", "{\"entries\":[]}" },
-        .{ "diagnostics", "{\"files\":0,\"problems\":[]}" },
+        .{ "diagnostics", "{\"files\":0,\"checked\":[],\"problems\":[]}" },
+        .{ "live", "{\"transport\":\"memory\",\"scope\":\"process\",\"history\":\"latest\",\"payloads\":true,\"error\":null,\"channels\":[],\"events\":[]}" },
+        .{ "schedules", "{\"scope\":\"process\",\"tasks\":[]}" },
+        .{ "mail", "{\"scope\":\"process\",\"messages\":[]}" },
     }) |c| try T.expectEqualStrings(c[1], (try b.read(c[0])).text);
     try T.expectEqual(@as(usize, 6), (try b.read("middlewares")).len("builtin"));
     try T.expectEqualStrings("None", (try b.read("cache")).str("store"));
     try T.expectEqual(@as(usize, 0), (try b.read("ui/catalog")).len("files"));
-    try T.expectEqualStrings("{\"channels\":[]}", (try b.get("live")).text);
     try T.expectEqual(@as(u16, 400), (try b.get("db/rows?table=x")).status);
     for ([_][]const u8{ "db/query", "migrations/run", "migrations/rollback" }) |action| try b.refused(400, "Database is not connected", action, "{\"sql\":\"SELECT 1\"}");
-    for ([_][]const u8{ "queue/work", "queue/retry", "queue/forget" }) |action| try b.refused(400, "no job queue", action, "{\"id\":1}");
+    for ([_][]const u8{ "queue/work", "queue/retry", "queue/forget" }) |action| try b.refused(400, "Database is not connected", action, "{\"id\":[]}");
     try b.refused(404, "no cache", "cache/forget", "{\"key\":\"a\"}");
     try b.refused(404, "no cache", "cache/flush", "");
     try b.refused(404, "Unknown .env variable", "env/reveal", "{\"key\":\"HOME\"}");
@@ -298,7 +302,13 @@ test "Studio is for this computer, its own page, and development (H-01, H-02)" {
         try T.expectEqual(@as(u16, 403), (try b.send("POST", action, &.{}, "{}")).status);
         for ([_]Header{ .{ "Sec-Fetch-Site", "same-site" }, .{ "Origin", "http://localhost:3000" } }) |h| try T.expectEqual(@as(u16, 403), (try b.send("POST", action, &.{ .{ "X-Lyn-Studio", "1" }, h }, "{}")).status);
     }
-    for ([_][]const u8{ "ui/remote", "ui/remote/preview?file=a.lynz" }) |action| try T.expectEqual(@as(u16, 403), (try b.send("GET", action, &.{}, "")).status);
+    for ([_][]const u8{ "ui/remote", "ui/remote/preview?file=a.lynz", "live", "mail", "mail/message?id=1" }) |action| {
+        try T.expectEqual(@as(u16, 403), (try b.send("GET", action, &.{}, "")).status);
+        for ([_]Header{ .{ "Sec-Fetch-Site", "same-site" }, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Origin", "http://localhost:3000" } }) |h| {
+            try T.expectEqual(@as(u16, 403), (try b.send("GET", action, &.{ .{ "X-Lyn-Studio", "1" }, h }, "")).status);
+        }
+    }
+    try T.expectEqual(@as(u16, 200), (try b.send("GET", "schedules", &.{}, "")).status);
     for ([_][]const u8{ "", "none", "same-site", "cross-site" }) |site| {
         const got = try b.send("GET", "ui/remote/demo?file=a.lynz&demo=b.lynz", &.{ .{ "Sec-Fetch-Site", site }, .{ "X-Lyn-Studio", "1" } }, "");
         try T.expectEqual(@as(u16, 403), got.status);
@@ -333,6 +343,7 @@ test "bodies of any kind" {
         .{ "cache/forget", 422, &.{"key"} },                                             .{ "ui/remote/install", 400, &.{ "file", "commit", "force", "repo", "branch" } },
         .{ "ui/add", 400, &.{ "name", "force" } },                                       .{ "ui/crud", 400, &.{ "model", "fields", "force", "auth", "virtual" } },
         .{ "ui/export", 400, &.{ "file", "name", "version", "author", "description" } }, .{ "ui/install", 400, &.{ "bundle", "force" } },
+        .{ "live/send", 400, &.{ "channel", "payload" } },                               .{ "schedules/run", 400, &.{"id"} },
     }) |c| {
         if (std.mem.eql(u8, c[0], "db/query") and !db_mod.sqlite_enabled) continue;
         for ([_][]const u8{ "", "{}", " \n" }) |body| {
@@ -766,6 +777,9 @@ test "routes, middlewares and services, as the sources have them" {
     try T.expect(g.len("components") >= 2);
     const d = try b.read("diagnostics");
     try T.expect(d.int("files") == 2 and d.len("problems") > 0 and std.mem.indexOf(u8, d.str("problems.0.file"), "bad.lynz") != null and d.int("problems.0.line") == 3);
+    // Every file that was looked at, the worst first
+    try T.expect(d.len("checked") == 2 and std.mem.endsWith(u8, d.str("checked.0.file"), "bad.lynz") and std.mem.endsWith(u8, d.str("checked.1.file"), "index.lynz"));
+    try T.expect(d.int("checked.0.errors") == @as(i64, @intCast(d.len("problems"))) and d.int("checked.0.warnings") == 0 and d.int("checked.1.errors") == 0);
 }
 
 test "the last build, and a broken lyn.json" {
@@ -785,6 +799,7 @@ test "the last build, and a broken lyn.json" {
     const d = try b.read("diagnostics");
     try T.expectEqualStrings("lyn.json", d.str("problems.0.file"));
     try T.expect(std.mem.indexOf(u8, d.str("problems.0.message"), "\"pages\"") != null);
+    try T.expect(d.int("files") == 0 and d.len("checked") == 1 and std.mem.eql(u8, "lyn.json", d.str("checked.0.file")) and d.int("checked.0.errors") == 1);
     try b.box.put("lyn.json", "{nope");
     try T.expect((try b.read("diagnostics")).len("problems") == 1);
     try b.refused(422, "nothing was written", "ui/add", "{\"name\":\"Modal\"}");
@@ -900,17 +915,6 @@ test "components of a repository" {
         try T.expectEqual(c[2], got.status);
         try T.expect(got.at("error") == .string);
     }
-}
-
-test "live channels are still told to whoever asks" {
-    var b: Bench = undefined;
-    try b.init();
-    defer b.deinit();
-    var hub = live_mod.LiveHub.init(T.allocator);
-    defer hub.deinit();
-    b.stu.live = &hub;
-    try hub.notify("orders", "{}");
-    try T.expectEqualStrings("{\"channels\":[\"orders\"]}", (try b.get("live")).text);
 }
 
 test "the development error page shows text, whatever it is" {

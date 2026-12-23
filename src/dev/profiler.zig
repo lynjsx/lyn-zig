@@ -7,7 +7,9 @@
 //! else a value is repeated that was taken out once: the address, a header, an error.
 const std = @import("std");
 const builtin = @import("builtin");
+const placeholders = @import("placeholders.zig");
 const redact = @import("redact.zig");
+const texts = @import("../core/texts.zig");
 const trace = @import("../core/trace.zig");
 const sync = @import("../core/sync.zig");
 const rpc = @import("../http/rpc.zig");
@@ -22,6 +24,10 @@ const isSecret = redact.isSecret;
 pub const max_entries = 80;
 const max_body = 4096;
 const max_read = 256 * 1024;
+/// Characters of a statement that are kept
+const max_sql = 100_000;
+/// Statements of one request that are read for the columns of their values, in bytes: the request waits for its profile
+const max_sql_read = 1024 * 1024;
 const secret_headers = [_][]const u8{ "cookie", "set-cookie", "authorization", "x-csrf-token", "x-api-key", "proxy-authorization" };
 /// Kinds of requests that say nothing about the app: Studio's own, its scripts, open connections
 const left_out = [_][]const u8{ "studio", "admin", "runtime", "hmr", "live", "broadcast", "static" };
@@ -183,7 +189,13 @@ pub const Profiler = struct {
         try out.put("queryCount", int(if (notes) |t| t.query_count else 0));
         try out.put("totalSqlMs", .{ .float = hundredths(if (notes) |t| @as(f64, @floatFromInt(t.sql_us)) / 1000 else 0) });
         var list = std.json.Array.init(a);
-        for (queries) |q| try list.append(try queryValue(a, q, &secrets));
+        var left: usize = max_sql_read;
+        for (queries) |q| {
+            // (one that isn't read has no columns: no text of its values stays)
+            const places = if (q.sql.len > left) &.{} else try placeholders.columns(a, q.sql, q.bindings.len);
+            left -|= q.sql.len;
+            try list.append(try queryValue(a, q, places, &secrets));
+        }
         try out.put("queries", .{ .array = list });
         try out.put("error", if (r.err) |e| str(try secrets.redact(e)) else .null);
         return out.value();
@@ -361,13 +373,29 @@ fn preview(a: Allocator, body: []const u8, kind: []const u8, secrets: *const Sec
     return if (shown.len > 512) print(a, "{s}\u{2026}", .{cut(shown, 512)}) else str(shown);
 }
 
-fn queryValue(a: Allocator, q: trace.Query, secrets: *const Secrets) !Value {
-    const columns = try columnsOf(a, q.sql);
+/// `places`: the placeholders of its values, in the same order.
+fn queryValue(a: Allocator, q: trace.Query, places: []const placeholders.Placeholder, secrets: *const Secrets) !Value {
+    // Thousands of values can have the same columns, and these the same name
+    var known: std.StringHashMapUnmanaged(bool) = .empty;
     var bindings = std.json.Array.init(a);
-    for (q.bindings, 0..) |v, i| try bindings.append(if ((i < columns.len and isSecret(columns[i])) or try secrets.has(v)) str(redact.mask) else try sanitize(a, v, 0, secrets));
+    for (q.bindings, 0..) |v, i| {
+        var hide = v == .string and i >= places.len;
+        if (i < places.len) {
+            const p = places[i];
+            if (p.name) |n| hide = isSecret(n);
+            for (p.columns) |c| {
+                if (hide) break;
+                const e = try known.getOrPut(a, c);
+                if (!e.found_existing) e.value_ptr.* = isSecret(c);
+                // (a column that isn't known: nothing is kept that could be a secret)
+                hide = e.value_ptr.* or (v == .string and std.mem.eql(u8, c, placeholders.unknown));
+            }
+        }
+        try bindings.append(if (hide or try secrets.has(v)) str(redact.mask) else try sanitize(a, v, 0, secrets));
+    }
     var out: Object = .{ .a = a };
     try out.put("connection", str("default")); // (an app has one database, and no name for it)
-    try out.put("sql", str(try secrets.forget(q.sql)));
+    try out.put("sql", str(try sqlOf(a, try secrets.forget(q.sql))));
     try out.put("bindings", .{ .array = bindings });
     try out.put("rows", int(q.rows));
     try out.put("durationMs", .{ .float = @as(f64, @floatFromInt(q.duration_us)) / 1000 });
@@ -375,119 +403,11 @@ fn queryValue(a: Allocator, q: trace.Query, secrets: *const Secrets) !Value {
     return out.value();
 }
 
-/// The words, names and marks of a statement, without its comments; texts as `'`.
-const Words = struct {
-    sql: []const u8,
-    i: usize = 0,
-
-    fn next(self: *Words) ?[]const u8 {
-        const s = self.sql;
-        while (self.i < s.len) {
-            const at = self.i;
-            const c = s[at];
-            if (std.ascii.isWhitespace(c)) {
-                self.i += 1;
-            } else if (std.mem.startsWith(u8, s[at..], "--")) {
-                self.i = std.mem.indexOfScalarPos(u8, s, at, '\n') orelse s.len;
-            } else if (std.mem.startsWith(u8, s[at..], "/*")) {
-                self.i = if (std.mem.indexOfPos(u8, s, at + 2, "*/")) |e| e + 2 else s.len;
-            } else if (std.mem.indexOfScalar(u8, "'\"`[", c) != null) {
-                const close: u8 = if (c == '[') ']' else c;
-                var end = at + 1;
-                while (end < s.len) : (end += 1) if (s[end] == close) {
-                    if (end + 1 < s.len and s[end + 1] == close and close != ']') end += 1 else break;
-                };
-                self.i = @min(end + 1, s.len);
-                return if (c == '\'') "'" else s[at + 1 .. @min(end, s.len)];
-            } else if (std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80) {
-                while (self.i < s.len and (std.ascii.isAlphanumeric(s[self.i]) or s[self.i] == '_' or s[self.i] == '$' or s[self.i] >= 0x80)) self.i += 1;
-                return s[at..self.i];
-            } else {
-                self.i += 1;
-                return s[at .. at + 1];
-            }
-        }
-        return null;
-    }
-};
-
-/// The column that each `?` of `sql` is compared with or goes into ("" when it can't be told), in their order. In
-/// `INSERT ... VALUES (1, ?, ?)` it is the place in the row that counts, not which `?` it is.
-fn columnsOf(a: Allocator, sql: []const u8) ![]const []const u8 {
-    var words: std.ArrayList([]const u8) = .empty;
-    var w: Words = .{ .sql = sql };
-    while (w.next()) |x| try words.append(a, x);
-    const list = words.items;
-    const is = struct {
-        fn f(x: []const u8, y: []const u8) bool {
-            return std.ascii.eqlIgnoreCase(x, y);
-        }
-    }.f;
-
-    var out: std.ArrayList([]const u8) = .empty;
-    var into: std.ArrayList([]const u8) = .empty;
-    var in_values = false;
-    var column: usize = 0;
-    var depth: usize = 0;
-    const inserts = list.len > 0 and (is(list[0], "INSERT") or is(list[0], "REPLACE"));
-    for (list, 0..) |x, i| {
-        if (inserts and !in_values) {
-            if (is(x, "VALUES")) {
-                in_values = true;
-                depth = 0;
-                continue;
-            }
-            if (is(x, "SELECT")) into.clearRetainingCapacity();
-            if (x.len == 1 and x[0] == '(') depth += 1 else if (x.len == 1 and x[0] == ')') depth -|= 1 else if (depth == 1 and x[0] != ',') try into.append(a, x);
-        } else if (in_values) {
-            if (depth == 0 and (is(x, "ON") or is(x, "RETURNING"))) {
-                in_values = false;
-                into.clearRetainingCapacity();
-                continue;
-            }
-            switch (x[0]) {
-                '(' => {
-                    if (depth == 0) column = 0;
-                    depth += 1;
-                },
-                ')' => depth -|= 1,
-                ',' => if (depth == 1) {
-                    column += 1;
-                },
-                '?' => {
-                    try out.append(a, if (column < into.items.len) into.items[column] else "");
-                    continue;
-                },
-                else => {},
-            }
-        }
-        if (x[0] == '?' and !in_values) try out.append(a, comparedWith(list[0..i]));
-    }
-    return out.items;
-}
-
-/// The name before `= ?`, `LIKE ?`, `IN (?, ?`...
-fn comparedWith(before: []const []const u8) []const u8 {
-    var i = before.len;
-    // (the others of a list, and what is around the value: `lower(?)`, `x = 1 + ?`)
-    while (i > 0) : (i -= 1) {
-        const x = before[i - 1];
-        const ends = [_][]const u8{ "AND", "OR", "WHERE", "SET", "SELECT", "LIMIT", "OFFSET", "HAVING", "ON", "BETWEEN", "VALUES" };
-        for (ends) |e| if (std.ascii.eqlIgnoreCase(x, e)) {
-            if (std.ascii.eqlIgnoreCase(e, "BETWEEN")) return if (i > 1) before[i - 2] else "";
-            // (`x BETWEEN ? AND ?`)
-            if (std.ascii.eqlIgnoreCase(e, "AND") and i > 2 and before[i - 2][0] == '?' and std.ascii.eqlIgnoreCase(before[i - 3], "BETWEEN")) return if (i > 3) before[i - 4] else "";
-            return "";
-        };
-        const compares = std.mem.indexOfScalar(u8, "=<>", x[0]) != null or for ([_][]const u8{ "LIKE", "IN", "IS", "GLOB", "MATCH", "REGEXP" }) |c| {
-            if (std.ascii.eqlIgnoreCase(x, c)) break true;
-        } else false;
-        if (!compares) continue;
-        var at = i - 1;
-        while (at > 0 and (std.mem.indexOfScalar(u8, "=<>!)", before[at - 1][0]) != null or std.ascii.eqlIgnoreCase(before[at - 1], "NOT"))) at -= 1;
-        return if (at > 0) before[at - 1] else "";
-    }
-    return "";
+/// A statement as it is shown: a long one is cut, and says so.
+fn sqlOf(a: Allocator, sql: []const u8) ![]const u8 {
+    const kept = (try texts.start(a, sql, 4 * max_sql + 4)).text; // (4 bytes at most for each, and one more: then it is cut here)
+    const shown = try texts.cut(a, kept, max_sql);
+    return if (shown.ptr == kept.ptr) shown else std.mem.concat(a, u8, &.{ shown, " (cut at 100,000 characters)" });
 }
 
 /// The time of day where this computer is, as 14:02:11.
@@ -746,27 +666,70 @@ test "the profiler keeps the last requests, and none of Studio's own" {
     try T.expectEqualStrings("{\"entries\":[]}", try c.p.toJson(c.arena.allocator()));
 }
 
-test "the column that a ? belongs to" {
-    var arena = std.heap.ArenaAllocator.init(T.allocator);
-    defer arena.deinit();
-    for ([_]struct { []const u8, []const []const u8 }{
-        .{ "SELECT a FROM b WHERE c LIKE ? OR [d] <> ? OR e NOT IN (?, ?) LIMIT ?", &.{ "c", "d", "e", "e", "" } },
-        .{ "INSERT INTO users (id, email, password) VALUES (1, ?, ?)", &.{ "email", "password" } },
-        .{ "insert into t (a, b) values (coalesce(?, 1), ?), (?, now(1, 2)) on conflict (a) do update set b = ? where c = ?", &.{ "a", "b", "a", "b", "c" } },
-        .{ "INSERT INTO t VALUES (?, ?)", &.{ "", "" } },
-        .{ "INSERT INTO t (a, b) SELECT x, y FROM u WHERE token = ?", &.{"token"} },
-        .{ "UPDATE users SET name = ?, pin=? WHERE id=? AND x BETWEEN ? AND ? -- what = ?\n AND z >= lower(?)", &.{ "name", "pin", "id", "x", "x", "z" } },
-        .{ "SELECT ?, '?' /* ? */ FROM t WHERE \"a \"\"b\"\"\" = 'it''s' AND k IS NOT ?", &.{ "", "k" } },
-        .{ "?", &.{""} },
-        .{ "", &.{} },
-        .{ "WHERE = ?", &.{"WHERE"} },
-        .{ "= ? 'open", &.{""} },
+test "the values of a statement that Studio shows" {
+    var c: Case = undefined;
+    try c.init();
+    defer c.deinit();
+    const a = c.arena.allocator();
+    const m = redact.mask;
+    const secret = "hunter2-Zo\u{eb}";
+    for ([_]struct { []const u8, []const Value, []const u8 }{
+        .{ "INSERT INTO t (a, secret, b) VALUES (1, ?, ?)", &.{ str(secret), str("shown") }, "[\"" ++ m ++ "\",\"shown\"]" },
+        .{ "INSERT INTO `t` (`a`, `password`, `b`) VALUES (?, ?, ?), (?, ?, 'x')", &.{ str("a"), str(secret), str("b"), str("c"), str(secret) }, "[\"a\",\"" ++ m ++ "\",\"b\",\"c\",\"" ++ m ++ "\"]" },
+        // Without a list of columns nothing tells which is the password: no text stays
+        .{ "INSERT INTO users VALUES (?, ?, ?, ?)", &.{ int(7), str("Ann"), str(secret), .null }, "[7,\"" ++ m ++ "\",\"" ++ m ++ "\",null]" },
+        .{ "SELECT 1", &.{ str(secret), int(3) }, "[\"" ++ m ++ "\",3]" },
+        .{ "SELECT * FROM t WHERE pin = 1 AND a = ? AND token = ?", &.{ str("shown"), int(4711) }, "[\"shown\",\"" ++ m ++ "\"]" },
+        // By number and by name, whose own words count too
+        .{ "INSERT INTO t (a, secret) VALUES (?2, ?1)", &.{ str(secret), str("shown") }, "[\"" ++ m ++ "\",\"shown\"]" },
+        .{ "UPDATE t SET secret = :v, x = :password WHERE n = :n AND b = :n", &.{ str(secret), str(secret), str("shown") }, "[\"" ++ m ++ "\",\"" ++ m ++ "\",\"shown\"]" },
+        // Both sides, all columns of a comparison, other names
+        .{ "SELECT * FROM t WHERE COALESCE(token, '') = ? AND b = ?", &.{ str(secret), str("shown") }, "[\"" ++ m ++ "\",\"shown\"]" },
+        .{ "SELECT * FROM t WHERE (a, secret) IN ((?, ?))", &.{ str("Ann"), str(secret) }, "[\"" ++ m ++ "\",\"" ++ m ++ "\"]" },
+        .{ "WITH u AS (SELECT token AS k FROM t) SELECT * FROM u WHERE k = ?", &.{str(secret)}, "[\"" ++ m ++ "\"]" },
+        // One that is wrong, one that can't be read
+        .{ "SELECT CASE a ? THEN 1 SELECT 2 ; ELSE 3 END", &.{str(secret)}, "[\"" ++ m ++ "\"]" },
+        .{ "INSERT INTO t (a, secret) VALUES (?, 'it", &.{str(secret)}, "[\"" ++ m ++ "\"]" },
+        // A hash, wherever it goes
+        .{ "SELECT * FROM t WHERE a = ?", &.{str("$2y$12$abcdefghijk")}, "[\"" ++ m ++ "\"]" },
     }) |x| {
-        const got = try columnsOf(arena.allocator(), x[0]);
-        errdefer std.debug.print("{s}: {any}\n", .{ x[0], got });
-        try T.expectEqual(x[1].len, got.len);
-        for (x[1], got) |want, g| try T.expectEqualStrings(want, g);
+        errdefer std.debug.print("{s}\n", .{x[0]});
+        var notes: trace.Trace = .{ .allocator = a };
+        notes.addQuery(.{ .sql = x[0], .bindings = x[1], .duration_us = 100, .rows = 0, .at = 1 });
+        const e = try c.keep(.{ .notes = &notes });
+        try T.expectEqualStrings(x[2], try c.json(Case.at(e, "queries.0.bindings")));
     }
+
+    // A long statement is kept in part, and says so. A secret in it is taken out before that
+    const many = struct {
+        fn f(p: Allocator, text: []const u8, n: usize) ![]const u8 {
+            const out = try p.alloc(u8, text.len * n);
+            for (0..n) |i| @memcpy(out[i * text.len ..][0..text.len], text);
+            return out;
+        }
+    }.f;
+    const note = "\u{2026} (cut at 100,000 characters)";
+    const cat = std.mem.concat;
+    for ([_][2][]const u8{
+        .{ try cat(a, u8, &.{ "\u{e9}", try many(a, "x", 99_999) }), try cat(a, u8, &.{ "\u{e9}", try many(a, "x", 99_999) }) },
+        .{ try cat(a, u8, &.{ "\u{e9}", try many(a, "x", 100_000) }), try cat(a, u8, &.{ "\u{e9}", try many(a, "x", 99_999), note }) },
+        .{ try many(a, "\u{1f600}", 300_000), try cat(a, u8, &.{ try many(a, "\u{1f600}", 100_000), note }) },
+        .{ try cat(a, u8, &.{ try many(a, "x", 99_990), secret, "\xffyz" }), try cat(a, u8, &.{ try many(a, "x", 99_990), m, "\u{fffd}y", note }) },
+    }) |x| {
+        var notes: trace.Trace = .{ .allocator = a };
+        notes.addQuery(.{ .sql = x[0], .duration_us = 100, .rows = 0, .at = 1 });
+        const e = try c.keep(.{ .body = "{\"password\":\"" ++ secret ++ "\"}", .headers = &.{.{ "content-type", "application/json" }}, .notes = &notes });
+        try T.expect(std.mem.eql(u8, x[1], Case.at(e, "queries.0.sql").string)); // (not as texts: it would print them)
+        c.p.clear();
+    }
+
+    // Many long ones: the first are read, of the others no text is kept
+    var notes: trace.Trace = .{ .allocator = a };
+    const long = try cat(a, u8, &.{ "SELECT 1 WHERE a = ? -- ", try many(a, "x", 150_000) });
+    for (0..10) |_| notes.addQuery(.{ .sql = long, .bindings = &.{str("Ann")}, .duration_us = 1, .rows = 0, .at = 1 });
+    const e = try c.keep(.{ .notes = &notes });
+    try T.expectEqualStrings("Ann", Case.at(e, "queries.5.bindings.0").string);
+    try T.expectEqualStrings(m, Case.at(e, "queries.9.bindings.0").string);
     try T.expect(std.mem.endsWith(u8, &clockOf(1_797_000_059), ":59"));
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) try T.expect(peakMemory() > 1 << 20);
 }

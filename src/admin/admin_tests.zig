@@ -1134,7 +1134,7 @@ test "roles, groups and permissions: saved, shown, changed and taken away" {
     try b.refused(422, "needs a name", "rbac/roles", .{ .name = "  " });
     try b.refused(422, "\"permissions\"", "rbac/roles", .{ .name = "x", .permissions = "tasks.view" });
     try b.refused(422, "\"permissions\"", "rbac/roles", .{ .name = "x", .permissions = [_]Value{.{ .bool = true }} });
-    try b.refused(404, "no role", "rbac/roles", .{ .id = "nope", .name = "x" });
+    try b.refused(422, "Role #nope not found.", "rbac/roles", .{ .id = "nope", .name = "x" });
     try b.refused(422, "189", "rbac/roles", .{ .name = "x", .permissions = [_][]const u8{&@as([190]u8, @splat('a'))} });
     // Saving it again changes it; what isn't sent stays
     const again = try b.done("rbac/roles", .{ .id = "desk-script-caf", .name = "Desk" });
@@ -1147,8 +1147,8 @@ test "roles, groups and permissions: saved, shown, changed and taken away" {
     try T.expectEqual(@as(usize, 1), group.len("group.roleIds"));
     try T.expectEqualStrings("tasks.delete", group.str("group.effectivePermissions.0"));
     // Nothing changes when one of the roles isn't there
-    try b.refused(422, "'nope'", "rbac/groups", .{ .id = "group", .name = "Renamed", .roleIds = [_][]const u8{ "desk-script-caf", "nope" }, .memberIds = [_][]const u8{} });
-    try b.refused(404, "no user group", "rbac/groups", .{ .id = "nope", .name = "x" });
+    try b.refused(422, "Role #nope not found.", "rbac/groups", .{ .id = "group", .name = "Renamed", .roleIds = [_][]const u8{ "desk-script-caf", "nope" }, .memberIds = [_][]const u8{} });
+    try b.refused(422, "User group #nope not found.", "rbac/groups", .{ .id = "nope", .name = "x" });
     try b.refused(422, "needs a name", "rbac/groups", .{ .id = "group" });
     try b.refused(422, "\"memberIds\"", "rbac/groups", .{ .id = "group", .name = "x", .memberIds = 7 });
 

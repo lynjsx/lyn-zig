@@ -46,6 +46,8 @@ const Group = struct {
 
 pub fn answer(c: *Call, action: []const u8) anyerror!Response {
     const p = c.p.permissions orelse return c.no(400, "The Admin Console has no permissions engine (attachAuth)", .{});
+    // (roles that can't be read aren't "none")
+    try c.p.people.reach();
     const held = try heldBy(c, p);
     if (std.mem.eql(u8, action, "rbac")) {
         try c.methods("GET");
@@ -71,7 +73,7 @@ pub fn answer(c: *Call, action: []const u8) anyerror!Response {
 fn heldBy(c: *const Call, p: *const Permissions) !?[]const []const u8 {
     if (c.access == .full) return null;
     const user = c.user() orelse return c.no(403, "Access Control is for administrators", .{});
-    const role = if (c.p.people.find(c.a, user)) |one| one.role else "";
+    const role = if (try c.p.people.find(c.a, user)) |one| one.role else "";
     if (c.p.isAdministrator(user, role)) return null;
     if (c.p.opts.rbac_ability) |ab| if (!c.p.can(user, ab)) return c.no(403, "Access Control is for administrators and accounts with the '{s}' permission.", .{ab});
     return try p.effectivePermissions(c.a, user);
@@ -244,7 +246,7 @@ fn json(a: Allocator, s: Source) !std.json.Value {
 fn users(c: *const Call, p: *const Permissions) ![]const people_mod.Account {
     var out: std.ArrayList(people_mod.Account) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (c.p.people.accounts(c.a, 200)) |one| {
+    for (try c.p.people.accounts(c.a, 200)) |one| {
         try seen.put(c.a, one.id, {});
         var copy = one;
         if (copy.name.len == 0) copy.name = if (one.email.len > 0) one.email else one.id;
@@ -259,7 +261,7 @@ fn users(c: *const Call, p: *const Permissions) ![]const people_mod.Account {
     }
     for (others.items) |id| {
         if ((try seen.getOrPut(c.a, id)).found_existing) continue;
-        const one = c.p.people.find(c.a, id) orelse people_mod.Account{ .id = id };
+        const one = try c.p.people.find(c.a, id) orelse people_mod.Account{ .id = id };
         try out.append(c.a, .{ .id = id, .name = if (one.name.len > 0) one.name else id, .email = one.email, .role = one.role });
     }
     return out.items;
@@ -343,7 +345,7 @@ fn changeRole(c: *const Call, p: *Permissions, held: ?[]const []const u8, body: 
         try p.deleteRole(r.id);
         return c.ok(.{ .ok = true, .deleted = true });
     }
-    if (id != null and old == null) return c.no(404, "There is no role '{s}'", .{id.?});
+    if (id != null and old == null) return c.no(422, "Role #{s} not found.", .{id.?});
     const name = try body.text("name");
     if (name.len == 0) return c.no(422, "A role needs a name", .{});
     const about = try body.text("description");
@@ -353,8 +355,7 @@ fn changeRole(c: *const Call, p: *Permissions, held: ?[]const []const u8, body: 
     if (old) |r| try mayGrant(c, held, r.permissions);
     try mayGrant(c, held, keys);
     const at = if (old) |r| r.id else try newId(c, body, name, Taken{ .all = all, .roles = true });
-    try p.createRole(at, name, about);
-    if (old == null or body.sent("permissions") != .null) try p.setRolePermissions(at, keys);
+    try p.saveRole(at, name, about, if (old == null or body.sent("permissions") != .null) keys else null);
     return c.ok(.{ .ok = true, .role = (try All.read(c.a, p)).role(at) orelse return c.no(409, "The role was deleted at the same time", .{}) });
 }
 
@@ -367,18 +368,16 @@ fn changeGroup(c: *const Call, p: *Permissions, held: ?[]const []const u8, body:
         try mayGrant(c, held, g.effectivePermissions);
         return c.ok(.{ .ok = true, .deleted = try p.deleteUserGroup(g.id) });
     }
-    if (id != null and old == null) return c.no(404, "There is no user group '{s}'", .{id.?});
+    if (id != null and old == null) return c.no(422, "User group #{s} not found.", .{id.?});
     const name = try body.text("name");
     if (name.len == 0) return c.no(422, "A user group needs a name", .{});
     const about = try body.text("description");
     const roles = try body.texts("roleIds");
     const members = try body.texts("memberIds");
     if (old) |g| try mayGrant(c, held, g.effectivePermissions);
-    for (roles) |r| try mayGrant(c, held, (all.role(r) orelse return c.no(422, "There is no role '{s}'", .{r})).permissions);
+    for (roles) |r| try mayGrant(c, held, (all.role(r) orelse return c.no(422, "Role #{s} not found.", .{r})).permissions);
     const at = if (old) |g| g.id else try newId(c, body, name, Taken{ .all = all, .roles = false });
-    try p.createUserGroup(at, name, about);
-    if (body.sent("roleIds") != .null) try p.setGroupRoles(at, roles);
-    if (body.sent("memberIds") != .null) try p.setGroupMembers(at, members);
+    try p.saveUserGroup(at, name, about, if (body.sent("roleIds") != .null) roles else null, if (body.sent("memberIds") != .null) members else null);
     return c.ok(.{ .ok = true, .group = (try All.read(c.a, p)).group(at) orelse return c.no(409, "The user group was deleted at the same time", .{}) });
 }
 
@@ -397,7 +396,7 @@ fn inspect(c: *const Call, p: *const Permissions) !Response {
     var groups: std.ArrayList(GroupRef) = .empty;
     for (all.groups) |g| if (has(g.memberIds, id)) try groups.append(c.a, .{ .id = g.id, .slug = g.slug, .name = g.name });
     // (somebody the app doesn't list, who was given something, is a user too)
-    const person = c.p.people.find(c.a, id) orelse if (groups.items.len > 0 or direct.len > 0) people_mod.Account{ .id = id } else return c.no(404, "No user has the id {s}", .{id});
+    const person = try c.p.people.find(c.a, id) orelse if (groups.items.len > 0 or direct.len > 0) people_mod.Account{ .id = id } else return c.no(404, "No user has the id {s}", .{id});
     var roles: std.ArrayList(Mine) = .empty;
     for (all.roles) |r| {
         var from: std.ArrayList([]const u8) = .empty;

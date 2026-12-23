@@ -10,6 +10,8 @@ const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
 const queue_mod = @import("../queue/queue.zig");
 const running = @import("../core/running.zig");
+const texts = @import("../core/texts.zig");
+const rpc = @import("../http/rpc.zig");
 
 pub const ChannelGuardFn = *const fn (ctx: ?*anyopaque, req: *const Request, channel: []const u8) bool;
 
@@ -107,6 +109,54 @@ pub const LiveHub = struct {
             _ = try conn.execute("DELETE FROM \"_lyn_live\" WHERE at < CAST(strftime('%s','now') AS INTEGER) - 86400 AND seq < (SELECT MAX(seq) FROM \"_lyn_live\") - ?", &.{.{ .int = @intCast(self.max_channels) }});
     }
 
+    /// An event that is kept: the last one of its channel.
+    pub const Kept = struct { channel: []const u8, seq: u64, payload: []const u8, at: ?i64 };
+
+    /// The newest events, for Studio: at most `most`, each the last of its channel, the newest first. Payloads are cut
+    /// after `bytes`. It makes no table. (Use an arena.)
+    pub fn newest(self: *LiveHub, a: std.mem.Allocator, most: usize, bytes: usize) ![]const Kept {
+        var out: std.ArrayList(Kept) = .empty;
+        if (self.shared) |conn| {
+            if (!try conn.tableExists("_lyn_live")) return &.{};
+            // (more characters than bytes are asked for is enough to see that there is more)
+            const res = try conn.query(a, "SELECT channel, seq, substr(payload, 1, ?) AS payload, at FROM \"_lyn_live\" ORDER BY seq DESC LIMIT ?", &.{ .{ .int = @intCast(bytes + 1) }, .{ .int = @intCast(most) } });
+            for (res.rows.items) |*r| try out.append(a, .{
+                .channel = r.getText("channel") orelse continue,
+                .seq = std.math.cast(u64, r.getInt("seq") orelse 0) orelse 0,
+                .payload = (try texts.start(a, r.getText("payload") orelse "null", bytes)).text,
+                .at = r.getInt("at"),
+            });
+            return out.items;
+        }
+        self.mu.lock();
+        defer self.mu.unlock();
+        const order = try a.alloc(usize, self.versions.count());
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, order, self.versions.values(), struct {
+            fn newer(seqs: []const u64, x: usize, y: usize) bool {
+                return seqs[x] > seqs[y];
+            }
+        }.newer);
+        for (order[0..@min(order.len, most)]) |i| {
+            const name = self.versions.keys()[i];
+            try out.append(a, .{
+                .channel = try a.dupe(u8, name),
+                .seq = self.versions.values()[i],
+                .payload = try a.dupe(u8, (try texts.start(a, self.last_payloads.get(name) orelse "null", bytes)).text),
+                .at = null,
+            });
+        }
+        return out.items;
+    }
+
+    /// Whether the app registered a channel that `ch_name` is, so that a page can follow it. (One request names several,
+    /// with commas between them.)
+    pub fn isRegistered(self: *const LiveHub, ch_name: []const u8) bool {
+        if (std.mem.indexOfScalar(u8, ch_name, ',') != null) return false;
+        for (self.rules.items) |rule| if (patternMatches(rule.pattern, ch_name)) return true;
+        return false;
+    }
+
     const Change = struct { version: u64 = 0, payload: ?[]const u8 = null };
 
     /// The version and last payload of a channel; the payload is a copy made with `allocator`.
@@ -116,7 +166,7 @@ pub const LiveHub = struct {
             defer res.deinit();
             if (res.rows.items.len == 0) return .{};
             const row = &res.rows.items[0];
-            return .{ .version = @intCast(row.getInt("seq") orelse 0), .payload = try allocator.dupe(u8, row.getText("payload") orelse "null") };
+            return .{ .version = std.math.lossyCast(u64, row.getInt("seq") orelse 0), .payload = try allocator.dupe(u8, row.getText("payload") orelse "null") };
         }
         self.mu.lock();
         defer self.mu.unlock();
@@ -334,6 +384,16 @@ pub fn notify(channel: []const u8, payload_json: []const u8) !void {
     return hub.notify(channel, payload_json);
 }
 
+/// Whether this names many channels: only a `*` at the end does.
+pub fn isPattern(channel: []const u8) bool {
+    return std.mem.endsWith(u8, channel, "*");
+}
+
+/// Whether `text` can be an event's payload: JSON that pages can be sent.
+pub fn isPayload(a: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    return rpc.isSendable(a, text, rpc.max_json_output_depth);
+}
+
 pub fn patternMatches(pattern: []const u8, channel: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*") or std.mem.eql(u8, pattern, channel)) return true;
     if (std.mem.endsWith(u8, pattern, "*")) {
@@ -491,4 +551,52 @@ test "with useDb a change made by one process reaches the pages of another; job 
     try poll(&web, "1", "7", 403, "Forbidden");
     _ = try q.workNext("default", running.nowSec());
     try poll(&web, ref, "7", 200, "\"status\":\"failed\"");
+}
+
+test "the newest events, from memory and from the database, without making a table" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    for ([_]bool{ false, true }) |shared| {
+        var hub = LiveHub.init(T.allocator);
+        defer hub.deinit();
+        if (shared) hub.shared = &conn; // (as after somebody dropped the table)
+        try T.expectEqual(@as(usize, 0), (try hub.newest(a, 5, 10)).len);
+        try T.expect(!conn.hasTable("_lyn_live"));
+        if (shared) try hub.useDb(&conn);
+        for (0..7) |i| try hub.notify(try std.fmt.allocPrint(a, "c{d}", .{i}), if (i == 6) "[123456789]" else "{\"n\":1234}");
+        try hub.notify("c3", "\"\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\"");
+        try hub.notify("c4", "\"abc\xff\"");
+        const got = try hub.newest(a, 4, 10);
+        try T.expectEqual(@as(usize, 4), got.len);
+        for (got, [_][]const u8{ "c4", "c3", "c6", "c5" }, [_][]const u8{ "\"abc\u{fffd}\"", "\"\u{e9}\u{e9}\u{e9}\u{e9}\u{2026}", "[123456789\u{2026}", "{\"n\":1234}" }) |e, name, payload| {
+            try T.expectEqualStrings(name, e.channel);
+            try T.expectEqualStrings(payload, e.payload);
+            try T.expect((e.at != null) == shared);
+        }
+        try T.expect(got[0].seq > got[1].seq and got[2].seq > got[3].seq);
+    }
+}
+
+test "a payload for the pages is JSON that they can read" {
+    const T = std.testing;
+    const deepest: [256]u8 = @splat('[');
+    const closed: [256]u8 = @splat(']');
+    for ([_][]const u8{ "null", "1", "-1.5e300", "9007199254740993", "\"</script>\"", "{\"a\":[1,{\"b\":null}],\"a\":2}", " [ ] ", "\"\\ud83c\\udf75\"", "\"\\u0000\"", &(deepest ++ closed) }) |ok| {
+        errdefer std.debug.print("{s}\n", .{ok});
+        try T.expect(try isPayload(T.allocator, ok));
+    }
+    for ([_][]const u8{ "", " ", "nul", "{", "[1,]", "{a:1}", "1 2", "'x'", "1e400", "-1e400", "[1e999]", "\"a\x00b\"", "\"\\ud800\"", "\"\xff\"", "NaN", "01", "1" ++ @as([400]u8, @splat('0')), "[" ++ deepest ++ closed ++ "]" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try T.expect(!try isPayload(T.allocator, bad));
+    }
+    var hub = LiveHub.init(T.allocator);
+    defer hub.deinit();
+    try hub.channel("orders:*", null, null);
+    try T.expect(hub.isRegistered("orders:7") and !hub.isRegistered("orders") and !hub.isRegistered("orders:7,orders:8"));
+    try T.expect(isPattern("orders:*") and isPattern("*") and !isPattern("a*b") and !isPattern("orders"));
 }
