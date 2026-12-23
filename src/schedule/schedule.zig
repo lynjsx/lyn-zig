@@ -6,6 +6,7 @@ const std = @import("std");
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
 const running = @import("../core/running.zig");
+const whence = @import("../core/whence.zig");
 const activity = @import("../dev/activity.zig");
 const build_options = @import("lyn_build_options");
 
@@ -245,7 +246,7 @@ pub const Scheduler = struct {
                 @memcpy(self.said[0..n], why[0..n]);
                 self.result.failed = self.said[0..n];
                 _ = s.failures.fetchAdd(1, .monotonic);
-                std.log.warn("the scheduled task \"{s}\" failed: {s}", .{ t.name, self.said[0..n] });
+                std.log.warn("the scheduled task \"{s}\" failed: {s}{s}", .{ t.name, self.said[0..n], if (running.production) "" else whence.note(arena.allocator(), @errorReturnTrace()) });
             };
             self.result.duration_ms = @as(f64, @floatFromInt(std.Io.Clock.awake.now(self.io).nanoseconds - start_ns)) / std.time.ns_per_ms;
             if (s.undoOpen()) std.log.warn("the scheduled task \"{s}\" left a transaction open: what was in it is undone", .{t.name});

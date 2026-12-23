@@ -333,9 +333,9 @@ pub const ServerRegistry = struct {
     /// Runs the function in this process, without its guards: for a call whose caller has passed them (a service's
     /// call from the app's main process).
     pub fn runHere(entry: RpcEntry, req: *Request, args_val: std.json.Value) !Response {
-        const result = entry.handler(entry.ctx, req.allocator, req, args_val) catch |err| return switch (err) {
-            error.TooManyAttempts => Response.tooManyAttempts(req.allocator),
-            else => err,
+        const result = entry.handler(entry.ctx, req.allocator, req, args_val) catch |err| switch (err) {
+            error.TooManyAttempts => return Response.tooManyAttempts(req.allocator),
+            else => return err,
         };
         switch (result) {
             .ok_json => |val_json| {

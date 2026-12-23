@@ -230,6 +230,14 @@ Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable ad
 
 ### `.lynz`-Mapped Dev Error Page
 
+In development an error is told with the statement that it came from, the first one in your own files:
+
+```text
+error: GET /orders: SqlStepFailed: UNIQUE constraint failed: orders.item (ui/pages/orders.lynz:14)
+```
+
+The terminal says so for pages, components, endpoints, server functions, actions of the Admin Console, tasks and jobs. The page (as text) and the answer of a server function (`{"error": "..."}`, or an endpoint that is asked for `application/json`) say the same, with passwords hidden. An error of the compiler names the line in the `.lynz` file too, also inside markup of several lines. The place comes from Zig's error return trace, which only the `Debug` builds of development have: write `else => return err` in a `catch |err| switch (err)`, because `else => err` makes Zig forget it.
+
 What went wrong is for you alone: the error's name on a failed page and the errors of a build that failed are shown to a browser at `localhost` on the computer that runs the server, by the same rule as Studio. A visitor from elsewhere, a colleague on your network or somebody behind a tunnel, sees a plain `500` page that says where the developer finds the rest: the terminal always has it. In production nobody sees more than `Internal Server Error`.
 
 For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup, and passwords in the message are hidden). Ask `app.showsErrorsTo(req)` first: it is false in production and for everybody else.

@@ -14,6 +14,8 @@ const security = @import("security.zig");
 const node_mod = @import("../core/node.zig");
 const sync_mod = @import("../core/sync.zig");
 const trace_mod = @import("../core/trace.zig");
+const mask = @import("../core/mask.zig");
+const whence = @import("../core/whence.zig");
 const db_mod = @import("../db/db.zig");
 
 pub const SubHandler = struct {
@@ -171,17 +173,32 @@ pub const App = struct {
         return self.showErrorDetails() and security.mayReadErrors(req);
     }
 
-    /// The answer when a handler returned an error that isn't the visitor's. What it was is always in the log.
+    /// The answer when a handler returned an error that isn't the visitor's. What it was is always in the log, and in
+    /// development also which statement of the app it came from.
     pub fn failed(self: *const App, req: *const Request, err: anyerror) !Response {
+        const way = @errorReturnTrace();
+        var arena: std.heap.ArenaAllocator = .init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const at = if (self.showErrorDetails()) whence.note(a, way) else "";
+        if (!@import("builtin").is_test) std.log.err("{s} {s}: {f}{s}", .{ req.method, security.logSafe(a, req.path), db_mod.named(err), at });
+        return self.tell(req, try std.fmt.allocPrint(a, "Internal Server Error: {f}{s}", .{ db_mod.named(err), at }));
+    }
+
+    /// The answer that something went wrong: `said`, without the passwords in it, to the developer at this computer, and to
+    /// everybody else nothing about it.
+    pub fn tell(self: *const App, req: *const Request, said: []const u8) !Response {
         const a = req.allocator;
-        if (!@import("builtin").is_test) std.log.err("{s} {s}: {f}", .{ req.method, security.logSafe(a, req.path), db_mod.named(err) });
-        if (self.showsErrorsTo(req)) {
-            const said = try std.fmt.allocPrint(a, "Internal Server Error: {s}", .{@errorName(err)});
-            defer a.free(said);
-            return Response.text(a, 500, said);
-        }
-        const on_page = self.showErrorDetails() and std.mem.indexOf(u8, req.header("accept") orelse "", "text/html") != null;
-        return Response.text(a, 500, if (on_page) "Internal Server Error\n\n" ++ security.where_errors_are else "Internal Server Error");
+        const wants = req.header("accept") orelse "";
+        const page = std.mem.indexOf(u8, wants, "text/html") != null;
+        if (!self.showsErrorsTo(req))
+            return Response.text(a, 500, if (page and self.showErrorDetails()) "Internal Server Error\n\n" ++ security.where_errors_are else "Internal Server Error");
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const shown = try mask.secrets(arena.allocator(), .ofApp(), said);
+        // (the browser's side of a server function shows the text of `error`)
+        if (req.header("x-lyn-rpc") != null or (!page and std.mem.indexOf(u8, wants, "application/json") != null)) return Response.jsonValue(a, 500, .{ .@"error" = shown });
+        return Response.text(a, 500, shown);
     }
 
     /// Body limit for a request path (H-06): RPC/JSON calls are small, endpoints/uploads larger.
@@ -684,7 +701,8 @@ test "what went wrong is told to the developer at this computer, and to nobody e
                 app.production = s.production;
                 const res = try app.failed(&req, error.NoPaper);
                 try std.testing.expectEqual(@as(u16, 500), res.status);
-                try std.testing.expectEqualStrings(s.says, res.body);
+                const json = std.mem.eql(u8, wants, "application/json") and std.mem.endsWith(u8, s.says, "NoPaper");
+                try std.testing.expectEqualStrings(if (json) "{\"error\":\"Internal Server Error: NoPaper\"}" else s.says, res.body);
             }
         }
     }
@@ -699,6 +717,53 @@ test "what went wrong is told to the developer at this computer, and to nobody e
     _ = try app.handle(&req);
     try std.testing.expectEqualStrings("127.0.0.1", req.remote_ip);
     try std.testing.expect(!app.showsErrorsTo(&req));
+}
+
+test "an error tells the developer the statement that it came from, and never a password" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const F = struct {
+        var line: u32 = 0;
+
+        fn page(_: ?*anyopaque, _: *Request) anyerror!Response {
+            line = @src().line + 1;
+            return error.NoPaper;
+        }
+    };
+    const before = whence.app;
+    defer whence.app = before;
+    whence.app = .{ .root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src", a), .cache = ".lyn-cache", .sources = &.{} };
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.debug = true;
+    try app.routes.add(.{ .method = "GET", .pattern = "/print", .kind = .endpoint, .name = "print", .handler = F.page });
+    for ([_]struct { ip: []const u8 = "127.0.0.1", rpc: bool = false, production: bool = false, told: bool }{
+        .{ .told = true },
+        .{ .told = true, .rpc = true },
+        .{ .told = false, .ip = "192.0.2.7" },
+        .{ .told = false, .ip = "192.0.2.7", .rpc = true },
+        .{ .told = false, .production = true },
+    }) |c| {
+        app.production = c.production;
+        var req = try Request.init(a, "GET", "/print");
+        req.remote_ip = c.ip;
+        if (c.rpc) try req.addHeader("X-Lyn-Rpc", "1");
+        const res = app.handle(&req) catch |err| try app.failed(&req, err);
+        try std.testing.expectEqual(@as(u16, 500), res.status);
+        if (!c.told) {
+            try std.testing.expectEqualStrings("Internal Server Error", res.body);
+            continue;
+        }
+        const said = try std.fmt.allocPrint(a, "Internal Server Error: NoPaper (http/app.zig:{d})", .{F.line});
+        if (@import("builtin").mode != .debug and std.mem.indexOf(u8, res.body, "app.zig") == null) continue; // (built without the way of an error)
+        try std.testing.expectEqualStrings(if (c.rpc) try std.fmt.allocPrint(a, "{{\"error\":\"{s}\"}}", .{said}) else said, res.body);
+    }
+    app.production = false;
+    var req = try Request.init(a, "GET", "/print");
+    req.remote_ip = "127.0.0.1";
+    const res = try app.tell(&req, "no answer from redis://ada:hunter2@cache.example");
+    try std.testing.expectEqualStrings("no answer from redis://" ++ mask.text ++ "@cache.example", res.body);
 }
 
 test "too often: a page says so in words, an endpoint in JSON" {

@@ -13,6 +13,7 @@ pub const files = @import("core/files.zig");
 pub const running = @import("core/running.zig");
 pub const texts = @import("core/texts.zig");
 pub const mask = @import("core/mask.zig");
+pub const whence = @import("core/whence.zig");
 pub const zindex = @import("ui/zindex.zig");
 
 pub const request = @import("http/request.zig");

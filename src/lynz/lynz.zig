@@ -12,6 +12,9 @@ const runtime = @import("../runtime/embed.zig");
 const context_mod = @import("../core/context.zig");
 const queue_mod = @import("../queue/queue.zig");
 const mask = @import("../core/mask.zig");
+const whence = @import("../core/whence.zig");
+const running = @import("../core/running.zig");
+const db_mod = @import("../db/db.zig");
 
 pub const serve = @import("serve.zig");
 pub const once = @import("once.zig");
@@ -508,12 +511,19 @@ fn isString(comptime T: type) bool {
 }
 
 /// A component of another component that returned an error: logged, and nothing is shown in its place.
-pub fn failed(name: []const u8, err: anyerror) Node {
+pub inline fn failed(name: []const u8, err: anyerror) Node {
+    // (inline: the way that the error came is known where it is caught)
+    return failedOn(name, err, @errorReturnTrace());
+}
+
+fn failedOn(name: []const u8, err: anyerror, way: ?*const std.builtin.StackTrace) Node {
     if (current) |ctx| if (ctx.failure) |f| {
         if (f.err == null) f.* = .{ .component = name, .err = err };
         return node.empty();
     };
-    std.log.err("<{s}> failed: {s}", .{ name, @errorName(err) });
+    var buf: [1024]u8 = undefined;
+    var few: std.heap.FixedBufferAllocator = .init(&buf);
+    std.log.err("<{s}> failed: {f}{s}", .{ name, db_mod.named(err), if (running.production) "" else whence.note(few.allocator(), way) });
     return node.empty();
 }
 
@@ -650,7 +660,8 @@ pub fn renderPage(setup: *const PageSetup, app_title: []const u8, status: u16, r
 pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16, layouts: []const Layout, render: PageFn, req: *Request) !Response {
     const a = req.allocator;
     if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
-        if (!security.mayReadErrors(req)) return Response.html(a, 500, "<!DOCTYPE html>\n<title>Error</title><h1>500 Internal Server Error</h1><p>" ++ security.where_errors_are ++ "</p>\n");
+        // (the title and the line breaks: a page that is open shows this over itself, see errorText() in runtime/hmr.js)
+        if (!security.mayReadErrors(req)) return Response.html(a, 500, "<!DOCTYPE html>\n<title>Lyn error</title>\n<h1>500 Internal Server Error</h1>\n<p>" ++ security.where_errors_are ++ "</p>\n");
         return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 

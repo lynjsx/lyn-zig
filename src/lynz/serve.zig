@@ -29,6 +29,7 @@ const auth_mod = @import("../auth/auth.zig");
 const users_mod = @import("../auth/users.zig");
 const schedule_mod = @import("../schedule/schedule.zig");
 const running = @import("../core/running.zig");
+const whence = @import("../core/whence.zig");
 const sync_mod = @import("../core/sync.zig");
 const mail_mod = @import("../mail/mail.zig");
 const cache_mod = @import("../cache/cache.zig");
@@ -44,7 +45,7 @@ pub const Endpoint = struct { symbol: []const u8, file: []const u8, handler: End
 pub const Rpc = struct { name: []const u8, handler: rpc_mod.RpcHandlerFn };
 pub const AdminFn = @import("../admin/schema.zig").OwnFn;
 /// A `.lynz` file of the project, relative to the project folder ("ui/pages/index.lynz")
-pub const SourceFile = struct { path: []const u8, rel: []const u8, content: []const u8 };
+pub const SourceFile = whence.Source;
 
 /// What the project's setup function (`pub fn setup(s: *lyn.lynz.serve.Setup) !void` in the file named by
 /// `"bootstrap"` in lyn.json) gets, before the server starts: middlewares, jobs, scheduled tasks, users, live channels...
@@ -284,7 +285,8 @@ fn pageHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
     const ctx: *const PageCtx = @ptrCast(@alignCast(raw.?));
     return (if (ctx.layouts) |l| lynz.renderPageIn(ctx.setup, ctx.title, ctx.status, l, ctx.render, req) else lynz.renderPage(ctx.setup, ctx.title, ctx.status, ctx.render, req)) catch |err| switch (err) {
         error.MissingParam, error.InvalidParam => Response.html(req.allocator, 400, "<!DOCTYPE html>\n<title>Bad request</title><h1>400 Bad request</h1><p>A parameter of this page is missing or not valid.</p>\n"),
-        else => err,
+        // (`return`: else Zig forgets the way that the error came, see core/whence.zig)
+        else => return err,
     };
 }
 
@@ -294,7 +296,7 @@ fn endpointHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
     const ctx: *const EndpointCtx = @ptrCast(@alignCast(raw.?));
     return ctx.handler(req) catch |err| switch (err) {
         error.MissingParam, error.InvalidParam, error.MissingUpload => Response.jsonRaw(req.allocator, 400, "{\"error\":\"A parameter is missing or not valid\"}"),
-        else => err,
+        else => return err,
     };
 }
 
@@ -636,6 +638,9 @@ pub const Host = struct {
         running.setQueue(&h.queue);
         running.setLive(&h.live_hub);
         running.setAuth(&h.auth);
+        // (what went wrong is told with the statement that it came from)
+        const root = std.Io.Dir.cwd().realPathFileAlloc(io, opts.dir, cfg_arena) catch opts.dir;
+        whence.app = .{ .root = root, .cache = scan.config.cache_dir, .sources = spec.sources };
         if (opts.keep and !production) {
             h.store = .{
                 .allocator = allocator,
@@ -655,6 +660,7 @@ pub const Host = struct {
     pub fn destroy(self: *Host) void {
         self.stu.deinit(); // (waits for a task that somebody started there)
         running.setActivity(null);
+        whence.app = null;
         running.env = null;
         running.environ = null;
         running.setMailer(null);

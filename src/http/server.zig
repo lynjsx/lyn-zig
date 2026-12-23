@@ -659,7 +659,7 @@ test "what went wrong in the app or in a service of it is told to the developer,
         const port = try ts.start(app, .{ .port = 0 });
         defer ts.stop();
         for ([_]struct { []const u8, []const u8, []const u8 }{
-            .{ "breaks", "", "Internal Server Error: NoPaper" },
+            .{ "breaks", "", "{\"error\":\"Internal Server Error: NoPaper\"}" },
             .{ "breaks", "X-Forwarded-For: 192.0.2.7\r\n", "Internal Server Error" },
             // What the app says itself is for everybody
             .{ "says", "", "{\"error\":\"Out of paper\"}" },

@@ -14,6 +14,7 @@ const project = @import("../compiler/project.zig");
 const db_mod = @import("../db/db.zig");
 const inspect = @import("../db/inspect.zig");
 const trace = @import("../core/trace.zig");
+const whence = @import("../core/whence.zig");
 const pages = @import("../dev/pages.zig");
 const people_mod = @import("../dev/people.zig");
 const admin_mod = @import("admin.zig");
@@ -711,8 +712,9 @@ pub fn invoke(c: *Call) anyerror!Response {
     var res = run(c, it, args) catch |err| {
         if (err == error.OutOfMemory or err == error.Refused) return err;
         const status: u16 = if (err == error.InvalidArguments) 422 else 500;
-        if (!@import("builtin").is_test) std.log.err("admin: {s} failed: {f}", .{ it.id, db_mod.named(err) });
-        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (!c.p.showsErrorsTo(c.req)) "Internal Server Error" else try c.shown(db_mod.explain(err));
+        const at = if (c.p.opts.production) "" else whence.note(c.a, @errorReturnTrace());
+        if (!@import("builtin").is_test) std.log.err("admin: {s} failed: {f}{s}", .{ it.id, db_mod.named(err), at });
+        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (!c.p.showsErrorsTo(c.req)) "Internal Server Error" else try c.shown(try std.mem.concat(c.a, u8, &.{ db_mod.explain(err), at }));
         return Response.jsonValue(c.req.allocator, status, .{ .ok = false, .status = status, .@"error" = message, .durationMs = msSince(start) });
     };
     defer res.deinit();

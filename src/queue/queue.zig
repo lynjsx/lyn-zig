@@ -7,6 +7,7 @@ const db_mod = @import("../db/db.zig");
 const build_options = @import("lyn_build_options");
 const sync_mod = @import("../core/sync.zig");
 const running = @import("../core/running.zig");
+const whence = @import("../core/whence.zig");
 
 pub const JobStatus = enum {
     pending,
@@ -518,7 +519,10 @@ pub const Queue = struct {
                 .owner = row.getText("owner"),
                 .claim = claim,
             };
-            break :blk h.fn_ptr(h.ctx, &jctx);
+            h.fn_ptr(h.ctx, &jctx) catch |err| {
+                if (!running.production and !@import("builtin").is_test) std.log.warn("queue: job {d} ({s}) failed: {f}{s}", .{ id, name, db_mod.named(err), whence.note(a, @errorReturnTrace()) });
+                break :blk err;
+            };
         } else error.NoHandlerRegistered;
         // A transaction that the handler left open would swallow what comes next
         while (conn.inTransaction()) {

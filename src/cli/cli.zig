@@ -6,6 +6,7 @@ const build_options = @import("lyn_build_options");
 const compiler = @import("../compiler/compiler.zig");
 const jsx_parser = @import("../compiler/jsx_parser.zig");
 const project = @import("../compiler/project.zig");
+const host_check = @import("../lsp/host_check.zig");
 const codegen = @import("../compiler/codegen.zig");
 const serve_mod = @import("../lynz/serve.zig");
 const uikit = @import("../ui/uikit.zig");
@@ -471,6 +472,13 @@ fn appendMappedErrors(allocator: std.mem.Allocator, io: std.Io, out: *std.ArrayL
         defer allocator.free(from);
         const lynz_path = try std.fs.path.join(allocator, &.{ scan.root, scan.config.sources_dir, scan.rels.items[i] });
         defer allocator.free(lynz_path);
+        if (std.mem.indexOf(u8, mapped, from) == null) continue;
+        if (std.Io.Dir.cwd().readFileAlloc(io, lynz_path, allocator, .limited(8 * 1024 * 1024))) |source| {
+            defer allocator.free(source);
+            const placed = try placeInMarkup(allocator, from[0 .. from.len - 1], mapped, source, gf.code);
+            allocator.free(mapped);
+            mapped = placed;
+        } else |_| {}
         const to = try std.fmt.allocPrint(allocator, "{s}:", .{lynz_path});
         defer allocator.free(to);
         const next = try std.mem.replaceOwned(u8, allocator, mapped, from, to);
@@ -489,6 +497,59 @@ fn appendMappedErrors(allocator: std.mem.Allocator, io: std.Io, out: *std.ArrayL
         if (line.len == 0 and lines.peek() == null) break;
         try out.appendSlice(allocator, line);
         try out.append(allocator, '\n');
+    }
+}
+
+/// Markup of several lines is one line of Zig: an error in it is put on the line of the source that has the name it is
+/// about, with that line instead of the Zig made from it.
+fn placeInMarkup(allocator: std.mem.Allocator, file: []const u8, said: []const u8, source: []const u8, code: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var lines = std.mem.splitScalar(u8, said, '\n');
+    var skipping = false;
+    while (lines.next()) |line| {
+        // (the lines below a message that show the Zig begin with spaces)
+        if (skipping and std.mem.startsWith(u8, line, "    ")) continue;
+        skipping = false;
+        const found: []const host_check.Diag = if (std.mem.startsWith(u8, line, file)) try host_check.mapErrors(a, file, line, source, code) else &.{};
+        const own = if (found.len == 1) nthLine(source, found[0].line) else null;
+        if (own != null and !std.mem.eql(u8, own.?, nthLine(code, found[0].line) orelse "")) {
+            const d = found[0];
+            const shown = std.mem.trimStart(u8, own.?, " \t");
+            try out.print(allocator, "{s}:{d}:{d}: error: {s}\n    {s}\n", .{ file, d.line + 1, d.col + 1, d.message, shown });
+            try out.appendNTimes(allocator, ' ', 4 + (d.col -| (own.?.len - shown.len)));
+            try out.append(allocator, '^');
+            skipping = true;
+        } else try out.appendSlice(allocator, line);
+        if (lines.peek() != null) try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn nthLine(text: []const u8, n: usize) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    for (0..n) |_| _ = lines.next() orelse return null;
+    return std.mem.trimEnd(u8, lines.next() orelse return null, "\r");
+}
+
+test "an error in markup of several lines is on its line of the source" {
+    const t = std.testing;
+    const source = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    return (\n        <p>\n            <b>{wrong}</b>\n        </p>\n    );\n}\nconst x = 1;\n";
+    const code = "const lyn = @import(\"lyn\");\npub fn P() lyn.Node {\n    return (\n        el(\"p\", el(\"b\", (wrong)))\n\n\n    );\n}\nconst x = 1;\n";
+    for ([_][2][]const u8{
+        .{ "gen/p.zig:4:26: error: use of undeclared identifier 'wrong'\n        el(\"p\", el(\"b\", (wrong)))\n                   ^~~~~\nreferenced by:\n    x: main.zig:1\n", "gen/p.zig:5:17: error: use of undeclared identifier 'wrong'\n    <b>{wrong}</b>\n        ^\nreferenced by:\n    x: main.zig:1\n" },
+        // A line that is as it was written, a note, and another file stay
+        .{ "gen/p.zig:9:1: error: no\n    const x = 1;\n    ^~~~~", "gen/p.zig:9:1: error: no\n    const x = 1;\n    ^~~~~" },
+        .{ "gen/p.zig:4:26: note: here\n    el()", "gen/p.zig:4:26: note: here\n    el()" },
+        .{ "gen/q.zig:4:26: error: 'wrong'\n    el()\n", "gen/q.zig:4:26: error: 'wrong'\n    el()\n" },
+        .{ "gen/p.zig:999:1: error: 'wrong'", "gen/p.zig:999:1: error: 'wrong'" },
+    }) |c| {
+        const got = try placeInMarkup(t.allocator, "gen/p.zig", c[0], source, code);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(c[1], got);
     }
 }
 
@@ -1263,7 +1324,7 @@ test "an app of every kind of file is built, and what stops one is said" {
     try box.put("ui/pages/layout.lynz", "const lyn = @import(\"lyn\");\npub fn Layout(children: lyn.Node) lyn.Node {\n    return (<body>{children}</body>);\n}\n");
     try box.put("ui/pages/staff/layout.lynz", "const lyn = @import(\"lyn\");\npub fn Layout(children: lyn.Node) !lyn.Node {\n    return (<aside>{children}</aside>);\n}\n");
     try box.put("ui/pages/staff/index.lynz", "const lyn = @import(\"lyn\");\npub fn Staff() lyn.Node {\n    return (<main>Staff</main>);\n}\n");
-    try box.put("ui/pages/index.lynz", "const lyn = @import(\"lyn\");\npub fn Index() lyn.Node {\n    return (<main>{wrong}</main>);\n}\n");
+    try box.put("ui/pages/index.lynz", "const lyn = @import(\"lyn\");\npub fn Index() lyn.Node {\n    return (<main>\n        <b>{wrong}</b>\n    </main>);\n}\n");
     try box.put("ui/admin/tools.lynz",
         \\const lyn = @import("lyn");
         \\//lyn:admin group=Tools type=action
@@ -1276,7 +1337,7 @@ test "an app of every kind of file is built, and what stops one is said" {
         \\}
         \\
     );
-    try said.expect(1, try runWithEnv(t.allocator, t.io, &args, w, &environ), &.{ "ui/pages/index.lynz:3:", "wrong" });
+    try said.expect(1, try runWithEnv(t.allocator, t.io, &args, w, &environ), &.{ "ui/pages/index.lynz:4:13: error: ", "wrong", "\n    <b>{wrong}</b>\n" });
     try box.put("ui/pages/index.lynz", "const lyn = @import(\"lyn\");\npub fn Index() lyn.Node {\n    return (<main>Home</main>);\n}\n");
     try said.expect(0, try runWithEnv(t.allocator, t.io, &args, w, &environ), &.{ "Built ", "made here/app" });
     // Studio's Overview reads what the build noted

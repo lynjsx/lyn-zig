@@ -18,6 +18,7 @@ const perms_mod = @import("../auth/permissions.zig");
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
 const mask = @import("../core/mask.zig");
+const whence = @import("../core/whence.zig");
 const project = @import("../compiler/project.zig");
 const pages = @import("../dev/pages.zig");
 const people_mod = @import("../dev/people.zig");
@@ -300,8 +301,9 @@ pub const AdminPanel = struct {
         var res = call.answer() catch |err| blk: {
             if (err == error.OutOfMemory) return err;
             if (err != error.Refused) {
-                if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {f}", .{ security.logSafe(a, req.method), security.logSafe(a, req.path), db_mod.named(err) });
-                if (self.showsErrorsTo(req)) refusal.message = db_mod.explain(err);
+                const at = if (self.opts.production) "" else whence.note(a, @errorReturnTrace());
+                if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {f}{s}", .{ security.logSafe(a, req.method), security.logSafe(a, req.path), db_mod.named(err), at });
+                if (self.showsErrorsTo(req)) refusal.message = try std.mem.concat(a, u8, &.{ db_mod.explain(err), at });
             }
             var out = try Response.jsonValue(req.allocator, refusal.status, .{ .ok = false, .@"error" = try call.shown(refusal.message) });
             errdefer out.deinit();
