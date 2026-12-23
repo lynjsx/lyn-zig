@@ -693,6 +693,12 @@ test "stopping signs the app's own user out" {
     try T.expect(acting.is("isImpersonating") and std.mem.eql(u8, "Bo", acting.str("currentUser.name")) and std.mem.eql(u8, "1", acting.str("impersonatorId")));
     try T.expectEqualStrings("Ada", (try b.done("impersonation/stop", empty)).str("currentUser.name"));
     b.cookie = own;
+    // A sign-out the database refuses isn't told as done
+    try b.conn.?.exec("CREATE TRIGGER keep BEFORE DELETE ON _lyn_sessions BEGIN SELECT RAISE(ABORT, 'kept'); END");
+    const kept = try b.post("impersonation/stop", "{}");
+    try T.expect(kept.status >= 500 and kept.at("error") == .string);
+    try T.expectEqualStrings("Ada", (try b.read("impersonation")).str("currentUser.name"));
+    try b.conn.?.exec("DROP TRIGGER keep");
     try T.expect((try b.done("impersonation/stop", empty)).at("currentUser") == .null);
     try T.expect((try b.read("impersonation")).at("currentUser") == .null);
 }

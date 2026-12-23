@@ -518,7 +518,7 @@ const Call = struct {
     /// Ends acting as an account. Whoever does not act as one is signed out, as the button says.
     fn stopImpersonating(self: Call) anyerror!Response {
         const own = if (self.req.acting_as) self.ownId() else null;
-        if (!self.req.acting_as and self.req.user_id != null) auth_mod.logout(self.req) catch {};
+        if (!self.req.acting_as and self.req.user_id != null) auth_mod.logout(self.req) catch |err| if (err != error.NoUsers) return err;
         if (self.req.cookie(people_mod.cookie_name) != null) try self.req.setCookie(people_mod.cookie_name, "", .{ .max_age = 0, .secure = self.req.is_https, .same_site = "Strict" });
         return self.ok(.{ .ok = true, .currentUser = try self.person(own), .isImpersonating = false, .impersonatorId = @as(?[]const u8, null) });
     }
