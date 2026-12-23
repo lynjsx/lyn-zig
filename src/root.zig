@@ -122,7 +122,9 @@ test "every file with tests is run" {
         }
         try T.expect(tested.items.len > 5);
         for (tested.items) |f| {
-            const found = if (top[0] == 't') std.mem.indexOf(u8, asked.items, try std.fmt.allocPrint(a, "{s}\")", .{f[0]})) != null else for (run) |t| {
+            const found = if (top[0] == 't') for ([_][]const u8{ "\"tests/", "@import(\"" }) |before| {
+                if (std.mem.indexOf(u8, asked.items, try std.mem.concat(a, u8, &.{ before, f[0], "\")" })) != null) break true;
+            } else false else for (run) |t| {
                 const module = try a.dupe(u8, f[0][0 .. f[0].len - ".zig".len]);
                 std.mem.replaceScalar(u8, module, std.fs.path.sep, '.');
                 if (std.mem.startsWith(u8, t.name, try std.fmt.allocPrint(a, "{s}.test.", .{module}))) break true;
