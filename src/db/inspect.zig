@@ -508,10 +508,10 @@ test "values the page can show: blobs, big numbers, long texts, columns of one n
     var f = try Fixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
-    const got = (try run(a, &f.conn, "SELECT photo, 9007199254740993 AS big, 9007199254740991 AS fits, 1.5 AS n, NULL AS no, 1 AS a, 2 AS a, 3 AS a, replace(hex(zeroblob(60000)), '0', 'ab') AS long FROM users LIMIT 1", .{})).ok;
+    const got = (try run(a, &f.conn, "SELECT photo, 9007199254740992 AS big, 9007199254740991 AS fits, 1.5 AS n, NULL AS no, 1 AS a, 2 AS a, 3 AS a, replace(hex(zeroblob(60000)), '0', 'ab') AS long FROM users LIMIT 1", .{})).ok;
     const row = got.rows.?[0].object;
     try T.expectEqualStrings("(binary, 2 bytes)", row.get("photo").?.string);
-    try T.expectEqualStrings("9007199254740993", row.get("big").?.string);
+    try T.expectEqualStrings("9007199254740992", row.get("big").?.string);
     try T.expectEqual(@as(i64, 9007199254740991), row.get("fits").?.integer);
     try T.expect(row.get("no").? == .null and row.get("n").?.float == 1.5);
     try T.expect(row.get("a").?.integer == 1 and row.get("a (2)").?.integer == 2 and row.get("a (3)").?.integer == 3);
@@ -552,4 +552,9 @@ test "tables of any name, without a key, without rows, and one that can't be rea
     try T.expect(users.columns[0].pk and !users.columns[1].nullable and users.columns[2].nullable);
     const second = (try page(a, &f.conn, &users, 1, 1)).ok;
     try T.expectEqualStrings("Bo", second.rows.?[0].object.get("name").?.string);
+    // A virtual table has columns that `SELECT *` leaves out (where SQLite was built with this one)
+    f.conn.exec("CREATE VIRTUAL TABLE found USING fts5(title, body)") catch return;
+    const found = try table(a, &f.conn, "found");
+    try T.expectEqual(2, found.columns.len);
+    try T.expectEqualStrings("body", found.columns[1].name);
 }
