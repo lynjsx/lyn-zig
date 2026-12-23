@@ -259,8 +259,7 @@ pub const Store = struct {
         }
         var keep: std.ArrayList([]const u8) = .empty;
         var bytes: u64 = 0;
-        var oldest: [17]u8 = undefined;
-        _ = std.fmt.bufPrint(&oldest, "{d:0>16}-", .{@as(u64, @intCast(@max(0, self.nowUs() - seconds * std.time.us_per_s)))}) catch return keep.items;
+        const oldest = timeOf(self.nowUs() - seconds * std.time.us_per_s);
         const all = try self.names(a, dir, ".json");
         var i = all.len;
         while (i > 0) {
@@ -268,8 +267,9 @@ pub const Store = struct {
             const name = all[i];
             const s = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch continue;
             if (s.kind != .file) continue;
-            bytes +|= s.size;
-            if (keep.items.len >= most_mails or bytes > most_mail_bytes or std.mem.order(u8, name, &oldest) == .lt) {
+            const wrong = !self.isPossible(name);
+            if (!wrong) bytes +|= s.size;
+            if (wrong or keep.items.len >= most_mails or bytes > most_mail_bytes or std.mem.order(u8, name, &oldest) == .lt) {
                 dir.deleteFile(self.io, name) catch {};
             } else try keep.append(a, name);
         }
@@ -377,7 +377,7 @@ pub const Store = struct {
         if (all != .object) return out;
         for (all.object.keys(), all.object.values()) |key, v| {
             const r = typed(Kept, a, v) catch continue;
-            if (isStamp(r.at)) try out.put(a, key, r);
+            if (isStamp(r.at) and self.isPossible(r.at)) try out.put(a, key, r);
         }
         return out;
     }
@@ -406,10 +406,11 @@ pub const Store = struct {
             // Not one that is about to be locked, nor one that ended just now
             if ((f.length(self.io) catch 0) == 0) continue;
             _ = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch continue;
+            try gone.append(a, name);
+            if (!self.isPossible(name)) continue;
             var one: KeptRuns = .empty;
             try one.put(a, key, .{ .at = name[0..25], .status = .failed, .durationMs = null, .@"error" = died });
             try newest(a, &dead, one);
-            try gone.append(a, name);
         }
         return .{ .going = going.items, .dead = dead, .files = gone.items };
     }
@@ -512,9 +513,12 @@ pub const Store = struct {
     fn stampOf(self: *const Store, us: i64) Stamp {
         var random: [4]u8 = @splat(0);
         self.io.randomSecure(&random) catch {};
-        var out: Stamp = undefined;
-        _ = std.fmt.bufPrint(&out, "{d:0>16}-{s}", .{ @as(u64, @intCast(std.math.clamp(us, 0, 9_999_999_999_999_999))), &std.fmt.bytesToHex(random, .lower) }) catch unreachable;
-        return out;
+        return timeOf(us) ++ std.fmt.bytesToHex(random, .lower);
+    }
+
+    /// False for what was named while the clock was days ahead. It would be the newest until then, and hide what came since.
+    fn isPossible(self: *const Store, name: []const u8) bool {
+        return std.mem.order(u8, name, &timeOf(self.nowUs() + seconds * std.time.us_per_s)) == .lt;
     }
 
     pub fn nowUs(self: *const Store) i64 {
@@ -525,6 +529,13 @@ pub const Store = struct {
         return @divFloor(self.nowUs(), std.time.us_per_s);
     }
 };
+
+/// What the names of this time (in microseconds) start with.
+fn timeOf(us: i64) [17]u8 {
+    var out: [17]u8 = undefined;
+    _ = std.fmt.bufPrint(&out, "{d:0>16}-", .{@as(u64, @intCast(std.math.clamp(us, 0, 9_999_999_999_999_999)))}) catch unreachable;
+    return out;
+}
 
 /// `v` as this type, and nothing else than it: std.json also takes "5" for a number and [] for a text.
 fn typed(comptime As: type, a: Allocator, v: std.json.Value) error{ OutOfMemory, WrongType }!As {
@@ -780,6 +791,10 @@ test "it keeps for a day after the last look, on this machine" {
     f.add("yesterday", seconds - 100);
     f.add("tomorrow", -500);
     try T.expectEqualStrings("tomorrow,yesterday", try f.subjects());
+    // Sent while the clock was days ahead: it would be the newest until then
+    f.add("next week", -7 * seconds);
+    try T.expectEqualStrings("tomorrow,yesterday", try f.subjects());
+    try T.expectEqual(2, (try f.files("/mail")).len);
 
     // The folder copied to a server without APP_ENV, or shared with another container: nothing is kept, nothing deleted
     try f.on("another.example", f.store.nowSec() + 1000);
@@ -1006,6 +1021,15 @@ test "the runs of each task: going on, ended, and those whose process is gone" {
     f.store.runEnded(f.store.runStarted(&keys[2]), .ran, 1, null, keys);
     try T.expectEqual(0, (try f.files("/runs")).len); // the next run tidies up
     try T.expectEqualStrings(died, (try f.known(&keys[1])).?.last.?.@"error".?);
+
+    // Runs of when the clock was days ahead: neither is the last one until then
+    const ahead = f.store.stampOf(f.store.nowUs() + 7 * seconds * std.time.us_per_s);
+    try f.put(try std.fmt.allocPrint(a, "/runs/{s}", .{&runName(&ahead, &keys[1])}), "1");
+    try f.put("/schedule.json", try std.fmt.allocPrint(a, "{{\"{s}\":{{\"at\":\"{s}\",\"status\":\"failed\",\"durationMs\":1,\"error\":\"x\"}}}}", .{ &keys[2], &ahead }));
+    try T.expectEqual(0, (try f.store.runs(a)).count());
+    f.store.runEnded(f.store.runStarted(&keys[2]), .ran, 1, null, keys);
+    try T.expect((try f.known(&keys[1])) == null and (try f.known(&keys[2])).?.last.?.status == .ran);
+    try T.expectEqual(0, (try f.files("/runs")).len);
 }
 
 test "a task has one turn at a time" {
