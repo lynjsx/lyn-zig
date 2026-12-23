@@ -294,6 +294,8 @@ test "a demo may compute and show, and nothing else" {
         .{ "const o = @import(\"std\").os;", "2: @import(\"std\")" },
         .{ "var lyn = @import(\"lyn\");", "2: lyn" },
         .{ "const std = @import(\"lyn\");", "2: std" },
+        .{ "const lyn = struct {};", "2: lyn" },
+        .{ "const std = @import(\"std\")\n.os;", "2: std" },
         .{ "const o = .{ .std = 1 };", "2: .std" },
         .{ "fn f(std: anytype) void {}", "2: std" },
         .{ "const x = 'ab\n;", "2: 'ab" },

@@ -801,6 +801,20 @@ test "granular RBAC roles, user groups, wildcards, OR expressions, and 7 SQL tab
     try std.testing.expect(conn.hasTable(TABLE_GROUPS));
 }
 
+test "a permission that is defined again has the newer words, and a role has each key once" {
+    var perms = Permissions.init(std.testing.allocator); // (what is replaced is freed)
+    defer perms.deinit();
+    try perms.define("notes.view", "View", "Reading", "Read them");
+    try perms.define(" notes.view\n", "See notes", "", "");
+    try std.testing.expectEqual(@as(usize, 1), perms.defs.count());
+    const def = perms.defs.get("notes.view").?;
+    for ([_][2][]const u8{ .{ "See notes", def.label }, .{ inferCategory("notes.view"), def.category }, .{ "", def.description }, .{ "notes.view", def.key } }) |x| try std.testing.expectEqualStrings(x[0], x[1]);
+    try perms.saveRole("reader", "Reader", "", &.{ "notes.view", "", " notes.view ", " \t", "notes.edit" });
+    const keys = perms.roles.get("reader").?.permissions.items;
+    try std.testing.expectEqual(@as(usize, 2), keys.len);
+    for ([_][]const u8{ "notes.view", "notes.edit" }, keys) |want, key| try std.testing.expectEqualStrings(want, key);
+}
+
 test "a deleted role takes its assignments with it, in memory and in the database (H-45)" {
     const allocator = std.testing.allocator;
     var perms = Permissions.init(allocator);

@@ -328,5 +328,5 @@ test "a value that was taken out once is taken out wherever it is repeated" {
     }
     try T.expectEqualStrings(mask ++ ", " ++ mask ++ ", " ++ mask ++ ", " ++ mask ++ ", 123, 7, Ann, true", try s.forget("in there, far down, 12345, 4321, 123, 7, Ann, true"));
     for ([_]Value{ .{ .string = "123" }, .{ .integer = 12345 }, .{ .float = 1234.5 }, .{ .string = "$2b$12$x" } }) |v| try T.expect(try s.has(v));
-    for ([_]Value{ .{ .integer = 7 }, .{ .string = "" }, .null, .{ .bool = true }, .{ .array = .init(a) } }) |v| try T.expect(!try s.has(v));
+    for ([_]Value{ .{ .integer = 7 }, .{ .string = "" }, .null, .{ .bool = true }, .{ .array = .init(a) }, .{ .object = .empty } }) |v| try T.expect(!try s.has(v));
 }

@@ -234,6 +234,11 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     try std.testing.expect(!try attempt(&req, "ada@x.test", "wrong"));
     try std.testing.expect(!try attempt(&req, "nobody@x.test", "pass word 1"));
     try std.testing.expectEqual(@as(usize, 0), req.out_cookies.items.len);
+    // What is no login or password isn't looked for, also when there is a row with it (hashing a long one takes long)
+    const long: [1025]u8 = @splat('p');
+    _ = try conn.execute("INSERT INTO users (id, email, password) VALUES (8, '', ?), (9, ?, ?), (10, 'long@x.test', ?)", &.{ .{ .text = weak }, .{ .text = long[0..321] }, .{ .text = weak }, .{ .text = try auth_mod.hashPassword(a, std.testing.io, &long, 1000) } });
+    for ([_][2][]const u8{ .{ "", "pass word 1" }, .{ long[0..321], "pass word 1" }, .{ "long@x.test", &long }, .{ "ada@x.test", "" } }) |x| try std.testing.expectEqual(null, try passwordOwner(&mgr, a, x[0], x[1]));
+    try conn.exec("DELETE FROM users WHERE id > 7");
     try std.testing.expect(try attempt(&req, " ada@x.test ", "pass word 1"));
     try std.testing.expectEqualStrings("7", id(&req).?);
     const set = req.out_cookies.items[0];
@@ -272,7 +277,10 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     try mgr.revokeToken(token);
     try std.testing.expect((try whoIs(&other, a, bearer, "x=1")) == null);
 
+    try std.testing.expectEqualStrings(rows.rows.items[0].getText("password").?, (try storedPassword(&mgr, a, "7")).?);
+    try std.testing.expectEqual(null, try storedPassword(&mgr, a, "8"));
     try conn.exec("UPDATE users SET active = 0");
+    try std.testing.expectEqual(null, try storedPassword(&mgr, a, "7"));
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);
     try conn.exec("UPDATE users SET active = 1");
     try std.testing.expect((try whoIs(&other, a, "", cookie)) != null);

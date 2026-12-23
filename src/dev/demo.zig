@@ -192,12 +192,13 @@ test "a demo is made in a folder of its own, without the app's environment, once
     );
     const html = try page(k, lynz, &env, "// the component\n", demo_source, "Card \"</script>\"");
     try T.expect(std.mem.indexOf(u8, html, "4711") == null);
-    for ([_][]const u8{ "PATH=/usr/bin:/bin", "HOME=", "ZIG_GLOBAL_CACHE_DIR=", "demo:render ", "// the component", "drwx------", "<body style=\"margin:0;" }) |x| try T.expect(std.mem.indexOf(u8, html, x) != null);
+    for ([_][]const u8{ "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=", "ZIG_GLOBAL_CACHE_DIR=", "demo:render ", "// the component", "drwx------", "<body style=\"margin:0;" }) |x| try T.expect(std.mem.indexOf(u8, html, x) != null);
     try T.expect(std.mem.indexOf(u8, html, "src=\"/_lyn") == null and std.mem.indexOf(u8, html, "<script data-lyn-runtime>") != null);
     // Made already: nothing runs for it (and another title is another page)
     try T.expectEqualStrings(html, try page(k, null, null, "// the component\n", demo_source, "Card \"</script>\""));
-    _ = try page(k, lynz, &env, "// the component\n", demo_source, "Another");
-    try T.expectEqual(@as(usize, 2), std.mem.count(u8, try box.read(".lyn-cache/demo-zig/runs"), "\n"));
+    // And so is every other part, wherever one ends and the next begins
+    for ([_][3][]const u8{ .{ "// the component\n", demo_source, "Another" }, .{ "// The component\n", demo_source, "Another" }, .{ "", demo_source ++ "//x", "y" }, .{ "", demo_source ++ "//", "xy" } }) |x| _ = try page(k, lynz, &env, x[0], x[1], x[2]);
+    try T.expectEqual(@as(usize, 5), std.mem.count(u8, try box.read(".lyn-cache/demo-zig/runs"), "\n"));
     // Nothing of it stays in the temporary folder
     const start = std.mem.indexOf(u8, html, "HOME=").? + 5;
     const dir = html[start..std.mem.indexOfScalarPos(u8, html, start, ' ').?];
