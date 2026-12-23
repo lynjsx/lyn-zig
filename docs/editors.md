@@ -72,10 +72,11 @@ zig build -Doptimize=ReleaseSafe
 First, teach Neovim to recognize `.lynz` files as filetype `lynz`, then attach `lynz lsp` automatically in your `init.lua`:
 
 ```lua
--- 1. Register the .lynz filetype
+-- 1. Register the filetype of .lynz and .lzig
 vim.filetype.add({
   extension = {
     lynz = "lynz",
+    lzig = "lynz",
   },
 })
 
@@ -104,7 +105,7 @@ Add `lynz` and its language server block to `~/.config/helix/languages.toml`:
 [[language]]
 name = "lynz"
 scope = "source.lynz"
-file-types = ["lynz"]
+file-types = ["lynz", "lzig"]
 comment-token = "//"
 indent = { tab-width = 4, unit = "    " }
 language-servers = ["lynz-lsp"]
@@ -133,7 +134,7 @@ Configure the `lynz-lsp` binary path in Zed's `settings.json`:
     }
   },
   "file_types": {
-    "Zig": ["zig", "lynz"]
+    "Zig": ["zig", "lynz", "lzig"]
   }
 }
 ```
@@ -175,7 +176,7 @@ You should see a `Content-Length: ...` response containing `"name":"lynz-lsp"`.
 
 ### 3. Neovim highlights `.lynz` as plain text
 
-Make sure `vim.filetype.add({ extension = { lynz = "lynz" } })` runs before opening `.lynz` buffers, or link `lynz` to Zig syntax (`vim.treesitter.language.register("zig", "lynz")`) if you use Tree-sitter.
+Make sure `vim.filetype.add({ extension = { lynz = "lynz", lzig = "lynz" } })` runs before opening `.lynz` buffers, or link `lynz` to Zig syntax (`vim.treesitter.language.register("zig", "lynz")`) if you use Tree-sitter.
 
 ---
 

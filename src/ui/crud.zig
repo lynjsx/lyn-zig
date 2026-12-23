@@ -4,6 +4,7 @@
 const std = @import("std");
 const uikit = @import("uikit.zig");
 const settings = @import("../compiler/settings.zig");
+const source_file = @import("../compiler/source_file.zig");
 const db_mod = @import("../db/db.zig");
 const inspect = @import("../db/inspect.zig");
 const env_mod = @import("../config/env.zig");
@@ -361,7 +362,7 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
         break :blk name;
     };
     const slug = try snake(a, table);
-    const page = try std.fmt.allocPrint(a, "{s}/{s}.lynz", .{ cfg.pages_dir orelse cfg.sources_dir, slug });
+    const page = try source_file.target(a, k.io, k.dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ cfg.pages_dir orelse cfg.sources_dir, slug }), cfg.extension);
     if (files.kindOf(k.io, try k.path(page)) != null and !options.force) return k.refusal.no(409, "{s} is already there (force writes over it)", .{page});
 
     const migration_name = try std.fmt.allocPrint(a, "create_{s}", .{table});

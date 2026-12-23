@@ -761,7 +761,7 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     const io = std.testing.io;
     try fx.tmp.dir.createDirPath(io, "ui/components");
     const badge = "const lyn = @import(\"lyn\");\npub fn Badge(label: []const u8) lyn.Node {\n    return (<span>{label}</span>);\n}\n";
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ui/components/Badge.lynz", .data = badge });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ui/components/Badge.lzig", .data = badge });
     const uses = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<Badge label=\"a\" /><Pill label=\"b\" /><Fresh />");
     defer a.free(uses);
 
@@ -774,10 +774,10 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(before)[0]), "<Pill>") != null);
     try std.testing.expectEqual(@as(i64, 10), startOf(diagsOf(before)[0]).line);
 
-    // Badge.lynz gets Pill in the editor, and a new file, not saved, has Fresh
-    const badge_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lynz", .{fx.root});
+    // Badge.lzig gets Pill in the editor, and a new file, not saved, has Fresh
+    const badge_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lzig", .{fx.root});
     defer a.free(badge_uri);
-    const fresh_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Fresh.lynz", .{fx.root});
+    const fresh_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Fresh.lzig", .{fx.root});
     defer a.free(fresh_uri);
     var b1 = try send(&fx.lsp, "textDocument/didOpen", badge_uri, badge ++ "pub fn Pill(label: []const u8) lyn.Node {\n    return (<b>{label}</b>);\n}\n");
     defer b1.deinit();
@@ -787,6 +787,20 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     var after = try fx.open(uses);
     defer after.deinit();
     try std.testing.expectEqual(@as(usize, 0), diagsOf(after).len);
+
+    // A second Badge, which only the editor has: both files say so
+    const twin_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lynz", .{fx.root});
+    defer a.free(twin_uri);
+    var twin = try send(&fx.lsp, "textDocument/didOpen", twin_uri, badge);
+    defer twin.deinit();
+    var other = try send(&fx.lsp, "textDocument/didOpen", badge_uri, badge);
+    defer other.deinit();
+    for ([_]std.json.Parsed(std.json.Value){ twin, other }) |d| {
+        try std.testing.expectEqual(@as(usize, 1), diagsOf(d).len);
+        for ([_][]const u8{ "Badge.lynz", "Badge.lzig" }) |file| try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(d)[0]), file) != null);
+    }
+    var c0 = try send(&fx.lsp, "textDocument/didClose", twin_uri, null);
+    defer c0.deinit();
 
     // Closed without saving: what is on disk counts again
     var c1 = try send(&fx.lsp, "textDocument/didClose", badge_uri, null);

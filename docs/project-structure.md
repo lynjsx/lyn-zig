@@ -27,7 +27,17 @@ my-app/
 
 There is no `build.zig`: `lynz` writes one, with the Zig made of your files, to `.lyn-cache/app/`, and builds the app there.
 
-Other folders under `ui/` are yours: `ui/admin/` for functions of the [Admin Console](admin.md), `ui/billing/` for a team's feature. Every `.lynz` file under the source folder belongs to the project. Zig code without markup stands in `.zig` files beside `app/boot.zig`, which passes it on: `pub const prices = @import("prices.zig");`.
+Other folders under `ui/` are yours: `ui/admin/` for functions of the [Admin Console](admin.md), `ui/billing/` for a team's feature. Every `.lynz` and `.lzig` file under the source folder belongs to the project. Zig code without markup stands in `.zig` files beside `app/boot.zig`, which passes it on: `pub const prices = @import("prices.zig");`.
+
+## File extensions
+
+A source file ends in `.lynz` or in `.lzig`: `Card.lynz` and `Card.lzig` are the same kind of file. Use the one you like, or both in one project; components, pages, layouts, imports and hot reloading work across them. To switch, rename the files: nothing in them changes, and addresses stay the same (`ui/pages/about.lzig` is still `/about`). An `@import("../util.lynz")` finds the file after it became `util.lzig`, too.
+
+`"extension"` in `lyn.json` says which one the generators write (`lynz make`, `lynz make:crud`, `lynz ui:add`, `lynz ui:install`, Studio's UI kit). `lynz new my-app --ext=lzig` starts an app with it.
+
+Both become the same Zig file, so `Card.lynz` beside `Card.lzig` is an error that names the two, whatever is in them (and so is `card.lzig`, as some disks take the two for one name). The generators refuse the file that is there, or replace it with `--force`, whichever extension it has.
+
+Every Lyn port has two extensions: its own `.lyn…` one, and `l` with the language's (`.lphp`, `.lpy`, `.lgo`).
 
 ## `lyn.json`
 
@@ -37,6 +47,7 @@ Other folders under `ui/` are yours: `ui/admin/` for functions of the [Admin Con
   "sources": { "ui": "" },
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "lynz",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -55,6 +66,7 @@ Every key may be left out; the default is used then. `lynz new` writes them all,
 | `sources` | The source folder. What it maps to isn't used in Zig, so `{"ui": ""}`, `["ui"]` and `"ui"` mean the same. Only the first folder is read; `lynz` says so when there are more | `{"ui": ""}` |
 | `pages` | The pages folder, inside the source folder: each file in it is a page, [at the address of its name](pages.md). `false` for none: only `//lyn:route` makes a page or an endpoint then | `ui/pages` |
 | `components` | The components folder: where `lynz ui:add`, Studio's UI kit and the generators put components | `ui/components` |
+| `extension` | What the generators name source files: `"lynz"` or `"lzig"`, without a dot. [Files of both](#file-extensions) are always read | `"lynz"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
 | `cache` | The Zig made of your files, and its builds. Don't commit it | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page. See [Pages](pages.md) | `"spa"` |
@@ -106,7 +118,7 @@ With `.sql` files in both `migrations/` and `database/migrations/`, only the new
 
 ## What `lynz new` writes
 
-Every preset writes the same base: `lyn.json` with every key above, `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.zig`, `public/app.css`, `ui/pages/`, `ui/components/` and `database/migrations/` (an empty folder gets a `.gitkeep`). They differ in what is in them:
+Every preset writes the same base: `lyn.json` with every key above (`--ext=lzig` sets `"extension"`, and names the files so), `.env` with a random `APP_KEY`, `.gitignore`, `app/boot.zig`, `public/app.css`, `ui/pages/`, `ui/components/` and `database/migrations/` (an empty folder gets a `.gitkeep`). They differ in what is in them:
 
 | Preset | Pages | Other |
 | --- | --- | --- |

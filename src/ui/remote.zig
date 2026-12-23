@@ -16,6 +16,7 @@ const std = @import("std");
 const uikit = @import("uikit.zig");
 const files = @import("../core/files.zig");
 const client = @import("../http/client.zig");
+const source_file = @import("../compiler/source_file.zig");
 const sync = @import("../core/sync.zig");
 
 const Allocator = std.mem.Allocator;
@@ -272,7 +273,7 @@ pub const Remote = struct {
     /// Installs a component of a repository. `commit`: that one, whatever the branch is at by now.
     pub fn install(self: *Remote, k: Kit, what: What) !Installed {
         const file = std.mem.trimStart(u8, what.file, "/");
-        if (!isComponent(file)) return k.refusal.no(422, "Only .lynz or .lyn-ui.json component files can be installed: '{s}'", .{file});
+        if (!isComponent(file)) return k.refusal.no(422, "Only .lynz, .lzig or .lyn-ui.json component files can be installed: '{s}'", .{file});
         const branch = try validBranch(k, what.branch);
         const found = try self.preview(k, file, what.repo, what.commit orelse branch);
         const lock = try k.path(lock_file);
@@ -503,7 +504,7 @@ fn ownerOf(repo: []const u8) []const u8 {
 
 fn stemOf(file: []const u8) []const u8 {
     const base = std.fs.path.basenamePosix(file);
-    for ([_][]const u8{ ".lyn-ui.json", ".lynz" }) |end| if (std.mem.endsWith(u8, base, end)) return base[0 .. base.len - end.len];
+    for ([_][]const u8{".lyn-ui.json"} ++ source_file.endings) |end| if (std.mem.endsWith(u8, base, end)) return base[0 .. base.len - end.len];
     return base;
 }
 
@@ -549,7 +550,7 @@ fn isPath(f: []const u8) bool {
 }
 
 fn isComponent(f: []const u8) bool {
-    return isPath(f) and (std.mem.endsWith(u8, f, ".lynz") or std.mem.endsWith(u8, f, ".lyn-ui.json"));
+    return isPath(f) and (source_file.is(f) or std.mem.endsWith(u8, f, ".lyn-ui.json"));
 }
 
 fn isAsset(f: []const u8) bool {
@@ -694,8 +695,8 @@ test "a repository without a list has its components in folders" {
             \\{"tree":[
             \\ {"type":"blob","path":"components/data-tables/Grid/component/Grid.lynz"}, {"type":"blob","path":"components/data-tables/Grid/demo/Demo.lynz"},
             \\ {"type":"blob","path":"components/data-tables/Grid/docs/README.md"}, {"type":"blob","path":"components/data-tables/Grid/faq/FAQ.md"}, {"type":"blob","path":"components/data-tables/Grid/preview/Grid.PNG"},
-            \\ {"type":"blob","path":"components/Bell/component/Bell.lyn-ui.json"}, {"type":"blob","path":"Hat/component/Hat.lynz"}, {"type":"blob","path":"Hat/component/Other.lynz"},
-            \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lynz"}, {"type":"blob","path":"README.md"}, 7
+            \\ {"type":"blob","path":"components/Bell/component/Bell.lyn-ui.json"}, {"type":"blob","path":"Hat/component/Hat.lzig"}, {"type":"blob","path":"Hat/component/Other.lynz"},
+            \\ {"type":"blob","path":"components/Empty/demo/Demo.lynz"}, {"type":"tree","path":"Tree.lynz"}, {"type":"blob","path":"loose/One.lynz"}, {"type":"blob","path":"Top.lzig"}, {"type":"blob","path":"README.md"}, 7
             \\]}
         },
     } };
@@ -710,9 +711,10 @@ test "a repository without a list has its components in folders" {
     try T.expectEqual(@as(usize, 5), g.tags.len);
     try T.expect(g.demo != null and g.docs != null and g.faq != null and g.image != null and g.imageUrl != null);
     try T.expectEqualStrings("bundle", l.items[1].kind);
-    try T.expectEqualStrings("Hat/component/Hat.lynz", l.items[2].file);
+    try T.expectEqualStrings("Hat/component/Hat.lzig", l.items[2].file);
     try T.expectEqualStrings("Loose", l.items[3].category);
     try T.expectEqualStrings("General", l.items[4].category);
+    try T.expectEqualStrings("Top", l.items[4].name);
 }
 
 test "GitHub away, busy, or saying nonsense: a text, and nothing is written" {
@@ -804,7 +806,12 @@ test "an install is of one commit, and the lock file says which" {
     away.attach(&r);
     const tile = try r.install(kit, .{ .file = "Tile.lyn-ui.json", .repo = "acme/ui", .branch = "main", .commit = test_sha });
     try T.expectEqualStrings("ui/components/Tile.lynz", tile.path);
+    // A repository may use the other extension: the file gets the project's
+    var lzig: FakeGitHub = .{ .pages = &.{.{ test_sha ++ "/Sign.lzig", 200, "const lyn = @import(\"lyn\");\npub fn Sign() lyn.Node { return (<b>x</b>); }" }} };
+    lzig.attach(&r);
+    try T.expectEqualStrings("ui/components/Sign.lynz", (try r.install(kit, .{ .file = "Sign.lzig", .repo = "acme/ui", .branch = "main", .commit = test_sha })).path);
     // A lock file of somebody else is left alone
+    away.attach(&r);
     try box.put(lock_file, "not mine");
     try box.expectRefused(409, "lock file", r.install(kit, .{ .file = "Tile.lyn-ui.json", .repo = "acme/ui", .branch = "main", .commit = test_sha, .force = true }));
     try T.expectEqualStrings("not mine", try box.read(lock_file));

@@ -8,6 +8,7 @@ const jsx_parser = @import("../compiler/jsx_parser.zig");
 const project = @import("../compiler/project.zig");
 const host_check = @import("../lsp/host_check.zig");
 const codegen = @import("../compiler/codegen.zig");
+const source_file = @import("../compiler/source_file.zig");
 const serve_mod = @import("../lynz/serve.zig");
 const uikit = @import("../ui/uikit.zig");
 const lsp_mod = @import("../lsp/server.zig");
@@ -91,12 +92,13 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  lynz <command> [target] [options]
         \\
         \\Commands:
-        \\  new <dir> [--minimal|--api|--saas] [--force]   Make a new app, in the standard folders
+        \\  new <dir> [--minimal|--api|--saas] [--ext=lzig] [--force]
+        \\                                                 Make a new app, in the standard folders
         \\  serve [target] [--host 127.0.0.1] [--port 8080] [--poll] [--no-hot] [--work]
         \\        [--split [--replicas 1]] [--service name]
         \\                                                 Build the project's app, run it, rebuild on changes:
         \\                                                 Studio (/_lyn/studio) + Admin (/_lyn/admin)
-        \\  check [target] [--format=text|github|json]     Static-check all .lynz files & routes
+        \\  check [target] [--format=text|github|json]     Static-check all .lynz/.lzig files & routes
         \\  list [target] [--json]                         List pages, endpoints, components, RPCs, permissions & services
         \\  compile <file|dir> [--out-zig=...] [--app-out=...]
         \\                                                 Show the Zig a .lynz file becomes, or write the app of a project
@@ -113,7 +115,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\  split:plan [target] [--port 8080] [--replicas 1] [--json]
         \\                                                 Print microservice worker commands & LYN_SPLIT_SERVICES
         \\  lsp                                            Start built-in LSP 3.17 stdio Language Server
-        \\  make <Folder/Name> [--island]                  Generate a .lynz component
+        \\  make <Folder/Name> [--island]                  Generate a component
         \\  make:crud <Name> [title:string done:bool ...]  Generate a migration, a model and a page that edits its rows
         \\  make:model|migration|job|mail <Name> [fields]  Generate one of them, a background job or a mail, and register it
         \\  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
@@ -230,7 +232,7 @@ fn cmdList(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         return 0;
     }
 
-    try out.print("Lyn-Zig Project ({s}): {d} .lynz file(s)\n\nRoutes:\n", .{ target, scan.files.items.len });
+    try out.print("Lyn-Zig Project ({s}): {d} source file(s)\n\nRoutes:\n", .{ target, scan.files.items.len });
     for (scan.routes.items) |r| {
         try out.print("  {s:<6} {s:<28} [{s}] {s} ({s})\n", .{ r.method, r.path, r.kind, r.symbol, r.source_file });
     }
@@ -249,7 +251,7 @@ fn cmdList(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 
 fn cmdCompile(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     const target = firstPositional(args, ".");
-    if (std.mem.endsWith(u8, target, ".lynz")) {
+    if (source_file.is(target)) {
         // One file on its own: the components and server functions of other files are unknown to it
         const src = try std.Io.Dir.cwd().readFileAlloc(io, target, allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(src);
@@ -282,7 +284,7 @@ fn cmdCompile(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     defer allocator.free(lyn_root);
     const app_dir = try scan.emitApp(io, .{ .lyn_root = lyn_root, .sqlite = build_options.enable_sqlite, .out_dir = flagValue(args, "--app-out") });
     defer allocator.free(app_dir);
-    try out.print("Compiled {d} .lynz file(s) into {s}/ (gen/ has the Zig of each file; `zig build` there builds the app)\n", .{ scan.files.items.len, app_dir });
+    try out.print("Compiled {d} source file(s) into {s}/ (gen/ has the Zig of each file; `zig build` there builds the app)\n", .{ scan.files.items.len, app_dir });
     return 0;
 }
 
@@ -631,7 +633,7 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     const sources = try std.fs.path.join(allocator, &.{ target, cfg.sources_dir });
     defer allocator.free(sources);
     try watcher.addCodeDir(sources);
-    watcher.code_exts = &.{".lynz"};
+    watcher.code_exts = &source_file.endings;
     // The setup file's folder: models, jobs... (a setup file in the project's root: only that file)
     var app_code = try hmr_mod.Watcher.init(allocator, target);
     defer app_code.deinit();
@@ -886,7 +888,7 @@ fn uiCommand(kit: *const uikit.Kit, cmd: []const u8, what: []const u8, force: bo
         return 0;
     }
     const cfg = try kit.config();
-    const is_file = std.mem.endsWith(u8, what, ".lynz");
+    const is_file = source_file.is(what);
     const bundle = if (!is_file and !try kit.isInstalled(&cfg, what))
         try kit.exportBuiltin(uikit.findBuiltin(what) orelse return kit.refusal.no(404, "there is no component {s} in {s} or in the kit", .{ what, cfg.components_dir }))
     else
@@ -907,7 +909,7 @@ fn cmdMake(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, args: []const []
         return 1;
     }
     const cfg = try project.ProjectConfig.loadOrDefault(a, io, dir);
-    const file = componentPath(a, &cfg, name) catch |err| {
+    const file = componentPath(a, io, dir, &cfg, name) catch |err| {
         if (err == error.OutOfMemory) return err;
         try out.print("{s} is not a component's name: letters, digits, _ and /, like Card or Admin/Card\n", .{name});
         return 1;
@@ -944,7 +946,7 @@ fn cmdMake(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, args: []const []
 
 /// Where `lynz make Admin/Card` goes: `Card` and `Admin/Card` into the components folder, `pages/x` and `components/x`
 /// into those of the sources folder.
-fn componentPath(allocator: std.mem.Allocator, cfg: *const project.ProjectConfig, name: []const u8) ![]u8 {
+fn componentPath(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const project.ProjectConfig, name: []const u8) ![]u8 {
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| {
         if (part.len == 0) return error.BadName;
@@ -952,9 +954,10 @@ fn componentPath(allocator: std.mem.Allocator, cfg: *const project.ProjectConfig
     }
     const stem = std.fs.path.basename(name);
     if (!std.ascii.isAlphabetic(stem[0]) or std.mem.indexOfScalar(u8, stem, '-') != null) return error.BadName;
-    if (std.mem.startsWith(u8, name, "components/")) return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ cfg.components_dir, name["components/".len..] });
-    if (std.mem.startsWith(u8, name, "pages/")) if (cfg.pages_dir) |d| return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ d, name["pages/".len..] });
-    return std.fmt.allocPrint(allocator, "{s}/{s}.lynz", .{ cfg.components_dir, name });
+    const folder, const rest = for ([_]struct { []const u8, ?[]const u8 }{ .{ "components/", cfg.components_dir }, .{ "pages/", cfg.pages_dir } }) |f| {
+        if (f[1]) |to| if (std.mem.startsWith(u8, name, f[0])) break .{ to, name[f[0].len..] };
+    } else .{ cfg.components_dir, name };
+    return source_file.target(a, io, dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ folder, rest }), cfg.extension);
 }
 
 /// Starts the project's own program with a command of its own (`queue:work`, `schedule:run`...): builds the app first,
@@ -1132,7 +1135,7 @@ fn cmdTest(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
 }
 
 test {
-    _ = .{ demo_commands, make_mod, scaffold };
+    _ = .{ demo_commands, make_mod, scaffold, @import("extension_tests.zig") };
 }
 
 test "cli version, help, ui:list, and check commands" {
@@ -1322,10 +1325,10 @@ test "an app of every kind of file is built, and what stops one is said" {
     try std.Io.Dir.cwd().deleteFile(t.io, try kit.path(".lyn-cache"));
 
     try box.put("ui/pages/layout.lynz", "const lyn = @import(\"lyn\");\npub fn Layout(children: lyn.Node) lyn.Node {\n    return (<body>{children}</body>);\n}\n");
-    try box.put("ui/pages/staff/layout.lynz", "const lyn = @import(\"lyn\");\npub fn Layout(children: lyn.Node) !lyn.Node {\n    return (<aside>{children}</aside>);\n}\n");
+    try box.put("ui/pages/staff/layout.lzig", "const lyn = @import(\"lyn\");\npub fn Layout(children: lyn.Node) !lyn.Node {\n    return (<aside>{children}</aside>);\n}\n");
     try box.put("ui/pages/staff/index.lynz", "const lyn = @import(\"lyn\");\npub fn Staff() lyn.Node {\n    return (<main>Staff</main>);\n}\n");
     try box.put("ui/pages/index.lynz", "const lyn = @import(\"lyn\");\npub fn Index() lyn.Node {\n    return (<main>\n        <b>{wrong}</b>\n    </main>);\n}\n");
-    try box.put("ui/admin/tools.lynz",
+    try box.put("ui/admin/tools.lzig",
         \\const lyn = @import("lyn");
         \\//lyn:admin group=Tools type=action
         \\pub fn tidy() bool {

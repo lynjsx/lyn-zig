@@ -136,6 +136,7 @@ pub const Framework = struct {
     id: []const u8 = "lyn-zig",
     lang: []const u8 = "zig",
     version: []const u8 = build_options.version,
+    /// What the project names its files: `"extension"` of its lyn.json, with a dot.
     fileExt: []const u8 = ".lynz",
     runtime: []const u8 = "Zig",
     runtimeVersion: []const u8 = builtin.zig_version_string,

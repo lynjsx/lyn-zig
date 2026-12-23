@@ -1,6 +1,7 @@
 //! `lynz new`: an app with the folders and the lyn.json that every port of Lyn has (docs/project-structure.md).
 const std = @import("std");
 const make = @import("make.zig");
+const source_file = @import("../compiler/source_file.zig");
 
 pub const Preset = enum { fullstack, minimal, api, saas };
 
@@ -31,7 +32,7 @@ const app_css =
 const layout =
     \\const lyn = @import("lyn");
     \\
-    \\// Around every page. A layout.lynz in a folder of ui/pages goes around the pages of that folder too
+    \\// Around every page. Another layout in a folder of ui/pages goes around the pages of that folder too
     \\pub fn Layout(children: lyn.Node) lyn.Node {
     \\    return (<main>{children}</main>);
     \\}
@@ -389,13 +390,14 @@ pub fn titleOf(a: std.mem.Allocator, folder: []const u8) ![]const u8 {
 }
 
 /// lyn.json with every key there is, so that they are easy to find and change.
-fn settingsOf(a: std.mem.Allocator, title: []const u8) ![]const u8 {
+fn settingsOf(a: std.mem.Allocator, title: []const u8, extension: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a,
         \\{{
         \\  "name": {f},
         \\  "sources": {{ "ui": "" }},
         \\  "pages": "ui/pages",
         \\  "components": "ui/components",
+        \\  "extension": "{s}",
         \\  "public": "public",
         \\  "cache": ".lyn-cache",
         \\  "navigation": "spa",
@@ -405,7 +407,7 @@ fn settingsOf(a: std.mem.Allocator, title: []const u8) ![]const u8 {
         \\  "port": 8080
         \\}}
         \\
-    , .{ std.json.fmt(title, .{}), make.boot_file });
+    , .{ std.json.fmt(title, .{}), extension, make.boot_file });
 }
 
 fn dotEnv(a: std.mem.Allocator, title: []const u8, key: []const u8) ![]const u8 {
@@ -420,7 +422,7 @@ fn dotEnv(a: std.mem.Allocator, title: []const u8, key: []const u8) ![]const u8 
     , .{ title, key });
 }
 
-const usage = "Usage: lynz new <dir> [--minimal|--api|--saas] [--force]\n";
+const usage = "Usage: lynz new <dir> [--minimal|--api|--saas] [--ext=lzig] [--force]\n";
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -431,8 +433,19 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
     var dir: []const u8 = "";
     var preset: Preset = .fullstack;
     var force = false;
+    var extension: []const u8 = source_file.extensions[0];
+    var value_next = false;
     for (args) |arg| {
-        if (!std.mem.startsWith(u8, arg, "--")) {
+        if (value_next or std.mem.startsWith(u8, arg, "--ext=")) {
+            const given = if (value_next) arg else arg["--ext=".len..];
+            value_next = false;
+            extension = source_file.known(given) orelse {
+                try out.print("Unknown extension '{s}': Lyn's source files end in .lynz or .lzig\n{s}", .{ given, usage });
+                return 1;
+            };
+        } else if (std.mem.eql(u8, arg, "--ext")) {
+            value_next = true;
+        } else if (!std.mem.startsWith(u8, arg, "--")) {
             if (dir.len == 0) dir = arg;
         } else if (std.mem.eql(u8, arg, "--force")) {
             force = true;
@@ -441,7 +454,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
             return 1;
         };
     }
-    if (dir.len == 0) {
+    if (dir.len == 0 or value_next) {
         try out.writeAll(usage);
         return 1;
     }
@@ -464,11 +477,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
     const key = std.fmt.bytesToHex(raw, .lower);
     const title = try titleOf(a, std.fs.path.basename(try std.fs.path.resolve(a, &.{ try cwd.realPathFileAlloc(io, ".", a), dir })));
     const own = [_]File{
-        .{ .path = "lyn.json", .text = try settingsOf(a, title) },
+        .{ .path = "lyn.json", .text = try settingsOf(a, title, extension) },
         .{ .path = ".env", .text = try dotEnv(a, title, &key) },
     };
     try out.print("Created {s} ({s}) in {s}:\n", .{ title, @tagName(preset), dir });
-    for ([_][]const File{ &own, filesOf(preset) }) |files| for (files) |f| {
+    for ([_][]const File{ &own, filesOf(preset) }) |files| for (files) |given| {
+        var f = given;
+        if (source_file.stem(f.path)) |stem| f.path = try source_file.target(a, io, dir, stem, extension);
         // (a project that is there keeps its secrets: another key would sign everybody out)
         if (std.mem.eql(u8, f.path, ".env")) if (cwd.access(io, try std.fs.path.join(a, &.{ dir, f.path }), .{})) |_| {
             try out.writeAll("  = .env (kept)\n");

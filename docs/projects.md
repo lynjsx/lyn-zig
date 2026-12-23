@@ -2,7 +2,7 @@
 
 ## What You'll Learn
 
-As your app grows beyond a single file, Lyn-Zig uses a small `lyn.json` file at your project root to find your `.lynz` files, static assets, database, the app's setup, and the build cache.
+As your app grows beyond a single file, Lyn-Zig uses a small `lyn.json` file at your project root to find your `.lynz` (or [`.lzig`](project-structure.md#file-extensions)) files, static assets, database, the app's setup, and the build cache.
 
 In this guide you will learn:
 
@@ -26,6 +26,7 @@ Think of `lyn.json` as the project map read by `lynz check`, `lynz list`, `lynz 
   "sources": { "ui": "" },
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "lynz",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -87,7 +88,7 @@ my-app/
 
 When you run `./bin/lynz check`, `./bin/lynz list`, `./bin/lynz serve` or `./bin/lynz build`:
 
-1. `ProjectScan.scan` loads `lyn.json` (or defaults) and walks every `.lynz` file inside `sources`.
+1. `ProjectScan.scan` loads `lyn.json` (or defaults) and walks every `.lynz` and `.lzig` file inside `sources`.
 2. Each file is compiled via `compiler.compileSource` (maximum 8 MiB per source file).
 3. Every `//lyn:route` directive and the page component of each file in `pages/` is added to `scan.routes` (`Layout` and `NotFound` are not routes).
 4. `ProjectScan` checks `METHOD + path` across the entire project and emits **`LYNZ010: Duplicate route definition detected`** if two functions claim the same route.
@@ -105,7 +106,7 @@ Expected output:
 
 ```text
 Cleared ./.lyn-cache
-Compiled 6 .lynz file(s) into ./.lyn-cache/app/ (gen/ has the Zig of each file; `zig build` there builds the app)
+Compiled 6 source file(s) into ./.lyn-cache/app/ (gen/ has the Zig of each file; `zig build` there builds the app)
 ```
 
 `lynz compile <file.lynz>` prints the Zig one file becomes, without writing anything.

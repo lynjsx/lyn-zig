@@ -33,6 +33,7 @@ zig build && zig build test
   "sources": { "ui": "" },
   "pages": "ui/pages",
   "components": "ui/components",
+  "extension": "lynz",
   "public": "public",
   "cache": ".lyn-cache",
   "navigation": "spa",
@@ -44,6 +45,8 @@ zig build && zig build test
 ```
 
 These are the keys of every Lyn port; each may be left out (docs/project-structure.md). `navigation` is `spa` or `mpa`. `bootstrap` names a Zig file with `pub fn setup(s: *lyn.lynz.serve.Setup) !void` (`s.app`, `s.db`, `s.queue`, `s.scheduler`, `s.live`, `s.permissions`, `s.auth`, `s.mailer`, `s.cache`, `s.admin`, `s.env`, `s.io`, `s.allocator`); `lynz new` writes it. It runs in every process of the app. `database` (or `DB_PATH`) is opened for the app (`s.db`, `lyn.db.default()`). `.lynz` files import it as `@import("bootstrap")`; relative imports of other `.zig` files from a `.lynz` file don't build.
+
+`.lzig` is a second name for `.lynz` files: both mean the same everywhere, side by side too, but `Card.lynz` and `Card.lzig` in one folder are an error. `extension` in `lyn.json` (`lynz new my-app --ext=lzig`) says which one the generators write.
 
 ## Writing `.lynz` Files
 

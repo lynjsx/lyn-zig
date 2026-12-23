@@ -100,7 +100,7 @@ const Bench = struct {
 
     /// The panels of these sources, with `handlers` for what an app's program would have.
     fn withProject(self: *Bench, sources: []const project.Embedded, own: []const schema.OwnFn) !void {
-        self.scan = try project.ProjectScan.fromSources(T.allocator, "", try project.ProjectConfig.parse(T.allocator, null), sources);
+        self.scan = try project.ProjectScan.fromSources(T.allocator, "", try project.ProjectConfig.parse(T.allocator, "{\"extension\": \"lzig\"}"), sources);
         self.adm.scan = &self.scan.?;
         for (self.scan.?.routes.items) |r| if (!std.mem.eql(u8, r.kind, "page")) try self.app.routes.add(.{ .method = r.method, .pattern = r.path, .kind = .endpoint, .name = r.symbol, .source_file = r.source_file, .handler = echo });
         @import("../lynz/serve.zig").applyDirectives(&self.app, &self.scan.?);
@@ -835,6 +835,7 @@ test "the panels of the app's functions, their tabs and what their forms ask for
         try T.expectEqualStrings(w[1], g.object.get("slug").?.string);
     }
     try T.expectEqualStrings("Who is who", got.str("groups.0.description"));
+    try T.expectEqualStrings(".lzig", got.str("framework.fileExt"));
     try T.expectEqual(@as(i64, 4), got.int("groups.0.count"));
     try T.expectEqual(@as(i64, 2), got.int("groups.1.order"));
 

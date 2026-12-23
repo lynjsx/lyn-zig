@@ -841,6 +841,32 @@ test "components are added once, shared, and installed" {
     }
 }
 
+test "a project whose files end in .lzig" {
+    var b: Bench = undefined;
+    try b.init();
+    defer b.deinit();
+    try T.expectEqualStrings(".lynz", (try b.read("overview")).str("framework.fileExt"));
+    try b.box.put("lyn.json", "{\"extension\":\"lzig\",\"database\":\"app.sqlite\"}");
+    try T.expectEqualStrings(".lzig", (try b.read("overview")).str("framework.fileExt"));
+    try T.expectEqualStrings("ui/components/Modal.lzig", (try b.done("ui/add", .{ .name = "Modal" })).str("path"));
+    // The one that is there stays the one, whatever the project calls its new files
+    try b.box.put("ui/components/Pagination.lynz", "const lyn = @import(\"lyn\");\npub fn Pagination() lyn.Node { return (<b>mine</b>); }\n");
+    try b.refused(409, "Pagination.lynz is already there", "ui/add", "{\"name\":\"Pagination\"}");
+    try T.expectEqualStrings("ui/components/Pagination.lynz", (try b.done("ui/add", .{ .name = "Pagination", .force = true })).str("path"));
+    const c = try b.read("ui/catalog");
+    try T.expectEqual(@as(usize, 2), std.mem.count(u8, c.text, "\"installed\":true"));
+    try T.expectEqual(@as(usize, 2), c.len("files"));
+    const e = try b.done("ui/export", .{ .file = "ui/components/Modal.lzig" });
+    try T.expectEqualStrings("Modal", e.str("bundle.name"));
+    try b.refused(404, "", "ui/export", "{\"file\":\"ui/components/Modal.lynz\"}");
+    if (db_mod.sqlite_enabled) try T.expectEqualStrings("ui/pages/notes.lzig", (try b.done("ui/crud", .{ .model = "note" })).str("path"));
+    var hub: remote_mod.FakeGitHub = .{ .pages = &shop };
+    hub.attach(&b.stu.remote);
+    const card = try b.done("ui/remote/install", .{ .file = "Card.lynz", .commit = sha });
+    try T.expectEqualStrings("ui/components/Card.lzig", card.str("path"));
+    try T.expectEqual(@as(usize, 0), (try b.read("diagnostics")).len("problems"));
+}
+
 test "pages for tables" {
     var b: Bench = undefined;
     try b.init();

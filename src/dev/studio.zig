@@ -351,7 +351,7 @@ const Call = struct {
             .lastCompile = compiled,
             .refreshMs = refresh,
             .env = env.items,
-            .framework = pages.Framework{},
+            .framework = pages.Framework{ .fileExt = try std.fmt.allocPrint(self.a, ".{s}", .{scan.config.extension}) },
             .features = pages.studio_features,
             .text = pages.StudioText{},
         });
@@ -944,12 +944,12 @@ const Call = struct {
     fn uiExport(self: Call, body: Fields) anyerror!Response {
         const file = std.mem.trimStart(u8, try body.text("file"), "/\\");
         const about: uikit.About = .{ .name = try body.text("name"), .version = try body.text("version"), .author = try body.text("author"), .description = try body.text("description") };
-        if (file.len == 0 or std.mem.indexOf(u8, file, "..") != null) return self.no(400, "Valid project .lynz file is required", .{});
+        if (file.len == 0 or std.mem.indexOf(u8, file, "..") != null) return self.no(400, "Valid project .lynz or .lzig file is required", .{});
         const cfg = try self.kit.config();
         const known = for (try self.sources(&cfg)) |f| {
             if (std.mem.eql(u8, f, file)) break true;
         } else false;
-        if (!known or !security.pathWithinRoot(self.kit.io, self.a, self.s.project_dir, try self.kit.path(file))) return self.no(404, "Only .lynz files inside the project's sources can be exported", .{});
+        if (!known or !security.pathWithinRoot(self.kit.io, self.a, self.s.project_dir, try self.kit.path(file))) return self.no(404, "Only .lynz and .lzig files inside the project's sources can be exported", .{});
         return self.ok(.{ .ok = true, .bundle = try self.kit.exportOf(file, about) });
     }
 

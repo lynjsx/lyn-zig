@@ -2,6 +2,7 @@
 //! `ui/pages/orders.lynz:14`. Zig keeps that way in Debug builds, which `lynz serve` makes in development. Without it
 //! there is only the error's name.
 const std = @import("std");
+const source_file = @import("../compiler/source_file.zig");
 
 /// A `.lynz` file of an app: its path in the project (`ui/pages/index.lynz`), and below the folder of its pages and
 /// components.
@@ -26,7 +27,7 @@ pub const App = struct {
             if (!std.mem.endsWith(u8, made, ".zig")) return null;
             const stem = made[0 .. made.len - ".zig".len];
             for (self.sources) |s| {
-                if (std.mem.endsWith(u8, s.rel, ".lynz") and std.mem.eql(u8, s.rel[0 .. s.rel.len - ".lynz".len], stem)) return s.path;
+                if (std.mem.eql(u8, source_file.stem(s.rel) orelse continue, stem)) return s.path;
             }
             return null;
         };
@@ -85,10 +86,12 @@ test "the app's own file that the compiler names" {
     const files: App = .{ .root = "/home/ann/shop", .cache = ".lynz-cache", .sources = &.{
         .{ .path = "ui/pages/index.lynz", .rel = "pages/index.lynz" },
         .{ .path = "ui/pages/orders/[id].lynz", .rel = "pages/orders/[id].lynz" },
+        .{ .path = "ui/pages/about.lzig", .rel = "pages/about.lzig" },
     } };
     for ([_]struct { []const u8, ?[]const u8 }{
         .{ "/home/ann/shop/.lynz-cache/app/gen/pages/index.zig", "ui/pages/index.lynz" },
         .{ "/home/ann/shop/.lynz-cache/app/gen/pages/orders/[id].zig", "ui/pages/orders/[id].lynz" },
+        .{ "/home/ann/shop/.lynz-cache/app/gen/pages/about.zig", "ui/pages/about.lzig" },
         // (the folder of a link to it)
         .{ "/private/home/ann/shop/.lynz-cache/app/gen/pages/index.zig", "ui/pages/index.lynz" },
         .{ "/home/ann/shop/.lynz-cache/app/gen/pages/other.zig", null },

@@ -668,7 +668,7 @@ pub fn answer(c: *Call) anyerror!Response {
         .loggedIn = who != .null,
         .loginAvailable = p.canSignIn(),
         .user = who,
-        .framework = pages.Framework{},
+        .framework = pages.Framework{ .fileExt = if (p.scan) |s| try std.fmt.allocPrint(c.a, ".{s}", .{s.config.extension}) else (pages.Framework{}).fileExt },
         .features = pages.admin_features,
         .text = pages.AdminText{},
         .rbacSummary = summary,

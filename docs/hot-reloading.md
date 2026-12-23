@@ -8,7 +8,7 @@ Lyn-Zig ships a native, zero-dependency **Hot Module Reloading (HMR)** engine (`
 
 In this guide you will learn:
 
-1. How `HmrHub` computes independent SHA-256 content fingerprints for **code** (`.lynz`, `.zig`) and **CSS** (`.css`).
+1. How `HmrHub` computes independent SHA-256 content fingerprints for **code** (`.lynz`, `.lzig`, `.zig`) and **CSS** (`.css`).
 2. Why **CSS-only edits** hot-swap stylesheets without resetting scroll position or form state, while **`.lynz` edits** recompile and swap DOM in place while preserving island state.
 3. How push **Server-Sent Events (SSE)** works by default and when to use the `--poll` fallback or `--no-hot`.
 4. How the **`Build failed` page** shows check and Zig errors in the browser and clears after the rebuild that fixes them.
@@ -58,7 +58,7 @@ Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr)
    - `<script src="/_lyn/lyn.js?v=..." data-lyn-runtime></script>`
    - `<script src="/_lyn/nav.js?v=..." data-lyn-runtime></script>` (`hmr.js` depends on `nav.js` for state-preserving DOM swaps)
    - `<script src="/_lyn/hmr.js?v=..." data-lyn-runtime></script>`
-2. **Rebuilds (`lynz serve`, `src/cli/cli.zig`)**: every 300 ms `lynz serve` fingerprints the `.lynz` files in `sources`, `lyn.json`, `.env` and the setup file. On a change it rebuilds and restarts the app (new and deleted files included, so new routes need no restart) and writes `ok …` or `error …` into the status file.
+2. **Rebuilds (`lynz serve`, `src/cli/cli.zig`)**: every 300 ms `lynz serve` fingerprints the `.lynz` and `.lzig` files in `sources`, `lyn.json`, `.env` and the setup file. On a change it rebuilds and restarts the app (new and deleted files included, so new routes need no restart) and writes `ok …` or `error …` into the status file.
 3. **Background Watcher Thread (`src/dev/hmr.zig`, in the app)**:
    - Scans `code_dirs` (the status file) and `css_dirs` (`.css`) every **`80 ms`** (`scan_interval_ms`), capping at `MAX_FILES = 5000` and skipping `node_modules`, `vendor`, `.git`, `storage`, `.lyn-cache`, `.zig-cache`, and `zig-out`.
    - Uses a **`25 ms` settle window** (`settle_ms`) so editors that perform atomic write-and-rename saves trigger a single clean push instead of two.
@@ -126,11 +126,11 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 
 ### 1. Editing a CSS file outside `public/`
 
-The app watches `public/` (or the `public` path configured in `lyn.json`) for `.css` files, and `lynz serve` watches `sources` for `.lynz` files. Place stylesheets inside `public/` so CSS hot swap detects them.
+The app watches `public/` (or the `public` path configured in `lyn.json`) for `.css` files, and `lynz serve` watches `sources` for `.lynz` and `.lzig` files. Place stylesheets inside `public/` so CSS hot swap detects them.
 
 ### 2. A `.zig` file your setup imports doesn't reload
 
-`lynz serve` watches `.lynz` files, `lyn.json`, `.env` and the setup file itself, not other Zig files the setup imports. Save the setup file (or restart `lynz serve`) after changing one. New and deleted `.lynz` files need nothing: they rebuild the app like any edit.
+`lynz serve` watches `.lynz` and `.lzig` files, `lyn.json`, `.env` and the setup file itself, not other Zig files the setup imports. Save the setup file (or restart `lynz serve`) after changing one. New and deleted `.lynz` files need nothing: they rebuild the app like any edit.
 
 ### 3. HMR does not connect through a reverse proxy, tunnel or LAN IP
 

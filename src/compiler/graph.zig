@@ -8,6 +8,7 @@ const jsx = @import("jsx_parser.zig");
 const compiler = @import("compiler.zig");
 const codegen = @import("codegen.zig");
 const project = @import("project.zig");
+const source_file = @import("source_file.zig");
 
 pub const Prop = struct { name: []const u8, type: []const u8, required: bool, default: ?[]const u8 };
 pub const Render = struct { component: ?[]const u8, tag: []const u8, props: []const []const u8, line: usize };
@@ -57,11 +58,11 @@ const Builder = struct {
         return std.fmt.allocPrint(self.a, "{s}/{s}", .{ self.scan.config.sources_dir, self.scan.rels.items[fi] });
     }
 
-    /// A component's id: its file in the sources folder, without `.lynz`, and its name ("components/card.Card"), as
+    /// A component's id: its file in the sources folder, without its extension, and its name ("components/card.Card"), as
     /// the generated app imports it (two files may each have a component of the same name).
     fn idOf(self: *const Builder, fi: usize, name: []const u8) ![]const u8 {
         const rel = self.scan.rels.items[fi];
-        const stem = if (std.mem.endsWith(u8, rel, ".lynz")) rel[0 .. rel.len - 5] else rel;
+        const stem = source_file.stem(rel) orelse rel;
         return std.fmt.allocPrint(self.a, "{s}.{s}", .{ stem, name });
     }
 
@@ -265,7 +266,7 @@ pub fn build(a: std.mem.Allocator, scan: *const project.ProjectScan, bootstrap: 
     var layouts: std.ArrayList(FoundLayout) = .empty;
     for (scan.rels.items, 0..) |rel, fi| {
         const page_rel = scan.config.inPages(rel) orelse continue;
-        if (!std.mem.eql(u8, std.fs.path.basename(rel), "layout.lynz")) continue;
+        if (!source_file.named(rel, "layout")) continue;
         for (decls[fi]) |d| if (std.mem.eql(u8, d.name, "Layout") and d.returnsNode()) {
             try layouts.append(a, .{ .dir = page_rel[0 .. page_rel.len - "layout.lynz".len], .id = try b.idOf(fi, "Layout") });
         };

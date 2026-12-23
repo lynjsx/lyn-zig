@@ -144,7 +144,7 @@ OK: 0 diagnostics found.
 Expected output from `lynz list`:
 
 ```text
-Lyn-Zig Project (.): 2 .lynz file(s)
+Lyn-Zig Project (.): 2 source file(s)
 
 Routes:
   GET    /api/health                  [endpoint] healthStats (./ui/api/health.lynz)

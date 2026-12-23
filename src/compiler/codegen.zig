@@ -10,6 +10,7 @@ const std = @import("std");
 const jsx = @import("jsx_parser.zig");
 const zx = @import("zexpr.zig");
 const flow = @import("flow.zig");
+const source_file = @import("source_file.zig");
 
 pub const Diagnostic = jsx.Diagnostic;
 
@@ -163,6 +164,8 @@ pub fn generate(arena: std.mem.Allocator, sources: []const Source) !Result {
         f.* = .{ .source = .{ .path = f.source.path, .rel = f.source.rel, .src = "" } };
     };
 
+    try oneFileEach(&p, sources);
+
     const out = try arena.alloc(GenFile, sources.len);
     for (files, 0..) |*f, i| {
         var fg: FileGen = .{ .p = &p, .file = i, .src = f.source.src };
@@ -188,10 +191,27 @@ pub fn exprToJs(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
     return em.out.items;
 }
 
-/// `pages/index.lynz` as the generated file: `pages/index.zig`.
+/// `pages/index.lynz` as the generated file: `pages/index.zig`. (`oneFileEach` sees to it that no other has that name.)
 pub fn zigPathFor(arena: std.mem.Allocator, rel: []const u8) ![]const u8 {
-    const stem = if (std.mem.endsWith(u8, rel, ".lynz")) rel[0 .. rel.len - 5] else rel;
-    return std.fmt.allocPrint(arena, "{s}.zig", .{stem});
+    return std.fmt.allocPrint(arena, "{s}.zig", .{source_file.stem(rel) orelse rel});
+}
+
+/// Card.lynz and Card.lzig would both be Card.zig. So would card.lzig on a disk that takes `c` and `C` for the same.
+fn oneFileEach(p: *Project, sources: []const Source) !void {
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    for (sources, 0..) |s, i| {
+        const stem = source_file.stem(s.rel) orelse continue;
+        const got = try seen.getOrPut(p.arena, try std.ascii.allocLowerString(p.arena, stem));
+        if (!got.found_existing) {
+            got.value_ptr.* = i;
+            continue;
+        }
+        const first = got.value_ptr.*;
+        // (two names that differ in more than their extension are two files where the disk could hold both)
+        if (std.mem.eql(u8, s.rel[stem.len..], sources[first].rel[stem.len..])) continue;
+        // On both, so that an editor shows it in the one that is open
+        for ([_][2]usize{ .{ first, i }, .{ i, first } }) |pair| try p.diagFmt(pair[0], 0, code_structure, "{s} and {s} are the same component's file, with either extension: keep one of them, or give one another name", .{ sources[first].path, s.path });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -583,13 +603,13 @@ const FileGen = struct {
             try self.replaceSite(site, out.items, null);
         }
 
-        // @import("x.lynz") → the generated file
+        // @import("x.lynz") → the generated file (with either extension)
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, self.src, from, "@import(\"")) |at| {
             from = at + 9;
             const close = std.mem.indexOfScalarPos(u8, self.src, from, '"') orelse break;
-            if (std.mem.endsWith(u8, self.src[from..close], ".lynz")) {
-                try self.edits.append(a, .{ .start = close - 5, .end = close, .text = ".zig" });
+            if (source_file.stem(self.src[from..close])) |stem| {
+                try self.edits.append(a, .{ .start = from + stem.len, .end = close, .text = ".zig" });
             }
         }
 

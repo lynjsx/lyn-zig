@@ -11,6 +11,7 @@
 const std = @import("std");
 const codegen = @import("../compiler/codegen.zig");
 const project = @import("../compiler/project.zig");
+const source_file = @import("../compiler/source_file.zig");
 const jsx = @import("../compiler/jsx_parser.zig");
 
 pub const Diag = struct {
@@ -102,7 +103,7 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u
                 defer walker.deinit();
                 var count: usize = 0;
                 while (walker.next(io) catch null) |entry| {
-                    if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".lynz")) continue;
+                    if (entry.kind != .file or !source_file.is(entry.path)) continue;
                     const rel = try arena.dupe(u8, entry.path);
                     std.mem.replaceScalar(u8, rel, '\\', '/');
                     try rels.append(arena, rel);
@@ -114,7 +115,7 @@ pub fn check(arena: std.mem.Allocator, io: std.Io, opts: Options, uri: []const u
             var extra: std.ArrayList([]const u8) = .empty;
             try extra.append(arena, own_rel);
             for (open) |o| {
-                if (!std.mem.endsWith(u8, o.path, ".lynz") or !std.mem.startsWith(u8, o.path, src_root) or o.path.len <= src_root.len + 1 or !std.fs.path.isSep(o.path[src_root.len])) continue;
+                if (!source_file.is(o.path) or !std.mem.startsWith(u8, o.path, src_root) or o.path.len <= src_root.len + 1 or !std.fs.path.isSep(o.path[src_root.len])) continue;
                 const rel = try arena.dupe(u8, o.path[src_root.len + 1 ..]);
                 std.mem.replaceScalar(u8, rel, '\\', '/');
                 try extra.append(arena, rel);

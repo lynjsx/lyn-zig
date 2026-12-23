@@ -110,11 +110,11 @@ Applied 1 migration(s) to ./database/app.sqlite.
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--force` | Makes a project in the [standard layout](project-structure.md#what-lynz-new-writes): `lyn.json`, `.env` (with a fresh random 32-byte `APP_KEY`), `.gitignore`, `app/boot.zig`, `public/app.css`, `ui/`, `database/migrations/` and a test. |
+| `lynz new <dir>` | `--minimal`, `--api`, `--saas`, `--ext=lzig`, `--force` | Makes a project in the [standard layout](project-structure.md#what-lynz-new-writes): `lyn.json`, `.env` (with a fresh random 32-byte `APP_KEY`), `.gitignore`, `app/boot.zig`, `public/app.css`, `ui/`, `database/migrations/` and a test. |
 | `lynz serve [target]` | `--host 127.0.0.1`, `--port 8080`, `--poll`, `--no-hot`, `--work`, `--split`, `--replicas 1`, `--service name` | Checks the project, writes its app into `.lyn-cache/app/`, builds it with `zig build` and runs it: your pages, endpoints and server functions with HMR (`/_lyn/hmr`), Lyn Studio (`/_lyn/studio`) and Lyn Admin (`/_lyn/admin`). With `--work` it also runs the jobs and the scheduled tasks, and with `--split` it runs each `//lyn:service` in processes of its own ([Microservices](microservices.md)). It rebuilds and restarts the app when a `.lynz` file, `lyn.json`, `.env` or a `.zig` file of the setup folder changes; while a change doesn't compile, the last build keeps running and its pages show the errors. With `LYN_ENV=production` (or `APP_ENV`) it runs in production mode instead: a `ReleaseSafe` build, no file watching, Studio, HMR and debug output off, `APP_KEY` (32+ bytes) required, and an [Admin Console](admin.md#step-3-who-can-open-it) that needs a way in. When another program has the port, it says so and ends. `//lyn:auth`, `//lyn:permission` and `//lyn:ratelimit` are enforced, for the [app's own users](auth-and-middleware.md#users-in-a-lynz-project) once the setup calls `s.useUsers`. Until then whoever is signed in to Lyn Admin (or works on the same machine in development) passes, and everyone else gets `401` (see [Standalone](standalone.md#step-4-production-mode-for-lynz-serve-lyn_envproduction)). |
-| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` file and reports diagnostics (`LYNZ001`–`LYNZ014`) with exact `file:line:col`. Exits `1` if any error exists. |
+| `lynz check [target]` | `--format=text`, `--format=github`, `--format=json` | Scans every `.lynz` and `.lzig` file and reports diagnostics (`LYNZ001`–`LYNZ014`) with exact `file:line:col`. Exits `1` if any error exists. |
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
-| `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
+| `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` or `.lzig` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
 | `lynz cache [target]` | none | Alias for `lynz compile [target]`: writes `<cache>/app/`. |
 | `lynz clear [target]` | none | Deletes `<target>/<cache>` (`.lyn-cache` by default). |
 | `lynz build [target]` | `--out dist`, `--optimize ReleaseSafe` | Checks the project, builds its app and copies it to `<target>/<out>/app`: one program that serves the project (run it in the project folder: it reads `.env` and serves `public/`). `--static` is not supported and exits with an error. |
@@ -143,7 +143,7 @@ Field types are `string`, `text`, `int`, `float` and `bool`; without fields you 
 
 | Command | Flags / Options | What It Does |
 | --- | --- | --- |
-| `lynz make <Folder/Name>` | `--island`, `--force` | Creates `ui/<Folder/Name>.lynz` (static by default; interactive with `lyn.state(false)` when `--island` is passed). |
+| `lynz make <Folder/Name>` | `--island`, `--force` | Creates `ui/components/<Folder/Name>.lynz`, or `.lzig` where `"extension"` in `lyn.json` says so (static by default; interactive with `lyn.state(false)` when `--island` is passed). |
 | `lynz make:migration <name> [field:type ...]` | `--force` | Creates `database/migrations/<time>_<name>.sql` with an `-- up` and a `-- down` part. |
 | `lynz make:model <Name> [field:type ...]` | `--force` | Creates `app/models/<Name>.zig` (a row struct, `list`, `create`, `update`, `remove`) and its migration. |
 | `lynz make:crud <Name> [field:type ...]` | `--auth`, `--virtual`, `--fields=a:int,b`, `--force` | A page in the pages folder that lists, adds, edits and deletes the rows of a table, and the migration that makes the table. Without fields it uses the table that is there, with its columns. The page and its functions need the permissions `notes.view`, `notes.save` and `notes.delete`; `--auth` also asks for a signed-in user; `--virtual` is for thousands of rows. A type is `string`, `text`, `int`, `float`, `bool` or `date`, and `text?` may be empty. Studio's CRUD generator writes the same page |
@@ -151,7 +151,7 @@ Field types are `string`, `text`, `int`, `float` and `bool`; without fields you 
 | `lynz make:mail <Name>` | `--force` | Creates `app/mail/<Name>.zig`, a mail with its markup. |
 | `lynz ui:list` | none | Lists the 5 built-in UI Kit components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`). |
 | `lynz ui:add <Name>` | `--force` | Copies a built-in UI Kit component into `ui/components/<Name>.lynz`. |
-| `lynz ui:export <path.lynz>` | none | Packages a `.lynz` component into a shareable `<stem>.lyn-ui.json` bundle (`lyn-ui-bundle/v1`). |
+| `lynz ui:export <Name or path>` | none | Packages a `.lynz` component into a shareable `<stem>.lyn-ui.json` bundle (`lyn-ui-bundle/v1`). |
 | `lynz ui:install <bundle.lyn-ui.json>` | `--force` | Installs a `.lyn-ui.json` bundle into `ui/components/`. The component name must be a plain name, and an existing file is kept unless you pass `--force`. |
 | `lynz lsp` | none | Starts the built-in LSP 3.17 stdio Language Server for editors. |
 | `lynz version` / `lynz help` | `-v`, `--version`, `-h`, `--help` | Prints CLI version or usage summary. |

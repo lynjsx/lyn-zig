@@ -6,6 +6,7 @@ const settings = @import("../compiler/settings.zig");
 const project = @import("../compiler/project.zig");
 const compiler = @import("../compiler/compiler.zig");
 const graph = @import("../compiler/graph.zig");
+const source_file = @import("../compiler/source_file.zig");
 const files = @import("../core/files.zig");
 pub const Refusal = @import("../http/fields.zig").Refusal;
 
@@ -182,9 +183,10 @@ pub const Kit = struct {
         return cfg;
     }
 
-    /// Where a component is, by its name: its path in the project.
+    /// Where a component is or would be, by its name: its path in the project, with the extension that it has or, for
+    /// a new one, the project's.
     pub fn place(self: Kit, cfg: *const settings.ProjectConfig, name: []const u8) ![]u8 {
-        return std.fmt.allocPrint(self.a, "{s}/{s}.lynz", .{ cfg.components_dir, name });
+        return source_file.target(self.a, self.io, self.dir, try std.fmt.allocPrint(self.a, "{s}/{s}", .{ cfg.components_dir, name }), cfg.extension);
     }
 
     pub fn isInstalled(self: Kit, cfg: *const settings.ProjectConfig, name: []const u8) !bool {
@@ -213,7 +215,7 @@ pub const Kit = struct {
         const old = std.mem.eql(u8, textOf(o, "format"), old_bundle_format);
         if (!old and !std.mem.eql(u8, textOf(o, "schema"), bundle_schema)) return self.refusal.no(422, "This isn't a UI bundle: its \"schema\" isn't {s}", .{bundle_schema});
         const name = if (old and o.get("name") == null) std.fs.path.stem(textOf(o, "filename")) else textOf(o, "name");
-        if (!isName(name) or (old and !std.mem.eql(u8, textOf(o, "filename"), try std.fmt.allocPrint(self.a, "{s}.lynz", .{name})))) {
+        if (!isName(name) or (old and !std.mem.eql(u8, source_file.stem(textOf(o, "filename")) orelse "", name))) {
             return self.refusal.no(422, "\"{s}\" can't be a component's name: use letters, digits and _", .{name});
         }
         const source = textOf(o, "source");

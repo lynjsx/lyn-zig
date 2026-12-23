@@ -2,6 +2,7 @@
 //! wrong value is named and its default used, so that the others still count; only without `sources` or `bootstrap` can
 //! the app not start, as it would run without its pages, or without its sign-in and access rules.
 const std = @import("std");
+const source_file = @import("source_file.zig");
 
 /// Something that lyn.json says wrongly, and the line it is in (1 when that isn't known).
 pub const Problem = struct { line: usize, message: []const u8 };
@@ -18,6 +19,8 @@ pub const ProjectConfig = struct {
     /// Where the pages are in the sources folder, with a `/` at the end: "pages/".
     pages_rel: ?[]const u8 = "pages/",
     components_dir: []const u8 = "ui/components",
+    /// What the generators name source files: one of `source_file.extensions`. Files of both are always read.
+    extension: []const u8 = source_file.extensions[0],
     public_dir: []const u8 = "public",
     cache_dir: []const u8 = ".lyn-cache",
     /// "spa" or "mpa"
@@ -143,6 +146,10 @@ pub const ProjectConfig = struct {
             const p = pathOf(v);
             if (p != null and self.inSources(p.?) != null) self.components_dir = p.? else try self.problem(at.line("components"), "\"components\" has to be a folder in \"{s}\": \"{s}\" is used", .{ self.sources_dir, self.components_dir });
         }
+        if (obj.get("extension")) |v| if (v != .null) {
+            const x = if (v == .string) source_file.known(v.string) else null;
+            if (x) |ok| self.extension = ok else try self.problem(at.line("extension"), "\"extension\" has to be \"lynz\" or \"lzig\", without a dot: \"{s}\" is used", .{self.extension});
+        };
         if (obj.get("public")) |v| {
             if (pathOf(v)) |p| self.public_dir = p else try self.problem(at.line("public"), "\"public\" has to be a folder: \"{s}\" is used", .{self.public_dir});
         }
@@ -276,8 +283,9 @@ test "lyn.json: every key, and the defaults without one" {
     try T.expectEqualStrings("database/migrations", none.migrations_dir);
     try T.expectEqual(@as(u16, 8080), none.port);
     try T.expectEqual(null, none.database);
+    try T.expectEqualStrings("lynz", none.extension);
 
-    var cfg = try ProjectConfig.parse(T.allocator, "\xef\xbb\xbf{\r\n  \"name\": \"Zo\u{eb}'s \u{1fad6} </script>\",\r\n  \"sources\": {\"./web/\": \"\"},\r\n  \"pages\": \"web/site\", \"components\": \"web/parts\",\r\n  \"public\": \"/srv/static\", \"cache\": \"tmp/cache\", \"navigation\": \"mpa\", \"bootstrap\": \"app/boot.zig\",\r\n  \"database\": \"database/app.sqlite\", \"migrations\": \"db\", \"port\": 9000, \"theme\": 7\r\n}\r\n");
+    var cfg = try ProjectConfig.parse(T.allocator, "\xef\xbb\xbf{\r\n  \"name\": \"Zo\u{eb}'s \u{1fad6} </script>\",\r\n  \"sources\": {\"./web/\": \"\"},\r\n  \"pages\": \"web/site\", \"components\": \"web/parts\",\r\n  \"public\": \"/srv/static\", \"cache\": \"tmp/cache\", \"navigation\": \"mpa\", \"bootstrap\": \"app/boot.zig\",\r\n  \"database\": \"database/app.sqlite\", \"migrations\": \"db\", \"port\": 9000, \"extension\": \"lzig\", \"theme\": 7\r\n}\r\n");
     defer cfg.deinit(T.allocator);
     try expectProblems(&cfg, &.{}); // (a key that nobody knows is nobody's mistake)
     try T.expectEqualStrings("Zo\u{eb}'s \u{1fad6} </script>", cfg.name.?);
@@ -292,6 +300,7 @@ test "lyn.json: every key, and the defaults without one" {
     try T.expectEqualStrings("app/boot.zig", cfg.bootstrap.?);
     try T.expectEqualStrings("db", cfg.migrations_dir);
     try T.expectEqual(@as(u16, 9000), cfg.port);
+    try T.expectEqualStrings("lzig", cfg.extension);
     try T.expectEqualStrings("database/app.sqlite", cfg.databasePath("").?);
     try T.expectEqualStrings("other.db", cfg.databasePath("other.db").?);
 }
@@ -332,6 +341,13 @@ test "lyn.json: one key that is wrong is named, by its line, and the others coun
         .{ "\"navigation\": \"fast\"", "\"navigation\" has to be \"spa\" or \"mpa\"" },
         .{ "\"database\": {}", "\"database\" has to be the path of a file" },
         .{ "\"migrations\": \"\"", "\"migrations\" has to be a folder" },
+        .{ "\"extension\": \"zig\"", "\"extension\" has to be \"lynz\" or \"lzig\"" },
+        .{ "\"extension\": \".lzig\"", "\"extension\" has to be" },
+        .{ "\"extension\": \"LZIG\"", "\"extension\" has to be" },
+        .{ "\"extension\": \"\"", "\"extension\" has to be" },
+        .{ "\"extension\": \"../lynz\"", "\"extension\" has to be" },
+        .{ "\"extension\": 7", "\"extension\" has to be" },
+        .{ "\"extension\": [\"lzig\"]", "\"extension\" has to be" },
         .{ "\"port\": \"8080\"", "\"port\" has to be a number" },
         .{ "\"port\": 0", "\"port\" has to be a number" },
         .{ "\"port\": 65536", "\"port\" has to be a number" },
@@ -349,6 +365,7 @@ test "lyn.json: one key that is wrong is named, by its line, and the others coun
         try T.expect(!cfg.fatal);
         try T.expectEqualStrings("app/boot.zig", cfg.bootstrap.?);
         try T.expectEqualStrings(".lyn-cache", cfg.cache_dir);
+        try T.expectEqualStrings("lynz", cfg.extension);
         try T.expectEqual(@as(u16, 8080), cfg.port);
     }
 }
@@ -377,7 +394,7 @@ test "lyn.json that can't be read, or whose sources or bootstrap can't: the app 
         try T.expect(cfg.fatal);
     }
     // Null is as good as nothing where nothing is allowed
-    var cfg = try ProjectConfig.parse(T.allocator, "{\"bootstrap\": null, \"database\": null, \"pages\": false}");
+    var cfg = try ProjectConfig.parse(T.allocator, "{\"bootstrap\": null, \"database\": null, \"extension\": null, \"pages\": false}");
     defer cfg.deinit(T.allocator);
     try expectProblems(&cfg, &.{});
     try T.expectEqual(null, cfg.inPages("pages/index.lynz"));
