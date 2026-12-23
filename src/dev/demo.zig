@@ -69,7 +69,7 @@ pub fn page(k: Kit, lynz: ?[]const u8, environ: ?*const std.process.Environ.Map,
     defer building.unlock();
 
     const cwd = std.Io.Dir.cwd();
-    const dir = try newFolder(k);
+    const dir = try newFolder(k, @import("../core/running.zig").setting("TMPDIR") orelse "/tmp");
     defer cwd.deleteTree(k.io, dir) catch {};
     for ([_][2][]const u8{ .{ "component.lynz", component }, .{ "demo.lynz", example }, .{ "title", title } }) |f| try files.replace(k.io, try std.fs.path.join(a, &.{ dir, f[0] }), f[1]);
     // (what the compiler keeps, so that the next demo takes seconds)
@@ -100,9 +100,8 @@ pub fn page(k: Kit, lynz: ?[]const u8, environ: ?*const std.process.Environ.Map,
 const folder_name = "lyn-demo-";
 
 /// A folder that nobody else can look into, with a name that nobody else knows.
-fn newFolder(k: Kit) ![]const u8 {
+fn newFolder(k: Kit, tmp: []const u8) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const tmp = @import("../core/running.zig").setting("TMPDIR") orelse "/tmp";
     forgetDead(k, tmp);
     var random: [12]u8 = undefined;
     try k.io.randomSecure(&random);
@@ -226,7 +225,8 @@ test "the folder of a demo whose server ended is taken away by a later one" {
     try d.symLink(T.io, "elsewhere", "lyn-demo-link", .{ .is_directory = true });
     const old: std.Io.Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .{ .nanoseconds = std.Io.Clock.real.now(T.io).nanoseconds - 61 * std.time.ns_per_min } } };
     for ([_][]const u8{ "lyn-demo-1", "lyn-dem-3", "elsewhere" }) |name| try d.setTimestamps(T.io, name, old);
-    forgetDead(k, box.dir);
+    const new = try newFolder(k, box.dir);
+    try T.expect(files.kindOf(T.io, new) == .directory);
     for ([_][]const u8{ "lyn-demo-2/component.lynz", "lyn-dem-3/x", "elsewhere/kept.txt", "lyn-demo-link/kept.txt" }) |file| try T.expect(files.kindOf(T.io, try k.path(file)) == .file);
     try T.expectEqual(null, files.kindOf(T.io, try k.path("lyn-demo-1")));
     forgetDead(k, "/no/such/folder");
