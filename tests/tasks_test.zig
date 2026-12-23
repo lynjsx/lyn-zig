@@ -37,12 +37,13 @@ const boot =
     \\}
     \\
     \\fn who(_: ?*anyopaque) !void {
-    \\    // Which of the server's sockets this process has
+    \\    // Which of the server's sockets this process has. A socket of another kind is from whoever started the tests
     \\    var sockets: usize = 0;
     \\    for (0..256) |fd| {
-    \\        var kind: c_int = 0;
-    \\        var len: std.posix.socklen_t = @sizeOf(c_int);
-    \\        if (std.posix.system.getsockopt(@intCast(fd), std.posix.SOL.SOCKET, std.posix.SO.TYPE, @ptrCast(&kind), &len) == 0) sockets += 1;
+    \\        var address: std.posix.sockaddr.storage = undefined;
+    \\        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+    \\        if (std.posix.system.getsockname(@intCast(fd), @ptrCast(&address), &len) != 0) continue;
+    \\        if (address.family == std.posix.AF.INET or address.family == std.posix.AF.INET6) sockets += 1;
     \\    }
     \\    const visitor = if (lyn.currentRequest() == null) "nobody" else "somebody";
     \\    try note("who: {s} signed in, mark {s}, app {s}, {d} sockets", .{ visitor, lyn.running.setting("MARK") orelse "?", lyn.running.setting("APP_NAME") orelse "?", sockets });
@@ -228,6 +229,7 @@ test "Run now and mail of an app that runs: its processes, a scheduler and a wor
     // A process of its own, with the server's folder and environment and none of its sockets, and nobody signed in. What it
     // prints is no answer, whatever it says
     try w.expectRun("who", "ran", null);
+    errdefer std.debug.print("the notes:\n{s}\n", .{p.read("works/notes.txt") catch "none"});
     try T.expectEqual(@as(usize, 1), try w.noted("who: nobody signed in, mark of the server, app Works, 0 sockets\n"));
     // One that ends its process takes nothing with it
     try w.expectRun("exits", "failed", "The task ended its process (exit code 4)");
