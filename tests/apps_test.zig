@@ -333,6 +333,9 @@ test "a new project, served: its tools for this computer only, the documentation
     _ = try p.api("studio", "ui/crud", .{ .model = "User" });
     try p.write(name ++ "/database/migrations/900_crew.sql", "CREATE TABLE crew (id INTEGER PRIMARY KEY, name TEXT, email TEXT NOT NULL, password_hash TEXT NOT NULL, remember_token TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin INTEGER, age INTEGER, height REAL, fit BOOLEAN, note TEXT, nights INTEGER NOT NULL DEFAULT 0);\nINSERT INTO crew (name, email, password_hash, remember_token) VALUES ('Cy', 'cy@example.com', 'pbkdf2_THEHASH', 'REMEMBERME');\n");
     _ = try p.api("studio", "ui/crud", .{ .model = "crew" });
+    // A table with the name of a word of SQL, numbers that a browser rounds, and rules of its own
+    try p.write(name ++ "/database/migrations/901_group.sql", "CREATE TABLE \"group\" (id INTEGER PRIMARY KEY, title TEXT NOT NULL, \"order\" INTEGER, code VARCHAR(400), any);\nINSERT INTO \"group\" VALUES (9007199254740993, '  as it was ', 9007199254740995, NULL, 5), (9007199254740992, 'its neighbour', 1, '', NULL), (1, 'stays', 2, NULL, NULL);\nUPDATE \"group\" SET code = printf('%.300c', 'x') WHERE id = 1;\nCREATE TRIGGER no_insert BEFORE INSERT ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_update BEFORE UPDATE ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_delete BEFORE DELETE ON \"group\" WHEN OLD.id = 1 BEGIN SELECT RAISE(IGNORE); END;\n");
+    _ = try p.api("studio", "ui/crud", .{ .model = "group" });
     try p.write(name ++ "/ui/pages/kit.lzig",
         \\const lyn = @import("lyn");
         \\pub fn Kit() lyn.Node {
@@ -348,7 +351,7 @@ test "a new project, served: its tools for this computer only, the documentation
     const crew = (try p.until("/crew", 200, name)).body;
     const save = struct {
         fn f(x: *Place, form: []const u8) !Answer {
-            return x.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, try std.fmt.allocPrint(x.a(), "{{\"fn\":\"saveCrew\",\"args\":[1,{s}]}}", .{form}));
+            return x.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, try std.fmt.allocPrint(x.a(), "{{\"fn\":\"saveCrew\",\"args\":[\"1\",{s}]}}", .{form}));
         }
     }.f;
     const renamed = try save(&p, "{\"name\":\"Cyra\",\"email\":\"cy@example.com\",\"age\":\"\",\"height\":\"\",\"fit\":false,\"note\":\"\",\"nights\":\"2\"}");
@@ -370,13 +373,37 @@ test "a new project, served: its tools for this computer only, the documentation
         const kept = try conn.query(al, "SELECT password_hash || ' ' || role || ' ' || (is_admin IS NULL) || (age IS NULL) || (height IS NULL) || (fit IS NULL) || (note IS NULL) || ' ' || nights AS it FROM crew", &.{});
         try T.expectEqualStrings("pbkdf2_THEHASH member 11111 2", kept.rows.items[0].getText("it").?);
     }
+    {
+        const page = (try p.until("/group", 200, name)).body;
+        const rpc = struct {
+            fn f(x: *Place, call: []const u8) ![]const u8 {
+                return (try x.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, call)).body;
+            }
+        }.f;
+        try T.expect(holds(page, "\"id\":\"9007199254740993\",\"title\":\"  as it was \",\"order\":\"9007199254740995\",\"code\":\"\",\"any\":\"5\""));
+        // What comes back as it was sent is kept to the last digit and space, in this row and no other
+        try T.expect(holds(try rpc(&p, "{\"fn\":\"saveGroup\",\"args\":[\"9007199254740993\",{\"title\":\"  as it was \",\"order\":\"9007199254740995\",\"code\":\" typed \",\"any\":\"5\"}]}"), "\"problem\":\"\""));
+        try T.expect(holds(try rpc(&p, try std.fmt.allocPrint(al, "{{\"fn\":\"saveGroup\",\"args\":[\"1\",{{\"title\":\"stays\",\"order\":\"3\",\"code\":\"{s}\",\"any\":\"\"}}]}}", .{&@as([300]u8, @splat('x'))})), "\"problem\":\"\""));
+        // What the database leaves out without an error isn't "saved", and what it keeps isn't "deleted"
+        for ([_][2][]const u8{ .{ "", "doesn't take this" }, .{ "1", "Nothing was changed" }, .{ "77", "Nothing was changed" }, .{ "x", "isn't there any more" } }) |c| {
+            const got = try rpc(&p, try std.fmt.allocPrint(al, "{{\"fn\":\"saveGroup\",\"args\":[\"{s}\",{{\"title\":\"no\",\"order\":\"\",\"code\":\"\",\"any\":\"\"}}]}}", .{c[0]}));
+            errdefer std.debug.print("{s}: {s}\n", .{ c[0], got });
+            try T.expect(holds(got, c[1]));
+        }
+        try T.expect(holds(try rpc(&p, "{\"fn\":\"deleteGroup\",\"args\":[\"1\"]}"), "doesn't let it go"));
+        try T.expect(holds(try rpc(&p, "{\"fn\":\"deleteGroup\",\"args\":[\"9007199254740992\"]}"), "\"problem\":\"\""));
+        var conn = try lyn.db.Connection.openSqlite(T.allocator, try std.fs.path.join(al, &.{ p.dir, name, "database/app.sqlite" }), false);
+        defer conn.deinit();
+        const kept = try conn.query(al, "SELECT group_concat(id || ' ' || quote(title) || ' ' || \"order\" || ' ' || quote(iif(length(code) > 99, length(code), code)) || ' ' || quote(\"any\"), '; ' ORDER BY id) AS it FROM \"group\"", &.{});
+        try T.expectEqualStrings("1 'stays' 3 300 NULL; 9007199254740993 '  as it was ' 9007199254740995 'typed' 5", kept.rows.items[0].getText("it").?);
+    }
     // A file with the other extension is watched too, and its new name is another address
     try p.tmp.dir.rename(name ++ "/ui/pages/kit.lzig", p.tmp.dir, name ++ "/ui/pages/shelf.lzig", io);
     try T.expect(holds((try p.until("/shelf", 200, name)).body, "books"));
     try T.expectEqual(@as(u16, 404), (try p.ask("127.0.0.1", "GET", "/kit", &.{.{ "Host", "localhost" }}, "")).status);
-    const saved = try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}");
+    const saved = try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[\"1\"]}");
     try T.expectEqual(@as(u16, 200), saved.status);
-    try T.expectEqual(@as(u16, 401), (try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "203.0.113.7" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}")).status);
+    try T.expectEqual(@as(u16, 401), (try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "203.0.113.7" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[\"1\"]}")).status);
     // The app ends with `lynz serve`
     p.stop();
     for (0..100) |_| {

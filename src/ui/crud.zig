@@ -46,6 +46,8 @@ pub const Field = struct {
     optional: bool = false,
     /// The column of a table that is there takes NULL: an empty field is that, and not 0 or an empty text
     nullable: bool = false,
+    /// The longest text that it takes
+    longest: u32 = 255,
 
     /// `price:float`; `note:text?` (or `note:text:nullable`) for one that may be empty
     pub fn read(k: Kit, given: []const u8) !Field {
@@ -214,7 +216,7 @@ fn shapeOf(k: Kit, conn: *db_mod.Connection, name: []const u8, named: []const []
             continue;
         }
         const kind: Kind = if (holds(c.type, &.{"BOOL"})) .bool else if (holds(c.type, &.{"INT"})) .int else if (holds(c.type, &.{ "REAL", "FLOA", "DOUB", "DEC", "NUM" })) .float else if (std.ascii.eqlIgnoreCase(c.type, "DATE")) .date else if (std.ascii.eqlIgnoreCase(c.type, "TEXT")) .text else .string;
-        try fields.append(a, .{ .name = c.name, .kind = kind, .optional = !needed, .nullable = c.nullable });
+        try fields.append(a, .{ .name = c.name, .kind = kind, .optional = !needed, .nullable = c.nullable, .longest = 20_000 });
     }
     if (fields.items.len == 0 and secrets) return k.refusal.no(422, "The columns of {s} hold secrets or rights by their names ({s}): name the ones that the page shows", .{ name, try std.mem.join(a, ", ", left_out.items) });
     if (fields.items.len == 0) return k.refusal.no(422, "The table {s} has no column for a page but its primary key", .{name});
@@ -488,10 +490,6 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     const from = try sqlName(a, table);
     const id = try sqlName(a, key.column);
     const id_label = if (std.ascii.eqlIgnoreCase(key.column, "id")) "Id" else try label(a, key.column);
-    const id_type = if (key.text) "[]const u8" else "i64";
-    const no_id = if (key.text) "\"\"" else "0";
-    const is_new = if (key.text) "id.len == 0" else "id == 0";
-    const adding = if (key.text) "editing.len == 0" else "editing == 0";
 
     try o.put("// Written by lynz make:crud, to change as you like\nconst std = @import(\"std\");\nconst lyn = @import(\"lyn\");\n\n", .{});
     if (shape.left_out.len > 0) try o.put("// Left out: {s}. The page neither shows nor changes {s}.\n{s}\n", .{
@@ -499,9 +497,11 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
         if (shape.left_out.len == 1) "it" else "them",
         if (shape.lacks) try std.fmt.allocPrint(a, "// A new row needs a value for what can't be empty: set it in save{s}.\n", .{name}) else "",
     });
-    try o.put("pub const {s} = struct {{\n    id: {s},\n", .{ name, id_type });
+    var whole = !key.text;
+    for (fields) |f| whole = whole or f.kind == .int;
+    if (whole) try o.put("// (Whole numbers are texts here, as a browser rounds those past 9007199254740991)\n", .{});
+    try o.put("pub const {s} = struct {{\n    id: []const u8,\n", .{name});
     for (fields) |f| try o.put("    {s}: {s},\n", .{ f.name, switch (f.kind) {
-        .int => if (f.nullable) "?i64" else "i64",
         .float => if (f.nullable) "?f64" else "f64",
         .bool => "bool",
         else => "[]const u8",
@@ -512,17 +512,23 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     try o.put("}};\n\n/// The rows as they are after a change, or why nothing was changed.\npub const {s}Saved = struct {{ problem: []const u8 = \"\", rows: []const {s} = &.{{}} }};\n\n", .{ many, name });
 
     // The rows. One without a key that SQLite doesn't give can't be changed by it, so it isn't here
-    try o.put("// (No browser can call this one: only the page and the functions below do)\nfn list{s}(allocator: std.mem.Allocator) ![]const {s} {{\n    const db = try lyn.db.default();\n    var res = try db.query(allocator, \"SELECT {s} AS id", .{ many, name, id });
+    // (Named with their table: "id" alone is the text in ORDER BY)
+    const row_id = try std.fmt.allocPrint(a, "{s}.{s}", .{ from, id });
+    try o.put("// (No browser can call this one: only the page and the functions below do)\nfn list{s}(allocator: std.mem.Allocator) ![]const {s} {{\n    const db = try lyn.db.default();\n    var res = try db.query(allocator, \"SELECT CAST({s} AS TEXT) AS id", .{ many, name, id });
     for (fields) |f| {
         const c = try sqlName(a, f.name);
-        if (f.nullable and (f.kind == .int or f.kind == .float)) try o.put(", {s}", .{c}) else try o.put(", COALESCE({s}, {s}) AS {s}", .{ c, if (f.isText()) "''" else "0", c });
+        switch (f.kind) {
+            .float => if (f.nullable) try o.put(", {s}", .{c}) else try o.put(", COALESCE({s}, 0) AS {s}", .{ c, c }),
+            .bool => try o.put(", COALESCE({s}, 0) AS {s}", .{ c, c }),
+            else => try o.put(", COALESCE(CAST({s} AS TEXT), '') AS {s}", .{ c, c }),
+        }
     }
-    const only = if (key.given) "" else if (key.text) try std.fmt.allocPrint(a, " WHERE {s} <> ''", .{id}) else try std.fmt.allocPrint(a, " WHERE {s} <> 0", .{id});
-    try o.put(" FROM {s}{s} ORDER BY {s}{s} LIMIT {d}\", &.{{}});\n    defer res.deinit();\n    return res.as({s}, allocator);\n}}\n\n", .{ from, only, id, if (key.text) "" else " DESC", @as(u32, if (options.virtual_list) 10_000 else 200), name });
+    const only = if (key.given) "" else if (key.text) try std.fmt.allocPrint(a, " WHERE {s} <> ''", .{row_id}) else try std.fmt.allocPrint(a, " WHERE {s} IS NOT NULL", .{row_id});
+    try o.put(" FROM {s}{s} ORDER BY {s}{s} LIMIT {d}\", &.{{}});\n    defer res.deinit();\n    return res.as({s}, allocator);\n}}\n\n", .{ from, only, row_id, if (key.text) "" else " DESC", @as(u32, if (options.virtual_list) 10_000 else 200), name });
 
     const auth = if (options.auth) "//lyn:auth\n" else "";
-    try o.put("/// {s}\n//lyn:permission {s}.save label=\"Add and change {s}\" group=\"{s}\"\n{s}pub fn save{s}(allocator: std.mem.Allocator, id: {s}, form: {s}Form) !{s}Saved {{\n", .{
-        if (key.text) try std.fmt.allocPrint(a, "With an empty id, a new one: `new_id` is its {s}, and one is made when that is empty too", .{id_label}) else "With the id 0, a new one", slug, title, title, auth, name, id_type, name, many,
+    try o.put("/// {s}\n//lyn:permission {s}.save label=\"Add and change {s}\" group=\"{s}\"\n{s}pub fn save{s}(allocator: std.mem.Allocator, id: []const u8, form: {s}Form) !{s}Saved {{\n", .{
+        if (key.text) try std.fmt.allocPrint(a, "With an empty id, a new one: `new_id` is its {s}, and one is made when that is empty too", .{id_label}) else "With an empty id, a new one", slug, title, title, auth, name, name, many,
     });
     for (fields) |f| {
         const l = try label(a, f.name);
@@ -535,43 +541,49 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
             else => {
                 try o.put("    const {s}_value = std.mem.trim(u8, form.{s}, \" \\t\\r\\n\");\n", .{ f.name, f.name });
                 if (!f.optional) try o.put("    if ({s}_value.len == 0) return .{{ .problem = \"{s} is missing\" }};\n", .{ f.name, l });
-                if (f.kind == .date) try o.put("    if ({s}_value.len > 0 and !isDate({s}_value)) return .{{ .problem = \"{s} is a date like 2026-12-31\" }};\n", .{ f.name, f.name, l }) else try o.put("    if ({s}_value.len > {d}) return .{{ .problem = \"{s} is too long\" }};\n", .{ f.name, @as(u32, if (f.kind == .text) 20_000 else 255), l });
+                if (f.kind == .date) try o.put("    if ({s}_value.len > 0 and !isDate({s}_value)) return .{{ .problem = \"{s} is a date like 2026-12-31\" }};\n", .{ f.name, f.name, l }) else try o.put("    if ({s}_value.len > {d}) return .{{ .problem = \"{s} is too long\" }};\n", .{ f.name, if (f.kind == .text) 20_000 else f.longest, l });
             },
         }
     }
     if (key.text) try o.put("    const new_id = std.mem.trim(u8, form.new_id, \" \\t\\r\\n\");\n    if (new_id.len > 255) return .{{ .problem = \"{s} is too long\" }};\n", .{id_label});
-    try o.put("    const db = try lyn.db.default();\n    const wrong: {s}Saved = .{{ .problem = \"The database doesn't take this: is there one like it already?\" }};\n    if ({s}) {{\n        ", .{ many, is_new });
+    if (!key.text) try o.put("    const row = if (id.len == 0) 0 else wholeNumber(id) orelse return .{{ .problem = \"It isn't there any more\" }};\n", .{});
+    try o.put("    const db = try lyn.db.default();\n    const wrong: {s}Saved = .{{ .problem = \"The database doesn't take this: is there one like it already?\" }};\n    if (id.len == 0) {{\n        ", .{many});
     var names: Out = .{ .a = a };
     var marks: Out = .{ .a = a };
     var sets: Out = .{ .a = a };
     var values: Out = .{ .a = a };
+    var changes: Out = .{ .a = a };
     for (fields, 0..) |f, i| {
         const comma = if (i > 0) ", " else "";
         const c = try sqlName(a, f.name);
         try names.put("{s}{s}", .{ comma, c });
         try marks.put("{s}?", .{comma});
-        // (a box that isn't ticked says nothing about a value that wasn't known)
-        if (f.nullable and f.kind == .bool) try sets.put("{s}{s} = CASE WHEN ? THEN 1 WHEN {s} IS NOT NULL THEN 0 END", .{ comma, c, c }) else try sets.put("{s}{s} = ?", .{ comma, c });
-        try values.put("{s}{s}", .{ comma, switch (f.kind) {
+        // (a box that isn't ticked says nothing about a value that wasn't known, and a text that nobody touched keeps its spaces)
+        if (f.nullable and f.kind == .bool) try sets.put("{s}{s} = CASE WHEN ? THEN 1 WHEN {s} IS NOT NULL THEN 0 END", .{ comma, c, c }) else if (f.isText()) try sets.put("{s}{s} = CASE WHEN CAST({s} AS TEXT) = ? THEN {s} ELSE ? END", .{ comma, c, c, c }) else try sets.put("{s}{s} = ?", .{ comma, c });
+        const value = switch (f.kind) {
             .bool => try std.fmt.allocPrint(a, ".{{ .bool_val = form.{s} }}", .{f.name}),
             .int, .float => if (f.nullable) try std.fmt.allocPrint(a, "if ({s}_value) |n| .{{ .{t} = n }} else .{{ .null_val = {{}} }}", .{ f.name, f.kind }) else try std.fmt.allocPrint(a, ".{{ .{t} = {s}_value }}", .{ f.kind, f.name }),
             else => if (f.nullable) try std.fmt.allocPrint(a, "if ({s}_value.len > 0) .{{ .text = {s}_value }} else .{{ .null_val = {{}} }}", .{ f.name, f.name }) else try std.fmt.allocPrint(a, ".{{ .text = {s}_value }}", .{f.name}),
-        } });
+        };
+        try values.put("{s}{s}", .{ comma, value });
+        if (f.isText()) try changes.put("{s}.{{ .text = form.{s} }}, {s}", .{ comma, f.name, value }) else try changes.put("{s}{s}", .{ comma, value });
     }
     if (key.given) {
-        try o.put("_ = db.execute(\"INSERT INTO {s} ({s}) VALUES ({s})\", &.{{ {s} }}) catch return wrong;\n", .{ from, names.text.items, marks.text.items, values.text.items });
+        try o.put("const added = db.execute(\"INSERT INTO {s} ({s}) VALUES ({s})\", &.{{ {s} }}) catch return wrong;\n        if (added == 0) return wrong;\n", .{ from, names.text.items, marks.text.items, values.text.items });
     } else if (key.text) {
         try o.put("const added = db.execute(\"INSERT INTO {s} ({s}, {s}) VALUES (COALESCE(NULLIF(?, ''), lower(hex(randomblob(16)))), {s}) ON CONFLICT ({s}) DO NOTHING\", &.{{ .{{ .text = new_id }}, {s} }}) catch return wrong;\n        if (added == 0) return .{{ .problem = \"There is one with this {s} already\" }};\n", .{ from, id, names.text.items, marks.text.items, id, values.text.items, id_label });
     } else {
-        try o.put("_ = db.execute(\"INSERT INTO {s} ({s}, {s}) VALUES ((SELECT COALESCE(MAX({s}), 0) + 1 FROM {s}), {s})\", &.{{ {s} }}) catch return wrong;\n", .{ from, id, names.text.items, id, from, marks.text.items, values.text.items });
+        try o.put("const added = db.execute(\"INSERT INTO {s} ({s}, {s}) VALUES ((SELECT COALESCE(MAX({s}), 0) + 1 FROM {s}), {s})\", &.{{ {s} }}) catch return wrong;\n        if (added == 0) return wrong;\n", .{ from, id, names.text.items, id, from, marks.text.items, values.text.items });
     }
-    try o.put("    }} else {{\n        const changed = db.execute(\"UPDATE {s} SET {s} WHERE {s} = ?\", &.{{ {s}, .{{ .{s} = id }} }}) catch return wrong;\n        if (changed == 0) return .{{ .problem = \"It isn't there any more\" }};\n    }}\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, sets.text.items, id, values.text.items, if (key.text) "text" else "int", many });
-    try o.put("//lyn:permission {s}.delete label=\"Delete {s}\" group=\"{s}\"\n{s}pub fn delete{s}(allocator: std.mem.Allocator, id: {s}) !{s}Saved {{\n    const db = try lyn.db.default();\n    _ = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{.{{ .{s} = id }}}}) catch return .{{ .problem = \"The database doesn't let it go: something else needs it\" }};\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ slug, title, title, auth, name, id_type, many, from, id, if (key.text) "text" else "int", many });
+    const row_value = if (key.text) ".{ .text = id }" else ".{ .int = row }";
+    try o.put("    }} else {{\n        const changed = db.execute(\"UPDATE {s} SET {s} WHERE {s} = ?\", &.{{ {s}, {s} }}) catch return wrong;\n        if (changed == 0) return .{{ .problem = \"Nothing was changed: it isn't there any more, or the database refuses it\" }};\n    }}\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, sets.text.items, id, changes.text.items, row_value, many });
+    try o.put("//lyn:permission {s}.delete label=\"Delete {s}\" group=\"{s}\"\n{s}pub fn delete{s}(allocator: std.mem.Allocator, id: []const u8) !{s}Saved {{\n", .{ slug, title, title, auth, name, many });
+    if (!key.text) try o.put("    const row = wholeNumber(id) orelse return .{{ .problem = \"It isn't there any more\" }};\n", .{});
+    try o.put("    const db = try lyn.db.default();\n    const refused: {s}Saved = .{{ .problem = \"The database doesn't let it go: something else needs it\" }};\n    _ = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{{s}}}) catch return refused;\n    const still = try db.query(allocator, \"SELECT 1 FROM {s} WHERE {s} = ?\", &.{{{s}}});\n    if (still.rows.items.len > 0) return refused;\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ many, from, id, row_value, from, id, row_value, many });
     // (Zig's own reading takes `1_0` and `0x10` too, which nobody types for a number)
-    for (fields) |f| if (f.kind == .int) {
+    if (whole) {
         try o.put("fn wholeNumber(text: []const u8) ?i64 {{\n    const t = std.mem.trim(u8, text, \" \");\n    for (t) |c| if (!std.ascii.isDigit(c) and c != '-' and c != '+') return null;\n    return std.fmt.parseInt(i64, t, 10) catch null;\n}}\n\n", .{});
-        break;
-    };
+    }
     for (fields) |f| if (f.kind == .float) {
         try o.put("fn decimalNumber(text: []const u8) ?f64 {{\n    const t = std.mem.trim(u8, text, \" \");\n    for (t) |c| if (std.mem.indexOfScalar(u8, \"0123456789+-.eE\", c) == null) return null;\n    const n = std.fmt.parseFloat(f64, t) catch return null;\n    return if (std.math.isFinite(n)) n else null;\n}}\n\n", .{});
         break;
@@ -582,14 +594,14 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     };
 
     // The page
-    try o.put("//lyn:route GET /{s}\n//lyn:permission {s}.view label=\"View {s}\" group=\"{s}\"\n{s}pub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try list{s}(allocator));\n    var editing = lyn.state({s});\n    var problem = lyn.state(\"\");\n", .{ slug, slug, title, title, auth, name, many, no_id });
+    try o.put("//lyn:route GET /{s}\n//lyn:permission {s}.view label=\"View {s}\" group=\"{s}\"\n{s}pub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try list{s}(allocator));\n    var editing = lyn.state(\"\");\n    var problem = lyn.state(\"\");\n", .{ slug, slug, title, title, auth, name, many });
     if (options.virtual_list) try o.put("    var from = lyn.state(@as(usize, 0));\n", .{});
     if (key.text) try o.put("    var new_id = lyn.state(\"\");\n", .{});
     for (fields) |f| try o.put("    var new_{s} = lyn.state({s});\n", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });
     try o.put("    lyn.title(\"{s}\");\n    return (\n        <main>\n            <h1>{s}</h1>\n            <p role=\"alert\">{{problem}}</p>\n            <form onSubmit={{(e) => {{\n                e.preventDefault();\n                const done = save{s}(editing, .{{ ", .{ title, title, name });
     if (key.text) try o.put(".new_id = new_id, ", .{});
     for (fields, 0..) |f, i| try o.put("{s}.{s} = new_{s}", .{ if (i > 0) ", " else "", f.name, f.name });
-    try o.put(" }});\n                problem = done.problem;\n                if (done.problem.len == 0) {{\n                    rows = done.rows;\n                    editing = {s};\n", .{no_id});
+    try o.put(" }});\n                problem = done.problem;\n                if (done.problem.len == 0) {{\n                    rows = done.rows;\n                    editing = \"\";\n", .{});
     if (key.text) try o.put("                    new_id = \"\";\n", .{});
     for (fields) |f| try o.put("                    new_{s} = {s};\n", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });
     try o.put("                }}\n            }}}}>\n", .{});
@@ -608,7 +620,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
         }
         try o.put("</label>\n", .{});
     }
-    try o.put("                <button type=\"submit\">{{if ({s}) \"Add\" else \"Save\"}}</button>\n            </form>\n", .{adding});
+    try o.put("                <button type=\"submit\">{{if (editing.len == 0) \"Add\" else \"Save\"}}</button>\n            </form>\n", .{});
     if (options.virtual_list) try o.put(
         \\            <p>
         \\                <button type="button" disabled={{from == 0}} onClick={{() => from = @max(0, from - 50)}}>Previous</button>
@@ -624,7 +636,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     if (key.text) try o.put("<td>{{r.id}}</td>", .{});
     for (fields) |f| if (f.kind == .bool) try o.put("<td>{{if (r.{s}) \"yes\" else \"no\"}}</td>", .{f.name}) else try o.put("<td>{{r.{s}}}</td>", .{f.name});
     try o.put("<td><button type=\"button\" onClick={{() => {{ editing = r.id; problem = \"\";", .{});
-    for (fields) |f| if (f.kind != .int and f.kind != .float) try o.put(" new_{s} = r.{s};", .{ f.name, f.name }) else if (f.nullable) try o.put(" new_{s} = if (r.{s}) |n| \"\" ++ n else \"\";", .{ f.name, f.name }) else try o.put(" new_{s} = \"\" ++ r.{s};", .{ f.name, f.name });
+    for (fields) |f| if (f.kind != .float) try o.put(" new_{s} = r.{s};", .{ f.name, f.name }) else if (f.nullable) try o.put(" new_{s} = if (r.{s}) |n| \"\" ++ n else \"\";", .{ f.name, f.name }) else try o.put(" new_{s} = \"\" ++ r.{s};", .{ f.name, f.name });
     try o.put(" }}}}>Edit</button> <button type=\"button\" onClick={{() => {{ const done = delete{s}(r.id); problem = done.problem; if (done.problem.len == 0) {{ rows = done.rows; }} }}}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
     return o.text.items;
 }
@@ -665,7 +677,7 @@ test "a page for a table that isn't there: with its migration, once, and a datab
     const first = try box.read(c.page);
     try T.expect(std.mem.indexOf(u8, first, "//lyn:auth") == null);
     // A row has values; a form has what was typed, and a box that is ticked or not
-    for ([_][]const u8{ "    price: f64,\n    count: i64,\n", "    price: []const u8,\n    count: []const u8,\n" }) |part| try T.expectEqual(1, std.mem.count(u8, first, part));
+    for ([_][]const u8{ "    price: f64,\n    count: []const u8,\n", "    price: []const u8,\n    count: []const u8,\n" }) |part| try T.expectEqual(1, std.mem.count(u8, first, part));
     try T.expectEqual(2, std.mem.count(u8, first, "    done: bool,\n"));
     // A second time: it is there, and with force it is written again, with the same migration
     try box.expectRefused(409, "already there", generate(k, "OrderItem", &.{}, .{}));
@@ -722,8 +734,8 @@ test "a table that is there is the one to use, whatever it is called" {
     try T.expectEqualStrings("person", person.table);
     try T.expect(!person.migrate and person.files.len == 1);
     const page = try box.read(person.page);
-    for ([_][]const u8{ "height: ?f64", "age: ?i64", "active: bool", "isDate(born_value)", "bio_value.len > 20000" }) |want| try T.expect(std.mem.indexOf(u8, page, want) != null);
-    try T.expect(std.mem.indexOf(u8, page, "\n// Left out: password_hash. The page neither shows nor changes it.\n\npub const Person") != null);
+    for ([_][]const u8{ "height: ?f64", "age_value: ?i64", "active: bool", "isDate(born_value)", "bio_value.len > 20000" }) |want| try T.expect(std.mem.indexOf(u8, page, want) != null);
+    try T.expect(std.mem.indexOf(u8, page, "\n// Left out: password_hash. The page neither shows nor changes it.\n\n// (Whole numbers are texts here") != null);
     try T.expectEqual(1, std.mem.count(u8, page, "password_hash"));
     for ([_][]const u8{ "photo", "created_at", "Odd" }) |no| try T.expect(std.mem.indexOf(u8, page, no) == null);
     const lines = try generate(k, "order-lines", &.{}, .{});

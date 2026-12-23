@@ -116,7 +116,7 @@ fn printHelp(out: *std.Io.Writer) !void {
         \\                                                 Print microservice worker commands & LYN_SPLIT_SERVICES
         \\  lsp                                            Start built-in LSP 3.17 stdio Language Server
         \\  make <Folder/Name> [--island]                  Generate a component
-        \\  make:crud <Name> [title:string done:bool ...]  Generate a migration, a model and a page that edits its rows
+        \\  make:crud <Name> [title:string done:bool ...]  Generate a page that edits a table's rows, and the table's migration
         \\  make:model|migration|job|mail <Name> [fields]  Generate one of them, a background job or a mail, and register it
         \\  ui:list|add|export|install                     Manage built-in & shareable .lyn-ui.json UI Kit components
         \\  cache [target] / clear [target]                Write the app into .lyn-cache/app, or delete .lyn-cache/
