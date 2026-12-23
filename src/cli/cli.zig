@@ -1070,6 +1070,10 @@ fn cmdTest(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     return 0;
 }
 
+test {
+    _ = .{ demo_commands, make_mod, scaffold };
+}
+
 test "cli version, help, ui:list, and check commands" {
     const allocator = std.testing.allocator;
     var w: std.Io.Writer.Allocating = .init(allocator);

@@ -232,7 +232,7 @@ Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable ad
 
 What went wrong is for you alone: the error's name on a failed page and the errors of a build that failed are shown to a browser at `localhost` on the computer that runs the server, by the same rule as Studio. A visitor from elsewhere, a colleague on your network or somebody behind a tunnel, sees a plain `500` page that says where the developer finds the rest: the terminal always has it. In production nobody sees more than `Internal Server Error`.
 
-For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup). Ask `app.showsErrorsTo(req)` first: it is false in production and for everybody else.
+For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup, and passwords in the message are hidden). Ask `app.showsErrorsTo(req)` first: it is false in production and for everybody else.
 
 ```zig
 if (app.showsErrorsTo(req)) {

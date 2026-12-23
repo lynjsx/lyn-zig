@@ -1450,3 +1450,31 @@ test "the database is away: nobody gets in for that, everything says why, and al
     _ = try b.read("schema");
     try T.expect(std.mem.indexOf(u8, (try b.send("/login", .{ .cookie = "" })).text, "\"devAccounts\":[{\"id\":\"7\"") != null);
 }
+
+test "sessions that ended go when another one begins, in memory and in the database" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: @import("signin.zig").Sessions = .{ .allocator = T.allocator };
+    defer s.deinit();
+    var conn: if (db_mod.sqlite_enabled) db_mod.Connection else void = if (comptime db_mod.sqlite_enabled) try .openSqlite(T.allocator, ":memory:", false) else {};
+    defer if (comptime db_mod.sqlite_enabled) conn.deinit();
+    for ([_]bool{ false, true }) |in_db| {
+        if (in_db) if (comptime db_mod.sqlite_enabled) {
+            s.db = &conn;
+        } else break;
+        try s.put(a, "one", .{ .how = .password, .id = "1", .expires_at = 100 }, 0);
+        try s.put(a, "two", .{ .how = .password, .id = "2", .expires_at = 200 }, 0);
+        try T.expectEqualStrings("1", (try s.get(a, "one", 99)).?.id);
+        try T.expectEqual(null, try s.get(a, "one", 100));
+        try s.put(a, "three", .{ .how = .picked, .id = "3", .expires_at = 200 }, 100);
+        for ([_]?[]const u8{ null, "2", "3" }, [_][]const u8{ "one", "two", "three" }) |id, token| {
+            // (as early as before it ended: it isn't there any more)
+            const got = try s.get(a, token, 99);
+            if (id) |want| try T.expectEqualStrings(want, got.?.id) else try T.expectEqual(null, got);
+        }
+        for ([_][]const u8{ "two", "three", "never" }) |token| s.end(token);
+        try T.expectEqual(null, try s.get(a, "two", 99));
+        try T.expectEqual(@as(usize, 0), s.all.count());
+    }
+}

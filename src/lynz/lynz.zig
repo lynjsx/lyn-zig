@@ -651,10 +651,7 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
     const a = req.allocator;
     if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
         if (!security.mayReadErrors(req)) return Response.html(a, 500, "<!DOCTYPE html>\n<title>Error</title><h1>500 Internal Server Error</h1><p>" ++ security.where_errors_are ++ "</p>\n");
-        // (what an address or a setting in it has of a password isn't shown to anybody)
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        return Response.htmlOwned(a, 500, try errorPage(a, try mask.secrets(arena.allocator(), .ofApp(), text)));
+        return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 
     var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts, .failure = setup.failure };
@@ -713,12 +710,14 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
     return Response.htmlOwned(a, status, doc);
 }
 
-/// The development error page: what failed, escaped.
+/// The development error page: what failed, escaped, and without the passwords that an address or a setting in it has.
 pub fn errorPage(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Lyn error</title><meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head><body style=\"font-family:ui-monospace,monospace;padding:24px\"><h1>Build failed</h1><pre>");
-    try node.escapeHtml(allocator, &out, text);
+    try node.escapeHtml(allocator, &out, try mask.secrets(arena.allocator(), .ofApp(), text));
     try out.appendSlice(allocator, "</pre><script src=\"/_lyn/lyn.js\"></script><script src=\"/_lyn/nav.js\"></script><script src=\"/_lyn/hmr.js\"></script></body></html>\n");
     return out.toOwnedSlice(allocator);
 }

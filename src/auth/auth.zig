@@ -769,6 +769,10 @@ fn bytesToLowerHex(buf: []u8, bytes: []const u8) []const u8 {
     return buf[0 .. bytes.len * 2];
 }
 
+test {
+    _ = oauth_mod;
+}
+
 test "pbkdf2 password hashing, signed sessions, token revocation, and OAuth PKCE S256" {
     const allocator = std.testing.allocator;
 

@@ -925,7 +925,8 @@ test "components of a repository" {
 }
 
 test "the development error page shows text, whatever it is" {
-    const page = try studio_mod.renderDevErrorPage(T.allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
+    const page = try studio_mod.renderDevErrorPage(T.allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script> at redis://ada:hunter2@cache.example");
     defer T.allocator.free(page);
-    try T.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
+    for ([_][]const u8{ "<script>alert", "<x>", "hunter2" }) |no| try T.expect(std.mem.indexOf(u8, page, no) == null);
+    for ([_][]const u8{ "ParseError", "ui/&lt;x&gt;.lynz:3", "&lt;script&gt;alert(1)", "cache.example" }) |yes| try T.expect(std.mem.indexOf(u8, page, yes) != null);
 }

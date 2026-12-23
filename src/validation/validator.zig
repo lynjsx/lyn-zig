@@ -497,3 +497,72 @@ test "url wants a host, and int wants digits" {
     for ([_][]const u8{ "0", "-1", "+5", "9223372036854775807", "-9223372036854775808" }) |good| try std.testing.expect(isInteger(good));
     for ([_][]const u8{ "", "-", "1_000", "1.0", "1e3", "0x10", "9223372036854775808", "\u{661}" }) |bad| try std.testing.expect(!isInteger(bad));
 }
+
+test "each rule: what it takes, and what it says about the rest" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?[]const u8, []const u8 }{
+        .{ "required", "x", "" },
+        .{ "required", null, "f is required" },
+        .{ "required", " \t\r\n", "f is required" },
+        .{ "nullable|int", null, "" },
+        .{ "nullable|int", "", "" },
+        .{ "nullable|int", "x", "f must be an integer" },
+        .{ "int", null, "" }, // (only `required` asks for one)
+        .{ "string| | min:2 ", "ab", "" },
+        .{ "string|min:3", "ab", "f must be at least 3 characters" },
+        .{ "max:2", "abc", "f must not exceed 2 characters" },
+        .{ "between:2,3", "abcd", "f must be between 2,3" },
+        .{ "between:2,3", "ab", "" },
+        .{ "int|min:18", "17", "f must be at least 18" },
+        .{ "int|min:18|max:18", "18", "" },
+        .{ "int|max:18", "19", "f must not exceed 18" },
+        .{ "integer|between:-1,1", "2", "f must be between -1,1" },
+        .{ "integer|between:-1,1", "-1", "" },
+        .{ "numeric", "1.5", "" },
+        .{ "numeric", "abc", "f must be numeric" },
+        .{ "min:1|numeric", "abc", "f must be numeric" },
+        .{ "max:1|numeric", "abc", "f must be numeric" },
+        .{ "between:1,2|numeric", "abc", "f must be numeric" },
+        .{ "bool", "TRUE", "" },
+        .{ "boolean", "yes", "f must be a boolean" },
+        .{ "email", "ada@b.example", "" },
+        .{ "email", "ada", "f must be a valid email address" },
+        .{ "url", "http://b.example", "" },
+        .{ "url", "b.example", "f must be a valid http(s) URL" },
+        .{ "alpha", "ab", "" },
+        .{ "alpha", "a1", "f may only contain letters" },
+        .{ "alpha_num", "a1", "" },
+        .{ "alpha_num", "a-1", "f may only contain letters and digits" },
+        .{ "uuid", "0F8FAD5B-d9cb-469f-a165-70867728950e", "" },
+        .{ "uuid", "0f8fad5b-d9cb-469f-a165-7086772895", "f must be a valid UUID" },
+        .{ "uuid", "0f8fad5b_d9cb-469f-a165-70867728950e", "f must be a valid UUID" },
+        .{ "uuid", "0f8fad5g-d9cb-469f-a165-70867728950e", "f must be a valid UUID" },
+        .{ "date", "2024-02-29", "" },
+        .{ "date", "2025-02-29", "f must be a valid YYYY-MM-DD date" },
+        .{ "in:draft, live", "live", "" },
+        .{ "in:draft, live", "Live", "f must be one of: draft, live" },
+        .{ "not_in:admin, root", "ada", "" },
+        .{ "not_in:admin, root", "root", "f contains a disallowed value" },
+        .{ "confirmed", "same", "" },
+        .{ "confirmed", "other", "f confirmation does not match" },
+        .{ "starts_with:NL", "NL123", "" },
+        .{ "starts_with:NL", "BE123", "f must start with NL" },
+        .{ "ends_with:.pdf", "a.pdf", "" },
+        .{ "ends_with:.pdf", "a.pdf.exe", "f must end with .pdf" },
+        // The first rule that isn't met speaks, and only that one
+        .{ "required|min:9|email", "x", "f must be at least 9 characters" },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] orelse "null" });
+        var got = try validate(a, &.{ .{ .name = "f", .value = case[1] }, .{ .name = "f_confirmation", .value = "same" }, .{ .name = "other", .value = "x" } }, &.{.{ .field = "f", .rules = case[0] }});
+        defer got.deinit();
+        try std.testing.expectEqualStrings(case[2], if (got.ok()) "" else got.errors.items[0].message);
+        try std.testing.expect(got.errors.items.len < 2);
+        // Only what was asked for and is right is handed on
+        try std.testing.expectEqual(got.ok() and case[1] != null, got.validated.contains("f"));
+        try std.testing.expect(!got.validated.contains("other"));
+    }
+    // A rule that can't be read never passes
+    for ([_][]const u8{ "min:x", "max:", "between:1", "between:a,2", "between:1,b", "emial" }) |rule| {
+        try std.testing.expectError(error.UnknownValidationRule, validate(a, &.{.{ .name = "f", .value = "abc" }}, &.{.{ .field = "f", .rules = rule }}));
+    }
+}

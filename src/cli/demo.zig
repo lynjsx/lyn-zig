@@ -28,8 +28,11 @@ const render_memory = 512 << 20;
 /// The Zig files of the demo's program that come from somebody else, or stand between them and the program.
 const parts = [_][]const u8{ "component", "demo", "page" };
 
+/// For tests: where `say` writes, instead of to this process's errors.
+var listener: ?*std.Io.Writer = null;
+
 fn say(comptime fmt: []const u8, args: anytype) u8 {
-    std.debug.print(fmt ++ "\n", args);
+    if (listener) |w| w.print(fmt ++ "\n", args) catch {} else std.debug.print(fmt ++ "\n", args);
     return 1;
 }
 
@@ -282,30 +285,37 @@ test "what is wrong with a demo is said before anything is compiled, or by the c
     try env.put("APP_KEY", "4711");
     const place: Place = .{ .dir = dir, .cache = dir, .lyn_root = "/lyn" };
 
-    const Case = struct { component: []const u8 = "", lynz: []const u8 = "", code: u8 = 1, page: []const u8 = "" };
+    const Case = struct { component: []const u8 = "", lynz: []const u8 = "", says: []const u8 = "", page: []const u8 = "" };
     const card = "const lyn = @import(\"lyn\");\npub fn Card() lyn.Node {\n    return (<b>x</b>);\n}\n";
     try box.put("demo.lynz", "const lyn = @import(\"lyn\");\npub fn Demo() lyn.Node {\n    return (<Card />);\n}\n");
     try box.put("title", "It \"is\" \\ here");
+    var said: std.Io.Writer.Allocating = .init(a);
+    listener = &said.writer;
+    defer listener = null;
     for ([_]Case{
         // It isn't Lyn, it isn't allowed, it doesn't compile
-        .{ .component = "const lyn = @import(\"lyn\");\npub fn Card() lyn.Node {\n    return (<b>x</i>);\n}\n", .lynz = "echo never > \"$2/ran\"\n" },
-        .{ .component = "const lyn = @import(\"lyn\");\nconst std = @import(\"std\");\npub fn Card() lyn.Node {\n    _ = std.posix;\n    return (<b>x</b>);\n}\n", .lynz = "echo never > \"$2/ran\"\n" },
-        .{ .component = card, .lynz = "echo \"$2/app/component.zig:3:1: error: no\" >&2; exit 1\n" },
-        .{ .component = card, .lynz = "[ $1 = demo:build ] && kill -KILL $$; echo never\n" },
-        .{ .component = card, .lynz = "exec yes 'the compiler says this'\n" },
+        .{ .component = "const lyn = @import(\"lyn\");\npub fn Card() lyn.Node {\n    return (<b>x</i>);\n}\n", .lynz = "echo never > \"$2/ran\"\n", .says = "component.lynz:3:21: error[LYNZ001]: " },
+        .{ .component = "const lyn = @import(\"lyn\");\nconst std = @import(\"std\");\npub fn Card() lyn.Node {\n    _ = std.posix;\n    return (<b>x</b>);\n}\n", .lynz = "echo never > \"$2/ran\"\n", .says = "component.lynz:4: a demo may compute and show, and nothing else. This isn't on the list of what it can use: std.posix\n" },
+        .{ .component = card, .lynz = "echo \"$2/app/component.zig:3:1: error: no\" >&2; exit 1\n", .says = "component.lynz:3:1: error: no\n" },
+        .{ .component = card, .lynz = "exit 3\n", .says = "The compiler ended without a word\n" },
+        .{ .component = card, .lynz = "[ $1 = demo:build ] && kill -KILL $$; echo never\n", .says = "The compiler crashed (signal 9)\n" },
+        .{ .component = card, .lynz = "exec yes 'the compiler says this'\n", .says = "The compiler has more than 1 MB to say about the demo\n" },
         // It compiles, and has no page, or too much of it, or doesn't end well
-        .{ .component = card, .lynz = "[ $1 = demo:build ] || echo \n" },
-        .{ .component = card, .lynz = "[ $1 = demo:build ] || exec yes 'the demo shows this'\n" },
-        .{ .component = card, .lynz = "[ $1 = demo:build ] || kill -SEGV $$\n" },
-        .{ .component = card, .lynz = "[ $1 = demo:build ] || { echo 'The demo panics: no' >&2; exit 1; }\n" },
+        .{ .component = card, .lynz = "[ $1 = demo:build ] || echo \n", .says = "The demo ended without a page\n" },
+        .{ .component = card, .lynz = "[ $1 = demo:build ] || exec yes 'the demo shows this'\n", .says = "The demo wrote more than 5 MB, so it was stopped\n" },
+        .{ .component = card, .lynz = "[ $1 = demo:build ] || kill -SEGV $$\n", .says = "The demo crashed (signal 11: memory that isn't its own, or components inside themselves without an end)\n" },
+        .{ .component = card, .lynz = "[ $1 = demo:build ] || { echo 'The demo panics: no' >&2; exit 1; }\n", .says = "The demo panics: no\n" },
         // Both get their folders, and nothing of the environment
-        .{ .component = card, .lynz = "if [ $1 = demo:build ]; then echo \"$*\" > \"$2/told\"; else echo \"<p>$1 $APP_KEY $HOME</p>\"; fi\n", .code = 0, .page = "<p>demo:run  " },
+        .{ .component = card, .lynz = "if [ $1 = demo:build ]; then echo \"$*\" > \"$2/told\"; else echo \"<p>$1 $APP_KEY $HOME</p>\"; fi\n", .page = "<p>demo:run  " },
     }) |c| {
         try box.put("component.lynz", c.component);
         const lynz = try script(&box, "tools/lynz", c.lynz);
         var page: std.Io.Writer.Allocating = .init(a);
-        try T.expectEqual(c.code, try renderWith(a, T.io, lynz, place, &env, &page.writer));
-        try T.expect(if (c.code == 0) std.mem.startsWith(u8, page.written(), c.page) else page.written().len == 0);
+        said.clearRetainingCapacity();
+        try T.expectEqual(@as(u8, if (c.says.len > 0) 1 else 0), try renderWith(a, T.io, lynz, place, &env, &page.writer));
+        try T.expect(if (c.page.len > 0) std.mem.startsWith(u8, page.written(), c.page) else page.written().len == 0);
+        try T.expectEqualStrings(c.says, said.written()[0..@min(c.says.len, said.written().len)]);
+        try T.expectEqual(c.says.len == 0, said.written().len == 0);
         try T.expectError(error.FileNotFound, box.read("ran"));
     }
     try T.expectEqualStrings(try std.fmt.allocPrint(a, "demo:build {0s} --cache {0s} --lyn-root /lyn --zig {0s}/tools/zig --zig-lib {0s}/tools\n", .{dir}), try box.read("told"));
@@ -314,10 +324,12 @@ test "what is wrong with a demo is said before anything is compiled, or by the c
     try T.expect(std.mem.indexOf(u8, try box.read("app/options.zig"), "enable_sqlite: bool = false") != null);
 
     // A compiler that isn't one
-    for ([_][]const u8{ "exit 1\n", "echo '{}'\n" }) |text| {
-        try env.put("ZIG", try script(&box, "tools/other", text));
+    for ([_][2][]const u8{ .{ "exit 1\n", "ZigEnvFails" }, .{ "kill -KILL $$\n", "ZigEnvFails" }, .{ "echo '{}'\n", "ZigEnvUnknown" } }) |x| {
+        try env.put("ZIG", try script(&box, "tools/other", x[0]));
         var page: std.Io.Writer.Allocating = .init(a);
+        said.clearRetainingCapacity();
         try T.expectEqual(@as(u8, 1), try renderWith(a, T.io, "/nonexistent", place, &env, &page.writer));
+        try T.expectEqualStrings(try std.fmt.allocPrint(a, "The Zig compiler doesn't say where it is: {s} (set ZIG to the zig executable)\n", .{x[1]}), said.written());
     }
 }
 

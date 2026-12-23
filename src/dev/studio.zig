@@ -1033,13 +1033,13 @@ fn escapeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 
 /// Renders a developer-friendly `.lynz`-mapped HTML error page in debug/dev mode.
 pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name_raw: []const u8, file_raw: []const u8, line: usize, message_raw: []const u8) ![]u8 {
-    // Error text can contain source snippets or request data: always HTML-escaped
-    const err_name = try escapeAlloc(allocator, err_name_raw);
-    defer allocator.free(err_name);
-    const file = try escapeAlloc(allocator, file_raw);
-    defer allocator.free(file);
-    const message = try escapeAlloc(allocator, message_raw);
-    defer allocator.free(message);
+    // Error text can contain source snippets, request data or a password: always escaped, and never with the password
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const err_name = try escapeAlloc(a, err_name_raw);
+    const file = try escapeAlloc(a, file_raw);
+    const message = try escapeAlloc(a, try mask.secrets(a, .ofApp(), message_raw));
     return std.fmt.allocPrint(
         allocator,
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Lyn-Zig Error: {s}</title>" ++
