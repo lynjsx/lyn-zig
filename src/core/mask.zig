@@ -86,7 +86,8 @@ fn isPath(key: []const u8, value: []const u8) bool {
     const drive = value.len > 2 and std.ascii.isAlphabetic(value[0]) and value[1] == ':' and (value[2] == '/' or value[2] == '\\');
     if (value[0] != '/' and !drive) return false;
     if (std.mem.indexOfScalar(u8, value, 0) != null) return false;
-    const io = running.io orelse std.Io.Threaded.global_single_threaded.io();
+    // (no way of its own to the disk: the program of a demo has none, and this is in it. Where nobody can look, it is hidden)
+    const io = running.io orelse return false;
     const s = std.Io.Dir.cwd().statFile(io, value, .{}) catch return false;
     return s.kind == .directory;
 }
@@ -241,6 +242,9 @@ test "the values of secret settings, those that are paths apart" {
     var environ = std.process.Environ.Map.init(a);
     for ([_][2][]const u8{ .{ "SSH_AUTH_SOCK", "/tmp/agent.42" }, .{ "AUTH_DIR", folder }, .{ "AUTH_FILE", "/no/such/folder" }, .{ "GITHUB_TOKEN", "ghp_1234" }, .{ "HOME", "/home/ann" } }) |s| try environ.put(s[0], s[1]);
     const settings: Settings = .{ .env = &env, .environ = &environ };
+    try T.expectEqualStrings(text ++ "/app/boot.zig", try message(a, settings, try std.fmt.allocPrint(a, "{s}/app/boot.zig", .{folder})));
+    running.io = T.io;
+    defer running.io = null;
     try T.expectEqualStrings("535 " ++ text ++ " or " ++ text ++ " refused at Lynx, abc", try message(a, settings, "535 hunter 2/x or hunter%202%2Fx refused at Lynx, abc"));
     try T.expectEqualStrings(text ++ ", " ++ text ++ "z", try message(a, settings, "hunter 2/xyz, hunter 2/xz"));
     try T.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/app/boot.zig: /tmp/agent.42 {s} {s} /home/ann", .{ folder, text, text }), try message(a, settings, try std.fmt.allocPrint(a, "{s}/app/boot.zig: /tmp/agent.42 /no/such/folder ghp_1234 /home/ann", .{folder})));

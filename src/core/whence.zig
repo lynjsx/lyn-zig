@@ -40,7 +40,19 @@ pub const App = struct {
 };
 
 /// The app that runs in this process; null outside of one.
-pub var app: ?App = null;
+var app: ?App = null;
+/// `find`, once an app is there. Only so does the code that reads debug information get into a program: that of a demo,
+/// which never has an app, opens no file and names nothing that could.
+var finder: ?*const @TypeOf(find) = null;
+
+/// Says which app runs here from now on, or that none does. Returns the one before.
+pub fn use(files: ?App) ?App {
+    defer {
+        app = files;
+        finder = if (files != null) &find else null;
+    }
+    return app;
+}
 
 pub const Place = struct {
     file: []const u8,
@@ -53,8 +65,11 @@ pub const Place = struct {
 
 /// The place from an error's return trace, `@errorReturnTrace()` where the error is caught. Use an arena.
 pub fn of(a: std.mem.Allocator, trace: ?*const std.builtin.StackTrace) ?Place {
-    const way = trace orelse return null;
-    const files = if (app) |*x| x else return null;
+    const look = finder orelse return null;
+    return look(a, if (app) |*files| files else return null, trace orelse return null);
+}
+
+fn find(a: std.mem.Allocator, files: *const App, way: *const std.builtin.StackTrace) ?Place {
     if (std.debug.SelfInfo == void) return null;
     const info = std.debug.getSelfDebugInfo() catch return null;
     // (none of the app's allocators: one that notes who asked it for memory would wait here for the lock that it is asked in)
@@ -142,11 +157,11 @@ test "the statement that an error came from" {
         }
     };
     const before = app;
-    defer app = before;
-    app = null;
+    defer _ = use(before);
+    _ = use(null);
     try T.expect(F.caught(a)[0] == null);
     // This folder as the app's, and Zig's library as somebody else's
-    app = .{ .root = try std.Io.Dir.cwd().realPathFileAlloc(T.io, "src", a), .cache = ".lynz-cache", .sources = &.{} };
+    _ = use(.{ .root = try std.Io.Dir.cwd().realPathFileAlloc(T.io, "src", a), .cache = ".lynz-cache", .sources = &.{} });
     const got = F.caught(a);
     // (other builds may have no trace, or no names of files)
     const place = got[0] orelse return if (@import("builtin").mode == .debug) error.NotFound else {};

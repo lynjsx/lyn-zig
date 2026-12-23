@@ -731,9 +731,8 @@ test "an error tells the developer the statement that it came from, and never a 
             return error.NoPaper;
         }
     };
-    const before = whence.app;
-    defer whence.app = before;
-    whence.app = .{ .root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src", a), .cache = ".lyn-cache", .sources = &.{} };
+    const before = whence.use(.{ .root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src", a), .cache = ".lyn-cache", .sources = &.{} });
+    defer _ = whence.use(before);
     var app = App.init(std.testing.allocator);
     defer app.deinit();
     app.debug = true;

@@ -640,7 +640,7 @@ pub const Host = struct {
         running.setAuth(&h.auth);
         // (what went wrong is told with the statement that it came from)
         const root = std.Io.Dir.cwd().realPathFileAlloc(io, opts.dir, cfg_arena) catch opts.dir;
-        whence.app = .{ .root = root, .cache = scan.config.cache_dir, .sources = spec.sources };
+        _ = whence.use(.{ .root = root, .cache = scan.config.cache_dir, .sources = spec.sources });
         if (opts.keep and !production) {
             h.store = .{
                 .allocator = allocator,
@@ -660,7 +660,7 @@ pub const Host = struct {
     pub fn destroy(self: *Host) void {
         self.stu.deinit(); // (waits for a task that somebody started there)
         running.setActivity(null);
-        whence.app = null;
+        _ = whence.use(null);
         running.env = null;
         running.environ = null;
         running.setMailer(null);
