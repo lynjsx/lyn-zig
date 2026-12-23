@@ -13,6 +13,7 @@ const context_mod = @import("../core/context.zig");
 const queue_mod = @import("../queue/queue.zig");
 
 pub const serve = @import("serve.zig");
+pub const once = @import("once.zig");
 
 const Node = node.Node;
 const Attr = node.Attr;
@@ -309,7 +310,11 @@ pub const RenderCtx = struct {
     title: ?[]const u8 = null,
     metas: std.ArrayList(page_mod.MetaTag) = .empty,
     in_layout: bool = false,
+    failure: ?*Failure = null,
 };
+
+/// The first component of a page that returned an error.
+pub const Failure = struct { component: []const u8 = "", err: ?anyerror = null };
 
 threadlocal var current: ?*RenderCtx = null;
 
@@ -503,6 +508,10 @@ fn isString(comptime T: type) bool {
 
 /// A component of another component that returned an error: logged, and nothing is shown in its place.
 pub fn failed(name: []const u8, err: anyerror) Node {
+    if (current) |ctx| if (ctx.failure) |f| {
+        if (f.err == null) f.* = .{ .component = name, .err = err };
+        return node.empty();
+    };
     std.log.err("<{s}> failed: {s}", .{ name, @errorName(err) });
     return node.empty();
 }
@@ -626,6 +635,8 @@ pub const PageSetup = struct {
     csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
     /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser
     grants_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 = null,
+    /// Where a component that fails is told, for a page that isn't one without it (null: it is logged)
+    failure: ?*Failure = null,
 };
 
 /// Renders page component `render` into a whole document, with its layout, its islands' JavaScript and what of the
@@ -641,7 +652,7 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
         return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 
-    var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts };
+    var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts, .failure = setup.failure };
     defer ctx.defs.deinit(a);
     defer ctx.metas.deinit(a);
     const prev = beginRender(&ctx);

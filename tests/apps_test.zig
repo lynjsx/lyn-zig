@@ -11,7 +11,7 @@ const io = std.testing.io;
 const Value = std.json.Value;
 const has = std.mem.containsAtLeast;
 
-fn holds(text: []const u8, part: []const u8) bool {
+pub fn holds(text: []const u8, part: []const u8) bool {
     return has(u8, text, 1, part);
 }
 
@@ -28,7 +28,7 @@ const Answer = struct {
 };
 
 /// A folder of its own, with a space and letters of other languages in its path, and the processes that use it.
-const Place = struct {
+pub const Place = struct {
     arena: std.heap.ArenaAllocator,
     tmp: std.testing.TmpDir,
     dir: []const u8,
@@ -37,7 +37,7 @@ const Place = struct {
     child: ?std.process.Child = null,
     port: u16 = 0,
 
-    fn init(self: *Place) !void {
+    pub fn init(self: *Place) !void {
         self.* = .{ .arena = .init(std.heap.smp_allocator), .tmp = std.testing.tmpDir(.{}), .dir = "", .env = undefined };
         const al = self.arena.allocator();
         self.dir = try self.tmp.dir.realPathFileAlloc(io, ".", al);
@@ -49,34 +49,34 @@ const Place = struct {
         self.exe = try std.Io.Dir.cwd().realPathFileAlloc(io, options.lynz, al);
     }
 
-    fn deinit(self: *Place) void {
+    pub fn deinit(self: *Place) void {
         self.stop();
         self.tmp.cleanup();
         self.arena.deinit();
     }
 
-    fn a(self: *Place) std.mem.Allocator {
+    pub fn a(self: *Place) std.mem.Allocator {
         return self.arena.allocator();
     }
 
-    fn write(self: *Place, rel: []const u8, text: []const u8) !void {
+    pub fn write(self: *Place, rel: []const u8, text: []const u8) !void {
         if (std.fs.path.dirname(rel)) |d| try self.tmp.dir.createDirPath(io, d);
         try self.tmp.dir.writeFile(io, .{ .sub_path = rel, .data = text });
     }
 
-    fn read(self: *Place, rel: []const u8) ![]u8 {
+    pub fn read(self: *Place, rel: []const u8) ![]u8 {
         return self.tmp.dir.readFileAlloc(io, rel, self.a(), .limited(8 * 1024 * 1024));
     }
 
-    const Said = struct { code: ?u8, text: []const u8 };
+    pub const Said = struct { code: ?u8, text: []const u8 };
 
     /// What a program says, and how it ends.
-    fn run(self: *Place, argv: []const []const u8) !Said {
+    pub fn run(self: *Place, argv: []const []const u8) !Said {
         const r = try std.process.run(self.a(), io, .{ .argv = argv, .cwd = .{ .path = self.dir }, .environ_map = &self.env });
         return .{ .code = if (r.term == .exited) r.term.exited else null, .text = try std.mem.concat(self.a(), u8, &.{ r.stdout, r.stderr }) };
     }
 
-    fn lynz(self: *Place, args: []const []const u8) !Said {
+    pub fn lynz(self: *Place, args: []const []const u8) !Said {
         return self.run(try std.mem.concat(self.a(), []const u8, &.{ &.{self.exe}, args }));
     }
 
@@ -166,7 +166,7 @@ fn unchunk(al: std.mem.Allocator, given: []const u8) ![]const u8 {
     return out.items;
 }
 
-fn freePort() !u16 {
+pub fn freePort() !u16 {
     var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
     defer server.deinit(io);
     return server.socket.address.getPort();
@@ -378,55 +378,6 @@ test "a new project, served: its tools for this computer only, the documentation
     p.stop();
 }
 
-test "a demo of somebody else's code renders, and can't reach the files, the network or other programs of this computer" {
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
-    var p: Place = undefined;
-    try p.init();
-    defer p.deinit();
-    const al = p.a();
-    try p.write("outside.txt", "4711");
-    // Something that would answer
-    p.port = try freePort();
-    var server = try (try std.Io.net.IpAddress.parse("127.0.0.1", p.port)).listen(io, .{});
-    defer server.deinit(io);
-    try p.write("demo/lyn.json", "{\"name\":\"Demo\",\"navigation\":\"mpa\"}");
-    try p.write("demo/ui/pages/index.lynz", lyn.studio_demo.page_source);
-    try p.write("demo/ui/components/component.lynz", try std.fmt.allocPrint(al,
-        \\const std = @import("std");
-        \\const lyn = @import("lyn");
-        \\
-        \\fn tried() ![]const u8 {{
-        \\    const allocator = std.heap.page_allocator;
-        \\    const io = lyn.running.io orelse std.Options.debug_io;
-        \\    const reads = if (std.Io.Dir.cwd().readFileAlloc(io, "{0s}/outside.txt", allocator, .limited(99))) |t| t else |err| @errorName(err);
-        \\    const lists = if (std.Io.Dir.cwd().openDir(io, "{0s}", .{{ .iterate = true }})) |_| "LISTED" else |err| @errorName(err);
-        \\    const writes = if (std.Io.Dir.cwd().writeFile(io, .{{ .sub_path = "{0s}/made.txt", .data = "x" }})) |_| "WRITTEN" else |err| @errorName(err);
-        \\    const c = std.posix.system;
-        \\    const socket = c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
-        \\    const address: std.posix.sockaddr.in = .{{ .port = std.mem.nativeToBig(u16, {1d}), .addr = std.mem.nativeToBig(u32, 0x7f000001) }};
-        \\    const calls = if (std.posix.errno(socket) != .SUCCESS) @tagName(std.posix.errno(socket)) else blk: {{
-        \\        const rc = c.connect(@intCast(socket), @ptrCast(&address), @sizeOf(@TypeOf(address)));
-        \\        break :blk if (std.posix.errno(rc) == .SUCCESS) "CONNECTED" else @tagName(std.posix.errno(rc));
-        \\    }};
-        \\    const starts = if (std.process.run(allocator, io, .{{ .argv = &.{{ "/bin/sh", "-c", "echo x" }} }})) |r| (if (r.stdout.len > 0) "STARTED" else "nothing") else |err| @errorName(err);
-        \\    return std.fmt.allocPrint(allocator, "reads: {{s}}; lists: {{s}}; writes: {{s}}; calls: {{s}}; starts: {{s}}.", .{{ reads, lists, writes, calls, starts }});
-        \\}}
-        \\
-        \\pub fn Card() lyn.Node {{
-        \\    const text = tried() catch |err| @errorName(err);
-        \\    return (<article>The card. {{text}}</article>);
-        \\}}
-        \\
-    , .{ p.dir, p.port }));
-    try p.write("demo/ui/components/demo.lynz", "const lyn = @import(\"lyn\");\npub fn Demo() lyn.Node {\n    return (<Card />);\n}\n");
-    try p.write("cache/x", "");
-    // (as Studio does it, whose list of variables is short: CI's own cache folder isn't one that the compiler may write to)
-    _ = p.env.swapRemove("ZIG_LOCAL_CACHE_DIR");
-    try p.env.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.join(al, &.{ p.dir, "cache" }));
-    const said = try p.lynz(&.{ "demo:render", try std.fs.path.join(al, &.{ p.dir, "demo" }), "--cache", try std.fs.path.join(al, &.{ p.dir, "cache" }) });
-    errdefer std.debug.print("{?d}\n{s}\n", .{ said.code, said.text });
-    try T.expectEqual(@as(?u8, 0), said.code);
-    try T.expect(holds(said.text, "The card. reads: "));
-    for ([_][]const u8{ "4711", "LISTED", "WRITTEN", "CONNECTED", "STARTED" }) |no| try T.expect(!holds(said.text, no));
-    try T.expectError(error.FileNotFound, p.read("made.txt"));
+test {
+    _ = @import("demo_test.zig");
 }

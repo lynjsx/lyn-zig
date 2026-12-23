@@ -56,7 +56,15 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 
 The Online Explorer shows the components that a repository on GitHub shares: by default `lynjsx/zig-components`, or one that you name. Its page has the list, the code, the documentation and a demo of each. Read the code before you install a component: it becomes part of your app.
 
-A demo is somebody else's code, built and run on your computer. `lynz` makes a program of its own of it, in a temporary folder that is removed afterwards. It gets nothing of the app's `.env` or environment, has five minutes to build, ten seconds to run and 5 MB for its page, and everything it started ends with it. On macOS and Linux the program also can't open files of yours, start other programs or reach the network. The page is shown in a sandboxed frame without access to Studio or the app. Studio still asks before it runs a demo of a repository other than the default one: only say yes to code you trust.
+A demo is somebody else's code, compiled and run on your computer. `lynz` makes a small program of the component and its example, in a temporary folder that is removed afterwards:
+
+- **What it may use is a list**: Zig that computes, the parts of `std` for lists, texts, numbers and times, and what a component uses of `lyn`. Everything else is refused with its line before anything is compiled, such as `@embedFile`, `@cImport`, `asm`, `extern`, `std.Io.Dir`, `lyn.db`, or another file.
+- **The compiler runs in a sandbox.** It reads its own library, Lyn's source and the demo's folder, writes in that folder and in `.lyn-cache/demo-zig`, and has no network. Its command line is the same for every demo, without a `build.zig` and without a library to link.
+- **The program runs in a smaller one**: no files, no network, no other programs, ten seconds, 512 MB of memory, and 5 MB for its page. It gets nothing of the app's `.env` or environment.
+
+This needs macOS, or Linux 5.19 or newer with Landlock. Elsewhere, and on Windows, Studio runs no demos: look at the source of a component instead. A demo that fails, panics or shows nothing is an error with its text, never an empty page.
+
+The page is shown in a sandboxed frame without access to Studio or the app. Studio still asks before it runs a demo of a repository other than the default one: only say yes to code you trust.
 
 A branch can move between the moment you look and the moment you install, so each call first asks which commit the branch is at, and reads the files of that commit. `lyn-ui.lock.json` beside `lyn.json` records what was installed: repository, branch, commit, and the SHA-256 of what was read and written. Commit it with your code. The same commit must give the same bytes later, or nothing is written.
 

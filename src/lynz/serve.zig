@@ -1115,24 +1115,6 @@ fn stopOnSignal(stop: *std.atomic.Value(bool)) void {
     std.posix.sigaction(.INT, &act, null);
 }
 
-/// `--render /path`: one page, on stdout, without a server (Studio's demos).
-fn renderOnce(h: *Host, target: []const u8, out: *std.Io.Writer) !u8 {
-    var req = try Request.init(h.allocator, "GET", target);
-    defer req.deinit();
-    req.remote_ip = "127.0.0.1";
-    var res = h.app.handle(&req) catch |err| {
-        std.debug.print("The page doesn't render: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    defer res.deinit();
-    if (res.status == 200) {
-        try out.writeAll(res.body);
-        return 0;
-    }
-    std.debug.print("The page answers {d}\n", .{res.status});
-    return 1;
-}
-
 /// Answers requests until the end; or says why it can't.
 fn listen(srv: *server_mod.HttpServer, port: u16, out: *std.Io.Writer) !u8 {
     srv.listenAndServe() catch |err| {
@@ -1176,13 +1158,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     }
     const h = (try Host.create(allocator, io, spec, .{
         .environ = environ,
-        .hot = cmd == null and !hasFlag(args, "--no-hot") and flagValue(args, "--render") == null,
+        .hot = cmd == null and !hasFlag(args, "--no-hot"),
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
         .service = flagValue(args, "--service"),
-        .tell = !hasFlag(args, "--supervised") and flagValue(args, "--render") == null,
+        .tell = !hasFlag(args, "--supervised"),
         .lynz = flagValue(args, "--lynz"),
-        .keep = flagValue(args, "--render") == null,
+        .keep = true,
     }, out)) orelse return 1;
     defer h.destroy();
     if (cmd) |c| return command(h, c, args[1..], out) catch |err| {
@@ -1190,7 +1172,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         try out.print("the database can't be used: {s}\n", .{db_mod.explain(err)});
         return 1;
     };
-    if (flagValue(args, "--render")) |target| return renderOnce(h, target, out);
     if (h.store) |*store| {
         store.renew();
         store.tidy();

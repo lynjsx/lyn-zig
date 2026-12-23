@@ -32,7 +32,7 @@ const scaffold = @import("scaffold.zig");
 const auth_mod = @import("../auth/auth.zig");
 const security = @import("../http/security.zig");
 const files = @import("../core/files.zig");
-const demo_mod = @import("../dev/demo.zig");
+const demo_commands = @import("demo.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     return runWithEnv(allocator, io, args, out, null);
@@ -73,8 +73,9 @@ pub fn runWithEnv(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (std.mem.startsWith(u8, cmd, "migrate")) return cmdMigrate(allocator, io, cmd, rest, out, environ);
     const app_commands = [_][]const u8{ "queue:work", "queue:status", "queue:failed", "queue:retry", "queue:forget", "schedule:list", "schedule:run", "schedule:work" };
     for (app_commands) |c| if (std.mem.eql(u8, cmd, c)) return runApp(allocator, io, cmd, rest, out, environ);
-    if (std.mem.eql(u8, cmd, "demo:render")) return cmdDemoRender(allocator, io, rest, out, environ);
-    if (std.mem.eql(u8, cmd, "demo:run")) return cmdDemoRun(allocator, io, rest, environ);
+    if (std.mem.eql(u8, cmd, "demo:render")) return demo_commands.render(allocator, io, rest, out, environ);
+    if (std.mem.eql(u8, cmd, "demo:build")) return demo_commands.build(allocator, io, rest, environ);
+    if (std.mem.eql(u8, cmd, "demo:run")) return demo_commands.run(allocator, io, rest, environ);
     if (std.mem.eql(u8, cmd, "test")) return cmdTest(allocator, io, rest, out, environ);
 
     try out.print("Unknown command: {s}\nRun `lynz help` for usage.\n", .{cmd});
@@ -126,7 +127,7 @@ fn hasFlag(args: []const []const u8, flag: []const u8) bool {
     return false;
 }
 
-fn flagValue(args: []const []const u8, flag: []const u8) ?[]const u8 {
+pub fn flagValue(args: []const []const u8, flag: []const u8) ?[]const u8 {
     for (args, 0..) |a, i| {
         if (std.mem.eql(u8, a, flag) and i + 1 < args.len) return args[i + 1];
         if (std.mem.startsWith(u8, a, flag) and a.len > flag.len and a[flag.len] == '=') {
@@ -138,12 +139,12 @@ fn flagValue(args: []const []const u8, flag: []const u8) ?[]const u8 {
 
 /// Flags whose value is the next word, unless it came with a `=`.
 fn valueFlag(a: []const u8) bool {
-    const flags = [_][]const u8{ "--host", "--port", "--replicas", "--service", "--format", "--out", "--out-zig", "--app-out", "--lyn-root", "--optimize", "--queue", "--steps", "--threads", "--filter", "--cache" };
+    const flags = [_][]const u8{ "--host", "--port", "--replicas", "--service", "--format", "--out", "--out-zig", "--app-out", "--lyn-root", "--optimize", "--queue", "--steps", "--threads", "--filter", "--cache", "--zig", "--zig-lib" };
     for (flags) |f| if (std.mem.eql(u8, a, f)) return true;
     return false;
 }
 
-fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8 {
+pub fn firstPositional(args: []const []const u8, default_val: []const u8) []const u8 {
     var skip_next = false;
     for (args) |a| {
         if (skip_next) {
@@ -328,7 +329,7 @@ fn cmdBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
 
 /// The lyn-zig checkout the apps of `.lynz` projects build against: `LYN_ZIG_ROOT`, else the checkout this `lynz` was
 /// built in (`zig-out/bin/lynz` is two folders down from it).
-fn findLynRoot(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]u8 {
+pub fn findLynRoot(allocator: std.mem.Allocator, io: std.Io, environ: ?*const std.process.Environ.Map) !?[]u8 {
     const cwd = std.Io.Dir.cwd();
     if (environ) |e| if (e.get("LYN_ZIG_ROOT")) |r| {
         const real = cwd.realPathFileAlloc(io, r, allocator) catch return null;
@@ -370,9 +371,6 @@ const AppBuild = struct {
     step: []const u8 = "install",
     filter: ?[]const u8 = null,
     sqlite: bool = build_options.enable_sqlite,
-    /// What the compiler is started with (a sandbox), and what else it is told
-    wrap: []const []const u8 = &.{},
-    more: []const []const u8 = &.{},
 
     /// The folder of the built app (the caller frees it); null when the project doesn't compile, with what went wrong
     /// in `failure` (the generated files' paths turned back into the `.lynz` files' paths).
@@ -408,9 +406,7 @@ const AppBuild = struct {
         defer allocator.free(opt_arg);
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(allocator);
-        try argv.appendSlice(allocator, self.wrap);
         try argv.appendSlice(allocator, &.{ zig_exe, "build", self.step, opt_arg });
-        try argv.appendSlice(allocator, self.more);
         const filter_arg = try std.fmt.allocPrint(allocator, "-Dtest-filter={s}", .{self.filter orelse ""});
         defer allocator.free(filter_arg);
         if (self.filter != null) try argv.append(allocator, filter_arg);
@@ -453,86 +449,6 @@ const AppBuild = struct {
         try files.replace(self.io, try std.fs.path.join(a, &.{ self.target, scan.config.cache_dir, studio_mod.compile_file }), try std.json.Stringify.valueAlloc(a, last, .{}));
     }
 };
-
-/// `lynz demo:render <folder> --cache <folder>`: the page of an app of one component, for Studio (`demo.page` makes the
-/// folder). Somebody else's code: the compiler and the program both run with limits.
-fn cmdDemoRender(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cwd = std.Io.Dir.cwd();
-    const given = firstPositional(args, "");
-    const env = environ orelse return 1;
-    if (given.len == 0) {
-        std.debug.print("Usage: lynz demo:render <folder> --cache <folder> (Studio's Online Explorer uses it)\n", .{});
-        return 1;
-    }
-    const target = try cwd.realPathFileAlloc(io, given, a);
-    const cache = try cwd.realPathFileAlloc(io, flagValue(args, "--cache") orelse given, a);
-    const lyn_root = (try findLynRoot(a, io, environ)) orelse {
-        std.debug.print("lynz can't find the lyn-zig sources: set LYN_ZIG_ROOT\n", .{});
-        return 1;
-    };
-    const lynz = try std.process.executablePathAlloc(io, a);
-    var wrap: []const []const u8 = &.{};
-    if (@import("builtin").os.tag == .macos) {
-        var reads: std.ArrayList([]const u8) = .empty;
-        try reads.append(a, try cwd.realPathFileAlloc(io, lyn_root, a));
-        if (try zigFolder(a, io, env)) |d| try reads.append(a, d);
-        wrap = &.{ "/usr/bin/sandbox-exec", "-p", try demo_mod.buildProfile(a, &.{ "/Users", "/Volumes", "/private/tmp", "/private/var/folders", "/private/var/root" }, reads.items, &.{ target, cache }) };
-    }
-    const builder: AppBuild = .{ .allocator = a, .io = io, .target = target, .lyn_root = lyn_root, .environ = env, .sqlite = false, .wrap = wrap, .more = &.{"-j2"} };
-    var failure: std.ArrayList(u8) = .empty;
-    const app_dir = try builder.build(&failure) orelse {
-        std.debug.print("{s}", .{failure.items});
-        return 1;
-    };
-    const exe = try cwd.realPathFileAlloc(io, try std.fs.path.join(a, &.{ app_dir, "zig-out", "bin", "app" }), a);
-    // (it may not read its folder, and needs nothing of it)
-    var clean = std.process.Environ.Map.init(a);
-    try clean.put("LANG", "C.UTF-8");
-    const done = try demo_mod.limited(a, io, .{ .argv = &.{ lynz, "demo:run", exe }, .cwd = "/", .env = &clean, .ms = demo_mod.render_ms, .bytes = demo_mod.max_page, .group = false });
-    switch (done.end) {
-        .ok => {
-            try out.writeAll(done.out);
-            return 0;
-        },
-        .time => std.debug.print("The demo took longer than {d} seconds, so it was stopped", .{demo_mod.render_ms / 1000}),
-        .bytes => std.debug.print("The demo wrote more than {d} MB, so it was stopped", .{demo_mod.max_page / 1024 / 1024}),
-        .failed => std.debug.print("{s}", .{if (done.err.len > 0) done.err else "The demo ended without a page"}),
-    }
-    return 1;
-}
-
-/// The folder that the compiler is installed in, with its library.
-fn zigFolder(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !?[]const u8 {
-    const name = env.get("ZIG") orelse "zig";
-    var places = std.mem.tokenizeScalar(u8, if (std.fs.path.isAbsolute(name)) "/" else env.get("PATH") orelse "", std.fs.path.delimiter);
-    while (places.next()) |p| {
-        const at = std.Io.Dir.cwd().realPathFileAlloc(io, try std.fs.path.resolve(a, &.{ p, name }), a) catch continue;
-        const bin = std.fs.path.dirname(at) orelse return null;
-        // `<install>/bin/zig` with `<install>/lib`, or `<install>/zig`
-        return if (std.mem.eql(u8, std.fs.path.basename(bin), "bin")) std.fs.path.dirname(bin) else bin;
-    }
-    return null;
-}
-
-/// `lynz demo:run <program>`: this process becomes the demo's program, and can do next to nothing any more.
-fn cmdDemoRun(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, environ: ?*const std.process.Environ.Map) !u8 {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const exe = firstPositional(args, "");
-    const env = environ orelse return 1;
-    if (!std.fs.path.isAbsolute(exe)) {
-        std.debug.print("Usage: lynz demo:run <program> (Studio's Online Explorer uses it)\n", .{});
-        return 1;
-    }
-    if (demo_mod.runConfined(arena.allocator(), io, exe, env)) |_| unreachable else |err| std.debug.print("{s}\n", .{switch (err) {
-        error.NoSandbox => "A demo is somebody else's program, and this system can't keep it from the network and your files (that needs Linux 5.13 or newer, with Landlock): look at its source instead.",
-        else => |e| @errorName(e),
-    }});
-    return 1;
-}
 
 /// The compiler's messages about `gen/pages/index.zig` are about `ui/pages/index.lynz`: a generated file keeps the
 /// lines of its `.lynz` file.
@@ -1297,6 +1213,7 @@ test "lynz serve that can't start says why, before it builds" {
     try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "serve", kit.dir }, w, &environ), &.{"APP_KEY must be set to at least 32 random bytes"});
     // The commands behind Studio's demos, called by hand
     try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "demo:render" }, w, &environ), &.{});
+    try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "demo:build", kit.dir, "--cache", "relative" }, w, &environ), &.{});
     try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "demo:run", "relative" }, w, &environ), &.{});
 }
 
@@ -1345,9 +1262,9 @@ test "an app of every kind of file is built, and what stops one is said" {
     const last = try std.json.parseFromSliceLeaky(studio_mod.LastCompile, kit.a, try box.read(".lyn-cache/studio-compile.json"), .{});
     try t.expectEqual(@as(usize, 5), last.totalFiles);
     try t.expect(last.durationMs > 0 and last.time.len == 8 and last.timestamp > 1_700_000_000);
-    const page = try std.process.run(kit.a, t.io, .{ .argv = &.{ try std.Io.Dir.cwd().realPathFileAlloc(t.io, try kit.path("made here/app"), kit.a), "--render", "/staff" }, .cwd = .{ .path = kit.dir } });
-    errdefer std.debug.print("{s}{s}\n", .{ page.stdout, page.stderr });
-    try t.expect(std.mem.indexOf(u8, page.stdout, "<aside><main>Staff</main></aside>") != null or std.mem.indexOf(u8, page.stdout, "Staff") != null);
+    const made = try std.process.run(kit.a, t.io, .{ .argv = &.{ try std.Io.Dir.cwd().realPathFileAlloc(t.io, try kit.path("made here/app"), kit.a), "schedule:list" }, .cwd = .{ .path = kit.dir } });
+    errdefer std.debug.print("{s}{s}\n", .{ made.stdout, made.stderr });
+    try t.expect(made.term == .exited and made.term.exited == 0);
 }
 
 test "lynz serve enforces //lyn:auth, //lyn:permission, //lyn:ratelimit and permission= (H-13)" {

@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the lynz CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const test_filters = b.option([]const []const u8, "test-filter", "Only the unit tests whose name has this text") orelse &.{};
+    const test_filters = b.option([]const []const u8, "test-filter", "Only the tests of src/, and of `zig build apps`, whose name has this text") orelse &.{};
     const mod_tests = b.addTest(.{
         .root_module = lyn_mod,
         .filters = test_filters,
@@ -191,7 +191,7 @@ pub fn build(b: *std.Build) void {
     // `lynz` as its users have it: it makes, builds and serves projects
     const apps_options = b.addOptions();
     apps_options.addOptionPath("lynz", exe.getEmittedBin());
-    const apps_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const apps_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
         .root_source_file = b.path("tests/apps_test.zig"),
         .target = target,
         .optimize = optimize,

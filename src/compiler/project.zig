@@ -144,6 +144,11 @@ pub const ProjectScan = struct {
         return scanFiles(allocator, project_root, cfg, files, false);
     }
 
+    /// `fromSources`, with the Zig that the files become (`gen`).
+    pub fn generated(allocator: std.mem.Allocator, project_root: []const u8, cfg: ProjectConfig, files: []const Embedded) !ProjectScan {
+        return scanFiles(allocator, project_root, cfg, files, true);
+    }
+
     fn scanFiles(allocator: std.mem.Allocator, project_root: []const u8, cfg: ProjectConfig, files: []const Embedded, generate: bool) !ProjectScan {
         var result = ProjectScan{
             .allocator = allocator,
