@@ -175,6 +175,8 @@ pub fn Counter() lyn.Node {
 
 Notice `@max(0, count - step)`: event handlers are Zig, which the compiler translates to JavaScript (`__pe.zig.max(0, (__s.count - __s.step))`). `lyn.parseInt` is the browser helper for `std.fmt.parseInt(i64, s, 10) catch 0`: an empty or partly numeric input (`""`, `"12abc"`) gives `0`, never `NaN`. What browser code can use is listed in [Zig in the Browser](zig-in-the-browser.md); anything else is a `LYNZ012` error at its line, so a page never gets JavaScript that fails.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts; the next re-render of that markup shows the state again, so give the field a handler that stores what it holds. A `<select>` shows the state from the start: the server marks the option that `<select value={...}>` names, and writes the `value` of a `<textarea>` as its text.
+
 ---
 
 ## Conditions: `if`
@@ -520,7 +522,7 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 
 | Code | Severity | Exact Cause | How to Fix |
 | --- | --- | --- | --- |
-| `LYNZ001` | Error | JSX syntax error: unclosed tag, mismatched closing tag (`<div></span>`), invalid attribute, or unterminated string/`{...}` expression. | Match opening and closing tag names, close quotes/braces, and wrap multi-line JSX in `( ... )`. |
+| `LYNZ001` | Error | JSX syntax error: unclosed tag, mismatched closing tag (`<div></span>`), invalid attribute, or unterminated string/`{...}` expression; or markup nested more than 200 deep. | Match opening and closing tag names, close quotes/braces, and wrap multi-line JSX in `( ... )`. |
 | `LYNZ002` | Error | Element with `html={...}` also contains child elements or text. | Remove all children inside the element: `<div html={trusted}></div>`. |
 | `LYNZ003` | Error | Reactive declaration (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`) nested inside `if`, `for`, `while`, or an inner `{ ... }` block. | Move the declaration to the top level of the component function body. |
 | `LYNZ004` | Error | Empty `permission=""` attribute on a JSX tag. | Provide a non-empty permission key such as `permission="tasks.view"` or remove the attribute. |

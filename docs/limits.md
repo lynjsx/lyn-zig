@@ -86,6 +86,7 @@ Recursion and big inputs fail the one request, never the server. These are the l
 | What | Limit | Past it |
 | --- | --- | --- |
 | `lyn.node` tree depth in one render (elements, fragments, islands, gated content) | 1,000 levels (`lyn.node.max_render_depth`) | `error.RenderTooDeep`: a `500` for that request. 1,000 levels fit a server thread's 16 MiB stack, and the 8 MiB main thread, many times over; browsers stop nesting at 512 anyway. |
+| Markup in one component of a `.lynz` file: elements inside each other, the brackets of the code between them included | 200 levels | `lynz check` says `LYNZ001`: move a part of it into a component |
 | JSON request bodies (`req.parseJsonBody`, `POST /_lyn/rpc`) | 128 levels, 10,000 keys in one object, 1 MiB for RPC | `400` with `{"error": ...}` (also when an endpoint does `try req.parseJsonBody(...)`) |
 | JSON that isn't JSON (a syntax error, a duplicate key, a lone surrogate escape) | | `400 {"error":"Invalid JSON body"}` from endpoints, `400 {"error":"Invalid JSON RPC body"}` from RPC |
 | JSON written by `lyn.rpc.encodeValue` | 256 levels (`max_json_output_depth`, `std.json`'s own limit) | `error.JsonTooDeep` (`std.json` would panic) |
@@ -105,7 +106,6 @@ Recursion and big inputs fail the one request, never the server. These are the l
 | The visitor's cookies, address and headers in a `//lyn:service` function that runs in its own process | It gets only the user's id (`req.user_id`) and its arguments | Pass what it needs as arguments. |
 | `lyn.live(...)` with a server function that takes an allocator or a request | The build fails: it is called without arguments of that kind | Use `std.heap.smp_allocator` in it, or `lyn.call`. |
 | OpenID Connect discovery, WebAuthn | Only the four built-in OAuth providers, or an `OAuthProvider` whose addresses you fill in | |
-| The `pages` key of `lyn.json` | Ignored: pages are always `<sources>/pages/` | Keep pages in `ui/pages/`. |
 | Importing your own `.zig` files from a `.lynz` file by relative path | `lynz check` passes, the build fails with `unable to load` | Import them in the setup file and reach them as `@import("bootstrap")` ([Projects](projects.md#the-apps-setup-bootstrap)). |
 | `std.Io` as a parameter of server functions and endpoints | Not passed in | Use `lyn.running.io.?`. |
 

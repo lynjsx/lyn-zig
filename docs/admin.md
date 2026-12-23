@@ -82,7 +82,7 @@ pub fn changeRole(id: i64, role: []const u8) !struct { ok: bool } {
 | `ability` | none | A permission or gate that the person needs too |
 | `hidden` | `false` | Not in the Console |
 
-An option that the compiler doesn't know (`abilty=`) is the error `LYNZ011`. `//lyn:field <parameter>` takes `label`, `help`, `placeholder`, `options`, `input` (`textarea`, `password`, ...), `min`, `max`, `step` and `rows`.
+A value with spaces needs quotes around it, and in them `\"` is a quote and `\\` a backslash (`title="The \"best\" teas"`). An option that the compiler doesn't know (`abilty=`) is the error `LYNZ011`. `//lyn:field <parameter>` takes `label`, `help`, `placeholder`, `options`, `input` (`textarea`, `password`, ...), `min`, `max`, `step` and `rows`.
 
 Functions that look like an administrator's are there without the directive: an endpoint under `/api/admin/` or `/admin/`, and a function whose name begins with `admin`. They run by themselves only for `GET`, and never when their name says `delete` or the like. `s.admin.opts.auto_discover = false;` in the setup turns this off.
 

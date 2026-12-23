@@ -14,7 +14,7 @@ In this guide you will learn:
 
 ### Plain-English Mental Model: Versioned Channels + ETag 304 + SSE
 
-- Every live channel (like `"orders"`, `"tasks"`, or `"job:17"`) has a single monotonically increasing integer version number (`global_seq`) inside `LiveHub`.
+- Every live channel (like `"orders"`, `"tasks"`, or `"job:17"`) has a version number: that of its last event. The numbers of one `LiveHub` only go up. They follow the clock (milliseconds), so they don't start over when the app is started again: a page that is still open asks for what is newer than what it has seen, and goes on hearing.
 - When SQLite inserts, updates, or deletes a row in a watched table, the DB write hook bumps the version of `"orders"` and `"orders:<row_id>"`. Inside a transaction, the bump waits until `COMMIT`; if the transaction rolls back, browsers are never told about it.
 - Browsers check `GET /_lyn/live?channels=orders,tasks` (multiplexing multiple channels into one request):
   - If nothing changed, the `If-None-Match` ETag matches and the server replies with an instant empty **HTTP `304 Not Modified`**.
@@ -112,15 +112,25 @@ In a `lynz` project the hub already exists and is mounted: do steps 1 and 2 in t
 
 ### Triggering Notifications Manually
 
-When something changes outside a `QueryBuilder` call (like a background job updating progress or an external webhook arriving), call `hub.notify`:
+When something changes outside a `QueryBuilder` call (like a background job updating progress or an external webhook arriving), tell the channel. In a `lynz` project, server functions, jobs and tasks do it with `lyn.live.notify`:
+
+```zig
+try lyn.live.notify("orders", "{\"id\":1}");
+```
+
+With a hub of your own, call `hub.notify`:
 
 ```zig
 try hub.notify("job:daily-export", "{\"percent\":75,\"message\":\"Writing CSV\"}");
 ```
 
+In development, **Activity → Live Hub** in [Lyn Studio](studio.md#live-events-scheduled-tasks-and-mail) shows the channels with their newest event, and sends one to try a page with.
+
 ### More Than One Process
 
 With a `DB_PATH` the channels are kept in the app's database (`_lyn_live`), so a change made by a worker or a replica reaches the pages of every other process on the machine. In your own binary, call `hub.useDb(conn)` for this.
+
+Without a database the channels are in the server's memory, and gone when it ends. A page that is open meanwhile calls the functions of its `lyn.live` values once more then, so an event of the last moment isn't missed; a `lyn.liveChannel` keeps its value until the next event.
 
 ---
 
@@ -173,7 +183,7 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App, bc: *lyn.events.
 | `channel(pattern, guard, ctx)` | `!void` | Authorizes an exact channel name or trailing wildcard (`"job:*"`, `"*"`). |
 | `watch(table_name)` | `!void` | Adds a SQL table name to the DB auto-notification set. |
 | `bindDb(conn)` | `void` | Installs `conn.setWriteHook` so `QueryBuilder` writes auto-bump `table` and `table:<row_id>`. |
-| `notify(ch_name, payload_json)` | `!void` | Thread-safe version increment (`global_seq += 1`) and latest payload update. |
+| `notify(ch_name, payload_json)` | `!void` | Gives the channel the next number and this payload. Can be called from any thread. |
 | `versionOf(ch_name)` | `u64` | Returns current version number (`0` if never updated). |
 | `authorize(req, ch_name)` | `bool` | Evaluates deny-by-default channel rules and guard callbacks. |
 | `handleHttp(ctx, req)` | `!Response` | Serves `GET /_lyn/live?channels=a,b` (with ETag `304`) and `&stream=1` (`text/event-stream`). |
@@ -201,7 +211,7 @@ pub fn setupEvents(allocator: std.mem.Allocator, app: *lyn.App, bc: *lyn.events.
 
 ### What Reaches the Browser (Security)
 
-- `LiveHub` **never** broadcasts raw SQL rows over `/_lyn/live` — it only sends channel version numbers (`{"versions":{"orders":3}}`), and the browser re-fetches authorized data via your protected Server RPC.
+- `LiveHub` **never** broadcasts raw SQL rows over `/_lyn/live` — it only sends channel version numbers (`{"versions":{"orders":1798009276812}}`), and the browser re-fetches authorized data via your protected Server RPC.
 - Always register specific channel patterns (`"orders"`, `"user:*"` with a guard) instead of `"*"` in production so unauthenticated users cannot probe private channel names. The same goes for `BroadcastHub`, whose messages carry real data. (`lynz serve` allows only the channels that your components subscribe to.) The hub remembers at most 10,000 channels and forgets those that changed longest ago.
 
 ---

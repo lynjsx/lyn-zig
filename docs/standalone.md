@@ -465,6 +465,12 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **`make:crud` makes a page only** (with its migration), as Studio's generator does, and each of its functions needs a permission. It no longer writes `app/models/`. | `lynz make:model` makes the model. Give the permissions to a role in Access Control. |
 | **`ui:export` writes `lyn-ui/v1`**, the bundle format of every port. | Nothing: older bundles can be installed. |
 | **`lynz serve` ends when its port is taken**, before it builds. | Use `--port` or `"port"`. |
+| **An app that starts without its database gets it back.** When the file can't be opened, `s.db` is the connection all the same: what needs it is an error until the file is back, and works then without a restart. Before, `s.db` was `null` and the app went on without a database, with its jobs and sessions in memory. | A setup that uses `s.db` when it isn't `null` ends the app now when the file is away: ask `s.db.?.isOpen()` if it should start without it. |
+| **A scheduled task with an expression that can't be read** is a warning, and the other tasks run. The app didn't start before. `7` is Sunday too. | Look at the start's output, or at Studio's Schedules. |
+| **Prefilled text boxes and selects.** The server writes the `value` of a `<textarea>` as its text and marks the option that `<select value={...}>` names. What a visitor typed before the page's JavaScript ran stays in markup that the browser re-renders. | Nothing. |
+| **`Response.redirectExternal` refuses every control character**, not only CR, LF and NUL. | Nothing, for an address without them. |
+| **A value in quotes in a directive** may have `\"` and `\\` in it, for a quote and a backslash. They were shown as written before. | Nothing, unless a title counted on the backslash. |
+| **`Queue.countsOf` and `Queue.runAgain`** are `stats` and `retryFailed` with the database's error, where those answer `0`. | Use them where `0` and "can't tell" differ. |
 
 ---
 

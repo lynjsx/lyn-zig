@@ -107,6 +107,12 @@ Keep terser pinned to an exact version (no `^` or `~`). A different terser produ
 
 `tests/runtime_test.zig` runs the embedded runtime on pages rendered by Zig, with the security scenarios in `tests/js/runtime_security.js` (also skipped without `node`).
 
+`tests/pages_test.zig` uses the pages of Studio and the Admin Console as a person does: it starts a sample app with something in every section (`tests/lynz/shop`) and an empty one, and the scripts in `tests/js/pages` open every view with what these apps answer. They come from lyn-php; a line that differs here is marked `lyn-zig:`. Some of them run once more in jsdom, which `npm ci` installs. `zig build lynz` runs them with the other tests of `.lynz` projects.
+
+`zig build apps` makes, builds and serves projects with `lynz` itself, and shows and builds the demos of components (`tests/apps_test.zig` and the files that it names). It takes minutes the first time.
+
+The pages in `src/dev/ui/` are the same files in every Lyn port, and a test compares their hashes. What Studio's answers look like is in `src/dev/shapes.txt`, and every test that asks the API checks its answers against it (`src/dev/contract.zig`).
+
 `tests/fuzz_test.zig` feeds random and mutated input to every parser. `zig build test` runs a short version with a fixed seed. After changing a parser, run a long one: `zig build fuzz -Doptimize=ReleaseSafe -Dfuzz-rounds=100000`.
 
 ---

@@ -175,8 +175,8 @@ const st = q.stats(now_sec);
 _ = .{ reminder_id, st.delayed };
 
 // After fixing a bug that caused a job to exhaust max_attempts:
-const requeued_one = q.retryFailed(42, now_sec); // retry specific job #42
-const requeued_all = q.retryFailed(null, now_sec); // retry ALL failed jobs
+const requeued_one = try q.runAgain(42, now_sec); // retry specific job #42
+const requeued_all = try q.runAgain(null, now_sec); // retry ALL failed jobs
 _ = .{ requeued_one, requeued_all };
 ```
 
@@ -226,11 +226,11 @@ On a server without `lynz`, `./dist/app` takes the same commands. The Database t
 | `Queue.reportProgress(job_id, pct, msg, status, result_json)` | `!void` | Updates clamped `0..100` progress entry and invokes progress listener. |
 | `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: use it on the worker's thread only. |
 | `Queue.jobProgressAlloc(allocator, job_id)` | `!?JobProgress` | The same, with copies of the strings that you own. Use this one in request handlers. |
-| `Queue.retryFailed(job_id: ?u64, now_sec)` | `usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. |
+| `Queue.runAgain(job_id: ?u64, now_sec)` | `!usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. `retryFailed` is the same without an error: `0` also when the database can't be reached. |
 | `Queue.forgetFailed(job_id: ?u64)` | `!usize` | Deletes failed job(s). |
 | `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. |
 | `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) are kept. Failed jobs stay until you retry or forget them. |
-| `Queue.stats(now_sec)` | `QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed`. |
+| `Queue.countsOf(queue: ?[]const u8, now_sec)` | `!QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed` of one queue, or of all with `null`. `stats(now_sec)` counts all without an error: zeros also when the database can't be reached. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |
 
 ---

@@ -19,11 +19,14 @@ Open `http://localhost:8080/_lyn/studio`.
 | Components | The [component graph](#the-component-graph): every component with its props, what it renders, the pages and their layouts, and who reads or changes each context |
 | Auth & Middleware | [Acting as another account](#acting-as-another-account), the middleware around every request, and a table of what guards each page, endpoint and function |
 | Database | Tables with their columns and rows, page by page. An SQL prompt whose result shows as a table, one column per field (`NULL` marked, JSON values shown inline; **JSON** shows the raw response). It runs one statement that reads; "Allow write queries" is needed for any other. [Migrations](database.md): run them, or undo the last batch. [Jobs](queue.md) with their progress and errors: run the waiting ones, try failed ones again, or remove them |
+| Activity | What the app does while nobody looks: [live events, scheduled tasks and mail](#live-events-scheduled-tasks-and-mail) |
 | UI & Generator | The [UI components](ui-components.md), to copy into the project; the [Online Explorer](#components-of-others); a form that writes a [page for a table](cli.md#scaffolding-ui-kit--editor-commands) (the same as `lynz make:crud`); and components as bundles, to take from one project to another |
 | Profiler | The last 200 requests: status, time, user, the function that was called, its parameters and the SQL that each one ran, without passwords and the like. It starts empty after each rebuild |
-| Diagnostics | What `lynz check` says |
+| Diagnostics | What `lynz check` says, and the files that it checked |
 
 A function without a directive can still look at the user itself: "Public" means that no directive guards it.
+
+What Studio and the Admin Console say about an error has no password in it: an address keeps its server's name (`redis://••••••••@cache:6379`), and `password=...` and the values of the secrets in `.env` are hidden. The app starts without its database too, for example when the file is away or no database: Studio then shows what is wrong, and everything works once the file is back.
 
 ---
 
@@ -49,6 +52,32 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
     s.accounts(team);
 }
 ```
+
+---
+
+## Live Events, Scheduled Tasks and Mail
+
+**Live Hub** lists the channels that pages may follow (`s.live.channel(...)` and those that a component names) and those that had an event, with the newest event of each. **Send** sends one as `lyn.live.notify("orders", "{\"id\":1}")` does, so the pages that follow the channel change. It says so when the app lets no page follow one of that name.
+
+**Schedules** lists the tasks of `s.scheduler.call(...)`, when each runs next, and how its last run went: from `lynz schedule:work`, `lynz schedule:run`, `lynz serve --work` or this page. One whose expression can't be read says so, and runs only when you ask for it. **Run now** runs one task, once, due or not:
+
+- in a process of its own, as `lynz schedule:run` does: no request and nobody signed in, the server's folder and environment. A task that crashes or ends its process doesn't take the server with it, and what it prints is in the terminal of `lynz serve`. It has to be registered in the setup file (`"bootstrap"` in lyn.json);
+- it doesn't count as the run of this minute: the scheduler still has its own. A second Run now of a task that still runs is refused. `noOverlap()` also keeps it from running beside one of the scheduler's, when the app has a database or the server itself runs the tasks;
+- Studio waits 30 seconds. Then the task goes on by itself, and how it ends is in the list later.
+
+**Sent Mail** shows the last mails that the app gave to `lyn.mail.send`, or a `Mailer`, with what became of each: its addressees, its text, its HTML as it looks, and the names and sizes of its attachments. Links are listed beside it, to be copied (a sign-in, a new password). In the picture of the mail they don't work, nothing is loaded from the web, and no script runs. A queued mail is there once `lynz queue:work` has sent it.
+
+### What is kept for these pages
+
+The last 50 mails (8 MB in all, 256 KB of a text and of an HTML body, nothing of an attachment's content) and the last run of each task, in `.lyn-cache/studio`, which only your user can read. Live events are read from where they are: the app's database, or the memory of the server.
+
+A mail can hold a link that signs somebody in. So nothing is kept
+
+- in production, or in tests;
+- by an app with a `main` of its own (below): only `lynz serve` and the commands of the app that `lynz` builds do;
+- once `lynz serve` was started, and Studio last used, more than 24 hours ago, or on another computer than that one.
+
+Mails older than 24 hours are deleted when the app starts, when it sends the next one and when Studio shows the list. **Clear** deletes all of them at once.
 
 ---
 
@@ -92,7 +121,7 @@ S=http://localhost:8080/_lyn/studio/api
 curl $S/db/tables
 ```
 
-`GET`: `overview`, `routes`, `graph`, `services`, `middlewares`, `impersonation`, `db/tables`, `db/rows?table=notes&page=1&perPage=25`, `migrations`, `queue`, `cache`, `profiler`, `ui/catalog` and `diagnostics`; also `live`, the live channels that are open, which has no place on the page.
+`GET`: `overview`, `routes`, `graph`, `services`, `middlewares`, `impersonation`, `db/tables`, `db/rows?table=notes&page=1&perPage=25`, `migrations`, `queue`, `live`, `schedules`, `mail`, `mail/message?id=...`, `cache`, `profiler`, `ui/catalog` and `diagnostics`. `live`, `mail` and `mail/message` need the header `X-Lyn-Studio: 1` as well: they show what the app sends to people.
 
 A number that JavaScript can't hold (more than 2^53) comes as text, and bytes that are no text as a note of how many there are. `db/tables` has an `error` for a table that can't be read, and the others are all there.
 
@@ -110,6 +139,9 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `migrations/run`, `migrations/rollback` | |
 | `queue/work` | `{"queue": "mail", "maxJobs": 25}`: runs jobs that are due. Without a queue, of all of them |
 | `queue/retry`, `queue/forget` | `{"id": "7"}`, or `{"all": true}` for all failed ones |
+| `live/send` | `{"channel": "orders", "payload": "{\"id\":1}"}`: the payload is JSON in a text, 64 KB at most |
+| `schedules/run` | `{"id": "0:digest"}`, with an `id` of `schedules` |
+| `mail/clear` | |
 | `cache/forget`, `cache/flush` | `{"key": "teas"}` to forget one |
 | `profiler/clear` | |
 | `ui/add` | `{"name": "Pagination"}`; `"force": true` writes over a file |
@@ -117,7 +149,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `ui/export`, `ui/install` | `{"file": "ui/components/Price.lynz"}`; `{"bundle": "..."}` |
 | `ui/remote/install` | `{"file": "...", "commit": "..."}` |
 
-`GET ui/remote` and `ui/remote/preview?file=...` read from GitHub, so they need the header too; `ui/remote/demo?...` answers only Studio's own frame. An error is `{"error": "..."}`.
+`GET ui/remote` and `ui/remote/preview?file=...` read from GitHub, so they need the header too; `ui/remote/demo?...` answers only Studio's own frame. An error is `{"error": "..."}`: `400` for a call that can't be read or an app without a database, `404` for something that isn't there, `422` for a value that doesn't fit, `500` with the database's own words when it fails.
 
 ---
 
@@ -191,6 +223,8 @@ pub fn attachDevTools(
     return stu;
 }
 ```
+
+`stu.scheduler = &scheduler;` lists your scheduled tasks. **Run now** runs one on a thread of your program then, so a task that ends the process ends your server. Sent Mail stays empty: only an app that `lynz` builds keeps mails.
 
 Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable address (for example a local variable in `main` with `defer stu.deinit();`).
 

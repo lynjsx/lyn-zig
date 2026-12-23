@@ -54,6 +54,8 @@ MAILGUN_DOMAIN=mg.myapp.example
 MAIL_API_URL=               # only for another address, such as https://api.eu.mailgun.net
 ```
 
+In development, **Activity → Sent Mail** in [Lyn Studio](studio.md#live-events-scheduled-tasks-and-mail) shows the last mails with their text and HTML, also those that failed, that only went to the log or that a worker sent.
+
 `auto` uses TLS from the start on port 465 and STARTTLS elsewhere. A server on another machine that offers no TLS is refused (`error.SmtpTlsNotOffered`) unless you write `SMTP_TLS=none`, and a password is never sent without TLS except to this machine.
 
 ---

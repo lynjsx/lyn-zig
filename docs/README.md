@@ -90,7 +90,7 @@ Upgrading an app written for an earlier Lyn-Zig? Read [Upgrading an Existing App
 ## Developer Experience
 
 - [Hot Reloading (`/_lyn/hmr`)](hot-reloading.md) — Built-in SHA-256 watcher, push SSE + `--poll` fallback, CSS-only hot reload, state-preserving `.lynz` swaps, and live compile error overlays.
-- [Lyn Studio & Dev Error Page](studio.md) — Development-only `/_lyn/studio`: component graph, routes and RPC playground, acting as another account, tables and SQL, migrations, jobs, cache, UI kit and generators, Request Profiler, and `.lynz`-mapped error pages.
+- [Lyn Studio & Dev Error Page](studio.md) — Development-only `/_lyn/studio`: component graph, routes and RPC playground, acting as another account, tables and SQL, migrations, jobs, live events, scheduled tasks and sent mail, cache, UI kit and generators, Request Profiler, and `.lynz`-mapped error pages.
 - [Editor Support & LSP 3.17 (`lynz lsp`)](editors.md) — Unified VS Code / Cursor / Antigravity extension plus zero-dependency stdio LSP 3.17 setup for Neovim, Helix, and Zed.
 - [Testing & Headless Browser E2E](testing.md) — Leak-checked `zig build test`, fluent `AppTester` and `TestResponse` assertions, test fakes, and `BrowserSession` headless Chrome CDP helpers.
 

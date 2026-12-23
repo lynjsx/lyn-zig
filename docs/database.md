@@ -23,7 +23,7 @@ const Post = struct { id: i64, title: []const u8, author: []const u8 };
 pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
     const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
     for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
-    var q = (try lyn.db.default().table("posts");
+    var q = (try lyn.db.default()).table("posts");
     defer q.deinit();
     _ = q.select("posts.id, posts.title, users.email AS author");
     _ = try q.join("users", "users.id", "=", "posts.user_id");
@@ -32,6 +32,8 @@ pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
     return res.as(Post, allocator);
 }
 ```
+
+The app also starts when the file can't be used, and says so: a page that needs the database is a `500` then, [Lyn Studio](studio.md) shows what is wrong, and each statement tries the file again. Once it is back, everything works without a restart. (A setup that makes its own tables needs the database: the app doesn't start without it.)
 
 `res.as(T, allocator)` makes structs of the rows; a column that is missing or has another type is an error. Column names and operators are checked and quoted, values are always bound: only `select(...)` is raw SQL.
 
@@ -346,7 +348,8 @@ Identifier quoting doubles any closing quote inside the name (`a"b` becomes `"a"
 
 - `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`.
 - `conn.setWriteHook(hook, ctx)` fires on every `insertGetId`, `update`, `delete`, and `upsert` with `{ .table, .action, .row_id }` — this is how `LiveHub.bindDb(&conn)` automatically pushes live UI updates! Inside a transaction it fires after `COMMIT` (see Step 4).
-- `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`) for profiling and debugging.
+- `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`; of a statement the first 10,000 bytes) for profiling and debugging.
+- `lyn.db.explain(err)` is what an error of the database means, in SQLite's own words where it has any (`no such table: tasks`). Ask on the thread that got the error, before its next statement, and don't send the text to visitors.
 
 ---
 
