@@ -216,7 +216,7 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     const a = arena_state.allocator();
     var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();
-    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, password TEXT, active INTEGER DEFAULT 1)");
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, password TEXT, active DEFAULT 1)"); // (without a type, so that it keeps a text)
     const key = "super-secret-signing-key-0123456789abcdef";
     var mgr = try auth_mod.AuthManager.init(allocator, key);
     defer mgr.deinit();

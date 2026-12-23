@@ -503,6 +503,11 @@ test "a script with writes runs to its end, and leaves no transaction behind" {
     try T.expect(!f.conn.inTransaction());
     try T.expect((try run(a, &f.conn, "BEGIN; DELETE FROM users WHERE name = 'Di'; COMMIT", w)) == .ok);
     try T.expectEqual(@as(i64, 3), try f.count());
+
+    // A role that somebody takes away here counts at the next check, so the connection says that it may have changed
+    const before = (try f.conn.accessVersion(true)).?;
+    try T.expect((try run(a, &f.conn, "CREATE TABLE lyn_user_roles (user_id TEXT); DELETE FROM lyn_user_roles", w)) == .ok);
+    try T.expect((try f.conn.accessVersion(true)).?.access != before.access);
 }
 
 test "values the page can show: blobs, big numbers, long texts, columns of one name" {
