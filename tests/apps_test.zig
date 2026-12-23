@@ -331,7 +331,7 @@ test "a new project, served: its tools for this computer only, the documentation
     for (lyn.uikit.BUILTINS) |b| _ = try p.api("studio", "ui/add", .{ .name = b.name });
     _ = try p.api("studio", "ui/crud", .{ .model = "Book", .fields = "title:string, price:float, note:text?, sold:bool, due:date?", .virtual = true });
     _ = try p.api("studio", "ui/crud", .{ .model = "User" });
-    try p.write(name ++ "/ui/pages/kit.lynz",
+    try p.write(name ++ "/ui/pages/kit.lzig",
         \\const lyn = @import("lyn");
         \\pub fn Kit() lyn.Node {
         \\    return (<main><DataTable title="T" rows_count={3} /><Pagination total_pages={2} /><VirtualList total_items={100} row_height={20} /><Modal title="M" /><CrudPanel resource="books" /></main>);
@@ -342,6 +342,10 @@ test "a new project, served: its tools for this computer only, the documentation
     _ = try p.api("studio", "migrations/run", none);
     try T.expect(holds((try p.until("/books", 200, name)).body, "<form"));
     try T.expect(holds((try p.until("/users", 200, name)).body, "ada@example.com"));
+    // A file with the other extension is watched too, and its new name is another address
+    try p.tmp.dir.rename(name ++ "/ui/pages/kit.lzig", p.tmp.dir, name ++ "/ui/pages/shelf.lzig", io);
+    try T.expect(holds((try p.until("/shelf", 200, name)).body, "books"));
+    try T.expectEqual(@as(u16, 404), (try p.ask("127.0.0.1", "GET", "/kit", &.{.{ "Host", "localhost" }}, "")).status);
     const saved = try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}");
     try T.expectEqual(@as(u16, 200), saved.status);
     try T.expectEqual(@as(u16, 401), (try p.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "203.0.113.7" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, "{\"fn\":\"deleteBook\",\"args\":[1]}")).status);
