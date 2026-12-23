@@ -376,12 +376,19 @@ const Failure = struct {
 threadlocal var failure: Failure = .{};
 var serials: std.atomic.Value(u64) = .init(0);
 
+const ids_first = ": read the ids of the rows first, then use whereIn(\"id\", ids)";
+
 /// What an error of the database means, for people: SQLite's own words where it had any, else the error's name. For the
 /// thread that got the error, before its next statement; copy it to keep it.
 pub fn explain(err: anyerror) []const u8 {
     return switch (err) {
         error.SqlPrepareFailed, error.SqlStepFailed, error.SqlExecFailed, error.SqlBindFailed, error.SqliteOpenFailed => if (failure.len > 0) failure.said() else @errorName(err),
         error.DatabaseBusy => "The database is busy: another thread is in a transaction",
+        error.JoinNotSupported => "update, delete and increment can't follow join, which they would ignore" ++ ids_first,
+        error.GroupByNotSupported => "update, delete and increment can't follow groupBy, which they would ignore" ++ ids_first,
+        error.HavingNotSupported => "update, delete and increment can't follow havingOp, which they would ignore" ++ ids_first,
+        error.LimitNotSupported => "update, delete and increment can't follow limit, which they would ignore" ++ ids_first,
+        error.OffsetNotSupported => "update, delete and increment can't follow offset, which they would ignore" ++ ids_first,
         error.NotConnected => "The database is closed",
         error.TransactionEnded => "The database has undone this transaction because of an error before: roll it back, and begin again",
         error.ResultNotKept => "The database didn't take how a job ended. The log says which one, and it is tried again",
@@ -1545,10 +1552,19 @@ pub const QueryBuilder = struct {
         return .{ .rows = try q.get(allocator), .total = total, .page = page, .per_page = size, .last_page = last };
     }
 
+    /// Refuses what an UPDATE or DELETE would leave out of its SQL: it would change every row that the conditions match.
+    fn onlyWheres(self: *const QueryBuilder) !void {
+        if (self.joins.items.len > 0) return error.JoinNotSupported;
+        if (self.group_cols.len > 0) return error.GroupByNotSupported;
+        if (self.having != null) return error.HavingNotSupported;
+        if (self.limit_val != null) return error.LimitNotSupported;
+        if (self.offset_val != null) return error.OffsetNotSupported;
+    }
+
     /// Adds `by` (negative to take away) to a number column, in the database.
     pub fn increment(self: *QueryBuilder, col: []const u8, by: i64) !i64 {
         const a = self.allocator;
-        if (self.joins.items.len > 0) return error.JoinNotSupported;
+        try self.onlyWheres();
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(a);
         var args: std.ArrayList(Value) = .empty;
@@ -1596,8 +1612,10 @@ pub const QueryBuilder = struct {
         return row_id;
     }
 
+    /// Changes the rows that the conditions match, and says how many. After `join`, `groupBy`, `havingOp`, `limit` or
+    /// `offset` it is an error (`error.LimitNotSupported`, ...), as it is for `increment` and `delete`.
     pub fn update(self: *QueryBuilder, cols: []const []const u8, vals: []const Value) !i64 {
-        if (self.joins.items.len > 0) return error.JoinNotSupported;
+        try self.onlyWheres();
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(self.allocator);
         var args: std.ArrayList(Value) = .empty;
@@ -1627,7 +1645,7 @@ pub const QueryBuilder = struct {
     }
 
     pub fn delete(self: *QueryBuilder) !i64 {
-        if (self.joins.items.len > 0) return error.JoinNotSupported;
+        try self.onlyWheres();
         var sql: std.ArrayList(u8) = .empty;
         defer sql.deinit(self.allocator);
         var args: std.ArrayList(Value) = .empty;
@@ -2796,6 +2814,39 @@ test "joins, whereIn, groups, pluck, pages and rows as structs" {
     _ = try inc.where("id", .{ .int = 1 });
     try std.testing.expectEqual(@as(i64, 1), try inc.increment("stars", 4));
     try std.testing.expectEqual(@as(?f64, 7), try inc.max("stars"));
+}
+
+test "update, delete and increment refuse what they would leave out of the SQL" {
+    const a = std.testing.allocator;
+    var conn = try Connection.openSqlite(a, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO notes (n) VALUES (1), (1), (1);");
+    const Part = enum { limit, offset, join, group, having };
+    const refused = [_]anyerror{ error.LimitNotSupported, error.OffsetNotSupported, error.JoinNotSupported, error.GroupByNotSupported, error.HavingNotSupported };
+    for (std.enums.values(Part), refused) |part, err| {
+        var q = conn.table("notes");
+        defer q.deinit();
+        _ = try q.where("n", .{ .int = 1 });
+        switch (part) {
+            .limit => _ = q.limit(1),
+            .offset => _ = q.offset(1),
+            .join => _ = try q.join("notes", "notes.id", "=", "notes.id"),
+            .group => _ = q.groupBy(&.{"n"}),
+            .having => _ = try q.havingOp("n", ">", .{ .int = 0 }),
+        }
+        try std.testing.expectError(err, q.update(&.{"n"}, &.{.{ .int = 9 }}));
+        try std.testing.expectError(err, q.increment("n", 1));
+        try std.testing.expectError(err, q.delete());
+        try std.testing.expect(std.mem.find(u8, explain(err), "whereIn(") != null);
+    }
+    var q = conn.table("notes");
+    defer q.deinit();
+    _ = (try q.where("n", .{ .int = 1 })).orderBy("id", "ASC");
+    var page = try q.paginate(a, 1, 1);
+    page.deinit();
+    try std.testing.expectEqual(@as(i64, 3), try q.count());
+    try std.testing.expectEqual(@as(i64, 3), try q.increment("n", 0));
+    try std.testing.expectEqual(@as(i64, 3), try q.delete());
 }
 
 test "column options are enforced by the database, and migration files have an up and a down" {

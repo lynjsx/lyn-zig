@@ -236,6 +236,8 @@ pub fn queryExamples(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !vo
 }
 ```
 
+`update`, `delete` and `increment` change every row that the conditions match. After `limit`, `offset`, `join`, `groupBy` or `havingOp` they return an error (`error.LimitNotSupported`, ...) and change nothing: read the ids first, then `whereIn("id", ids)`.
+
 ### Raw Parameterized Queries
 
 The builder also has `join`, `leftJoin`, `whereIn`, `whereNotIn`, `groupBy`, `havingOp`, `thenBy`, `sum`, `avg`, `min`, `max`, `exists`, `pluck(T, allocator, col)`, `increment` and `paginate(allocator, page, per_page)`. For CTEs and the rest of SQL, use `conn.query` and `conn.execute` with `lyn.db.Value` bindings:
