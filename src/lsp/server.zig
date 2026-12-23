@@ -186,7 +186,7 @@ pub const LspServer = struct {
 
         if (std.mem.eql(u8, method, "initialize")) {
             return try self.buildResponse(allocator, id_val,
-                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.7.1"}}
+                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.7.2"}}
             );
         }
 
