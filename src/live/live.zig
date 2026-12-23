@@ -164,19 +164,35 @@ pub const LiveHub = struct {
 
     const Change = struct { version: u64 = 0, payload: ?[]const u8 = null, known: bool = true };
 
-    /// The version and last payload of a channel; the payload is a copy made with `allocator`.
-    fn changeOf(self: *LiveHub, allocator: std.mem.Allocator, ch_name: []const u8) !Change {
+    /// Channels as they are at one moment, and (in this process's memory) the number of the newest event then.
+    const Moment = struct { changes: []Change, newest: u64 = 0, known_from: u64 = 0 };
+
+    /// All of these channels at once: were they read one after the other, an event on the first could come after that and
+    /// before one on the second, and a page that hears of the second would take the first for old. Use an arena.
+    fn momentOf(self: *LiveHub, a: std.mem.Allocator, names: []const []const u8) !Moment {
+        const changes = try a.alloc(Change, names.len);
+        @memset(changes, .{});
         if (self.shared) |conn| {
-            var res = try conn.query(allocator, "SELECT seq, payload FROM \"_lyn_live\" WHERE channel = ?", &.{.{ .text = ch_name }});
-            defer res.deinit();
-            if (res.rows.items.len == 0) return .{};
-            const row = &res.rows.items[0];
-            return .{ .version = std.math.lossyCast(u64, row.getInt("seq") orelse 0), .payload = try allocator.dupe(u8, row.getText("payload") orelse "null") };
+            if (names.len == 0) return .{ .changes = changes };
+            var sql: std.ArrayList(u8) = .empty;
+            try sql.appendSlice(a, "SELECT channel, seq, payload FROM \"_lyn_live\" WHERE channel IN (?");
+            for (names[1..]) |_| try sql.appendSlice(a, ", ?");
+            try sql.append(a, ')');
+            const args = try a.alloc(db_mod.Value, names.len);
+            for (args, names) |*arg, name| arg.* = .{ .text = name };
+            const res = try conn.query(a, sql.items, args);
+            for (res.rows.items) |*row| for (names, changes) |name, *c| if (std.mem.eql(u8, name, row.getText("channel") orelse "")) {
+                c.* = .{ .version = std.math.lossyCast(u64, row.getInt("seq") orelse 0), .payload = row.getText("payload") orelse "null" };
+            };
+            return .{ .changes = changes };
         }
         self.mu.lock();
         defer self.mu.unlock();
-        const p = self.last_payloads.get(ch_name);
-        return .{ .version = self.versions.get(ch_name) orelse 0, .payload = if (p) |x| try allocator.dupe(u8, x) else null };
+        for (names, changes) |name, *c| c.* = .{
+            .version = self.versions.get(name) orelse continue,
+            .payload = if (self.last_payloads.get(name)) |p| try a.dupe(u8, p) else null,
+        };
+        return .{ .changes = changes, .newest = self.global_seq, .known_from = self.known_from };
     }
 
     /// Shows a job's progress to the pages that follow it: a `Queue.setProgressListener` callback.
@@ -252,9 +268,9 @@ pub const LiveHub = struct {
 
     pub fn versionOf(self: *LiveHub, ch_name: []const u8) u64 {
         if (self.shared != null) {
-            const c = self.changeOf(self.allocator, ch_name) catch return 0;
-            if (c.payload) |p| self.allocator.free(p);
-            return c.version;
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer arena.deinit();
+            return (self.momentOf(arena.allocator(), &.{ch_name}) catch return 0).changes[0].version;
         }
         self.mu.lock();
         defer self.mu.unlock();
@@ -293,23 +309,16 @@ pub const LiveHub = struct {
             if (ch_list.items.len >= max_poll_channels) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Too many channels\"}");
             try ch_list.append(req.allocator, clean);
         }
-        // What a page may have missed goes by `since`, the number that it has seen. In this process's memory there is
-        // nothing from before the app was started, so a page from before that is told once that its channels changed.
-        // (The newest number is read before the channels: what happens in between is for the next request.)
-        const since: u64 = std.fmt.parseInt(u64, req.query("since") orelse "0", 10) catch 0;
-        const newest_seq, const known_from = if (self.shared != null) .{ 0, 0 } else blk: {
-            self.mu.lock();
-            defer self.mu.unlock();
-            break :blk .{ self.global_seq, self.known_from };
-        };
-        // Each channel read once: its version and its payload belong together
         var arena_state = std.heap.ArenaAllocator.init(req.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const changes = try arena.alloc(Change, ch_list.items.len);
+        // What a page may have missed goes by `since`, the number that it has seen. In this process's memory there is
+        // nothing from before the app was started, so a page from before that is told once that its channels changed.
+        const since: u64 = std.fmt.parseInt(u64, req.query("since") orelse "0", 10) catch 0;
+        const moment = try self.momentOf(arena, ch_list.items);
+        const changes = moment.changes;
         for (ch_list.items, changes) |ch, *c| {
-            c.* = try self.changeOf(arena, ch);
-            if (c.version == 0) c.* = .{ .version = known_from, .known = false };
+            if (c.version == 0) c.* = .{ .version = moment.known_from, .known = false };
             // What a job's page shows is read now, as this user, whatever the last notice said
             if (c.known) if (jobChannel(ch)) |ref| if (queue_mod.jobOfRef(ref) != null) {
                 if (try queue_mod.view(arena, ref, req.user_id)) |v| c.payload = try std.json.Stringify.valueAlloc(arena, v, .{});
@@ -344,7 +353,7 @@ pub const LiveHub = struct {
         try jw.beginObject();
         try jw.objectField("versions");
         try jw.beginObject();
-        var cursor: u64 = @max(since, newest_seq);
+        var cursor: u64 = @max(since, moment.newest);
         for (ch_list.items, changes) |ch, c| {
             cursor = @max(cursor, c.version);
             try jw.objectField(ch);
@@ -743,4 +752,49 @@ test "a payload for the pages is JSON that they can read" {
     try hub.channel("orders:*", null, null);
     try T.expect(hub.isRegistered("orders:7") and !hub.isRegistered("orders") and !hub.isRegistered("orders:7,orders:8"));
     try T.expect(isPattern("orders:*") and isPattern("*") and !isPattern("a*b") and !isPattern("orders"));
+}
+
+test "events on two channels at the same moment: a page that follows both hears of both" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var conn = try db_mod.Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    for ([_]bool{ false, true }) |shared| {
+        var hub = LiveHub.init(std.heap.smp_allocator);
+        defer hub.deinit();
+        for ([_][]const u8{ "orders", "stock" }) |name| try hub.channel(name, null, null);
+        if (shared) try hub.useDb(&conn);
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        var since: u64 = 0;
+        for (0..if (shared) 300 else 3000) |round| {
+            errdefer std.debug.print("round {d}, shared {}\n", .{ round, shared });
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+            const writer = try std.Thread.spawn(.{}, struct {
+                fn run(h: *LiveHub) void {
+                    for ([_][]const u8{ "orders", "stock" }) |name| h.notify(name, "{}") catch {};
+                }
+            }.run, .{&hub});
+            var orders: u64 = 0;
+            var stock: u64 = 0;
+            var over = false;
+            while (true) {
+                const got = try hears(a, &hub, "orders,stock", since, "");
+                since = got.cursor;
+                for (got.events) |e| if (e.channel[0] == 'o') {
+                    orders = e.id;
+                } else {
+                    stock = e.id;
+                };
+                if (over) break;
+                if (stock != 0) {
+                    writer.join();
+                    over = true;
+                }
+            }
+            try T.expectEqual(hub.versionOf("orders"), orders);
+            try T.expectEqual(hub.versionOf("stock"), stock);
+        }
+    }
 }
