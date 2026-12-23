@@ -10,7 +10,7 @@
 //!    folder copied to a server would go on collecting mail there;
 //!  - the process is the app's server or one of its commands (`lynz/serve.zig` sets `running.setActivity`), not a test.
 //!
-//! Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms.
+//! Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than half a second.
 //! A store has no state besides its files, so any number of threads and processes may use one folder.
 const std = @import("std");
 const files_mod = @import("../core/files.zig");
@@ -341,7 +341,7 @@ pub const Store = struct {
         defer dir.close(self.io);
         const lock = try dir.createFile(self.io, "schedule.lock", .{ .truncate = false, .read = true, .permissions = only_me });
         defer lock.close(self.io);
-        if (!self.takeLock(lock)) return; // the task isn't held up for this
+        if (!self.takeLock(lock)) return; // the task isn't held up for longer
         const now = try self.marks(a);
         var kept = try self.lastRuns(a, dir);
         try newest(a, &kept, now.dead);
@@ -502,12 +502,14 @@ pub const Store = struct {
         try dir.rename(new, dir, name, self.io);
     }
 
+    /// Waits half a second at most, which is enough on a busy computer.
     fn takeLock(self: *const Store, f: File) bool {
-        for (0..20) |_| {
+        const begun = std.Io.Clock.awake.now(self.io).nanoseconds;
+        while (true) {
             if (f.tryLock(self.io, .exclusive) catch return false) return true;
+            if (std.Io.Clock.awake.now(self.io).nanoseconds - begun >= 500 * std.time.ns_per_ms) return false;
             sync.sleepMs(5);
         }
-        return false;
     }
 
     /// A name that sorts by time, and that no other has.
@@ -1160,9 +1162,19 @@ test "several at once: no run is lost, no mail, and nobody waits for long" {
     const lock = try Dir.cwd().openFile(T.io, f.at("/schedule.lock"), .{ .mode = .read_write, .lock = .exclusive });
     const before = f.store.nowUs();
     f.store.runEnded(f.store.runStarted(&keys[0]), .failed, 1, "x", keys);
-    try T.expect(f.store.nowUs() - before < std.time.us_per_s);
+    try T.expect(f.store.nowUs() - before < 3 * std.time.us_per_s);
     try T.expectEqual(.ran, (try f.known(&keys[0])).?.last.?.status);
-    lock.close(T.io);
+    // Held for a moment: what it did is noted all the same
+    const mark = f.store.runStarted(&keys[0]);
+    const other = try std.Thread.spawn(.{}, struct {
+        fn free(held: File) void {
+            sync.sleepMs(200);
+            held.close(T.io);
+        }
+    }.free, .{lock});
+    f.store.runEnded(mark, .failed, 1, "x", keys);
+    other.join();
+    try T.expectEqual(.failed, (try f.known(&keys[0])).?.last.?.status);
 }
 
 test "without memory at any step, nothing leaks and nothing is left half written" {
