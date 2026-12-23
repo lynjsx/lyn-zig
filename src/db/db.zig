@@ -384,6 +384,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.DatabaseBusy => "The database is busy: another thread is in a transaction",
         error.NotConnected => "The database is closed",
         error.TransactionEnded => "The database has undone this transaction because of an error before: roll it back, and begin again",
+        error.ResultNotKept => "The database didn't take how a job ended. The log says which one, and it is tried again",
         else => @errorName(err),
     };
 }

@@ -1057,7 +1057,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
             try out.flush();
             stopOnSignal(&h.stop);
             const ran = h.queue.runWorker(h.io, .{ .queues = queues.items, .stop_when_empty = until_empty, .threads = @min(threads, 64), .stop = &h.stop }) catch |err| {
-                try out.print("queue:work couldn't do its work: {s}\n", .{if (err == error.ResultNotKept) "the database didn't take how a job ended (the log says which one)" else db_mod.explain(err)});
+                try out.print("queue:work couldn't do its work: {s}\n", .{db_mod.explain(err)});
                 return 1;
             };
             try out.print("Ran {d} job(s).\n", .{ran});

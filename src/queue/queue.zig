@@ -143,6 +143,23 @@ const failed_msg = "The job failed";
 /// A job that a handler of this process is working on now, so that its lease can be renewed.
 const Active = struct { id: i64, claim: i64, until_sec: i64 };
 
+/// How a job of this process ended.
+const Ended = struct {
+    id: i64,
+    claim: i64,
+    name: []const u8,
+    at_sec: i64,
+    /// Null when it did its work
+    failed: ?struct { why: []const u8, again_at: ?i64 } = null,
+    /// A thread is writing it down
+    busy: bool = false,
+
+    fn message(self: *const Ended) []const u8 {
+        const f = self.failed orelse return "Completed";
+        return if (f.again_at != null) "Retrying with backoff" else failed_msg;
+    }
+};
+
 /// Thread-safe: `mu` guards jobs and progress; handlers and the progress listener run without it held.
 pub const Queue = struct {
     allocator: std.mem.Allocator,
@@ -162,8 +179,10 @@ pub const Queue = struct {
     /// A handler that runs longer than this loses its lease.
     max_runtime_sec: i64 = 3600,
     active: std.ArrayList(Active) = .empty,
-    /// How long the worker goes on trying to write down how a job ended, when the database refuses. A job whose end isn't
-    /// written runs again.
+    /// How jobs ended that the database hasn't taken yet: a job whose end isn't written down runs again. They are kept, and
+    /// the leases of these jobs too, for as long as this queue is there.
+    unwritten: std.ArrayList(Ended) = .empty,
+    /// How long a worker that is to stop goes on trying to write those down.
     keep_result_sec: i64 = 30,
 
     pub fn init(allocator: std.mem.Allocator) Queue {
@@ -178,6 +197,8 @@ pub const Queue = struct {
         while (pit.next()) |p| p.deinit(self.allocator);
         self.progress_map.deinit(self.allocator);
         self.active.deinit(self.allocator);
+        for (self.unwritten.items) |e| self.allocator.free(e.name);
+        self.unwritten.deinit(self.allocator);
     }
 
     const added_columns = [_][2][]const u8{
@@ -481,22 +502,25 @@ pub const Queue = struct {
         if (conn.inTransaction()) return false;
         const now: db_mod.Value = .{ .int = now_sec };
         const q: db_mod.Value = .{ .text = queue_name };
-        // The worker died on its last attempt each time: another run would take the next worker down too
-        _ = try conn.execute(
-            "UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'The worker stopped while it ran', progress_msg = '" ++ failed_msg ++ "', finished_at = ? " ++
-                "WHERE queue = ? AND status = 'running' AND reserved_until <= ? AND attempts >= max_attempts",
-            &.{ now, q, now },
-        );
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const a = arena_state.allocator();
+        self.writeEnds(conn);
+        // (they are done, whatever the database says)
+        const not_done = try std.fmt.allocPrint(a, "(id, claims) NOT IN (VALUES {s})", .{try self.unwrittenIds(a)});
+        // The worker died on its last attempt each time: another run would take the next worker down too
+        _ = try conn.execute(
+            try std.fmt.allocPrint(a, "UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'The worker stopped while it ran', progress_msg = '" ++ failed_msg ++ "', finished_at = ? " ++
+                "WHERE queue = ? AND status = 'running' AND reserved_until <= ? AND attempts >= max_attempts AND {s}", .{not_done}),
+            &.{ now, q, now },
+        );
         const worker = try std.fmt.allocPrint(a, "process {d}", .{running.processId()});
         // `claims` goes up with every claim and never back: it tells this worker's hold on the job from any later one
         const res = try conn.query(
             a,
-            "UPDATE \"_lyn_jobs\" SET status = 'running', attempts = attempts + 1, claims = claims + 1, reserved_until = ?1, reserved_at = ?3, reserved_by = ?4, updated_at = ?3 WHERE id = (" ++
-                "SELECT id FROM \"_lyn_jobs\" WHERE queue = ?2 AND ((status = 'pending' AND available_at <= ?3) OR (status = 'running' AND reserved_until <= ?3)) " ++
-                "ORDER BY priority DESC, id ASC LIMIT 1) RETURNING id, name, payload, attempts, max_attempts, claims, owner",
+            try std.fmt.allocPrint(a, "UPDATE \"_lyn_jobs\" SET status = 'running', attempts = attempts + 1, claims = claims + 1, reserved_until = ?1, reserved_at = ?3, reserved_by = ?4, updated_at = ?3 WHERE id = (" ++
+                "SELECT id FROM \"_lyn_jobs\" WHERE queue = ?2 AND ((status = 'pending' AND available_at <= ?3) OR (status = 'running' AND reserved_until <= ?3 AND {s})) " ++
+                "ORDER BY priority DESC, id ASC LIMIT 1) RETURNING id, name, payload, attempts, max_attempts, claims, owner", .{not_done}),
             &.{ .{ .int = now_sec + self.lease_sec }, q, now, .{ .text = worker } },
         );
         if (res.rows.items.len == 0) return false;
@@ -512,7 +536,8 @@ pub const Queue = struct {
         const handler = self.handlers.get(name);
         self.active.append(self.allocator, .{ .id = id, .claim = claim, .until_sec = now_sec +| self.max_runtime_sec }) catch {};
         self.mu.unlock();
-        defer self.finishActive(id, claim);
+        var written = true;
+        defer if (written) self.finishActive(id, claim);
 
         const outcome: anyerror!void = if (handler) |h| blk: {
             var jctx = JobContext{
@@ -537,73 +562,124 @@ pub const Queue = struct {
             if (conn.tx_depth == 0 and conn.inTransaction()) conn.exec("ROLLBACK") catch break;
         }
 
-        const end = if (running.io) |io| running.secondsOf(io) else now_sec;
-        if (outcome) |_| {
-            const changed = try self.writeEnd(
-                conn,
-                name,
-                id,
-                "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?1, updated_at = ?1, progress_pct = 100, progress_msg = 'Completed' WHERE id = ?2 AND claims = ?3 AND status = 'running'",
-                &.{ .{ .int = end }, .{ .int = id }, .{ .int = claim } },
-            );
-            if (changed == 0) return lostLease(name, id);
+        var ended: Ended = .{ .id = id, .claim = claim, .name = name, .at_sec = if (running.io) |io| running.secondsOf(io) else now_sec };
+        if (outcome) |_| {} else |err| {
+            const missing = err == error.NoHandlerRegistered and handler == null;
+            const again = !missing and attempts < max_attempts;
+            const backoff: i64 = @as(i64, 1) << @intCast(@min(attempts, 10));
+            ended.failed = .{ .why = if (missing) "No handler registered" else @errorName(err), .again_at = if (again) ended.at_sec + backoff else null };
+        }
+        self.writeEnd(conn, &ended) catch |err| {
+            written = !self.keepEnd(ended);
+            std.log.warn("queue: job {d} ({s}) has ended, and that can't be written to the database yet: {f}. {s}", .{ id, name, db_mod.named(err), if (written) "It runs again when its lease is over" else "It is tried again until it can be" });
+            return error.ResultNotKept;
+        };
+        return true;
+    }
+
+    /// Writes down how a job ended, unless another worker has the job by now.
+    fn writeEnd(self: *Queue, conn: *db_mod.Connection, e: *const Ended) !void {
+        // (by its name too: another file can be in the database's place, with a job of its own under this number)
+        const whose = " WHERE id = ?1 AND claims = ?2 AND name = ?3 AND status = 'running'";
+        const id: db_mod.Value = .{ .int = e.id };
+        const claim: db_mod.Value = .{ .int = e.claim };
+        const name: db_mod.Value = .{ .text = e.name };
+        const at: db_mod.Value = .{ .int = e.at_sec };
+        const changed = if (e.failed) |f| try conn.execute(
+            "UPDATE \"_lyn_jobs\" SET status = ?4, reserved_until = 0, available_at = ?5, last_error = ?6, finished_at = ?7, progress_pct = 0, progress_msg = ?8, updated_at = ?9" ++ whose,
+            &.{ id, claim, name, .{ .text = if (f.again_at != null) "pending" else "failed" }, .{ .int = f.again_at orelse e.at_sec }, .{ .text = f.why }, .{ .int = if (f.again_at != null) 0 else e.at_sec }, .{ .text = e.message() }, at },
+        ) else try conn.execute(
+            "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?4, updated_at = ?4, progress_pct = 100, progress_msg = 'Completed'" ++ whose,
+            &.{ id, claim, name, at },
+        );
+        if (changed == 0) {
+            std.log.warn("queue: job {d} ({s}) ended after its lease had run out and another worker had taken it: the late result doesn't count", .{ e.id, e.name });
+            return;
+        }
+        if (e.failed == null) {
             self.mu.lock();
             self.completions += 1;
             const prune = self.completions % 100 == 1;
             self.mu.unlock();
             if (prune) _ = conn.execute("DELETE FROM \"_lyn_jobs\" WHERE status = 'completed' AND id <= (SELECT id FROM \"_lyn_jobs\" WHERE status = 'completed' ORDER BY id DESC LIMIT 1 OFFSET ?)", &.{.{ .int = std.math.lossyCast(i64, self.keep_completed) }}) catch {};
-            self.notifyProgress(job_id, 100, "Completed");
-        } else |err| {
-            const missing = err == error.NoHandlerRegistered and handler == null;
-            const again = !missing and attempts < max_attempts;
-            const backoff: i64 = @as(i64, 1) << @intCast(@min(attempts, 10));
-            const msg: []const u8 = if (again) "Retrying with backoff" else failed_msg;
-            const changed = try self.writeEnd(
-                conn,
-                name,
-                id,
-                "UPDATE \"_lyn_jobs\" SET status = ?, reserved_until = 0, available_at = ?, last_error = ?, finished_at = ?, progress_pct = 0, progress_msg = ?, updated_at = ? WHERE id = ? AND claims = ? AND status = 'running'",
-                &.{
-                    .{ .text = if (again) "pending" else "failed" },
-                    .{ .int = end + (if (again) backoff else 0) },
-                    .{ .text = if (missing) "No handler registered" else @errorName(err) },
-                    .{ .int = if (again) 0 else end },
-                    .{ .text = msg },
-                    .{ .int = end },
-                    .{ .int = id },
-                    .{ .int = claim },
-                },
-            );
-            if (changed == 0) return lostLease(name, id);
-            self.notifyProgress(job_id, 0, msg);
         }
+        self.notifyProgress(@intCast(e.id), if (e.failed == null) 100 else 0, e.message());
+    }
+
+    /// Keeps what couldn't be written, and the job's lease with it. False when there is no memory for that.
+    fn keepEnd(self: *Queue, e: Ended) bool {
+        var mine = e;
+        mine.name = self.allocator.dupe(u8, e.name) catch return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.unwritten.append(self.allocator, mine) catch {
+            self.allocator.free(mine.name);
+            return false;
+        };
+        for (self.active.items) |*x| if (x.id == e.id and x.claim == e.claim) {
+            x.until_sec = std.math.maxInt(i64);
+        };
         return true;
     }
 
-    /// Writes how a job ended: the work is done, so a database that is locked or refuses is asked again for a while.
-    /// Returns the rows changed, none when another worker has the job by now.
-    fn writeEnd(self: *Queue, conn: *db_mod.Connection, name: []const u8, id: i64, sql: []const u8, params: []const db_mod.Value) !i64 {
-        const io = running.io;
-        const from = if (io) |x| std.Io.Clock.awake.now(x).nanoseconds else 0;
-        var said = false;
+    /// Tries once more to write down what couldn't be.
+    fn writeEnds(self: *Queue, conn: *db_mod.Connection) void {
+        var i: usize = 0;
         while (true) {
-            return conn.execute(sql, params) catch |err| {
-                const left = if (io) |x| self.keep_result_sec * std.time.ns_per_s - (std.Io.Clock.awake.now(x).nanoseconds - from) else 0;
-                if (left <= 0 or !db_mod.isDatabaseError(err)) {
-                    std.log.warn("queue: job {d} ({s}) has ended, and that couldn't be written to the database: {f}. It runs again when its lease is over", .{ id, name, db_mod.named(err) });
+            self.mu.lock();
+            while (i < self.unwritten.items.len and self.unwritten.items[i].busy) i += 1;
+            if (i >= self.unwritten.items.len) return self.mu.unlock();
+            self.unwritten.items[i].busy = true;
+            const e = self.unwritten.items[i];
+            self.mu.unlock();
+
+            const done = if (self.writeEnd(conn, &e)) |_| true else |_| false;
+            if (done) std.log.info("queue: how job {d} ({s}) ended is written down now", .{ e.id, e.name });
+            self.mu.lock();
+            // (others may have gone in the meantime)
+            for (self.unwritten.items, 0..) |*x, n| if (x.id == e.id and x.claim == e.claim) {
+                i = n;
+                if (done) _ = self.unwritten.orderedRemove(n) else {
+                    x.busy = false;
+                    i += 1;
+                }
+                break;
+            };
+            self.mu.unlock();
+            if (done) {
+                self.allocator.free(e.name);
+                self.finishActive(e.id, e.claim);
+            }
+        }
+    }
+
+    /// `(id, claim), ...` of the jobs whose end isn't written down, for a statement; `(0, 0)` for none.
+    fn unwrittenIds(self: *Queue, a: std.mem.Allocator) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, "(0, 0)");
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.unwritten.items) |e| try out.print(a, ", ({d}, {d})", .{ e.id, e.claim });
+        return out.items;
+    }
+
+    /// Before a worker stops: waits until the database has taken how its jobs ended, for `keep_result_sec`.
+    fn settle(self: *Queue, io: std.Io) error{ResultNotKept}!void {
+        const conn = self.db orelse return;
+        const from = std.Io.Clock.awake.now(io).nanoseconds;
+        while (true) {
+            self.writeEnds(conn);
+            {
+                self.mu.lock();
+                defer self.mu.unlock();
+                if (self.unwritten.items.len == 0) return;
+                if (std.Io.Clock.awake.now(io).nanoseconds - from >= self.keep_result_sec * std.time.ns_per_s) {
+                    for (self.unwritten.items) |e| std.log.warn("queue: job {d} ({s}) has ended, and that couldn't be written to the database. It runs again when its lease is over", .{ e.id, e.name });
                     return error.ResultNotKept;
                 }
-                if (!said) std.log.warn("queue: job {d} ({s}) has ended, and that can't be written to the database yet: {f}. Trying again for {d} s", .{ id, name, db_mod.named(err), self.keep_result_sec });
-                said = true;
-                sync_mod.sleepMs(100);
-                continue;
-            };
+            }
+            sync_mod.sleepMs(100);
         }
-    }
-
-    fn lostLease(name: []const u8, id: i64) bool {
-        std.log.warn("queue: job {d} ({s}) ended after its lease had run out and another worker had taken it: the late result doesn't count", .{ id, name });
-        return true;
     }
 
     pub const WorkerOptions = struct {
@@ -637,8 +713,15 @@ pub const Queue = struct {
                 var did = false;
                 for (self.opts.queues) |name| {
                     did = self.queue.workNext(name, running.secondsOf(self.io)) catch |err| blk: {
+                        if (err == error.ResultNotKept) {
+                            if (!self.opts.stop_when_empty) break :blk true;
+                            self.queue.settle(self.io) catch {
+                                self.trouble.store(@intFromError(err), .monotonic);
+                                return;
+                            };
+                            break :blk true;
+                        }
                         self.trouble.store(@intFromError(err), .monotonic);
-                        if (err == error.ResultNotKept) break :blk true;
                         std.log.warn("queue: looking for a job failed: {f}", .{db_mod.named(err)});
                         break :blk false;
                     };
@@ -679,6 +762,7 @@ pub const Queue = struct {
         }
         for (threads[0..started]) |t| t.join();
         const trouble = st.trouble.load(.monotonic);
+        if (trouble != @intFromError(error.ResultNotKept)) self.settle(io) catch |err| if (opts.stop_when_empty) return err;
         if (opts.stop_when_empty and trouble != 0) return @errorCast(@errorFromInt(trouble));
         return st.ran.load(.monotonic);
     }
@@ -1353,7 +1437,7 @@ test "a worker that lost its lease can't change the job, and a job that kills it
     try std.testing.expectEqual(@as(i64, 3500), try until(&conn, hangs));
 }
 
-test "how a job ended is written down when the database takes it again, and a worker that can't say so fails" {
+test "how a job ended is written down when the database takes it again, however long that takes" {
     if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
     const T = std.testing;
     T.log_level = .err;
@@ -1362,35 +1446,133 @@ test "how a job ended is written down when the database takes it again, and a wo
     defer conn.deinit();
     var q = Queue.init(T.allocator);
     defer q.deinit();
-    try q.attachDb(&conn);
-    try q.on("counts", struct {
-        fn run(job: *JobContext) !void {
-            try job.progress(50, "half", null);
-            if (job.attempt > 1) return error.RanTwice;
+    var other = Queue.init(T.allocator); // (another worker)
+    defer other.deinit();
+    const Jobs = struct {
+        var ran: usize = 0;
+        var seen: usize = 0;
+        fn fine(_: *JobContext) !void {
+            ran += 1;
         }
-    }.run);
-    running.io = T.io;
-    defer running.io = null;
-    const refuse = "CREATE TRIGGER refuses BEFORE UPDATE ON \"_lyn_jobs\" WHEN NEW.status IN ('completed', 'failed') BEGIN SELECT RAISE(ABORT, 'not now'); END";
-    // For a moment only
-    _ = try q.dispatch("counts", "{}", .{}, 1000);
+        fn bad(_: *JobContext) !void {
+            ran += 1;
+            return error.Broken;
+        }
+        fn heard(_: ?*anyopaque, _: u64, _: u8, _: []const u8) void {
+            seen += 1;
+        }
+        fn row(c: *db_mod.Connection, al: std.mem.Allocator, id: u64) ![]const u8 {
+            const r = try c.query(al, "SELECT status || ' ' || attempts || ' ' || available_at || ' ' || finished_at || ' ' || COALESCE(last_error, '-') || ' ' || progress_msg AS it FROM \"_lyn_jobs\" WHERE id = ?", &.{idParam(id)});
+            return r.rows.items[0].getText("it").?;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]*Queue{ &q, &other }) |x| {
+        try x.attachDb(&conn);
+        try x.on("fine", Jobs.fine);
+        try x.on("bad", Jobs.bad);
+    }
+    q.setProgressListener(Jobs.heard, null);
+    const refuse = "CREATE TRIGGER refuses BEFORE UPDATE ON \"_lyn_jobs\" WHEN NEW.status <> 'running' AND OLD.priority > 0 BEGIN SELECT RAISE(ABORT, 'not now'); END";
     try conn.exec(refuse);
-    const again = try std.Thread.spawn(.{}, struct {
-        fn run(c: *db_mod.Connection) void {
-            sync_mod.sleepMs(250);
+    const ids = [_]u64{
+        try q.dispatch("fine", "{}", .{ .priority = 9 }, 1000),
+        try q.dispatch("bad", "{}", .{ .priority = 8, .max_attempts = 1 }, 1000),
+        try q.dispatch("bad", "{}", .{ .priority = 7 }, 1000),
+        try q.dispatch("fine", "{}", .{ .priority = 6 }, 1000),
+        try q.dispatch("none", "{}", .{ .priority = 5 }, 1000),
+    };
+    for (ids, 1..) |_, n| {
+        try T.expectError(error.ResultNotKept, q.workNext("default", 1000));
+        try T.expectEqual(n, q.unwritten.items.len);
+    }
+    try T.expect(std.mem.indexOf(u8, db_mod.explain(error.ResultNotKept), "how a job ended") != null);
+    try T.expectEqual(@as(usize, 4), Jobs.ran);
+    // The others go on. These don't run again when their leases are over, and those are renewed all the same
+    _ = try q.dispatch("fine", "{}", .{}, 1000);
+    try T.expect(try q.workNext("default", 5000));
+    for (0..3) |_| try T.expect(!try q.workNext("default", 5000));
+    try T.expectEqual(@as(usize, 5), Jobs.ran);
+    q.renewLeases(900_000);
+    try T.expect(!try other.workNext("default", 900_200));
+    // Somebody else has one of them by now, and one is gone: they are nobody's here
+    try T.expectEqual(@as(i64, 1), try conn.execute("UPDATE \"_lyn_jobs\" SET claims = 2 WHERE id = ?", &.{idParam(ids[3])}));
+    try conn.exec("DROP TRIGGER refuses");
+    const before = Jobs.seen;
+    try T.expect(!try q.workNext("default", 1000));
+    try T.expectEqual(@as(usize, 0), q.unwritten.items.len + q.active.items.len);
+    try T.expectEqual(before + 4, Jobs.seen);
+    try T.expectEqualStrings("completed 1 1000 1000 - Completed", try Jobs.row(&conn, a, ids[0]));
+    try T.expectEqualStrings("failed 1 1000 1000 Broken The job failed", try Jobs.row(&conn, a, ids[1]));
+    try T.expectEqualStrings("pending 1 1002 0 Broken Retrying with backoff", try Jobs.row(&conn, a, ids[2]));
+    try T.expectEqualStrings("running 1 1000 0 - Queued", try Jobs.row(&conn, a, ids[3]));
+    try T.expectEqualStrings("failed 1 1000 1000 No handler registered The job failed", try Jobs.row(&conn, a, ids[4]));
+    try T.expectEqual(@as(usize, 5), Jobs.ran);
+    // Another file is in the database's place, and its job with this number and this claim is another one
+    try conn.exec("DELETE FROM \"_lyn_jobs\"; " ++ refuse);
+    const mine = try q.dispatch("fine", "{}", .{ .priority = 1 }, 1000);
+    try T.expectError(error.ResultNotKept, q.workNext("default", 1000));
+    _ = try conn.execute("UPDATE \"_lyn_jobs\" SET name = 'another', reserved_until = 9999 WHERE id = ?", &.{idParam(mine)});
+    try conn.exec("DROP TRIGGER refuses");
+    try T.expect(!try q.workNext("default", 1000));
+    try T.expectEqual(@as(usize, 0), q.unwritten.items.len);
+    try T.expectEqual(@as(usize, 1), q.stats(1000).running);
+}
+
+test "a worker that is to stop waits for the database to take how its jobs ended, and says when it didn't" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const T = std.testing;
+    T.log_level = .err;
+    defer T.log_level = .warn;
+    var conn = try db_mod.Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    defer conn.deinit();
+    var q = Queue.init(std.heap.smp_allocator);
+    defer q.deinit();
+    try q.attachDb(&conn);
+    const Counts = struct {
+        var ran: std.atomic.Value(usize) = .init(0);
+        fn run(_: *JobContext) !void {
+            _ = ran.fetchAdd(1, .monotonic);
+        }
+        fn later(c: *db_mod.Connection, stop: ?*std.atomic.Value(bool)) void {
+            sync_mod.sleepMs(300);
+            if (stop) |s| s.store(true, .release);
+            sync_mod.sleepMs(300);
             c.exec("DROP TRIGGER refuses") catch unreachable;
         }
-    }.run, .{&conn});
-    const did = q.workNext("default", 1000);
-    again.join();
-    try T.expect(try did);
-    try T.expectEqual(@as(usize, 1), q.stats(1000).completed);
-    // For longer than the worker waits
+    };
+    try q.on("counts", Counts.run);
+    running.io = T.io;
+    defer running.io = null;
+    const refuse = "CREATE TRIGGER refuses BEFORE UPDATE ON \"_lyn_jobs\" WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'not now'); END";
+    var stop: std.atomic.Value(bool) = .init(false);
+    // One that runs until there is nothing more, and one that is stopped
+    for ([_]?*std.atomic.Value(bool){ null, &stop }) |s| {
+        errdefer std.debug.print("stopped: {}\n", .{s != null});
+        const from = Counts.ran.load(.monotonic);
+        for (0..3) |_| _ = try q.dispatch("counts", "{}", .{}, 1000);
+        try conn.exec(refuse);
+        const again = try std.Thread.spawn(.{}, Counts.later, .{ &conn, s });
+        const ran = q.runWorker(T.io, .{ .stop_when_empty = s == null, .stop = s, .poll_ms = 10, .threads = 2 });
+        again.join();
+        try T.expectEqual(@as(usize, 3), try ran);
+        try T.expectEqual(from + 3, Counts.ran.load(.monotonic));
+        try T.expectEqual(@as(usize, 0), q.stats(1000).running);
+    }
+    try T.expectEqual(@as(usize, 6), q.stats(1000).completed);
+    // For longer than it waits. The next one writes it down, without running the job again
     q.keep_result_sec = 0;
     _ = try q.dispatch("counts", "{}", .{}, 1000);
     try conn.exec(refuse);
     try T.expectError(error.ResultNotKept, q.runWorker(T.io, .{ .stop_when_empty = true }));
+    try T.expectError(error.ResultNotKept, q.runWorker(T.io, .{ .stop_when_empty = true }));
     try T.expectEqual(@as(usize, 1), q.stats(1000).running);
+    try conn.exec("DROP TRIGGER refuses");
+    try T.expectEqual(@as(usize, 0), try q.runWorker(T.io, .{ .stop_when_empty = true }));
+    try T.expectEqual(@as(usize, 7), Counts.ran.load(.monotonic));
+    try T.expectEqual(@as(usize, 7), q.stats(1000).completed);
     try conn.exec("DROP TABLE \"_lyn_jobs\"");
     try T.expectError(error.SqlPrepareFailed, q.runWorker(T.io, .{ .stop_when_empty = true, .threads = 2 }));
 }
