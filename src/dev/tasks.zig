@@ -384,6 +384,32 @@ test "Run now in a process: its answer, or how it ended without one" {
     f.s.unlockTask(t, &owner);
 }
 
+test "a task whose process goes on for longer than the page waits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    f.init();
+    defer f.deinit();
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = f.arena.allocator();
+    const t = (try f.s.call("task", "* * * * *", Fixture.breaks, null)).noOverlap();
+    try tmp.dir.writeFile(T.io, .{ .sub_path = "wait", .data = "" });
+    try f.shell(try std.fmt.allocPrint(a, "cd '{s}'; while [ -e wait ]; do sleep 0.01; done; echo done >> notes; echo 'lyn-task: {{\"ok\":true,\"status\":\"ran\",\"durationMs\":1}}'", .{try tmp.dir.realPathFileAlloc(T.io, ".", a)}));
+    f.runs.wait_ms = 20;
+    const late = try f.now(t);
+    try T.expect(late.ok and late.status == .running and late.durationMs == null and late.@"error" == null);
+    for (0..2) |_| try T.expectEqual(.skipped, (try f.now(t)).status);
+    try T.expect(f.runs.isGoing(t) and t.running);
+    try T.expectError(error.FileNotFound, tmp.dir.access(T.io, "notes", .{}));
+    try tmp.dir.deleteFile(T.io, "wait");
+    while (f.runs.isGoing(t)) sync.sleepMs(1);
+    try T.expect(!t.running); // the lock that this server held for it
+    f.runs.wait_ms = 30_000;
+    try T.expectEqual(.ran, (try f.now(t)).status);
+    try T.expectEqualStrings("done\ndone\n", try tmp.dir.readFileAlloc(T.io, "notes", a, .limited(100)));
+    try T.expectEqual(@as(usize, 0), f.runs.all.items.len);
+}
+
 test "a process that crashed gives back its own lock in the database, and nobody else's" {
     if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
     if (builtin.os.tag == .windows) return error.SkipZigTest;
