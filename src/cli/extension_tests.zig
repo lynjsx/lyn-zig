@@ -129,7 +129,7 @@ test "one component's file with both extensions is an error that names the two" 
     var arena = std.heap.ArenaAllocator.init(T.allocator);
     defer arena.deinit();
     const Case = struct { []const u8, []const u8, usize };
-    for ([_]Case{ .{ "a/x.lynz", "a/x.lzig", 2 }, .{ "a/x.lzig", "a/X.lynz", 2 }, .{ "a/x.lynz", "b/x.lzig", 0 }, .{ "a/x.lynz", "a/x.lynz.lzig", 0 }, .{ "a/x.lynz", "a/X.lynz", 0 } }) |c| {
+    for ([_]Case{ .{ "a/x.lynz", "a/x.lzig", 2 }, .{ "a/x.lzig", "a/X.lynz", 2 }, .{ "ui/pages/layout.lynz", "ui/pages/layout.lzig", 2 }, .{ "ui/pages/not_found.lzig", "ui/pages/not_found.lynz", 2 }, .{ "ui/pages/[slug].lynz", "ui/pages/[slug].lzig", 2 }, .{ "a/x.lynz", "b/x.lzig", 0 }, .{ "a/x.lynz", "a/x.lynz.lzig", 0 }, .{ "a/x.lynz", "a/X.lynz", 0 } }) |c| {
         errdefer std.debug.print("{s} {s}\n", .{ c[0], c[1] });
         const made = try codegen.generate(arena.allocator(), &.{ .{ .path = c[0], .rel = c[0], .src = "const a = 1;\n" }, .{ .path = c[1], .rel = c[1], .src = "const b = 1;\n" } });
         try T.expectEqual(c[2], made.diagnostics.len);

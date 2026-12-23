@@ -96,3 +96,41 @@ pub const HttpServer = server.HttpServer;
 test {
     std.testing.refAllDecls(@This());
 }
+
+test "every file with tests is run" {
+    const T = std.testing;
+    const run = @import("builtin").test_functions;
+    // Only when all of them were asked for: with a filter, a file whose tests it leaves out isn't in the program
+    if (run.len < 200) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = T.io;
+    var asked: std.ArrayList(u8) = .empty; // what build.zig and the tests that it lists name
+    try asked.appendSlice(a, try std.Io.Dir.cwd().readFileAlloc(io, "build.zig", a, .limited(1 << 20)));
+    var missing: usize = 0;
+    for ([_][]const u8{ "tests", "src" }) |top| {
+        var dir = try std.Io.Dir.cwd().openDir(io, top, .{ .iterate = true });
+        defer dir.close(io);
+        var tested: std.ArrayList([2][]const u8) = .empty;
+        var walker = try dir.walk(a);
+        while (try walker.next(io)) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".zig")) continue;
+            const text = try dir.readFileAlloc(io, e.path, a, .limited(4 << 20));
+            if (top[0] == 't') try asked.appendSlice(a, text);
+            if (std.mem.startsWith(u8, text, "test ") or std.mem.indexOf(u8, text, "\ntest \"") != null) try tested.append(a, .{ try a.dupe(u8, e.path), text });
+        }
+        try T.expect(tested.items.len > 5);
+        for (tested.items) |f| {
+            const found = if (top[0] == 't') std.mem.indexOf(u8, asked.items, try std.fmt.allocPrint(a, "{s}\")", .{f[0]})) != null else for (run) |t| {
+                const module = try a.dupe(u8, f[0][0 .. f[0].len - ".zig".len]);
+                std.mem.replaceScalar(u8, module, std.fs.path.sep, '.');
+                if (std.mem.startsWith(u8, t.name, try std.fmt.allocPrint(a, "{s}.test.", .{module}))) break true;
+            } else false;
+            if (found) continue;
+            missing += 1;
+            std.debug.print("no test of {s}/{s} is run: name it in build.zig, or in a file that is run\n", .{ top, f[0] });
+        }
+    }
+    try T.expectEqual(0, missing);
+}
