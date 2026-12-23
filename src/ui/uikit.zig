@@ -481,6 +481,16 @@ test "a UI bundle can't write outside the components folder or over an existing 
     try T.expectEqual(null, files.kindOf(T.io, try kit.path("elsewhere/Card.lynz")));
 }
 
+test "a path in the sources folder is one below it, not one that only starts with its name" {
+    var cfg: settings.ProjectConfig = .{ .arena = undefined };
+    const Case = struct { []const u8, []const u8, ?[]const u8 };
+    for ([_]Case{ .{ "web", "web/a.lynz", "a.lynz" }, .{ "web/app", "web/app/b/a.lynz", "b/a.lynz" }, .{ "web", "webs/a.lynz", null }, .{ "web", "web/", null }, .{ "web", "web", null }, .{ "web", "w", null }, .{ "web", "", null }, .{ "web", "lib/web/a.lynz", null }, .{ ".", "a.lynz", "a.lynz" } }) |c| {
+        cfg.sources_dir = c[0];
+        errdefer std.debug.print("{s} in {s}\n", .{ c[1], c[0] });
+        if (c[2]) |want| try T.expectEqualStrings(want, inSources(&cfg, c[1]).?) else try T.expectEqual(null, inSources(&cfg, c[1]));
+    }
+}
+
 test "a component that doesn't compile, or needs another, isn't installed; an export says what it needs" {
     var box: Sandbox = undefined;
     const kit = try box.init();
