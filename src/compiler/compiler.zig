@@ -292,7 +292,8 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
 
         if (source[i] == '<' and jsx.looksLikeJsxStart(source, i)) {
             var parser = jsx.JsxParser.init(allocator, source, i, path);
-            const elem = parser.parseElement() catch {
+            const elem = parser.parseElement() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try result.diagnostics.append(allocator, .{
                     .file = path,
                     .line = parser.last_error_loc.line,
@@ -301,6 +302,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
                     .code = "LYNZ001",
                     .message = parser.last_error_msg orelse "Invalid JSX syntax",
                 });
+                if (err == error.TooDeep) break; // (each element inside has too many in it as well)
                 i += 1;
                 continue;
             };

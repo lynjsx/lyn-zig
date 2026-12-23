@@ -157,7 +157,11 @@ pub fn generate(arena: std.mem.Allocator, sources: []const Source) !Result {
     const files = try arena.alloc(FileInfo, sources.len);
     for (sources, 0..) |s, i| files[i] = .{ .source = s };
     var p: Project = .{ .arena = arena, .files = files };
-    for (files) |*f| try skeleton(arena, f);
+    for (files) |*f| if (try skeleton(arena, f)) |el| {
+        // Nothing goes down into this file: its markup would use up the stack
+        try p.diags.append(arena, .{ .file = f.source.path, .line = el.line, .col = el.col, .severity = .err, .code = "LYNZ001", .message = jsx.too_deep });
+        f.* = .{ .source = .{ .path = f.source.path, .rel = f.source.rel, .src = "" } };
+    };
 
     const out = try arena.alloc(GenFile, sources.len);
     for (files, 0..) |*f, i| {
@@ -280,7 +284,8 @@ pub fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
     return list.items;
 }
 
-fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
+/// Finds the file's functions, constants, markup and hooks. Returns where its markup is nested too deeply, if it is.
+fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !?jsx.SourceLoc {
     const src = fi.source.src;
     var i: usize = 0;
     var depth: usize = 0;
@@ -302,9 +307,14 @@ fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
         if (c == '<' and jsx.looksLikeJsxStart(src, i)) {
             var jp = jsx.JsxParser.init(arena, src, i, fi.source.path);
             if (jp.parseElement()) |el| {
+                if (try jsx.tooDeep(arena, src, el)) |deep| return deep;
                 try fi.sites.append(arena, .{ .start = i, .end = el.end_offset, .el = el });
                 i = el.end_offset;
-            } else |_| i += 1; // the compiler reports it (LYNZ001)
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.TooDeep) return jp.last_error_loc;
+                i += 1; // the compiler reports it (LYNZ001)
+            }
             continue;
         }
         if (c == '{') {
@@ -336,6 +346,7 @@ fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
         }
         i += 1;
     }
+    return null;
 }
 
 fn declAt(arena: std.mem.Allocator, fi: *FileInfo, start: usize, open_fn: *?usize) !?usize {
@@ -4352,5 +4363,47 @@ test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
         const r = try generate(a, &.{.{ .path = "p.lynz", .rel = "pages/p.lynz", .src = bad }});
         try std.testing.expect(r.diagnostics.len > 0);
         try std.testing.expectEqualStrings(code_structure, r.diagnostics[0].code);
+    }
+}
+
+/// A page whose markup has `open` and `close` `n` times around a number, each on a line of its own.
+fn nested(a: std.mem.Allocator, state: bool, open: []const u8, close: []const u8, n: usize) ![]const u8 {
+    var src: std.ArrayList(u8) = .empty;
+    try src.print(a, "const lyn = @import(\"lyn\");\npub fn Box(of: lyn.Node) lyn.Node {{ return (<b>{{of}}</b>); }}\npub fn P() lyn.Node {{\n    {s}\n    return (<div>{{(\n", .{if (state) "var n = lyn.state(0);" else "const n = 1;"});
+    for (0..n) |_| try src.print(a, "{s}\n", .{open});
+    try src.appendSlice(a, "0");
+    for (0..n) |_| try src.appendSlice(a, close);
+    try src.appendSlice(a, ")}</div>);\n}\n");
+    return src.items;
+}
+
+test "markup may be nested two hundred deep, with the brackets of its code; more is one error, and never the end of the stack" {
+    const T = std.testing;
+    const Kind = struct { open: []const u8, close: []const u8, state: bool = false, levels: usize = 1 };
+    const ten: [10]u8 = @splat('(');
+    for ([_]Kind{
+        .{ .open = "<p>", .close = "</p>" },
+        .{ .open = "<>", .close = "</>" },
+        .{ .open = "<p>{", .close = "}</p>" },
+        .{ .open = "<Box of={", .close = "} />" },
+        .{ .open = "<p>{if (n > 0)", .close = " else null}</p>", .state = true },
+        .{ .open = "<p>{lyn.map(&[_]i64{ 1, 2 }, (x) =>", .close = ")}</p>", .levels = 2 },
+        .{ .open = "<p onClick={() => n += 1}>{" ++ ten, .close = "))))))))))}</p>", .state = true, .levels = 11 },
+    }) |k| {
+        var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        errdefer std.debug.print("{s}\n", .{k.open});
+        // (the <div> and the bracket around everything are two levels)
+        const most = (jsx.max_depth - 2) / k.levels;
+        for ([_]usize{ most, most + 1, 4000 }) |n| {
+            const r = try genOne(a, try nested(a, k.state, k.open, k.close, n));
+            errdefer std.debug.print("{d} levels: {d} problems\n{s}\n", .{ n, r.diagnostics.len, if (r.diagnostics.len > 0) r.diagnostics[0].message else "" });
+            try T.expectEqual(@as(usize, @intFromBool(n > most)), r.diagnostics.len);
+            if (n == most) continue;
+            try T.expectEqualStrings("LYNZ001", r.diagnostics[0].code);
+            try T.expectEqualStrings(jsx.too_deep, r.diagnostics[0].message);
+            try T.expectEqual(6 + most, r.diagnostics[0].line);
+        }
     }
 }

@@ -85,54 +85,26 @@ const Builder = struct {
         try list.append(self.a, who);
     }
 
-    /// Every component tag of the markup in `src[start..end]`, nested ones included (in `{...}` and attribute values).
-    fn renders(self: *const Builder, fi: usize, start: usize, end: usize, out: *std.ArrayList(Render)) !void {
-        const src = self.scan.sources_owned.items[fi];
-        var i = start;
-        while (i < end) {
-            const c = src[i];
-            if (c == '"' or c == '\'') {
-                i += 1;
-                while (i < end and src[i] != c and src[i] != '\n') i += if (src[i] == '\\') 2 else 1;
-                i += 1;
-                continue;
-            }
-            if (c == '/' and i + 1 < end and src[i + 1] == '/') {
-                while (i < end and src[i] != '\n') i += 1;
-                continue;
-            }
-            if (c == '<' and jsx.looksLikeJsxStart(src, i)) {
-                var p = jsx.JsxParser.init(self.a, src, i, self.scan.files.items[fi].source_path);
-                if (p.parseElement()) |el| {
-                    try self.element(fi, el, out);
-                    i = @max(el.end_offset, i + 1);
-                } else |_| i += 1; // reported by the compiler (LYNZ001)
-                continue;
-            }
-            i += 1;
-        }
+    /// Every component tag of the markup in `it`, nested ones included (in `{...}` and attribute values). `codegen` has
+    /// refused what is nested too deeply for this.
+    fn renders(self: *const Builder, fi: usize, all: jsx.Markup, out: *std.ArrayList(Render)) !void {
+        var it = all;
+        while (try it.next()) |el| try self.element(fi, it, el, out);
     }
 
-    fn element(self: *const Builder, fi: usize, el: *const jsx.JsxElement, out: *std.ArrayList(Render)) anyerror!void {
+    fn element(self: *const Builder, fi: usize, in: jsx.Markup, el: *const jsx.JsxElement, out: *std.ArrayList(Render)) anyerror!void {
         if (el.is_component) {
             var props: std.ArrayList([]const u8) = .empty;
             for (el.attrs.items) |at| try addOnce(self.a, &props, at.name);
             if (el.children.items.len > 0) try addOnce(self.a, &props, "children");
             try out.append(self.a, .{ .component = try self.resolve(fi, el.tag), .tag = el.tag, .props = props.items, .line = el.start_loc.line });
         }
-        for (el.attrs.items) |at| if (at.value == .expr) try self.inExpr(fi, at.value.expr, out);
+        for (el.attrs.items) |at| if (at.value == .expr) try self.renders(fi, in.in(at.value.expr), out);
         for (el.children.items) |ch| switch (ch) {
-            .element => |e| try self.element(fi, e, out),
-            .expr => |x| try self.inExpr(fi, x, out),
+            .element => |e| try self.element(fi, in, e, out),
+            .expr => |x| try self.renders(fi, in.in(x), out),
             .text => {},
         };
-    }
-
-    fn inExpr(self: *const Builder, fi: usize, x: []const u8, out: *std.ArrayList(Render)) !void {
-        const src = self.scan.sources_owned.items[fi];
-        if (x.len == 0 or @intFromPtr(x.ptr) < @intFromPtr(src.ptr) or @intFromPtr(x.ptr) + x.len > @intFromPtr(src.ptr) + src.len) return;
-        const off = @intFromPtr(x.ptr) - @intFromPtr(src.ptr);
-        try self.renders(fi, off, off + x.len, out);
     }
 };
 
@@ -335,7 +307,7 @@ pub fn build(a: std.mem.Allocator, scan: *const project.ProjectScan, bootstrap: 
             }
 
             var rendered: std.ArrayList(Render) = .empty;
-            try b.renders(fi, @min(d.body_start, src.len), @min(d.body_end, src.len), &rendered);
+            try b.renders(fi, .{ .arena = a, .source = src, .pos = @min(d.body_start, src.len), .end = @min(d.body_end, src.len) }, &rendered);
 
             var uses: std.ArrayList(Use) = .empty;
             const meta: ?compiler.FunctionMeta = for (file.functions.items) |f| {
@@ -551,4 +523,33 @@ test "writes to a context variable, and what isn't one" {
     try std.testing.expect(writesVariable("var c = lyn.context(\"k\", .{}); () => c.items[0] = 1", "c"));
     try std.testing.expect(!writesVariable("var n = lyn.context(\"k\", 0); <p>{n == 1}{n >= 2}{an = 3}{x.n = 1}</p>", "n"));
     try std.testing.expect(!writesVariable("const n = lyn.context(\"k\", 0); <p>{n}</p>", "n"));
+}
+
+test "a file whose markup is nested too deeply is one problem, and the rest of the graph is there" {
+    const T = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{ .{ "<i>", "</i>" }, .{ "<i>{", "}</i>" } }) |k| {
+        var tmp = T.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(T.io, "ui/pages");
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "const lyn = @import(\"lyn\");\npub fn Deep() lyn.Node {\n    return (");
+        for (0..5000) |_| try src.appendSlice(a, k[0]);
+        try src.appendSlice(a, "1");
+        for (0..5000) |_| try src.appendSlice(a, k[1]);
+        try src.appendSlice(a, ");\n}\n");
+        try tmp.dir.writeFile(T.io, .{ .sub_path = "ui/pages/deep.lynz", .data = src.items });
+        try tmp.dir.writeFile(T.io, .{ .sub_path = "ui/pages/index.lynz", .data = "const lyn = @import(\"lyn\");\nfn Card() lyn.Node { return (<b>x</b>); }\npub fn Index() lyn.Node {\n    return (<p><Card /></p>);\n}\n" });
+        var scan = try project.ProjectScan.scan(T.allocator, T.io, try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}));
+        defer scan.deinit();
+        errdefer for (scan.diagnostics.items) |d| std.debug.print("{s}:{d}:{d} {s}\n", .{ d.file, d.line, d.col, d.message });
+        try T.expectEqual(@as(usize, 1), scan.diagnostics.items.len);
+        try T.expectEqualStrings(jsx.too_deep, scan.diagnostics.items[0].message);
+        try T.expectEqual(@as(usize, 3), scan.diagnostics.items[0].line);
+        const g = try build(a, &scan, null);
+        try T.expectEqual(@as(usize, 2), g.components.len);
+        try T.expectEqualStrings("pages/index.Card", g.components[1].renders[0].component.?);
+    }
 }
