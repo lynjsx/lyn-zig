@@ -62,6 +62,8 @@ pub const HttpServer = struct {
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// The port actually bound (useful with `port = 0`); 0 until listening.
     bound_port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    /// Connections over the limit that are being told so
+    refused_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     active_streams: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     conns_mu: Mutex = .{},
     conns: ?*Conn = null,
@@ -107,6 +109,14 @@ pub const HttpServer = struct {
             // Bounded number of connection threads (H-06): each may hold a request body in memory.
             if (self.active_connections.fetchAdd(1, .acq_rel) >= self.opts.max_connections) {
                 _ = self.active_connections.fetchSub(1, .acq_rel);
+                // Some of them in a thread that hears the client out, so that it gets the answer (`linger`)
+                if (self.refused_connections.fetchAdd(1, .acq_rel) < max_refused) {
+                    if (std.Thread.spawn(.{}, refuseConnection, .{ self, stream })) |t| {
+                        t.detach();
+                        continue;
+                    } else |_| {}
+                }
+                _ = self.refused_connections.fetchSub(1, .acq_rel);
                 refuseBusy(self.io, stream);
                 continue;
             }
@@ -124,6 +134,21 @@ pub const HttpServer = struct {
     fn handleConnection(self: *HttpServer, stream: std.Io.net.Stream) void {
         defer _ = self.active_connections.fetchSub(1, .acq_rel);
         self.serveStream(stream);
+    }
+
+    const max_refused = 32;
+
+    fn refuseConnection(self: *HttpServer, stream: std.Io.net.Stream) void {
+        defer _ = self.refused_connections.fetchSub(1, .acq_rel);
+        defer stream.close(self.io);
+        var conn: Conn = .{ .server = self, .stream = stream };
+        self.addConn(&conn);
+        defer self.removeConn(&conn);
+        var read_buf: [4 * 1024]u8 = undefined;
+        var write_buf: [256]u8 = undefined;
+        var reader = stream.reader(self.io, &read_buf);
+        var writer = stream.writer(self.io, &write_buf);
+        self.refuse(&conn, &reader.interface, &writer.interface, "503 Service Unavailable");
     }
 
     fn refuseBusy(io: std.Io, stream: std.Io.net.Stream) void {
@@ -174,7 +199,7 @@ pub const HttpServer = struct {
     /// a response being written gets two seconds.
     fn drainConnections(self: *HttpServer) void {
         var waited: usize = 0;
-        while (self.active_connections.load(.acquire) > 0 and waited < 500) : (waited += 1) {
+        while (self.active_connections.load(.acquire) + self.refused_connections.load(.acquire) > 0 and waited < 500) : (waited += 1) {
             if (waited == 0 or waited == 200) {
                 self.conns_mu.lock();
                 defer self.conns_mu.unlock();
@@ -339,11 +364,11 @@ pub const HttpServer = struct {
     }
 
     /// Closing a socket with unread input resets it, and the client may lose the response that says why. So what
-    /// the client is still sending is read for a moment (2 s, 256 KB) first.
+    /// the client is still sending is read for a moment (2 s, 64 MB) first.
     fn linger(self: *HttpServer, conn: *Conn, r: *std.Io.Reader) void {
         conn.startPhase(@min(2000, self.opts.transfer_timeout_ms));
         shutdownSocket(self.io, conn.stream, .send);
-        _ = r.discardShort(256 * 1024) catch {};
+        _ = r.discardShort(64 * 1024 * 1024) catch {};
     }
 };
 
@@ -455,11 +480,21 @@ test "bodies over the limit get 413 before they are read; connections are capped
     const big = try testRoundTrip(io, port, "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10000000\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, big, "HTTP/1.1 413"));
 
-    // With the connection cap reached, a new connection gets 503 straight away. Nothing is sent first: the
-    // server closes without reading, and unread request bytes would turn the close into a reset.
+    // A client that sends all of a big body before it reads gets the answer too
+    const body = try allocator.alloc(u8, 12 * 1024 * 1024);
+    defer allocator.free(body);
+    @memset(body, 'x');
+    const head = "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12582912\r\n\r\n";
+    @memcpy(body[0..head.len], head);
+    try std.testing.expect(std.mem.startsWith(u8, try testRoundTrip(io, port, body, &buf), "HTTP/1.1 413"));
+
+    // With the connection cap reached, a new connection gets 503 straight away
     srv.opts.max_connections = 0;
-    const busy = try testRoundTrip(io, port, "", &buf);
-    try std.testing.expect(std.mem.startsWith(u8, busy, "HTTP/1.1 503"));
+    for ([_][]const u8{ "", body }) |sent| {
+        const busy = try testRoundTrip(io, port, sent, &buf);
+        try std.testing.expect(std.mem.startsWith(u8, busy, "HTTP/1.1 503"));
+    }
+    try std.testing.expect(srv.refused_connections.load(.acquire) <= 2);
 
     srv.stop();
     // Wake the accept loop so it sees the stop flag

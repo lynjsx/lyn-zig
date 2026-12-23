@@ -15,7 +15,7 @@ In this guide you will learn:
 
 ## The Database of a `lynz` Project
 
-`"database": "database/app.sqlite"` in `lyn.json` names it (`DB_PATH` in the environment or `.env` can name another file), and `lyn.db.default()` gives it to server functions, jobs and tasks:
+`"database": "database/app.sqlite"` in `lyn.json` names it (`DB_PATH` in the environment or `.env` can name another file; `sqlite:database/app.sqlite` is the same, and a database that isn't SQLite can't be named here), and `lyn.db.default()` gives it to server functions, jobs and tasks:
 
 ```zig
 const Post = struct { id: i64, title: []const u8, author: []const u8 };
@@ -108,6 +108,8 @@ defer conn.deinit();
 - `sqlite3_busy_timeout(db, 5000)`
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA journal_mode = WAL;` and `PRAGMA synchronous = NORMAL;` (whenever `wal == true` and path is not `":memory:"`).
+
+To put another file in the place of the database while the app runs, copy it beside the old one and then rename it (`cp backup.sqlite database/new.sqlite && mv database/new.sqlite database/app.sqlite`): each process opens the new file at its next use. A copy straight over the file (`cp backup.sqlite database/app.sqlite`) changes it under the app's hands: stop the app for that.
 
 > Building freestanding without C/SQLite? Pass `zig build -Dsqlite=false`. Calling `openSqlite` in that mode returns `error.SqliteDisabled` cleanly.
 

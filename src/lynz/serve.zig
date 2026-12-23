@@ -3,6 +3,8 @@
 //! an `App` with Studio, the Admin Console, live channels and HMR, the project's `//lyn:` directives, and the
 //! project's own setup (`"bootstrap"` in lyn.json, see docs/projects.md).
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
+const settings_mod = @import("../compiler/settings.zig");
 const lynz = @import("lynz.zig");
 const app_mod = @import("../http/app.zig");
 const server_mod = @import("../http/server.zig");
@@ -89,6 +91,7 @@ pub const Setup = struct {
             // The roles that the setup makes from here on are saved once the database is back (`Host.readRoles`)
             self.host.roles_from = self.permissions.count();
         }
+        try self.permissions.record();
         self.auth.users = table;
         self.app.authenticate = users_mod.authenticate;
         self.app.authenticate_ctx = self.auth;
@@ -491,13 +494,18 @@ fn lookupEnv(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env, 
     return env.get(key);
 }
 
-/// The file of the app's database, in a folder that is there: `DB_PATH`, or else what lyn.json says. Null for none.
-pub fn databaseFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const project.ProjectConfig, env_path: ?[]const u8) !?[]const u8 {
-    const given = cfg.databasePath(env_path) orelse return null;
+/// The file of the app's database, in a folder that is there: `DB_PATH`, or else what lyn.json says. Null for none,
+/// and `error.NotSqlite`, which `out` was told about, for another kind of database.
+pub fn databaseFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const project.ProjectConfig, env_path: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    const named = cfg.databasePath(env_path) orelse return null;
+    const given = settings_mod.sqlitePath(named) catch |err| {
+        try out.print("{s}\n", .{try settings_mod.notSqlite(a, named)});
+        return err;
+    };
     if (std.mem.startsWith(u8, given, ":memory:") or std.mem.startsWith(u8, given, "file:")) return given;
     const path = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(a, &.{ dir, given });
     // (a new project has no database/ yet, and SQLite makes the file but not its folder)
-    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    if (std.fs.path.dirname(path)) |d| files_mod.makeFolder(io, d, .default_dir) catch {};
     return path;
 }
 
@@ -759,10 +767,11 @@ pub const Host = struct {
         if (self.set_up.load(.acquire)) try self.readRoles(conn);
     }
 
-    /// (The roles are read again by themselves: `Permissions.refresh`.)
+    /// (The new file's roles are read by themselves: `Permissions.refresh`.)
     fn isReplaced(raw: ?*anyopaque, conn: *db_mod.Connection) anyerror!void {
         const self: *Host = @ptrCast(@alignCast(raw.?));
         try self.makeTables(conn);
+        try self.perms.giveAgain();
     }
 
     /// What the Console changed stays, on top of what the setup has just said.
@@ -919,7 +928,7 @@ pub const Host = struct {
         if (!try self.joinSplit(opts.service orelse running.setting("LYN_SERVICE"), out)) return false;
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
-        if (db_mod.sqlite_enabled) if (try databaseFile(scan.config.arena.allocator(), io, self.dir, &scan.config, self.envValue(opts.environ, "DB_PATH"))) |path| {
+        if (db_mod.sqlite_enabled) if (databaseFile(scan.config.arena.allocator(), io, self.dir, &scan.config, self.envValue(opts.environ, "DB_PATH"), out) catch |err| if (err == error.NotSqlite) return false else return err) |path| {
             if (!try self.openOwnDb(path, opts, out)) return false;
         };
 
@@ -946,6 +955,7 @@ pub const Host = struct {
                 return false;
             };
         }
+        self.perms.endRecord();
         if (self.db) |conn| {
             self.roles_to = self.perms.count();
             self.set_up.store(true, .release);
@@ -963,7 +973,15 @@ pub const Host = struct {
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
         // The others still run
         try self.scheduler.tellBroken(out);
+        try self.tellUnknownMiddlewares(out);
         return true;
+    }
+
+    /// The compiler can't know the names: the setup defines them.
+    fn tellUnknownMiddlewares(self: *Host, out: *std.Io.Writer) !void {
+        for (self.scan.files.items) |f| for (f.functions.items) |x| for (x.directives.middlewares.items) |name| {
+            if (!self.app.named.knows(name)) try out.print("warning: {s}:{d} names the middleware \"{s}\", which the app's setup doesn't define (s.app.defineMiddleware): each request there fails\n", .{ f.source_path, x.line, name });
+        };
     }
 
     /// `--service` and `LYN_SPLIT_SERVICES`: this process is one of several (docs/microservices.md).
@@ -1104,6 +1122,11 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
         h.scheduler.finish(h.io);
         runJobsInMemory(h);
         try out.print("Ran {d} task(s) due this minute.\n", .{n});
+        // (also when nothing was due: the next one would fail)
+        h.people.reach() catch |err| {
+            try out.print("the database can't be used: {s}\n", .{db_mod.explain(err)});
+            return 1;
+        };
         const failed = h.scheduler.failures.load(.monotonic);
         if (failed > 0) try out.print("{d} failed: the log says why.\n", .{failed});
         return if (failed > 0) 1 else 0;

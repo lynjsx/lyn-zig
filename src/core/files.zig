@@ -3,10 +3,29 @@ const std = @import("std");
 
 const cwd = std.Io.Dir.cwd;
 
+/// Makes a folder and those above it. One that is there through a link is there: releases share a folder like that, and
+/// `createDirPath` says `NotDir` to it.
+pub fn makeFolder(io: std.Io, path: []const u8, rights: std.Io.File.Permissions) !void {
+    if (isFolder(io, path)) return;
+    if (std.fs.path.dirname(path)) |above| try makeFolder(io, above, rights);
+    cwd().createDir(io, path, rights) catch |err| if (err != error.PathAlreadyExists or !isFolder(io, path)) return err;
+}
+
+fn isFolder(io: std.Io, path: []const u8) bool {
+    const s = cwd().statFile(io, path, .{}) catch return false;
+    return s.kind == .directory;
+}
+
+/// The folder that this file belongs in.
+pub fn makeFolderOf(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |d| try makeFolder(io, d, .default_dir);
+}
+
 /// Writes the file, over the one that is there. (What is there is replaced, also when it is a link: nothing is written
 /// where it leads.)
 pub fn replace(io: std.Io, path: []const u8, text: []const u8) !void {
-    var f = try cwd().createFileAtomic(io, path, .{ .replace = true, .make_path = true });
+    try makeFolderOf(io, path);
+    var f = try cwd().createFileAtomic(io, path, .{ .replace = true });
     defer f.deinit(io);
     try f.file.writeStreamingAll(io, text);
     try f.replace(io);
@@ -14,7 +33,8 @@ pub fn replace(io: std.Io, path: []const u8, text: []const u8) !void {
 
 /// Writes a file that isn't there yet. `error.PathAlreadyExists` when it is, also as a link to nothing.
 pub fn create(io: std.Io, path: []const u8, text: []const u8) !void {
-    var f = try cwd().createFileAtomic(io, path, .{ .make_path = true });
+    try makeFolderOf(io, path);
+    var f = try cwd().createFileAtomic(io, path, .{});
     defer f.deinit(io);
     try f.file.writeStreamingAll(io, text);
     try f.link(io);
@@ -36,7 +56,7 @@ pub const Lock = struct {
     file: ?std.Io.File,
 
     pub fn take(io: std.Io, path: []const u8) !Lock {
-        if (std.fs.path.dirname(path)) |d| try cwd().createDirPath(io, d);
+        try makeFolderOf(io, path);
         const f = try cwd().createFile(io, path, .{ .truncate = false });
         errdefer f.close(io);
         f.lock(io, .exclusive) catch |err| switch (err) {
@@ -54,6 +74,39 @@ pub const Lock = struct {
 };
 
 const T = std.testing;
+
+test "a folder that is a link to one is there already" {
+    const io = T.io;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const dir = try std.fmt.allocPrint(arena.allocator(), ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try tmp.dir.createDir(io, "shared", .default_dir);
+    try tmp.dir.symLink(io, "shared", "cache", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "gone", "broken", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const at = struct {
+        fn f(a: std.mem.Allocator, d: []const u8, name: []const u8) ![]u8 {
+            return std.fs.path.join(a, &.{ d, name });
+        }
+    }.f;
+    const a = arena.allocator();
+    for (0..2) |_| {
+        var lock = try Lock.take(io, try at(a, dir, "cache/lock"));
+        lock.release(io);
+        try makeFolder(io, try at(a, dir, "cache"), .default_dir);
+        try makeFolder(io, try at(a, dir, "cache/app/gen"), .default_dir);
+        try replace(io, try at(a, dir, "cache/other/x.txt"), "x");
+    }
+    try create(io, try at(a, dir, "cache/new/y.txt"), "y");
+    _ = try tmp.dir.statFile(io, "shared/app/gen", .{});
+    _ = try tmp.dir.statFile(io, "shared/new/y.txt", .{});
+    for ([_][]const u8{ "broken/x", "file", "file/x" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        if (makeFolder(io, try at(a, dir, bad), .default_dir)) |_| return error.WasMade else |_| {}
+    }
+}
 
 test "a file is written as a whole, and never through a link" {
     const io = T.io;

@@ -214,6 +214,51 @@ pub const ProjectConfig = struct {
     }
 };
 
+/// What a database is called when it isn't a SQLite file: `postgres` of `postgres://...`. Null for a file. (One letter and
+/// a colon is a disk of Windows. A file with a colon in its name is written as `./a:b`.)
+fn otherDatabase(given: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, given, ':') orelse return null;
+    if (colon < 2 or std.ascii.eqlIgnoreCase(given[0..colon], "sqlite") or std.mem.eql(u8, given[0..colon], "file")) return null;
+    for (given[0..colon]) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "+-.", c) == null) return null;
+    return given[0..colon];
+}
+
+/// The path that names a SQLite file, `:memory:` or a `file:` address, also when it is written as other tools do
+/// (`sqlite:database/app.sqlite`, `sqlite:///srv/app.sqlite`). An error for a database that isn't SQLite.
+pub fn sqlitePath(given: []const u8) error{NotSqlite}![]const u8 {
+    if (otherDatabase(given) != null) return error.NotSqlite;
+    if (given.len < 7 or !std.ascii.eqlIgnoreCase(given[0..7], "sqlite:")) return given;
+    const rest = given[7..];
+    const path = if (std.mem.startsWith(u8, rest, "//")) rest[2..] else rest;
+    return if (path.len > 0) path else error.NotSqlite;
+}
+
+/// Why that is an error. Without the address, which can have a password in it.
+pub fn notSqlite(a: std.mem.Allocator, given: []const u8) ![]const u8 {
+    const what = otherDatabase(given) orelse return "\"sqlite:\" names no file: write the path of the database, such as database/app.sqlite";
+    return std.fmt.allocPrint(a, "The app's database is a SQLite file, and DB_PATH or lyn.json's \"database\" names a {s}: address. Write a path such as database/app.sqlite, and open another database in the app's setup (s.useDb)", .{what});
+}
+
+test "a database is a file, however it is written, and nothing else" {
+    for ([_][2][]const u8{
+        .{ "database/app.sqlite", "database/app.sqlite" }, .{ "sqlite:database/app.sqlite", "database/app.sqlite" },            .{ "sqlite:///srv/app.sqlite", "/srv/app.sqlite" },
+        .{ "sqlite:/srv/app.sqlite", "/srv/app.sqlite" },  .{ "SQLite::memory:", ":memory:" },                                  .{ "sqlite://:memory:", ":memory:" },
+        .{ ":memory:", ":memory:" },                       .{ "file:x?mode=memory", "file:x?mode=memory" },                     .{ "C:\\data\\app.sqlite", "C:\\data\\app.sqlite" },
+        .{ "./a:b.sqlite", "./a:b.sqlite" },               .{ "data/2026-12-24 10:00.sqlite", "data/2026-12-24 10:00.sqlite" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try T.expectEqualStrings(c[1], try sqlitePath(c[0]));
+    }
+    for ([_][]const u8{ "postgres://app:pw@db.example/shop", "pgsql:host=db", "mysql:dbname=x", "sqlite:", "sqlite://", "libsql://db.example" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try T.expectError(error.NotSqlite, sqlitePath(bad));
+        var arena = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena.deinit();
+        const said = try notSqlite(arena.allocator(), bad);
+        try T.expect(std.mem.indexOf(u8, said, "pw") == null and std.mem.indexOf(u8, said, "db.example") == null);
+    }
+}
+
 fn hasSql(a: std.mem.Allocator, io: std.Io, root: []const u8, dir: []const u8) !bool {
     var d = std.Io.Dir.cwd().openDir(io, try std.fs.path.join(a, &.{ root, dir }), .{ .iterate = true }) catch return false;
     defer d.close(io);

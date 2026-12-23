@@ -1,6 +1,7 @@
 //! `lynz make:model`, `make:migration`, `make:crud`, `make:job` and `make:mail`: files that work as they are written,
 //! and the lines in the app's setup (`"bootstrap"` in lyn.json) that make them part of the app.
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
 const project = @import("../compiler/project.zig");
 const crud = @import("../ui/crud.zig");
 const uikit = @import("../ui/uikit.zig");
@@ -61,7 +62,7 @@ const Make = struct {
             try self.out.print("{s} exists: not changed (--force overwrites it)\n", .{rel});
             return false;
         } else |_| {};
-        if (std.fs.path.dirname(full)) |d| try std.Io.Dir.cwd().createDirPath(self.io, d);
+        if (std.fs.path.dirname(full)) |d| try files_mod.makeFolder(self.io, d, .default_dir);
         try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = full, .data = text });
         try self.out.print("Created {s}\n", .{rel});
         return true;
@@ -75,7 +76,7 @@ const Make = struct {
         const rel = boot_file;
         if (try self.read(rel) == null) {
             const full = try self.path(rel);
-            try std.Io.Dir.cwd().createDirPath(self.io, std.fs.path.dirname(full).?);
+            try files_mod.makeFolder(self.io, std.fs.path.dirname(full).?, .default_dir);
             try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = full, .data = setup_template });
             try self.out.print("Created {s}\n", .{rel});
         }

@@ -19,7 +19,7 @@ Honest engineering documentation tells you clearly what a framework does well **
 - **Current Limit**:
   - **SQLite3** runs natively out of the box via direct C ABI declarations (`src/db/db.zig`, linked via `-Dsqlite=true` default).
   - **PostgreSQL, MySQL, and SQL Server (`sqlsrv`)** are supported in the **SQL Dialect & QueryBuilder layer** (correct identifier quoting `"col"` / `` `col` `` / `[col]`, parameter placeholders `$1` / `?` / `@p1`, and `FOR UPDATE`), while direct pure-Zig TCP wire-protocol drivers for Postgres and MySQL are planned as optional future modules.
-- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. The processes of one app (`--split`, `queue:work`, replicas) share one database file, so they must run on the same machine. `CACHE_STORE=redis` and `S3Disk` work across machines; jobs, sessions, schedules and live channels don't, until there is a driver for a database server.
+- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. The processes of one app (`--split`, `queue:work`, replicas) share one database file, so they must run on the same machine. A role, group or permission that one of them changes counts in the others at the next check, at most about two seconds later. `CACHE_STORE=redis` and `S3Disk` work across machines; jobs, sessions, schedules and live channels don't, until there is a driver for a database server.
 
 ---
 

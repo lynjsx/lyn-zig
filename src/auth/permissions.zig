@@ -76,6 +76,9 @@ pub const Permissions = struct {
     /// What the app's code made before there was a database. The database doesn't have it, so it stays when the rest is
     /// read again.
     base: ?*Permissions = null,
+    /// What the app's setup saved in the database: another file that is put in its place gets it too (`giveAgain`).
+    given: ?*Permissions = null,
+    recording: bool = false,
     /// The roles, groups and assignments are the database's: they are read again when they have changed there.
     follows: bool = false,
     seen: db_mod.Connection.Version = .{},
@@ -116,10 +119,10 @@ pub const Permissions = struct {
         }
         self.user_roles.deinit(self.allocator);
 
-        if (self.base) |b| {
+        inline for (.{ self.base, self.given }) |other| if (other) |b| {
             b.deinit();
             self.allocator.destroy(b);
-        }
+        };
         if (self.grant_override) |*ov| {
             for (ov.items) |k| self.allocator.free(k);
             ov.deinit(self.allocator);
@@ -271,6 +274,34 @@ pub const Permissions = struct {
         for (members.rows.items) |*m| self.keepInGroup("member_ids", text(m, "group_id"), text(m, "user_id")) catch |err| if (err != error.GroupNotFound) return err;
         for (user_roles.rows.items) |*u| if (self.hasRole(text(u, "role_id"))) try self.keepUserRole(text(u, "user_id"), text(u, "role_id"));
         for (customs.rows.items) |*c| if (!self.isDefined(text(c, "perm_key"))) try self.keepDef(text(c, "perm_key"), text(c, "label"), text(c, "category"), text(c, "description"), "custom");
+    }
+
+    /// From here on the app's setup says what must be in the database at each start, up to `endRecord`.
+    pub fn record(self: *Permissions) !void {
+        if (self.given == null) {
+            const g = try self.allocator.create(Permissions);
+            g.* = .init(self.allocator);
+            self.given = g;
+        }
+        self.recording = true;
+    }
+
+    pub fn endRecord(self: *Permissions) void {
+        self.recording = false;
+    }
+
+    fn noted(self: *Permissions) ?*Permissions {
+        return if (self.recording) self.given else null;
+    }
+
+    /// The database is another file now: what the setup saved goes there too, as it would after a restart.
+    pub fn giveAgain(self: *Permissions) !void {
+        const g = self.given orelse return;
+        if (g.roles.count() + g.groups.count() + g.user_roles.count() == 0) return;
+        self.tables_ready = false;
+        for (g.roles.values()) |*r| try self.saveRole(r.id, r.name, r.description, r.permissions.items);
+        for (g.groups.values()) |*x| try self.saveUserGroup(x.id, x.name, x.description, x.role_ids.items, x.member_ids.items);
+        for (g.user_roles.keys(), g.user_roles.values()) |uid, list| for (list.items) |rid| try self.assignRoleToUser(uid, rid);
     }
 
     /// How many roles and groups there are, in the order they were made.
@@ -479,6 +510,7 @@ pub const Permissions = struct {
             try conn.commit();
         }
         if (self.base) |b| if (b.hasRole(id)) try b.keepRole(id, name, description, perm_keys);
+        if (self.noted()) |g| try g.keepRole(id, name, description, perm_keys);
         try self.keepRole(id, name, description, perm_keys);
     }
 
@@ -564,7 +596,7 @@ pub const Permissions = struct {
             _ = try conn.execute("DELETE FROM " ++ TABLE_ROLES ++ " WHERE id = ?", &.{.{ .text = id }});
             try conn.commit();
         }
-        if (self.base) |b| try b.deleteRole(id);
+        for ([_]?*Permissions{ self.base, self.noted() }) |other| if (other) |b| try b.deleteRole(id);
         self.lock();
         defer self.unlock();
         // Its assignments go too: a role created later under the same id must not come with the old members
@@ -586,7 +618,7 @@ pub const Permissions = struct {
             try storeList(conn, TABLE_ROLE_PERMISSIONS, "role_id", "perm_key", role_id, perm_keys);
             try conn.commit();
         }
-        if (self.base) |b| if (b.hasRole(role_id)) try b.setRolePermissions(role_id, perm_keys);
+        for ([_]?*Permissions{ self.base, self.noted() }) |other| if (other) |b| if (b.hasRole(role_id)) try b.setRolePermissions(role_id, perm_keys);
         self.lock();
         defer self.unlock();
         const role = self.roles.getPtr(role_id) orelse return error.RoleNotFound;
@@ -611,6 +643,7 @@ pub const Permissions = struct {
             try conn.commit();
         }
         if (self.base) |b| if (b.hasGroup(id)) try b.keepGroup(id, name, description, role_ids, member_ids);
+        if (self.noted()) |g| try g.keepGroup(id, name, description, role_ids, member_ids);
         try self.keepGroup(id, name, description, role_ids, member_ids);
     }
 
@@ -657,7 +690,9 @@ pub const Permissions = struct {
             _ = try conn.execute("DELETE FROM " ++ TABLE_GROUPS ++ " WHERE id = ?", &.{.{ .text = id }});
             try conn.commit();
         }
-        if (self.base) |b| _ = try b.deleteUserGroup(id);
+        for ([_]?*Permissions{ self.base, self.noted() }) |other| if (other) |b| {
+            _ = try b.deleteUserGroup(id);
+        };
         self.lock();
         defer self.unlock();
         const kv = self.groups.fetchOrderedRemove(id) orelse return false;
@@ -687,7 +722,7 @@ pub const Permissions = struct {
             try storeList(conn, table, "group_id", column, group_id, ids);
             try conn.commit();
         }
-        if (self.base) |b| if (b.hasGroup(group_id)) try b.setGroupList(which, group_id, ids);
+        for ([_]?*Permissions{ self.base, self.noted() }) |other| if (other) |b| if (b.hasGroup(group_id)) try b.setGroupList(which, group_id, ids);
         self.lock();
         defer self.unlock();
         const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
@@ -716,6 +751,7 @@ pub const Permissions = struct {
             const table, const column = comptime of(which);
             try storePair(conn, table, "group_id, " ++ column, group_id, id);
         }
+        if (self.noted()) |g| if (g.hasGroup(group_id)) try g.keepInGroup(which, group_id, id);
         try self.keepInGroup(which, group_id, id);
     }
 
@@ -731,6 +767,7 @@ pub const Permissions = struct {
             try self.ensureTables();
             try storePair(conn, TABLE_USER_ROLES, "user_id, role_id", user_id, role_id);
         }
+        if (self.noted()) |g| try g.keepUserRole(user_id, role_id);
         try self.keepUserRole(user_id, role_id);
     }
 
@@ -755,7 +792,7 @@ pub const Permissions = struct {
             try self.ensureTables();
             _ = try conn.execute("DELETE FROM " ++ TABLE_USER_ROLES ++ " WHERE user_id = ? AND role_id = ?", &.{ .{ .text = user_id }, .{ .text = role_id } });
         }
-        if (self.base) |b| try b.removeRoleFromUser(user_id, role_id);
+        for ([_]?*Permissions{ self.base, self.noted() }) |other| if (other) |b| try b.removeRoleFromUser(user_id, role_id);
         self.lock();
         defer self.unlock();
         if (self.user_roles.getPtr(user_id)) |list| removeStr(self.allocator, list, role_id);
@@ -1417,4 +1454,46 @@ test "roles that can't be read are nobody's, until they can be read again" {
     try conn.exec("ALTER TABLE lyn_user_roles RENAME COLUMN other TO user_id");
     try T.expect(p.allowed("7", "cards.view") and p.holds("5", "x"));
     try T.expectEqual(said, p.said_at.load(.monotonic));
+}
+
+test "another file in the database's place gets what the setup saved, and not what came later" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    var p = Permissions.init(T.allocator);
+    defer p.deinit();
+    try p.giveAgain(); // (nothing to give)
+    try p.saveRole("first", "First", "", &.{"a"});
+    try p.attachDb(&conn);
+    try p.loadDb();
+    try p.record();
+    try p.saveRole("editor", "Editor", "", &.{"x"});
+    try p.setRolePermissions("editor", &.{"cards.edit"});
+    try p.saveRole("gone", "Gone", "", &.{"x"});
+    try p.saveUserGroup("staff", "Staff", "", null, &.{"1"});
+    try p.assignRoleToGroup("staff", "gone");
+    try p.assignRoleToGroup("staff", "editor");
+    try p.addUserToGroup("staff", "2");
+    try p.saveUserGroup("old", "Old", "", null, null);
+    try T.expect(try p.deleteUserGroup("old"));
+    try p.deleteRole("gone");
+    for ([_][]const u8{ "3", "4" }) |x| try p.assignRoleToUser(x, "editor");
+    try p.removeRoleFromUser("4", "editor");
+    p.endRecord();
+    try p.saveRole("later", "Later", "", &.{"*"});
+    try p.setRolePermissions("editor", &.{"*"});
+    try p.assignRoleToUser("5", "later");
+
+    var new = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer new.deinit();
+    p.db = &new;
+    try p.giveAgain();
+    try p.giveAgain(); // (a second time changes nothing)
+    var there = Permissions.init(T.allocator);
+    defer there.deinit();
+    try there.keepIn(&new);
+    try T.expectEqual(Permissions.Count{ .roles = 1, .groups = 1 }, there.count());
+    for ([_][]const u8{ "1", "2", "3" }) |x| try T.expect(there.holds(x, "cards.edit") and !there.holds(x, "cards.other"));
+    for ([_][]const u8{ "4", "5" }) |x| try T.expect(!there.holds(x, "cards.edit"));
 }

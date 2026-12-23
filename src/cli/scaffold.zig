@@ -1,5 +1,6 @@
 //! `lynz new`: an app with the folders and the lyn.json that every port of Lyn has (docs/project-structure.md).
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
 const make = @import("make.zig");
 const source_file = @import("../compiler/source_file.zig");
 
@@ -509,7 +510,7 @@ fn quoted(a: std.mem.Allocator, path: []const u8) ![]const u8 {
 
 fn write(a: std.mem.Allocator, io: std.Io, dir: []const u8, f: File) !void {
     const full = try std.fs.path.join(a, &.{ dir, f.path });
-    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(full).?);
+    try files_mod.makeFolderOf(io, full);
     // .env holds the project's secret: for its owner only
     const secret = std.mem.eql(u8, f.path, ".env");
     try std.Io.Dir.cwd().writeFile(io, .{

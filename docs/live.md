@@ -9,7 +9,7 @@ In this guide you will learn:
 1. How `lyn.live("orders", openOrderCount())` and `lyn.liveChannel("job:42", init)` subscribe components to live updates in `.lynz`.
 2. How `LiveHub` enforces **deny-by-default channel authorization** (`channel(pattern, guard, ctx)`).
 3. How `LiveHub.watch(table)` + `LiveHub.bindDb(&conn)` automatically notify browsers whenever SQLite rows change — at both table (`orders`) and row (`orders:42`) granularity.
-4. How `GET /_lyn/live` saves bandwidth with deterministic **ETag `304 Not Modified`** and supports native **Server-Sent Events (`&stream=1`)**.
+4. How `GET /_lyn/live` saves bandwidth with deterministic **ETag `304 Not Modified`** and can answer in the form of **Server-Sent Events** (`&stream=1`): one answer with what changed, which ends. A browser asks again; it is no connection that stays open.
 5. How to decouple backend logic with `EventBus` and push custom SSE event streams via `BroadcastHub` (`/_lyn/events`), which is also **deny-by-default**.
 
 ### Plain-English Mental Model: Versioned Channels + ETag 304 + SSE

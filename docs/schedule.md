@@ -35,7 +35,10 @@ Supported field syntax in `src/schedule/schedule.zig`:
 | Step `*/N` | `*/15 * * * *` | Runs every 15 minutes (`0, 15, 30, 45`). |
 | Range `A-B` | `0 9 * * 1-5` | Runs at 09:00 Monday through Friday. |
 | Stepped range `A-B/N` | `0 8-18/2 * * 1-5` | Runs at 08:00, 10:00, 12:00, 14:00, 16:00, 18:00 on weekdays. |
+| From `A` to the end `A/N` | `5/15 * * * *` | Runs at `:05`, `:20`, `:35` and `:50`. |
 | Comma list `A,B,C` | `0,30 * * * *` | Runs at `:00` and `:30` of every hour. |
+
+With both a day of the month and a weekday, either is enough, as in cron: `0 0 1 * 1` runs on the first of the month and on every Monday. When one of them begins with `*`, both must hold.
 
 ---
 
@@ -67,7 +70,7 @@ fn digest(_: ?*anyopaque) !void {
 ```bash
 lynz schedule:list             # the tasks and their rules
 lynz schedule:work             # runs them every minute, until Ctrl-C
-lynz schedule:run              # once: what is due this minute (for a system crontab)
+lynz schedule:run              # once: what is due this minute (for a system crontab); ends with 1 when a task fails
 lynz schedule:run digest       # one task, now
 ```
 

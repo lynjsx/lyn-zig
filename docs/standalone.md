@@ -150,7 +150,8 @@ pub fn main(init: std.process.Init) !void {
     try env.loadFile(io, ".env");
 
     // Production is explicit: LYN_ENV or APP_ENV set to "production" (or "prod"), read from the
-    // process environment first, then from .env. Anything else (or nothing) means development.
+    // process environment first, then from .env. Without either, or with `local`, `development` or `test`, it is
+    // development; any other name counts as production.
     const mode = lyn.cli.ServeMode.resolve(init.environ_map, &env);
     // In production, refuse to start without an APP_KEY of at least 32 bytes
     mode.check() catch {
@@ -289,7 +290,9 @@ Studio, `/_lyn/hmr` and the admin dev login are local development tools: in deve
 
 ## Step 4: Production Mode for `lynz serve` (`LYN_ENV=production`)
 
-`lynz serve` runs in **development mode** unless you say otherwise. To switch it to **production mode**, set `LYN_ENV` (or `APP_ENV`) to `production` (or `prod`), either in the process environment or in the project's `.env` file. A value in the process environment wins over `.env`.
+`lynz serve` runs in **development mode** unless you say otherwise. To switch it to **production mode**, set `LYN_ENV` (or `APP_ENV`) to `production` (or `prod`), either in the process environment or in the project's `.env` file. A value in the process environment wins over `.env`. `local`, `development`, `dev`, `test` and `testing` are development, and so is nothing at all. Any other name (`staging`, or a typing error) counts as production, and the start says so. When both names are set, one that means production is enough.
+
+An `.env` that is there and can't be read (no right to it, a folder, more than 1 MB, UTF-16) ends the start: it may be what says `production`. A line of it that isn't UTF-8 text makes the app run as in production, and the start names the line.
 
 ```bash
 export LYN_ENV=production
@@ -476,6 +479,22 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **The rule `url`** wants a host and refuses spaces and line breaks, where `http://` at the start was enough. The rule `int` refuses `1_000`. | Trim what is pasted before you validate it. |
 | **A page over its `//lyn:ratelimit`** answers `429` in words. It was JSON before. Endpoints and requests that ask for JSON get JSON as before. | Nothing. |
 | **A second file extension.** Source files may end in `.lzig` as well as `.lynz`, and [mean the same](project-structure.md#file-extensions). | Nothing. A `.lzig` file that lay in the source folder without being read is part of the app now. |
+| **An unknown name in `LYN_ENV` or `APP_ENV` is production**, where it was development: `staging`, `live`, `prodution`. So is `APP_ENV=production` beside a `LYN_ENV` that says something else. A warning names it. | Where you develop, write `local`, `development` or `test`, or nothing. |
+| **`.env` is read as other tools read it.** `APP_ENV="production" # live`, a comment after a tab and a byte order mark at the start gave a wrong value, so the app could start in development. One that is there and can't be read ends the start; `Env.loadFile` returns `error.EnvUnreadable`. | A value with ` #` in it needs quotes, as before. |
+| **`DB_PATH` may be `sqlite:database/app.sqlite`**, as other tools write it. Another database's address (`postgres://...`) ends the start; it made folders with that name before. | Open another database in the setup, with `s.useDb`. |
+| **Roles, groups and permissions that another process changes** count at the next check, at most about two seconds later. A process read them once, when it started. What the setup gives in code stays. | Nothing. |
+| **A database file that is replaced while the app runs** (`mv new.sqlite database/app.sqlite`) is opened at the next use. The app went on with the file that was gone, and what it wrote was lost. While the file is away, each use is an error. | Nothing. |
+| **After SQLite has ended a transaction by itself**, each statement up to `commit` or `rollback` is `error.TransactionEnded`. They were kept one by one before. | Nothing, if you roll back on an error. |
+| **A day of the month and a weekday in one schedule**: either is enough, as in cron. `0 0 1 * 1` is the first and every Monday; it was a first that is a Monday. `5/15` is from 5 to the end; it was minute 5 only. Numbers are digits only. | Look at schedules that name both days. For a first that is a Monday, let the task look at the date. |
+| **A job that is done is written down when the database takes it again**, for up to 30 seconds. It ran twice when the database refused once. `Queue.keep_result_sec` is the time. | Nothing. |
+| **Of a job that failed, a page reads "The job failed"**, in development too. The reason is in Studio, in `lynz queue:failed` and in the log. | Code that compares the text (`Failed`, `Dead-lettered after max retries`) should look at `.status`. |
+| **`lynz schedule:run` ends with 1 when a task failed**, and `lynz queue:work --stop-when-empty` when the database couldn't be asked. `--threads` refuses what isn't a number. | A crontab or a deploy script sees the failure now. |
+| **While the app's accounts can't be read, nobody comes in to the Admin Console** by them, the developer at this computer included: a `403` page, and `503` from its API. `LYN_ADMIN_PASSWORD`, `guard` and `authenticate` go on. | Nothing. |
+| **`lyn.auth.logout` is an error when the session couldn't be ended**, and the visitor stays signed in. It said nothing before. `AuthManager.endSession` is `destroySession` with that error. | Nothing, if you call it with `try`. |
+| **`LYNZ011` finds more**: guards that only look like one (`//lyn-auth admin`, `// @lyn:auth`), a `type=`, `order=` or `danger=` of `//lyn:admin` with a wrong value, a method that doesn't exist, `//lyn:ratelimit` without numbers and `//lyn:service` without a name. | Run `lynz check` and follow the messages. |
+| **`make:crud` for a table that is there** leaves out columns that hold secrets (`password_hash`, `remember_token`, `api_key`) or rights (`role`, `is_admin`, `permissions`), and a field that is empty stays `NULL`. A comment in the page names what is left out. Name columns to have them on the page: `lynz make:crud users name email role`. | Make pages of Studio's or `make:crud`'s again (`--force`) if they show a table with such columns. |
+| **`lyn.uikit.addComponent`, `installBundle` and `exportBundle` are gone.** | Use `lynz ui:add`, `ui:install` and `ui:export`. |
+| **`lynz build --out` takes a full path** as it is. It was put below the project's folder. | Nothing. |
 | **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
 
 ---
@@ -492,7 +511,7 @@ Inside Docker or cloud VMs, binding to `127.0.0.1` only accepts traffic from ins
 
 ### 3. The server exits at startup with `APP_KEY must be set to at least 32 random bytes`
 
-You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_KEY` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
+You are in production mode (`LYN_ENV` or `APP_ENV` is `production`, or a name that Lyn doesn't know) and `APP_KEY` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
 
 ### 4. Studio or `/_lyn/hmr` answers `403` on a remote dev box
 

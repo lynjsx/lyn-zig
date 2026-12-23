@@ -168,17 +168,25 @@ pub fn looksLikeDirective(raw_line: []const u8) ?LooseDirective {
     const line = std.mem.trim(u8, raw_line, " \t\r");
     if (!std.mem.startsWith(u8, line, "//")) return null;
     if (std.mem.startsWith(u8, line, "//lyn:")) return split(line[6..], true);
-    const inner = std.mem.trim(u8, std.mem.trimStart(u8, line, "/"), " \t");
+    const inner = std.mem.trimStart(u8, line, "/! \t");
     if (std.mem.startsWith(u8, line, "///") and std.mem.startsWith(u8, inner, "@")) {
         const d = split(inner[1..], true);
-        return if (isKnownKind(d.kind)) d else null; // `/// @param` is documentation
+        if (isKnownKind(d.kind)) return d; // `/// @param` is documentation
     }
     // `// lyn:auth`, `//Lyn:auth`, `/// lyn:auth`: not read as directives
     if (inner.len > 4 and std.ascii.eqlIgnoreCase(inner[0..4], "lyn:")) {
         const d = split(inner[4..], false);
         return if (isKnownKind(d.kind)) d else null;
     }
-    return null;
+    // `//lyn-auth`, `//lyn auth admin`, `// @lyn:auth`, `//@auth`: when the rest is what the directive takes. A sentence
+    // about Lyn Admin or `@admin` isn't meant to be one
+    const at = std.mem.startsWith(u8, inner, "@");
+    var rest = inner[@intFromBool(at)..];
+    if (rest.len > 4 and std.ascii.eqlIgnoreCase(rest[0..3], "lyn") and std.mem.indexOfScalar(u8, " \t:-_./@", rest[3]) != null) {
+        rest = std.mem.trimStart(u8, rest[3..], " \t:-_./@");
+    } else if (!at) return null;
+    const d = split(rest, true);
+    return if (isKnownKind(d.kind) and directiveProblem(d) == null) .{ .kind = d.kind, .args = d.args, .exact = false } else null;
 }
 
 fn split(rest_raw: []const u8, exact: bool) LooseDirective {
@@ -229,6 +237,10 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
         var it = TokenKvIter.init(d.args);
         while (it.next()) |tok| {
             if (!isOneOf(tok.key orelse "", &.{ "group", "groupOrder", "group_order", "type", "title", "description", "icon", "order", "columns", "confirm", "danger", "hidden", "ability", "submitLabel", "submit_label", "autoLoad", "auto_load" })) return "unknown option for //lyn:admin (options are written name=value, with quotes around spaces)";
+            const k = tok.key.?;
+            if (std.ascii.eqlIgnoreCase(k, "type") and !isOneOf(tok.val, &.{ "stats", "table", "chart", "log", "detail", "form", "import", "action", "custom" })) return "type= is stats, table, chart, log, detail, form, import, action or custom";
+            if (isOneOf(k, &.{ "order", "groupOrder", "group_order" })) _ = std.fmt.parseInt(i32, tok.val, 10) catch return "order= and groupOrder= are whole numbers";
+            if (isOneOf(k, &.{ "danger", "hidden", "autoLoad", "auto_load" }) and !isOneOf(tok.val, &.{ "true", "false", "1", "0" })) return "danger=, hidden= and autoLoad= are true or false";
         }
     } else if (std.ascii.eqlIgnoreCase(d.kind, "field")) {
         var names: usize = 0;
@@ -254,14 +266,17 @@ pub fn directiveProblem(d: LooseDirective) ?[]const u8 {
             if ((std.fmt.parseInt(u32, tok.val, 10) catch 0) == 0) return ratelimit_usage;
             numbers += 1;
         }
-        if (numbers > 2) return ratelimit_usage;
+        if (numbers == 0 or numbers > 2) return ratelimit_usage;
     } else if (std.ascii.eqlIgnoreCase(d.kind, "route")) {
         var it = std.mem.tokenizeAny(u8, d.args, " \t");
         const first = it.next() orelse return "//lyn:route needs a path";
         const path = it.next() orelse first;
         if (path[0] != '/' or it.next() != null) return "//lyn:route is written as: //lyn:route GET /path (guards go on lines of their own)";
+        if (path.ptr != first.ptr and !isOneOf(first, &.{ "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS" })) return "//lyn:route has a method that no request has: GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS";
     } else if (std.ascii.eqlIgnoreCase(d.kind, "middleware")) {
         if (d.args.len == 0) return "//lyn:middleware needs a name";
+    } else if (std.ascii.eqlIgnoreCase(d.kind, "service")) {
+        if (std.mem.trim(u8, d.args, " \t\"'").len == 0) return "//lyn:service needs the name of the service";
     }
     return null;
 }
@@ -664,6 +679,35 @@ test "a field of a form, and what is wrong with one" {
         try T.expect(directiveProblem(looksLikeDirective(bad).?) != null);
     }
     try T.expect(directiveProblem(looksLikeDirective("//lyn:field a input=email label='E-mail'").?) == null);
+}
+
+test "what was meant to be a guard is one or an error, and a sentence is neither" {
+    const T = std.testing;
+    for ([_][]const u8{
+        "//lyn-auth admin",               "//lyn auth admin",        "//lyn auth",             "// @lyn:auth",           "//@auth admin",
+        "/// //lyn:auth admin",           "// //lyn:auth",           "//! lyn:auth",           "//lyn.permission a.b",   "/// @lyn/auth",
+        "// @permission orders.edit",     "//@ratelimit 5 60",       "//Lyn_Middleware Audit", "//lyn:admin type=tabel", "//lyn:admin order=abc",
+        "//lyn:admin group=A danger=yes", "//lyn:admin autoLoad=no", "//lyn:route GTE /x",     "//lyn:ratelimit",        "//lyn:ratelimit key=login",
+        "//lyn:service",                  "//lyn:service \"\"",      "//lyn:route",            "//lyn:middleware",
+    }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try T.expect(directiveProblem(looksLikeDirective(bad) orelse return error.NotSeen) != null);
+    }
+    for ([_][]const u8{
+        "//lyn:auth", "//lyn: auth admin", "/// @auth admin", "//lyn:route post /x", "//lyn:route /x", "//lyn:ratelimit 5", "//lyn:admin type=Import danger=1 order=-3", "//lyn:service billing",
+    }) |good| {
+        errdefer std.debug.print("{s}\n", .{good});
+        try T.expectEqual(null, directiveProblem(looksLikeDirective(good) orelse return error.NotSeen));
+    }
+    for ([_][]const u8{
+        "// lyn auth is checked by the server", "// Lyn Admin shows this as a table", "// @admin please look at this", "// @auth see RFC 7519",      "// lyn-admin has this in its first tab",
+        "/// @param id the row",                "// @cat",                            "// lynx auth",                  "// https://lynjsx.com/auth", "// lyn: the framework",
+        "// @authors Ada",                      "// permission orders.edit",          "// lyn",                        "//",                         "// @",
+        "// @route handlers are below",         "// lyn route table, by path",
+    }) |fine| {
+        errdefer std.debug.print("{s}\n", .{fine});
+        try T.expect(looksLikeDirective(fine) == null);
+    }
 }
 
 test "guards are shown as they are written" {

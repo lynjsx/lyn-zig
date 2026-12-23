@@ -146,7 +146,7 @@ Field types are `string`, `text`, `int`, `float` and `bool`; without fields you 
 | `lynz make <Folder/Name>` | `--island`, `--force` | Creates `ui/components/<Folder/Name>.lynz`, or `.lzig` where `"extension"` in `lyn.json` says so (static by default; interactive with `lyn.state(false)` when `--island` is passed). |
 | `lynz make:migration <name> [field:type ...]` | `--force` | Creates `database/migrations/<time>_<name>.sql` with an `-- up` and a `-- down` part. |
 | `lynz make:model <Name> [field:type ...]` | `--force` | Creates `app/models/<Name>.zig` (a row struct, `list`, `create`, `update`, `remove`) and its migration. |
-| `lynz make:crud <Name> [field:type ...]` | `--auth`, `--virtual`, `--fields=a:int,b`, `--force` | A page in the pages folder that lists, adds, edits and deletes the rows of a table, and the migration that makes the table. Without fields it uses the table that is there, with its columns. The page and its functions need the permissions `notes.view`, `notes.save` and `notes.delete`; `--auth` also asks for a signed-in user; `--virtual` is for thousands of rows. A type is `string`, `text`, `int`, `float`, `bool` or `date`, and `text?` may be empty. Studio's CRUD generator writes the same page |
+| `lynz make:crud <Name> [field:type ...]` | `--auth`, `--virtual`, `--fields=a:int,b`, `--force` | A page in the pages folder that lists, adds, edits and deletes the rows of a table, and the migration that makes the table. Without fields it uses the table that is there, with its columns, but for those that hold secrets (`password_hash`, `api_key`) or rights (`role`, `is_admin`, `permissions`): a comment in the page names them. With fields and a table that is there, the page has the columns that you name. The page and its functions need the permissions `notes.view`, `notes.save` and `notes.delete`; `--auth` also asks for a signed-in user; `--virtual` is for thousands of rows. A type is `string`, `text`, `int`, `float`, `bool` or `date`, and `text?` may be empty. Studio's CRUD generator writes the same page |
 | `lynz make:job <Name>` | `--force` | Creates `app/jobs/<Name>.zig` and registers it in the setup file. |
 | `lynz make:mail <Name>` | `--force` | Creates `app/mail/<Name>.zig`, a mail with its markup. |
 | `lynz ui:list` | none | Lists the 5 built-in UI Kit components (`DataTable`, `Pagination`, `VirtualList`, `CrudPanel`, `Modal`). |
@@ -181,7 +181,7 @@ Now run the same command on an interactive page:
 ./bin/lynz compile examples/site/ui/pages/index.lynz
 ```
 
-You will see the generated `lyn.node.el(...)` tree, and for the island a `lyn.lynz.IslandDef` whose `.js` is the JavaScript of its handlers and server calls; then the line `=== 1 island(s): their browser code is the .js of each lyn.lynz.IslandDef above ===`. The file has the same lines as the `.lynz` file, so a Zig error in it points at your line. A file compiled on its own doesn't know the components and server functions of other files: `examples/site/ui/pages/index.lynz` calls `siteAddToCart` from another file, so this command also prints a `LYNZ012` for it. `lynz check` on the project is the real check.
+You will see the generated `lyn.node.el(...)` tree, and for the island a `lyn.lynz.IslandDef` whose `.js` is the JavaScript of its handlers and server calls; then the line `=== 1 island(s): their browser code is the .js of each lyn.lynz.IslandDef above ===`. Each piece of code is on the same line as in the `.lynz` file, also inside markup, so a Zig error in it points at your line. A file compiled on its own doesn't know the components and server functions of other files: `examples/site/ui/pages/index.lynz` calls `siteAddToCart` from another file, so this command also prints a `LYNZ012` for it. `lynz check` on the project is the real check.
 
 ---
 
@@ -252,7 +252,7 @@ By design, `lynz ui:add DataTable` refuses to overwrite a customized `ui/compone
 
 ### 4. `lynz serve` exits with `APP_KEY must be set to at least 32 random bytes in production`
 
-`LYN_ENV` or `APP_ENV` says `production` (in your shell or in `.env`) and `APP_KEY` is missing or too short, for example the old `change-me-in-production` placeholder. Set `APP_KEY` to the output of `openssl rand -hex 32`, or remove `APP_ENV=production` while developing.
+`LYN_ENV` or `APP_ENV` says `production`, or a name that Lyn doesn't know, such as `staging` (in your shell or in `.env`), and `APP_KEY` is missing or too short, for example the old `change-me-in-production` placeholder. Set `APP_KEY` to the output of `openssl rand -hex 32`, or remove `APP_ENV=production` while developing.
 
 ### 5. `lynz check` exits with status `1`
 

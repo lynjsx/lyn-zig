@@ -101,7 +101,8 @@ fn openFile(k: Kit, cfg: *const settings.ProjectConfig) !?*db_mod.Connection {
     if (comptime !db_mod.sqlite_enabled) return null;
     var env = env_mod.Env.init(k.a);
     env.loadFile(k.io, try k.path(".env")) catch |err| if (err != error.EnvUnreadable) return err else return k.refusal.no(422, ".env can't be read, and it may name the database", .{});
-    const given = cfg.databasePath(env.get("DB_PATH")) orelse return null;
+    const named = cfg.databasePath(env.get("DB_PATH")) orelse return null;
+    const given = settings.sqlitePath(named) catch return k.refusal.no(422, "{s}", .{try settings.notSqlite(k.a, named)});
     const path = if (std.fs.path.isAbsolute(given)) given else try k.path(given);
     if ((files.kindOf(k.io, path) orelse return null) == .directory) return null;
     const c = try k.a.create(db_mod.Connection);

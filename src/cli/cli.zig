@@ -320,13 +320,17 @@ fn cmdBuild(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     defer allocator.free(app_dir);
     const exe = try std.fs.path.join(allocator, &.{ app_dir, "zig-out", "bin", "app" });
     defer allocator.free(exe);
-    const out_dir = try std.fs.path.join(allocator, &.{ target, flagValue(args, "--out") orelse "dist" });
+    const given = flagValue(args, "--out") orelse "dist";
+    const out_dir = if (std.fs.path.isAbsolute(given)) try allocator.dupe(u8, given) else try std.fs.path.join(allocator, &.{ target, given });
     defer allocator.free(out_dir);
-    try std.Io.Dir.cwd().createDirPath(io, out_dir);
+    files.makeFolder(io, out_dir, .default_dir) catch |err| {
+        try out.print("The folder {s} can't be made: {s}\n", .{ out_dir, @errorName(err) });
+        return 1;
+    };
     const dest = try std.fs.path.join(allocator, &.{ out_dir, "app" });
     defer allocator.free(dest);
     try std.Io.Dir.copyFile(std.Io.Dir.cwd(), exe, std.Io.Dir.cwd(), dest, io, .{});
-    try out.print("Built {s}: run it in the project folder (it reads .env and serves public/): ./{s}/app --port 8080\n", .{ dest, flagValue(args, "--out") orelse "dist" });
+    try out.print("Built {s}: run it in the project folder (it reads .env and serves public/): {s}{s}/app --port 8080\n", .{ dest, if (std.fs.path.isAbsolute(given)) "" else "./", given });
     return 0;
 }
 
@@ -581,7 +585,7 @@ fn projectFingerprint(allocator: std.mem.Allocator, io: std.Io, watchers: []cons
 }
 
 fn writeStatus(io: std.Io, path: []const u8, data: []const u8) void {
-    if (std.fs.path.dirname(path)) |d| std.Io.Dir.cwd().createDirPath(io, d) catch {};
+    if (std.fs.path.dirname(path)) |d| files.makeFolder(io, d, .default_dir) catch {};
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch {};
 }
 
@@ -916,7 +920,7 @@ fn cmdMake(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, args: []const []
         return 1;
     };
     const path = try std.fs.path.join(a, &.{ dir, file });
-    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+    try files.makeFolder(io, std.fs.path.dirname(path).?, .default_dir);
     const stem = std.fs.path.basename(name);
     const tpl = if (hasFlag(args, "--island"))
         try std.fmt.allocPrint(a,
@@ -1043,7 +1047,7 @@ fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const
         if (environ) |e| if (e.get("DB_PATH")) |p| break :blk p;
         break :blk env.get("DB_PATH");
     };
-    const db_path = try serve_mod.databaseFile(a, io, target, &cfg, env_db) orelse blk: {
+    const db_path = (serve_mod.databaseFile(a, io, target, &cfg, env_db, out) catch |err| if (err == error.NotSqlite) return 1 else return err) orelse blk: {
         // (before lyn.json had a "database", this command made one of its own)
         const old = try std.fs.path.join(a, &.{ target, "app.db" });
         std.Io.Dir.cwd().access(io, old, .{}) catch {

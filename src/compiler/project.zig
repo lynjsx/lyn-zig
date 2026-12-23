@@ -1,6 +1,7 @@
 //! Cross-file Lyn-Zig Project Scanner, `lyn.json` Config Loader, Symbol Table,
 //! Cache Code Generator (`.lyn-cache/gen/`), and Diagnostic Formatter (`text|github|json`).
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
 const jsx = @import("jsx_parser.zig");
 const compiler = @import("compiler.zig");
 const directives = @import("directives.zig");
@@ -354,15 +355,15 @@ pub const ProjectScan = struct {
         // gen/ and src/ from scratch: a file that is gone must not stay
         cwd.deleteTree(io, gen_dir) catch {};
         cwd.deleteTree(io, src_dir) catch {};
-        try cwd.createDirPath(io, gen_dir);
-        try cwd.createDirPath(io, src_dir);
-        try cwd.createDirPath(io, try std.fs.path.join(a, &.{ app_dir, "status" }));
+        try files_mod.makeFolder(io, gen_dir, .default_dir);
+        try files_mod.makeFolder(io, src_dir, .default_dir);
+        try files_mod.makeFolder(io, try std.fs.path.join(a, &.{ app_dir, "status" }), .default_dir);
         for (gen.files, 0..) |gf, i| {
             const zig_path = try std.fs.path.join(a, &.{ gen_dir, gf.rel_zig });
-            if (std.fs.path.dirname(zig_path)) |d| try cwd.createDirPath(io, d);
+            if (std.fs.path.dirname(zig_path)) |d| try files_mod.makeFolder(io, d, .default_dir);
             try cwd.writeFile(io, .{ .sub_path = zig_path, .data = gf.code });
             const copy = try std.fs.path.join(a, &.{ src_dir, self.rels.items[i] });
-            if (std.fs.path.dirname(copy)) |d| try cwd.createDirPath(io, d);
+            if (std.fs.path.dirname(copy)) |d| try files_mod.makeFolder(io, d, .default_dir);
             try cwd.writeFile(io, .{ .sub_path = copy, .data = self.sources_owned.items[i] });
         }
         const lyn_json_path = try std.fs.path.join(a, &.{ self.root, "lyn.json" });

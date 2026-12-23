@@ -462,11 +462,11 @@ Attach any combination of security directives directly above a `pub fn` (both `/
 | `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. `redirect=` must be a local path such as `/login`. |
 | `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | The page, endpoint or server function needs this permission (one per function; `a\|b` means either). With `enforce=false` it only lists the key in the Admin Console. |
 | `//lyn:ratelimit` | `//lyn:ratelimit 10 60 key=login` | Limits calls to `max` requests per `decay` seconds per IP, returning HTTP `429` + `Retry-After`. |
-| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Runs named middlewares around a page, endpoint or server function. Register each with `app.defineMiddleware("AuditLog", handler, ctx)`; a name nobody registered fails the request. |
+| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Runs named middlewares around a page, endpoint or server function. Register each with `app.defineMiddleware("AuditLog", handler, ctx)`; a name nobody registered fails the request, and the app's start names it. |
 
 In your own binary the directives become fields of `RouteEntry` and `RpcEntry` (`auth_required`, `auth_ability`, `permission_key`, `rate_limit_max`, `middlewares`). `lynz serve` sets them itself.
 
-**A guard that could not run is a compile error (`LYNZ011`)**: a misspelled directive (`//lyn:auht`), a blank line between it and the function, a second `//lyn:auth`, an option or constant it can't read (`//lyn:ratelimit LOGIN_LIMIT 60`), or a guard on a layout, a `NotFound` page or a component that isn't a page. For those, put the guard on the page, or `permission="key"` on the element.
+**A guard that could not run is a compile error (`LYNZ011`)**: a misspelled directive (`//lyn:auht`), a line that only looks like one (`//lyn-auth admin`, `// @lyn:auth`), a blank line between it and the function, a second `//lyn:auth`, an option or constant it can't read (`//lyn:ratelimit LOGIN_LIMIT 60`), or a guard on a layout, a `NotFound` page or a component that isn't a page. For those, put the guard on the page, or `permission="key"` on the element.
 
 ### Guards Fail Closed: Register One with `app.rpc.setGuard`
 

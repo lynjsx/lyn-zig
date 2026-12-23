@@ -1431,9 +1431,7 @@ test "the database is away: nobody gets in for that, everything says why, and al
     try T.expectEqual(@as(u16, 401), (try b.send("/api/schema", .{ .cookie = stale })).status);
     b.cookie = (try b.signIn("admin", password)).cookie;
     try T.expect(b.cookie.len > 0);
-    const overview = try b.read("schema");
-    for ([_][]const u8{ "roleCount", "groupCount", "permissionCount" }) |x| _ = x;
-    _ = overview;
+    _ = try b.read("schema");
     for ([_][]const u8{ "/api/docs", "" }) |x| try T.expectEqual(@as(u16, 200), try b.status(x, .{}));
     for ([_][2][]const u8{ .{ "rbac", "GET" }, .{ "rbac/inspect?userId=7", "GET" }, .{ "rbac/roles", "POST" }, .{ "rbac/groups", "POST" }, .{ "rbac/permissions", "POST" }, .{ "rbac/roles", "DELETE" }, .{ "rbac/groups", "DELETE" }, .{ "rbac/permissions", "DELETE" } }) |x| {
         const got = try b.send(try std.fmt.allocPrint(b.a(), "/api/{s}", .{x[0]}), .{ .method = x[1], .body = "{\"id\":\"x\",\"name\":\"x\",\"key\":\"x\"}" });

@@ -121,6 +121,8 @@ Without `type=` the function's name, method and parameters decide: a `lyn.Upload
 | Users (`s.useUsers`) and none of the above | Users with the role `admin`, `super`, `superadmin`, `super_admin` or `owner`, or the permission `*`, by their own password |
 | Nothing | In development, you, at this computer. In production nobody: the Console answers `403` and says what to set |
 
+While the app's database can't be used, nobody comes in by an account, not even you at this computer: the pages answer `403` and the API `503`, and the reason is in the app's log. A guard, a password and `authenticate` go on. The Console then shows no roles, and Access Control answers with an error.
+
 In development, an app with users and none of the first four also offers **quick sign-in**: one click on an administrator's account. It works at this computer only, under the name `localhost`, `127.0.0.1` or `[::1]`, and is off as soon as there is a password, guard, ability or `authenticate`. Its sessions end then too, and at the first request from elsewhere. [What counts as this computer](studio.md#tunnels-and-proxies-in-front-of-lynz-serve), and what Lyn can't detect, is the same as for Studio.
 
 ```zig

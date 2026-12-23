@@ -151,6 +151,133 @@ test "an app whose database can't be used when it starts, and what it does once 
     }
 }
 
+test "the app goes on with the file that is put in the place of its database, and with what another process changes" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
+    var x: Site = undefined;
+    try x.init(&spec, &.{ .{ "data/keep.txt", "" }, .{ ".env", "APP_KEY=0123456789abcdef0123456789abcdef\n" } });
+    defer x.deinit();
+    const h = x.host.?;
+    _ = try lyn.queue.dispatch(x.a(), "counts", .{ .n = 1 }, .{});
+
+    // Another process of the app: what it gives and takes away counts here
+    const path = try std.fs.path.join(x.a(), &.{ x.dir, "data/app.sqlite" });
+    {
+        var conn = try lyn.db.Connection.openSqlite(T.allocator, path, true);
+        defer conn.deinit();
+        var other = lyn.permissions.Permissions.init(T.allocator);
+        defer other.deinit();
+        try other.attachDb(&conn);
+        try T.expect(!h.perms.allowed("7", "notes.print"));
+        try other.assignRoleToUser("7", "printer");
+        try T.expect(h.perms.allowed("7", "notes.print"));
+        try T.expect(!h.perms.allowed("7", "notes.view"));
+        try other.removeRoleFromUser("7", "printer");
+        try T.expect(!h.perms.allowed("7", "notes.print"));
+        try other.assignRoleToUser("7", "editor");
+        try T.expect(h.perms.allowed("7", "notes.view"));
+    }
+
+    // A backup without the tables of Lyn
+    {
+        var new = try lyn.db.Connection.openSqlite(T.allocator, try std.fs.path.join(x.a(), &.{ x.dir, "data/new.sqlite" }), false);
+        defer new.deinit();
+        try new.exec("CREATE TABLE fresh (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO fresh (name) VALUES ('from the backup')");
+    }
+    try x.tmp.dir.rename("data/new.sqlite", x.tmp.dir, "data/app.sqlite", io);
+    try T.expect(!h.perms.allowed("7", "notes.view"));
+    try T.expectEqual(@as(i64, 0), (try x.field(try x.api("studio", "queue", null), "stats.pending")).integer);
+    _ = try lyn.queue.dispatch(x.a(), "counts", .{ .n = 2 }, .{});
+    try T.expectEqual(@as(usize, 1), try h.queue.runWorker(io, .{ .stop_when_empty = true }));
+    _ = try h.db.?.execute("INSERT INTO fresh (name) VALUES ('from the app')", &.{});
+    var conn = try lyn.db.Connection.openSqlite(T.allocator, path, true);
+    defer conn.deinit();
+    const there = try conn.query(x.a(), "SELECT group_concat(name, ', ') || ' and ' || (SELECT count(*) FROM _lyn_jobs WHERE status = 'completed') AS it FROM fresh", &.{});
+    try T.expectEqualStrings("from the backup, from the app and 1", there.rows.items[0].getText("it").?);
+    // The setup's roles are there again
+    try h.perms.assignRoleToUser("9", "printer");
+    try T.expect(h.perms.allowed("9", "notes.print"));
+}
+
+const breaks: serve.Spec = .{ .lyn_json = "{}", .setup = struct {
+    fn f(s: *serve.Setup) !void {
+        try setup(s);
+        _ = try s.scheduler.call("breaks", "* * * * *", broken, null);
+    }
+}.f };
+
+fn broken(_: ?*anyopaque) !void {
+    return error.Broken;
+}
+
+test "the commands of an app end with 1 when their work wasn't done" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
+    T.log_level = .err;
+    defer T.log_level = .warn;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.sqlite", .data = "A text, and longer than the hundred bytes that the header of a database's file has: it is no database." });
+    var environ = std.process.Environ.Map.init(a);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { []const u8, []const []const u8, *const serve.Spec, u8, []const u8 }{
+        .{ "good.sqlite", &.{"schedule:run"}, &spec, 0, "Ran 0 task(s)" },
+        .{ "good.sqlite", &.{"schedule:run"}, &breaks, 1, "1 failed: the log says why." },
+        .{ "good.sqlite", &.{ "schedule:run", "breaks" }, &breaks, 1, "breaks failed" },
+        .{ "good.sqlite", &.{ "schedule:run", "tidy" }, &spec, 0, "Ran tidy." },
+        .{ "good.sqlite", &.{ "queue:work", "--stop-when-empty" }, &spec, 0, "Ran 0 job(s)." },
+        .{ "good.sqlite", &.{ "queue:work", "--stop-when-empty", "--threads=abc" }, &spec, 1, "--threads takes" },
+        .{ "good.sqlite", &.{ "queue:work", "--stop-when-empty", "--threads", "0" }, &spec, 1, "not \"0\"" },
+        .{ "good.sqlite", &.{ "queue:work", "--stop-when-empty", "--threads", "+2" }, &spec, 1, "not \"+2\"" },
+        .{ "damaged.sqlite", &.{"schedule:run"}, &spec, 1, "the database can't be used: file is not a database" },
+        .{ "damaged.sqlite", &.{ "queue:work", "--stop-when-empty" }, &spec, 1, "couldn't do its work: file is not a database" },
+        .{ "damaged.sqlite", &.{"queue:status"}, &spec, 1, "file is not a database" },
+    }) |c| {
+        errdefer std.debug.print("{s} {s}\n", .{ c[1][0], c[0] });
+        try environ.put("DB_PATH", try std.fs.path.join(a, &.{ dir, c[0] }));
+        var out: std.Io.Writer.Allocating = .init(a);
+        errdefer std.debug.print("{s}\n", .{out.written()});
+        try T.expectEqual(c[3], try serve.run(T.allocator, io, c[1], &out.writer, &environ, c[2]));
+        try T.expect(std.mem.indexOf(u8, out.written(), c[4]) != null);
+    }
+}
+
+test "a middleware that the setup doesn't define is named at the start" {
+    var x: Site = undefined;
+    const plain: serve.Spec = .{ .lyn_json = "{}", .sources = &.{.{ .path = "ui/api/x.lynz", .rel = "api/x.lynz", .content = "//lyn:route GET /api/x\n//lyn:middleware Known,Nope\npub fn x() ![]const u8 { return \"{}\"; }\n" }}, .setup = struct {
+        fn f(s: *serve.Setup) !void {
+            try s.app.defineMiddleware("Known", pass, null);
+        }
+        fn pass(_: ?*anyopaque, req: *lyn.Request, next: lyn.middleware.NextFn, ctx: ?*anyopaque) anyerror!lyn.Response {
+            return next(ctx, req);
+        }
+    }.f };
+    try x.init(&plain, &.{});
+    defer x.deinit();
+    errdefer std.debug.print("{s}\n", .{x.said});
+    try T.expect(std.mem.indexOf(u8, x.said, "api/x.lynz:3 names the middleware \"Nope\"") != null);
+    try T.expect(std.mem.indexOf(u8, x.said, "Known") == null);
+}
+
+test "a database that is no SQLite file ends the start, without its password and without a folder of its name" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
+    var tmp = T.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(T.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer T.allocator.free(dir);
+    const plain: serve.Spec = .{ .lyn_json = "{}" };
+    var out: std.Io.Writer.Allocating = .init(T.allocator);
+    defer out.deinit();
+    try T.expect(try serve.Host.create(T.allocator, io, &plain, .{ .dir = dir, .env_text = "DB_PATH=postgres://app:pw@db.example/shop\n" }, &out.writer) == null);
+    try T.expect(std.mem.indexOf(u8, out.written(), "postgres: address") != null and std.mem.indexOf(u8, out.written(), "pw") == null);
+    var it = tmp.dir.iterate();
+    try T.expect(try it.next(io) == null);
+    const host = (try serve.Host.create(T.allocator, io, &plain, .{ .dir = dir, .env_text = "DB_PATH=sqlite:data/app.sqlite\n" }, &out.writer)).?;
+    defer host.destroy();
+    try T.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(io, "data/app.sqlite", .{})).kind);
+}
+
 test "an app that is started with its migrations says which one fails, and doesn't start" {
     if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
     var tmp = T.tmpDir(.{});

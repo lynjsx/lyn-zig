@@ -55,6 +55,12 @@ pub const Pipeline = struct {
         return runEntries(self.entries.items, req, final_fn, final_ctx);
     }
 
+    pub fn knows(self: *const Pipeline, name: []const u8) bool {
+        return for (self.entries.items) |e| {
+            if (std.mem.eql(u8, e.name, name)) break true;
+        } else false;
+    }
+
     /// Runs the middlewares with these names, in this order. `error.UnknownMiddleware` if one isn't registered.
     pub fn runNamed(self: *const Pipeline, names: []const []const u8, req: *Request, final_fn: NextFn, final_ctx: ?*anyopaque) anyerror!Response {
         const list = try req.allocator.alloc(MiddlewareEntry, names.len);

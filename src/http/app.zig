@@ -520,6 +520,8 @@ pub fn badInput(req: *Request, err: anyerror) anyerror!Response {
         error.InvalidJson => "{\"error\":\"Invalid JSON body\"}",
         error.JsonTooDeep => "{\"error\":\"JSON body nested too deeply\"}",
         error.JsonTooManyKeys => "{\"error\":\"JSON body has too many keys\"}",
+        error.InvalidBoundary => "{\"error\":\"Invalid form: its boundary is longer than 70 characters\"}",
+        error.TooManyParts => return Response.jsonRaw(req.allocator, 413, "{\"error\":\"The form has too many fields or files\"}"),
         else => return err,
     };
     return Response.jsonRaw(req.allocator, 400, message);
@@ -964,12 +966,38 @@ test "a body that isn't JSON is a 400 with {\"error\"} on every path, never a 50
             try std.testing.expect(std.mem.startsWith(u8, res.body, "{\"error\":\""));
         }
     }
+    // A form that can't be read as one, too
+    try app.routes.addEndpoint("POST", "/api/form", "form", formParts, null);
+    for ([_]struct { []const u8, []const u8, u16 }{
+        .{ "x", "--x\r\n\r\n--x--", 200 },
+        .{ "x", std.mem.sliceAsBytes(&many_parts), 413 },
+        .{ &@as([71]u8, @splat('b')), "", 400 },
+    }) |c| {
+        var req = try Request.init(a, "POST", "/api/form");
+        defer req.deinit();
+        const kind = try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{c[0]});
+        defer a.free(kind);
+        try req.addHeader("Content-Type", kind);
+        req.body = c[1];
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expectEqual(c[2], res.status);
+        if (c[2] != 200) try std.testing.expect(std.mem.startsWith(u8, res.body, "{\"error\":\""));
+    }
     var ok = try Request.init(a, "POST", "/api/echo");
     defer ok.deinit();
     ok.body = "{\"n\":2.5,\"s\":\"\\u00e9\"}";
     var res = try app.handle(&ok);
     defer res.deinit();
     try std.testing.expectEqualStrings("{\"n\":2.5,\"s\":\"\u{e9}\"}", res.body);
+}
+
+const many_parts: [20_000][9]u8 = @splat("--x\r\n\r\n\r\n".*);
+
+fn formParts(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var form = try req.parseMultipart(req.allocator);
+    defer form.deinit();
+    return Response.text(req.allocator, 200, "read");
 }
 
 fn tooOften(_: ?*anyopaque, _: *Request) anyerror!Response {

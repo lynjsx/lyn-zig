@@ -13,6 +13,7 @@
 //! Keeping never changes what the app does: every failure here is silent, and no lock is waited for longer than 100 ms.
 //! A store has no state besides its files, so any number of threads and processes may use one folder.
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
 const builtin = @import("builtin");
 const mail_mod = @import("../mail/mail.zig");
 const rpc = @import("../http/rpc.zig");
@@ -453,7 +454,7 @@ pub const Store = struct {
     fn folder(self: *const Store, name: []const u8, how: How) ?Dir {
         const io = self.io;
         if (how == .make) {
-            if (std.fs.path.dirname(self.dir)) |above| Dir.cwd().createDirPath(io, above) catch return null;
+            if (std.fs.path.dirname(self.dir)) |above| files_mod.makeFolder(io, above, .default_dir) catch return null;
             Dir.cwd().createDir(io, self.dir, only_me_dir) catch {};
         }
         const at = openOwn(io, Dir.cwd(), self.dir, how) orelse return null;

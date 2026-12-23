@@ -14,9 +14,9 @@ Lyn-Zig's built-in **Durable Job Queue (`src/queue/queue.zig`)** moves slow task
 
 ### Plain-English Mental Model: Why Leases & Backoff Matter
 
-- **Worker Lease**: A worker holds a job under a 5-minute lease, which it renews while the handler runs, so a long job stays its own. If the worker dies, the lease runs out and another worker takes the job: a job may run twice, so make its work safe to repeat.
+- **Worker Lease**: A worker holds a job under a 5-minute lease, which it renews while the handler runs, so a long job stays its own. If the worker dies, the lease runs out and another worker takes the job: a job may run twice, so make its work safe to repeat. When the database is busy at the moment a job ends, the worker tries for 30 seconds to write that down (`Queue.keep_result_sec`), as the job would run again otherwise.
 - **Exponential Backoff**: If a third-party email API is temporarily down, retrying 10 times in 1 millisecond just hammers a broken server. Instead, `Queue` waits `2^1 = 2s`, `2^2 = 4s`, `2^3 = 8s`, ... (capped at `2^10 = 1024s`) between attempts.
-- **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`.
+- **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`. A page that follows the job reads only "The job failed": the reason is in Studio, in `lynz queue:failed` and in the log.
 - **Jobs Wait for `COMMIT`**: If you `dispatch` while a database transaction is open on the attached connection (`conn.begin(...)` or a raw `BEGIN`), the job row is written in that transaction and the job is **held**: no worker runs it until the transaction commits, and it disappears if the transaction rolls back. So a "send receipt" job never runs for an order that was never saved.
 
 ---
@@ -188,7 +188,7 @@ These commands build the app and run it on its own database, so they see its rea
 
 ```bash
 lynz queue:work --queue default,mail --threads 2   # Ctrl-C: the jobs at work end first
-lynz queue:work --stop-when-empty                  # for a cron job or CI
+lynz queue:work --stop-when-empty                  # for a cron job or CI; ends with 1 when the database can't be used
 lynz queue:status
 lynz queue:failed                                  # number, name, tries and last error
 lynz queue:retry 42                                # or --all
@@ -228,7 +228,7 @@ On a server without `lynz`, `./dist/app` takes the same commands. The Database t
 | `Queue.jobProgressAlloc(allocator, job_id)` | `!?JobProgress` | The same, with copies of the strings that you own. Use this one in request handlers. |
 | `Queue.runAgain(job_id: ?u64, now_sec)` | `!usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. `retryFailed` is the same without an error: `0` also when the database can't be reached. |
 | `Queue.forgetFailed(job_id: ?u64)` | `!usize` | Deletes failed job(s). |
-| `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. |
+| `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. With `.stop_when_empty` an error when the database couldn't be asked, or didn't take how a job ended. |
 | `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) are kept. Failed jobs stay until you retry or forget them. |
 | `Queue.countsOf(queue: ?[]const u8, now_sec)` | `!QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed` of one queue, or of all with `null`. `stats(now_sec)` counts all without an error: zeros also when the database can't be reached. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |

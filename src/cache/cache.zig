@@ -1,6 +1,7 @@
 //! The app's cache: `lyn.cache.remember(T, a, "key", 60, load, .{})`, `get`, `put`, `forget`, `increment`, kept in
 //! memory, in files, in the database or in Redis (`CACHE_STORE` in .env, see docs/cache.md), and those stores on their own.
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
 const outbound = @import("../core/outbound.zig");
@@ -332,7 +333,7 @@ pub const FileCache = struct {
     }
 
     pub fn put(self: FileCache, key: []const u8, val: []const u8, ttl_sec: ?i64, now_sec: i64) !void {
-        _ = try std.Io.Dir.cwd().createDirPathStatus(self.io, self.dir, .fromMode(0o700));
+        try files_mod.makeFolder(self.io, self.dir, .fromMode(0o700));
         var raw: [8]u8 = undefined;
         self.io.random(&raw);
         var b1: [1024]u8 = undefined;
@@ -386,7 +387,7 @@ pub const FileCache = struct {
     }
 
     pub fn increment(self: FileCache, key: []const u8, delta: i64, ttl_sec: ?i64, now_sec: i64) !i64 {
-        _ = try std.Io.Dir.cwd().createDirPathStatus(self.io, self.dir, .fromMode(0o700));
+        try files_mod.makeFolder(self.io, self.dir, .fromMode(0o700));
         var buf: [1024]u8 = undefined;
         var lock = try std.Io.Dir.cwd().createFile(self.io, try std.fmt.bufPrint(&buf, "{s}/.lock", .{self.dir}), .{ .truncate = false, .lock = .exclusive, .permissions = .fromMode(0o600) });
         defer lock.close(self.io);
