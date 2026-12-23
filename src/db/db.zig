@@ -633,17 +633,25 @@ pub const Connection = struct {
     }
 
     /// Held work from index `from` on, taken out of the connection so its callbacks can run without the lock.
-    fn takePendingLocked(self: *Connection, from: usize) []TxPending {
-        if (from >= self.tx_pending.items.len) return &.{};
-        const items = self.allocator.dupe(TxPending, self.tx_pending.items[from..]) catch return &.{};
-        self.tx_pending.shrinkRetainingCapacity(from);
-        return items;
+    fn takePendingLocked(self: *Connection, from: usize) std.ArrayList(TxPending) {
+        if (from >= self.tx_pending.items.len) return .empty;
+        var taken: std.ArrayList(TxPending) = .empty;
+        // All of it needs no memory, so nothing of a transaction that ended is left for the next one to tell
+        if (from == 0) {
+            std.mem.swap(std.ArrayList(TxPending), &taken, &self.tx_pending);
+        } else {
+            taken.appendSlice(self.allocator, self.tx_pending.items[from..]) catch return .empty;
+            self.tx_pending.shrinkRetainingCapacity(from);
+        }
+        return taken;
     }
 
     /// Runs taken work: after a commit in order; after a rollback writes are forgotten and callbacks hear
     /// `committed=false`.
-    fn finishPending(self: *Connection, items: []TxPending, committed: bool) void {
-        defer self.allocator.free(items);
+    fn finishPending(self: *Connection, ended: Ended) void {
+        var taken, const committed = .{ ended.items, ended.committed };
+        defer taken.deinit(self.allocator);
+        const items = taken.items;
         const told = committed and self.tellTogether(items);
         for (items) |item| switch (item) {
             .write => |w| {
@@ -664,7 +672,7 @@ pub const Connection = struct {
         return true;
     }
 
-    const Ended = struct { items: []TxPending = &.{}, committed: bool = true };
+    const Ended = struct { items: std.ArrayList(TxPending) = .empty, committed: bool = true };
 
     /// After a raw statement outside `begin()`: a raw COMMIT/END releases held work, a raw ROLLBACK drops it.
     fn afterRawStatementLocked(self: *Connection, sql: []const u8) Ended {
@@ -738,7 +746,7 @@ pub const Connection = struct {
             return err;
         };
         self.release();
-        self.finishPending(ended.items, ended.committed);
+        self.finishPending(ended);
     }
 
     fn execLocked(self: *Connection, sql: []const u8) !Ended {
@@ -797,7 +805,7 @@ pub const Connection = struct {
             return err;
         };
         self.release();
-        self.finishPending(ended.items, ended.committed);
+        self.finishPending(ended);
         return res;
     }
 
@@ -918,7 +926,7 @@ pub const Connection = struct {
     pub fn commit(self: *Connection) !void {
         var ended: Ended = .{};
         // Runs last, when the lock is released, whether or not COMMIT worked
-        defer self.finishPending(ended.items, ended.committed);
+        defer self.finishPending(ended);
         try self.acquire();
         defer self.release();
         if (self.tx_depth == 0) return;
@@ -935,7 +943,7 @@ pub const Connection = struct {
 
     pub fn rollback(self: *Connection) !void {
         var ended: Ended = .{};
-        defer self.finishPending(ended.items, ended.committed);
+        defer self.finishPending(ended);
         try self.acquire();
         defer self.release();
         if (self.tx_depth == 0) return;
@@ -2360,6 +2368,67 @@ test "write hooks fire only after the outermost COMMIT, never for rolled-back wr
     try std.testing.expectEqual(@as(usize, 3), counter.hits);
 }
 
+test "the writes of a transaction are told together: once, only when there are any, and one by one without memory" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const T = std.testing;
+    const Heard = struct {
+        one: usize = 0,
+        many: usize = 0,
+        last: usize = 0,
+        ends: usize = 0,
+        fn oneHook(ctx: ?*anyopaque, _: WriteEvent) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx.?))).one += 1;
+        }
+        fn manyHook(ctx: ?*anyopaque, evs: []const WriteEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.many += 1;
+            self.last = evs.len;
+        }
+        fn end(ctx: ?*anyopaque, _: u64, _: bool) void {
+            @as(*@This(), @ptrCast(@alignCast(ctx.?))).ends += 1;
+        }
+    };
+    var short = T.FailingAllocator.init(T.allocator, .{});
+    var conn = try Connection.openSqlite(short.allocator(), ":memory:", false);
+    defer conn.deinit();
+    var heard: Heard = .{};
+    conn.setWriteHooks(Heard.oneHook, Heard.manyHook, &heard);
+    const w: WriteEvent = .{ .table = "t", .action = "insert", .row_id = 1 };
+
+    try conn.begin(false);
+    for (0..3) |_| conn.notifyWrite(w);
+    try conn.commit();
+    try T.expectEqual(Heard{ .many = 1, .last = 3 }, heard);
+    // Something waits for the end of it, and nothing was written
+    try conn.begin(false);
+    try conn.afterTransaction(Heard.end, &heard, 0);
+    try conn.commit();
+    try T.expectEqual(Heard{ .many = 1, .last = 3, .ends = 1 }, heard);
+
+    // No memory for the list of them, whichever request for memory it is that fails
+    var alone = false;
+    for (0..12) |n| {
+        heard = .{};
+        try conn.begin(false);
+        for (0..3) |_| conn.notifyWrite(w);
+        short.fail_index = short.alloc_index + n;
+        conn.commit() catch {};
+        short.fail_index = std.math.maxInt(usize);
+        try T.expect(heard.one == 0 or (heard.one == 3 and heard.many == 0));
+        alone = alone or heard.one == 3;
+        _ = conn.rollbackOpen(); // of a COMMIT that failed
+    }
+    try T.expect(alone);
+
+    // A hook for single writes takes the place of both
+    heard = .{};
+    conn.setWriteHook(Heard.oneHook, &heard);
+    try conn.begin(false);
+    for (0..3) |_| conn.notifyWrite(w);
+    try conn.commit();
+    try T.expectEqual(Heard{ .one = 3 }, heard);
+}
+
 test "identifiers are quoted safely, operators allow-listed, NUL refused (H-22)" {
     const allocator = std.testing.allocator;
     const q = try Dialect.sqlite.quoteIdent(allocator, "name\" DESC, (SELECT 1)--");
@@ -2477,6 +2546,7 @@ test "a rollback that fails changes nothing, and a migration without a way down 
     try mig.add(.{ .name = "002_b", .up_sql = "CREATE TABLE b (id INTEGER)", .down_sql = "DROP TABLE b" });
     try mig.add(.{ .name = "003_c", .up_sql = "CREATE TABLE c (id INTEGER)", .down_sql = "DROP TABLE c" });
     try std.testing.expectEqual(@as(usize, 2), try mig.migrate());
+    try std.testing.expect(mig.failed == null);
     var part = Migrator.init(allocator, &conn);
     defer part.deinit();
     try part.add(mig.migrations.items[2]);

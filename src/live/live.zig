@@ -960,16 +960,18 @@ test "a transaction of many writes tells each channel once, and an event is ther
     defer conn.deinit();
     var hub = LiveHub.init(T.allocator);
     defer hub.deinit();
-    for ([_][]const u8{ "orders", "stock", "orders:*" }) |name| try hub.channel(name, null, null);
+    for ([_][]const u8{ "orders", "stock", "orders:*", "notes" }) |name| try hub.channel(name, null, null);
     for ([_][]const u8{ "orders", "stock" }) |name| try hub.watch(name);
     try hub.useDb(&conn);
     hub.bindDb(&conn);
     try conn.begin(false);
+    // Nobody watches this table
+    conn.notifyWrite(.{ .table = "notes", .action = "update", .row_id = 1 });
     // (three rows, a hundred times each, and one of another table)
     for (0..300) |i| conn.notifyWrite(.{ .table = if (i == 7) "stock" else "orders", .action = "update", .row_id = @intCast(i % 3) });
     try T.expectEqual(0, hub.shared_writes.load(.monotonic));
     try conn.commit();
-    try T.expectEqual(5, (try hears(a, &hub, "orders,stock,orders:0,orders:1,orders:2", 0, "")).events.len);
+    try T.expectEqual(5, (try hears(a, &hub, "orders,stock,orders:0,orders:1,orders:2,notes", 0, "")).events.len);
     try T.expectEqual(2 + 3 + 1, hub.shared_writes.load(.monotonic));
     // Yesterday's events can't be deleted: this one is there all the same
     try conn.exec("CREATE TRIGGER no_way BEFORE DELETE ON _lyn_live BEGIN SELECT RAISE(ABORT, 'no'); END; UPDATE _lyn_live SET at = 0");

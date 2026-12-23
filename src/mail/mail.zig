@@ -934,6 +934,9 @@ test "one recipient field is one recipient (H-38)" {
         try std.testing.expectError(error.InvalidAddress, envelopeAddress(bad));
     }
     try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"Doe, Jane\" <j@example.com>"));
+    // An address in the quoted name is text: one receiver, the one in the brackets at the end
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"Jane <other@example.com>\" <j@example.com>"));
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"other@example.com, Jane\" <j@example.com>"));
     try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("Jane Doe <j@example.com>"));
 }
 

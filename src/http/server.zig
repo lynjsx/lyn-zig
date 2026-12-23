@@ -537,6 +537,56 @@ test "malformed requests are refused and never stop the server (H-37)" {
     try std.testing.expect(std.mem.startsWith(u8, expect, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"));
 }
 
+fn goNext(_: ?*anyopaque, req: *Request) anyerror!Response {
+    const next = req.query("next") orelse "/";
+    if (std.mem.eql(u8, next, "/title")) {
+        var res = try Response.text(req.allocator, 200, "ok");
+        try res.setHeader("X-Title", "\u{10a}Set-Cookie: a=1\u{12f}");
+        return res;
+    }
+    return Response.redirect(req.allocator, if (@import("security.zig").isLocalRedirect(next)) next else "/home", 303);
+}
+
+test "an address to go on to stays on one line and on this site, whatever its letters are" {
+    const io = std.testing.io;
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/go", .kind = .endpoint, .name = "go", .handler = goNext });
+    try app.routes.add(.{ .method = "GET", .pattern = "/mine", .kind = .page, .name = "mine", .handler = echoPage, .auth_required = true, .auth_redirect = "/p\u{159}ihl\u{e1}sit" });
+    var ts: TestServer = undefined;
+    const port = try ts.start(&app, .{ .port = 0 });
+    defer ts.stop();
+
+    var buf: [4096]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "/go?next=/%C4%AF/other.example", "/%C4%AF/other.example" },
+        .{ "/go?next=/%C4%8D%C4%8ASet-Cookie:%20a=1", "/%C4%8D%C4%8ASet-Cookie: a=1" },
+        .{ "/go?next=%C4%8D%C4%8A", "/home" },
+        .{ "/go?next=%C4%AF%C4%AFother.example", "/home" },
+        .{ "/go?next=/%0D%0ASet-Cookie:%20a=1", "/home" },
+        .{ "/go?next=/%2Fother.example", "/home" },
+        .{ "/mine", "/p%C5%99ihl%C3%A1sit" },
+    }) |c| {
+        var line: [200]u8 = undefined;
+        const got = try testRoundTrip(io, port, try std.fmt.bufPrint(&line, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{c[0]}), &buf);
+        const head = got[0..std.mem.indexOf(u8, got, "\r\n\r\n").?];
+        try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 30"));
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        var found: usize = 0;
+        while (lines.next()) |l| {
+            try std.testing.expect(!std.ascii.startsWithIgnoreCase(l, "Set-Cookie: a=1"));
+            for (l) |b| try std.testing.expect(b >= 0x20 and b < 0x7f);
+            if (!std.ascii.startsWithIgnoreCase(l, "location: ")) continue;
+            found += 1;
+            try std.testing.expectEqualStrings(c[1], l["location: ".len..]);
+        }
+        try std.testing.expectEqual(@as(usize, 1), found);
+    }
+    // Any other header has its text in UTF-8, whole: no character of it is cut to one byte
+    const titled = try testRoundTrip(io, port, "GET /go?next=/title HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, titled, "X-Title: \u{10a}Set-Cookie: a=1\u{12f}\r\n") != null);
+}
+
 test "stalled connections are closed and free their slot (H-37)" {
     const io = std.testing.io;
     var app = App.init(std.testing.allocator);
