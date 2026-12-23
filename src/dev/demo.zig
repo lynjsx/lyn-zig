@@ -97,16 +97,34 @@ pub fn page(k: Kit, lynz: ?[]const u8, environ: ?*const std.process.Environ.Map,
     return html;
 }
 
+const folder_name = "lyn-demo-";
+
 /// A folder that nobody else can look into, with a name that nobody else knows.
 fn newFolder(k: Kit) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
     const tmp = @import("../core/running.zig").setting("TMPDIR") orelse "/tmp";
+    forgetDead(k, tmp);
     var random: [12]u8 = undefined;
     try k.io.randomSecure(&random);
-    const dir = try std.fmt.allocPrint(k.a, "{s}/lyn-demo-{s}", .{ std.mem.trimEnd(u8, tmp, "/"), &std.fmt.bytesToHex(random, .lower) });
+    const dir = try std.fmt.allocPrint(k.a, "{s}/" ++ folder_name ++ "{s}", .{ std.mem.trimEnd(u8, tmp, "/"), &std.fmt.bytesToHex(random, .lower) });
     cwd.createDir(k.io, dir, @fromBackingInt(0o700)) catch |err| return k.refusal.no(500, "There is no folder for the demo: {s}", .{@errorName(err)});
     // (macOS's /tmp is a link, and what limits the demo goes by real paths)
     return cwd.realPathFileAlloc(k.io, dir, k.a);
+}
+
+/// Takes away the folders of demos whose server ended before they did. (None takes an hour.)
+fn forgetDead(k: Kit, tmp: []const u8) void {
+    var d = std.Io.Dir.cwd().openDir(k.io, tmp, .{ .iterate = true }) catch return;
+    defer d.close(k.io);
+    const an_hour_ago = std.Io.Clock.real.now(k.io).nanoseconds - std.time.ns_per_hour;
+    var dead: std.ArrayList([]const u8) = .empty;
+    var it = d.iterate();
+    while (it.next(k.io) catch null) |e| {
+        if (!std.mem.startsWith(u8, e.name, folder_name)) continue;
+        const s = d.statFile(k.io, e.name, .{ .follow_symlinks = false }) catch continue;
+        if (s.kind == .directory and s.mtime.nanoseconds < an_hour_ago) dead.append(k.a, k.a.dupe(u8, e.name) catch return) catch return;
+    }
+    for (dead.items) |name| d.deleteTree(k.io, name) catch {};
 }
 
 /// The page with its script in it: the frame has another origin, and needs nothing of the app.
@@ -194,6 +212,23 @@ test "a demo is made in a folder of its own, without the app's environment, once
     var n: usize = 0;
     while (try it.next(T.io)) |_| n += 1;
     try T.expectEqual(@as(usize, kept_pages), n);
+}
+
+test "the folder of a demo whose server ended is taken away by a later one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var box: uikit.Sandbox = undefined;
+    const k = try box.init();
+    defer box.deinit();
+    for ([_][]const u8{ "lyn-demo-1/zig-out/demo", "lyn-demo-2/component.lynz", "lyn-dem-3/x", "elsewhere/kept.txt" }) |file| try box.put(file, "x");
+    var d = try std.Io.Dir.cwd().openDir(T.io, box.dir, .{});
+    defer d.close(T.io);
+    try d.symLink(T.io, "elsewhere", "lyn-demo-link", .{ .is_directory = true });
+    const old: std.Io.Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .{ .nanoseconds = std.Io.Clock.real.now(T.io).nanoseconds - 61 * std.time.ns_per_min } } };
+    for ([_][]const u8{ "lyn-demo-1", "lyn-dem-3", "elsewhere" }) |name| try d.setTimestamps(T.io, name, old);
+    forgetDead(k, box.dir);
+    for ([_][]const u8{ "lyn-demo-2/component.lynz", "lyn-dem-3/x", "elsewhere/kept.txt", "lyn-demo-link/kept.txt" }) |file| try T.expect(files.kindOf(T.io, try k.path(file)) == .file);
+    try T.expectEqual(null, files.kindOf(T.io, try k.path("lyn-demo-1")));
+    forgetDead(k, "/no/such/folder");
 }
 
 test "a demo that doesn't work says why, and one is made at a time" {
