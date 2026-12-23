@@ -80,7 +80,7 @@ pub const Place = struct {
         return self.run(try std.mem.concat(self.a(), []const u8, &.{ &.{self.exe}, args }));
     }
 
-    fn worked(self: *Place, args: []const []const u8) ![]const u8 {
+    pub fn worked(self: *Place, args: []const []const u8) ![]const u8 {
         const said = try self.lynz(args);
         if (said.code != @as(u8, 0)) {
             std.debug.print("lynz {s}: {?d}\n{s}\n", .{ args[0], said.code, said.text });
@@ -89,17 +89,17 @@ pub const Place = struct {
         return said.text;
     }
 
-    fn start(self: *Place, argv: []const []const u8) !void {
+    pub fn start(self: *Place, argv: []const []const u8) !void {
         self.child = try std.process.spawn(io, .{ .argv = argv, .cwd = .{ .path = self.dir }, .environ_map = &self.env, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     }
 
-    fn stop(self: *Place) void {
+    pub fn stop(self: *Place) void {
         if (self.child) |*c| c.kill(io);
         self.child = null;
     }
 
     /// Until `path` answers with this status: the app is compiled first. `project` is where a failed build is noted.
-    fn until(self: *Place, path: []const u8, status: u16, project: []const u8) !Answer {
+    pub fn until(self: *Place, path: []const u8, status: u16, project: []const u8) !Answer {
         var last: u16 = 0;
         for (0..3000) |_| {
             if (self.ask("127.0.0.1", "GET", path, &.{.{ "Host", "localhost" }}, "")) |got| {
@@ -117,7 +117,7 @@ pub const Place = struct {
         return error.TookTooLong;
     }
 
-    fn ask(self: *Place, ip: []const u8, method: []const u8, path: []const u8, headers: []const Header, body: []const u8) !Answer {
+    pub fn ask(self: *Place, ip: []const u8, method: []const u8, path: []const u8, headers: []const Header, body: []const u8) !Answer {
         const al = self.a();
         const stream = try (try std.Io.net.IpAddress.parse(ip, self.port)).connect(io, .{ .mode = .stream });
         defer stream.close(io);
@@ -140,7 +140,7 @@ pub const Place = struct {
     }
 
     /// As the pages of Studio (`tool` is "studio") and the Admin Console ("admin") ask, at this computer.
-    fn api(self: *Place, tool: []const u8, action: []const u8, value: anytype) !Value {
+    pub fn api(self: *Place, tool: []const u8, action: []const u8, value: anytype) !Value {
         const al = self.a();
         const get = @TypeOf(value) == @TypeOf(null);
         const got = try self.ask("127.0.0.1", if (get) "GET" else "POST", try std.fmt.allocPrint(al, "/_lyn/{s}/api/{s}", .{ tool, action }), &.{
@@ -300,7 +300,7 @@ test "a new project, served: its tools for this computer only, the documentation
     }
 
     // Every list of Studio, of an app that runs
-    for ([_][]const u8{ "overview", "routes", "graph", "middlewares", "services", "impersonation", "db/tables", "db/rows?table=orders", "migrations", "queue", "cache", "ui/catalog", "profiler", "diagnostics" }) |action| _ = try p.api("studio", action, null);
+    for ([_][]const u8{ "overview", "routes", "graph", "middlewares", "services", "impersonation", "db/tables", "db/rows?table=orders", "migrations", "queue", "live", "schedules", "mail", "cache", "ui/catalog", "profiler", "diagnostics" }) |action| _ = try p.api("studio", action, null);
     // The documentation's panels, used
     const schema = try p.api("admin", "schema", null);
     try T.expectEqualStrings("Tea Shop Caf\u{e9} Admin", schema.object.get("title").?.string);
@@ -380,4 +380,5 @@ test "a new project, served: its tools for this computer only, the documentation
 
 test {
     _ = @import("demo_test.zig");
+    _ = @import("tasks_test.zig");
 }
