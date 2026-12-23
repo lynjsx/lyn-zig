@@ -6,6 +6,7 @@
 const std = @import("std");
 const db_mod = @import("../db/db.zig");
 const sync_mod = @import("../core/sync.zig");
+const trace = @import("../core/trace.zig");
 
 pub const TABLE_PERMISSIONS = "lyn_permission_objects";
 pub const TABLE_ROLES = "lyn_roles";
@@ -61,6 +62,8 @@ pub const UserGroup = struct {
 ///
 /// With a database, a change is saved first, all of it or nothing, and only then counts here: when it can't be saved,
 /// nothing changes. No lock is held while it is saved.
+///
+/// Several processes can have one database: what another one changed counts here at the next check (`refresh`).
 pub const Permissions = struct {
     allocator: std.mem.Allocator,
     mu: sync_mod.Mutex = .{},
@@ -70,6 +73,15 @@ pub const Permissions = struct {
     roles: std.StringArrayHashMapUnmanaged(Role) = .empty,
     groups: std.StringArrayHashMapUnmanaged(UserGroup) = .empty,
     user_roles: std.StringArrayHashMapUnmanaged(std.ArrayList([]u8)) = .empty,
+    /// What the app's code made before there was a database. The database doesn't have it, so it stays when the rest is
+    /// read again.
+    base: ?*Permissions = null,
+    /// The roles, groups and assignments are the database's: they are read again when they have changed there.
+    follows: bool = false,
+    seen: db_mod.Connection.Version = .{},
+    seen_at: u64 = 0,
+    /// When it was last said that they can't be read
+    said_at: std.atomic.Value(u64) = .init(0),
     grant_override: ?std.ArrayList([]u8) = null,
     grant_override_thread: std.Thread.Id = 0,
 
@@ -104,6 +116,10 @@ pub const Permissions = struct {
         }
         self.user_roles.deinit(self.allocator);
 
+        if (self.base) |b| {
+            b.deinit();
+            self.allocator.destroy(b);
+        }
         if (self.grant_override) |*ov| {
             for (ov.items) |k| self.allocator.free(k);
             ov.deinit(self.allocator);
@@ -119,8 +135,104 @@ pub const Permissions = struct {
     }
 
     pub fn attachDb(self: *Permissions, conn: *db_mod.Connection) !void {
+        if (self.db == null) try self.keepBase();
         self.db = conn;
         try self.ensureTables();
+    }
+
+    fn keepBase(self: *Permissions) !void {
+        if (self.base != null) return;
+        const b = try self.allocator.create(Permissions);
+        b.* = .init(self.allocator);
+        errdefer {
+            b.deinit();
+            self.allocator.destroy(b);
+        }
+        try b.copyFrom(self);
+        self.base = b;
+    }
+
+    fn copyFrom(self: *Permissions, other: *const Permissions) !void {
+        other.lock();
+        defer other.unlock();
+        for (other.roles.values()) |*r| try self.keepRole(r.id, r.name, r.description, r.permissions.items);
+        for (other.groups.values()) |*g| try self.keepGroup(g.id, g.name, g.description, g.role_ids.items, g.member_ids.items);
+        for (other.user_roles.keys(), other.user_roles.values()) |uid, list| for (list.items) |rid| try self.keepUserRole(uid, rid);
+    }
+
+    /// How long a change by another process may not count here, when it can't be asked for because another thread is using
+    /// the connection. (Otherwise it counts at once.)
+    const most_behind_us = 2 * std.time.us_per_s;
+
+    /// Reads the roles, groups and assignments again if they have changed in the database: another process took a role away,
+    /// or a statement of the app's own did. Every check does this first. An error when they can't be read: nobody knows
+    /// then who may do what, so the checks say no.
+    pub fn refresh(self: *const Permissions) !void {
+        const s = @constCast(self);
+        s.lock();
+        const following = if (s.follows) s.db else null;
+        const seen = s.seen;
+        const late = trace.microseconds() -| s.seen_at > most_behind_us;
+        s.unlock();
+        const conn = following orelse return;
+        s.readAgain(conn, seen, late) catch |err| {
+            const now = trace.microseconds();
+            const said = s.said_at.load(.monotonic);
+            if (said == 0 or now -| said > std.time.us_per_min) {
+                s.said_at.store(@max(now, 1), .monotonic);
+                std.log.warn("roles and permissions can't be read, so nobody has any: {f}", .{db_mod.named(err)});
+            }
+            return err;
+        };
+    }
+
+    fn readAgain(self: *Permissions, conn: *db_mod.Connection, seen: db_mod.Connection.Version, wait: bool) !void {
+        // (first, so that a change in between is found the next time)
+        const version = try conn.accessVersion(wait) orelse return;
+        if (std.meta.eql(version, seen)) {
+            self.lock();
+            defer self.unlock();
+            self.seen_at = trace.microseconds();
+            return;
+        }
+        // Not among the statements of the page that asks
+        const traced = trace.current;
+        trace.current = null;
+        defer trace.current = traced;
+        var next = Permissions.init(self.allocator);
+        defer next.deinit(); // (what was here before)
+        if (self.base) |b| try next.copyFrom(b);
+        if (version.file != seen.file) self.tables_ready = false;
+        if (try conn.tableExists(TABLE_ROLES)) {
+            try self.ensureTables();
+            try next.load(conn);
+        }
+        self.lock();
+        defer self.unlock();
+        try self.defs.ensureUnusedCapacity(self.allocator, next.defs.count());
+        var i = self.defs.count();
+        while (i > 0) {
+            i -= 1;
+            const d = self.defs.values()[i];
+            if (!std.mem.eql(u8, d.source, "custom") or next.defs.contains(d.key)) continue;
+            self.defs.orderedRemoveAt(i);
+            self.freeDef(d);
+        }
+        while (next.defs.pop()) |kv| {
+            if (self.defs.contains(kv.key)) next.freeDef(kv.value) else self.defs.putAssumeCapacity(kv.key, kv.value);
+        }
+        std.mem.swap(@TypeOf(self.roles), &self.roles, &next.roles);
+        std.mem.swap(@TypeOf(self.groups), &self.groups, &next.groups);
+        std.mem.swap(@TypeOf(self.user_roles), &self.user_roles, &next.user_roles);
+        self.seen = version;
+        self.seen_at = trace.microseconds();
+    }
+
+    /// From now on the database's word counts, as it is there now and whenever it changes.
+    fn follow(self: *Permissions, conn: *db_mod.Connection) !void {
+        self.seen = try conn.accessVersion(true) orelse .{};
+        self.seen_at = trace.microseconds();
+        self.follows = true;
     }
 
     /// Reads the roles, groups and assignments that the database has (after `attachDb`), so that what was set in the
@@ -128,8 +240,12 @@ pub const Permissions = struct {
     /// there (of an earlier version, or written by hand) counts for nobody.
     pub fn loadDb(self: *Permissions) !void {
         const conn = self.db orelse return error.NoDatabase;
+        try self.keepBase();
         try self.ensureTables();
+        const before = try conn.accessVersion(true) orelse db_mod.Connection.Version{};
         try self.load(conn);
+        try self.follow(conn);
+        self.seen = before; // (what came while it was read is found at the next check)
     }
 
     fn load(self: *Permissions, conn: *db_mod.Connection) !void {
@@ -187,6 +303,17 @@ pub const Permissions = struct {
             }
             for (self.user_roles.keys(), self.user_roles.values()) |uid, list| for (list.items) |rid| try given.append(a, .{ try a.dupe(u8, uid), try a.dupe(u8, rid) });
         }
+        // What isn't saved here is all that stays without the database
+        var rest = try self.allocator.create(Permissions);
+        rest.* = .init(self.allocator);
+        errdefer {
+            rest.deinit();
+            self.allocator.destroy(rest);
+        }
+        try rest.copyFrom(self);
+        for (roles.items) |*r| try rest.deleteRole(r.id);
+        for (groups.items) |*g| _ = try rest.deleteUserGroup(g.id);
+        for (given.items) |x| try rest.removeRoleFromUser(x[0], x[1]);
         try makeTables(conn);
         try self.load(conn);
         try conn.begin(true);
@@ -203,6 +330,18 @@ pub const Permissions = struct {
         try conn.commit();
         self.db = conn;
         self.tables_ready = true;
+        if (self.base) |b| {
+            b.deinit();
+            self.allocator.destroy(b);
+        }
+        self.base = rest;
+        self.follow(conn) catch self.followLater();
+    }
+
+    /// (What was committed counts, whatever comes after it.)
+    fn followLater(self: *Permissions) void {
+        self.seen = .{ .data = -1 };
+        self.follows = true;
     }
 
     fn copyOf(a: std.mem.Allocator, items: []const []u8) !std.ArrayList([]u8) {
@@ -214,11 +353,9 @@ pub const Permissions = struct {
     /// Keeps what changes from now on in this database, and reads what it has already. An app that gives nobody a role
     /// gets no tables for it: they are made with the first change.
     pub fn keepIn(self: *Permissions, conn: *db_mod.Connection) !void {
+        if (self.db == null) try self.keepBase();
         self.db = conn;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const there = try conn.query(arena.allocator(), "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", &.{.{ .text = TABLE_ROLES }});
-        if (there.rows.items.len > 0) try self.loadDb();
+        if (try conn.tableExists(TABLE_ROLES)) try self.loadDb() else try self.follow(conn);
     }
 
     fn isDefined(self: *const Permissions, key: []const u8) bool {
@@ -341,6 +478,7 @@ pub const Permissions = struct {
             try storeRole(conn, id, name, description, perm_keys);
             try conn.commit();
         }
+        if (self.base) |b| if (b.hasRole(id)) try b.keepRole(id, name, description, perm_keys);
         try self.keepRole(id, name, description, perm_keys);
     }
 
@@ -426,6 +564,7 @@ pub const Permissions = struct {
             _ = try conn.execute("DELETE FROM " ++ TABLE_ROLES ++ " WHERE id = ?", &.{.{ .text = id }});
             try conn.commit();
         }
+        if (self.base) |b| try b.deleteRole(id);
         self.lock();
         defer self.unlock();
         // Its assignments go too: a role created later under the same id must not come with the old members
@@ -438,6 +577,7 @@ pub const Permissions = struct {
     }
 
     pub fn setRolePermissions(self: *Permissions, role_id: []const u8, perm_keys: []const []const u8) !void {
+        try self.refresh();
         if (!self.hasRole(role_id)) return error.RoleNotFound;
         var list = try keyList(self.allocator, perm_keys);
         errdefer freeList(self.allocator, &list);
@@ -446,6 +586,7 @@ pub const Permissions = struct {
             try storeList(conn, TABLE_ROLE_PERMISSIONS, "role_id", "perm_key", role_id, perm_keys);
             try conn.commit();
         }
+        if (self.base) |b| if (b.hasRole(role_id)) try b.setRolePermissions(role_id, perm_keys);
         self.lock();
         defer self.unlock();
         const role = self.roles.getPtr(role_id) orelse return error.RoleNotFound;
@@ -469,6 +610,7 @@ pub const Permissions = struct {
             try storeGroup(conn, id, name, description, role_ids, member_ids);
             try conn.commit();
         }
+        if (self.base) |b| if (b.hasGroup(id)) try b.keepGroup(id, name, description, role_ids, member_ids);
         try self.keepGroup(id, name, description, role_ids, member_ids);
     }
 
@@ -515,6 +657,7 @@ pub const Permissions = struct {
             _ = try conn.execute("DELETE FROM " ++ TABLE_GROUPS ++ " WHERE id = ?", &.{.{ .text = id }});
             try conn.commit();
         }
+        if (self.base) |b| _ = try b.deleteUserGroup(id);
         self.lock();
         defer self.unlock();
         const kv = self.groups.fetchOrderedRemove(id) orelse return false;
@@ -534,6 +677,7 @@ pub const Permissions = struct {
     }
 
     fn setGroupList(self: *Permissions, comptime which: []const u8, group_id: []const u8, ids: []const []const u8) !void {
+        try self.refresh();
         if (!self.hasGroup(group_id)) return error.GroupNotFound;
         var list = try idList(self.allocator, ids);
         errdefer freeList(self.allocator, &list);
@@ -543,6 +687,7 @@ pub const Permissions = struct {
             try storeList(conn, table, "group_id", column, group_id, ids);
             try conn.commit();
         }
+        if (self.base) |b| if (b.hasGroup(group_id)) try b.setGroupList(which, group_id, ids);
         self.lock();
         defer self.unlock();
         const grp = self.groups.getPtr(group_id) orelse return error.GroupNotFound;
@@ -564,6 +709,7 @@ pub const Permissions = struct {
     }
 
     fn addToGroup(self: *Permissions, comptime which: []const u8, group_id: []const u8, id: []const u8) !void {
+        try self.refresh();
         if (!self.hasGroup(group_id)) return error.GroupNotFound;
         if (self.db) |conn| {
             try self.ensureTables();
@@ -609,6 +755,7 @@ pub const Permissions = struct {
             try self.ensureTables();
             _ = try conn.execute("DELETE FROM " ++ TABLE_USER_ROLES ++ " WHERE user_id = ? AND role_id = ?", &.{ .{ .text = user_id }, .{ .text = role_id } });
         }
+        if (self.base) |b| try b.removeRoleFromUser(user_id, role_id);
         self.lock();
         defer self.unlock();
         if (self.user_roles.getPtr(user_id)) |list| removeStr(self.allocator, list, role_id);
@@ -634,8 +781,10 @@ pub const Permissions = struct {
         }
     }
 
-    /// Computes effective permission keys for `user_id` across direct roles + user-group roles.
+    /// Computes effective permission keys for `user_id` across direct roles + user-group roles. An error when they are in a
+    /// database that can't be read.
     pub fn effectivePermissions(self: *const Permissions, allocator: std.mem.Allocator, user_id: ?[]const u8) ![][]u8 {
+        if (user_id != null) try self.refresh();
         var set: std.StringArrayHashMapUnmanaged(void) = .empty;
         defer set.deinit(allocator);
         self.lock();
@@ -1147,4 +1296,125 @@ test "a database that comes back gets what the setup made after it, and has the 
         try std.testing.expectEqualStrings("Changed in the console", q.roles.get("editor").?.name);
         try std.testing.expectEqual(!again, q.roles.contains("console"));
     }
+}
+
+test "what another process changes counts here at the next check, and what the code gave stays" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(T.io, &buf);
+    const path = try std.fmt.bufPrint(buf[n..], "{s}/app.sqlite", .{buf[0..n]});
+    // Two processes of one app: each has its own connection, and what its setup says in code
+    for ([_]bool{ false, true }) |with_users| {
+        errdefer std.debug.print("with users: {}\n", .{with_users});
+        var conns: [2]db_mod.Connection = undefined;
+        for (&conns) |*c| c.* = try db_mod.Connection.openSqlite(T.allocator, path, true);
+        defer for (&conns) |*c| c.deinit();
+        var both: [2]Permissions = .{ .init(T.allocator), .init(T.allocator) };
+        defer for (&both) |*p| p.deinit();
+        for (&both, &conns) |*p, *c| {
+            try p.saveRole("code", "Of the code", "", &.{"code.view"});
+            try p.saveUserGroup("crew", "Crew", "", &.{"code"}, &.{"5"});
+            try p.assignRoleToUser("6", "code");
+            if (with_users) {
+                try p.attachDb(c);
+                try p.loadDb();
+            } else try p.keepIn(c);
+        }
+        const a, const b = .{ &both[0], &both[1] };
+        try T.expect(!b.allowed("7", "cards.view"));
+        // Given there: here too
+        try a.saveRole("editor", "Editor", "", &.{"cards.*"});
+        try a.assignRoleToUser("7", "editor");
+        try a.saveUserGroup("staff", "Staff", "", &.{"editor"}, &.{"8"});
+        try a.defineWithSource("cards.own", "Own", "", "", "custom");
+        for ([_][]const u8{ "7", "8" }) |id| try T.expect(b.allowed(id, "cards.view") and b.holds(id, "cards.edit"));
+        try T.expect(b.isDefined("cards.own"));
+        try b.define("cards.b", "Of b's code", "", "");
+        // Taken away there: here too, one after the other
+        try a.removeRoleFromUser("7", "editor");
+        try T.expect(!b.allowed("7", "cards.view") and b.allowed("8", "cards.view"));
+        try a.setGroupMembers("staff", &.{"9"});
+        try T.expect(!b.allowed("8", "cards.view") and b.allowed("9", "cards.view"));
+        try a.setRolePermissions("editor", &.{"cards.view"});
+        try T.expect(b.allowed("9", "cards.view") and !b.allowed("9", "cards.edit"));
+        _ = try a.deleteUserGroup("staff");
+        _ = try a.undefine("cards.own");
+        try T.expect(!b.allowed("9", "cards.view"));
+        try T.expect(!b.isDefined("cards.own") and b.isDefined("cards.b"));
+        // A change of a role that only the other one knew
+        try a.saveRole("late", "Late", "", &.{});
+        try b.setRolePermissions("late", &.{"late.key"});
+        try a.assignRoleToUser("7", "late");
+        try T.expect(a.allowed("7", "late.key") and b.allowed("7", "late.key"));
+        try a.deleteRole("late");
+        try T.expect(!b.allowed("7", "late.key"));
+        // By a statement of the app's own, or in Studio
+        try a.assignRoleToUser("7", "editor");
+        try T.expect(b.allowed("7", "cards.view"));
+        try conns[1].exec("DELETE FROM lyn_user_roles WHERE user_id = '7'");
+        try T.expect(!b.allowed("7", "cards.view"));
+        // One that is undone wasn't
+        try conns[1].begin(true);
+        try conns[1].exec("INSERT INTO lyn_user_roles VALUES ('7', 'editor')");
+        try T.expect(b.allowed("7", "cards.view"));
+        try conns[1].rollback();
+        try T.expect(!b.allowed("7", "cards.view"));
+
+        // What the code gave isn't in the database, and is still there; what was taken away here of it stays away
+        for ([_][]const u8{ "5", "6" }) |id| try T.expect(b.allowed(id, "code.view"));
+        try b.removeRoleFromUser("6", "code");
+        try b.setGroupMembers("crew", &.{"4"});
+        try a.saveRole("editor", "Editor 2", "", &.{});
+        try T.expect(!b.allowed("6", "code.view") and !b.allowed("5", "code.view") and b.allowed("4", "code.view"));
+        try b.setRolePermissions("code", &.{"code.edit"});
+        try a.saveRole("editor", "Editor 3", "", &.{});
+        try T.expect(!b.allowed("4", "code.view") and b.allowed("4", "code.edit"));
+        try b.saveRole("code", "Code", "", &.{"code.x"});
+        try b.saveUserGroup("crew", "Crew", "", null, &.{"3"});
+        try a.saveRole("editor", "Editor 4", "", &.{});
+        try T.expect(!b.allowed("4", "code.x") and b.allowed("3", "code.x"));
+        _ = try b.deleteUserGroup("crew");
+        try b.deleteRole("code");
+        try a.saveRole("editor", "Editor 5", "", &.{});
+        try T.expect(!b.allowed("3", "code.x"));
+        try T.expect(!b.roles.contains("code") and !b.groups.contains("crew"));
+
+        // Without a change nothing is read
+        const at = conns[1].query_log.items.len;
+        for (0..50) |_| _ = b.allowed("7", "x");
+        try T.expectEqual(at, conns[1].query_log.items.len);
+        for ([_][]const u8{ "DELETE FROM lyn_roles", "DELETE FROM lyn_user_groups" }) |sql| try conns[0].exec(sql);
+    }
+}
+
+test "roles that can't be read are nobody's, until they can be read again" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    T.log_level = .err;
+    defer T.log_level = .warn;
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    var p = Permissions.init(T.allocator);
+    defer p.deinit();
+    try p.assignRoleToUser("5", "code");
+    try p.saveRole("code", "Code", "", &.{"*"});
+    try p.keepIn(&conn);
+    try p.saveRole("editor", "Editor", "", &.{"cards.view"});
+    try p.assignRoleToUser("7", "editor");
+    try T.expect(p.allowed("7", "cards.view") and p.holds("5", "x"));
+    try conn.exec("ALTER TABLE lyn_user_roles RENAME COLUMN user_id TO other");
+    for (0..2) |_| {
+        try T.expect(!p.allowed("7", "cards.view") and !p.holds("5", "x"));
+        try T.expectError(error.SqlPrepareFailed, p.effectivePermissions(T.allocator, "7"));
+        try T.expectError(error.SqlPrepareFailed, p.refresh());
+    }
+    const said = p.said_at.load(.monotonic);
+    try T.expect(said != 0);
+    try T.expect(!p.allowed(null, "cards.view")); // (nobody is asked about)
+    try conn.exec("ALTER TABLE lyn_user_roles RENAME COLUMN other TO user_id");
+    try T.expect(p.allowed("7", "cards.view") and p.holds("5", "x"));
+    try T.expectEqual(said, p.said_at.load(.monotonic));
 }

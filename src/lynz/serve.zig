@@ -133,13 +133,27 @@ pub const ServeMode = struct {
     /// The first of the older names that is still used, and what it is called now.
     old_name: ?[2][]const u8 = null,
 
+    /// `LYN_ENV` or `APP_ENV`, and its value, when that is no name that anybody knows: it counts as production.
+    unknown_stage: ?[2][]const u8 = null,
+    /// The line of `.env` that isn't UTF-8 text, when it is only for this that the app runs as in production
+    odd_line: ?usize = null,
+
     pub fn resolve(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env) ServeMode {
         var out: ServeMode = .{
-            .production = security.isProductionValue(lookupEnv(environ, env, "LYN_ENV")) or security.isProductionValue(lookupEnv(environ, env, "APP_ENV")),
+            .production = env.unreadable,
             .secret = null,
             .admin_password = null,
             .admin_password_hash = null,
         };
+        for ([_][]const u8{ "LYN_ENV", "APP_ENV" }) |key| {
+            const v = lookupEnv(environ, env, key);
+            if (security.isProductionValue(v)) out.production = true;
+            if (security.isUnknownStage(v) and out.unknown_stage == null) out.unknown_stage = .{ key, std.mem.trim(u8, v.?, " \t\r\n") };
+        }
+        if (!out.production and env.odd_line > 0) {
+            out.production = true;
+            out.odd_line = env.odd_line;
+        }
         out.secret = out.named(environ, env, "APP_KEY", "APP_SECRET");
         out.admin_password = out.named(environ, env, "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD");
         out.admin_password_hash = out.named(environ, env, "LYN_ADMIN_PASSWORD_HASH", "ADMIN_PASSWORD_HASH");
@@ -157,6 +171,17 @@ pub const ServeMode = struct {
         return null;
     }
 
+    /// Why this counts as production, when it may not have been meant so.
+    pub fn tellStage(self: *const ServeMode, out: *std.Io.Writer) !void {
+        if (self.unknown_stage) |s| {
+            try out.print("warning: {s}=", .{s[0]});
+            // (from outside, perhaps: no control characters, and not a whole file)
+            for (s[1][0..@min(s[1].len, 60)]) |c| try out.writeByte(if (std.ascii.isPrint(c)) c else '?');
+            try out.writeAll(" counts as production. Where you develop, write local, development or test.\n");
+        }
+        if (self.odd_line) |n| try out.print("warning: line {d} of .env isn't text in UTF-8, so the app runs as in production. Save the file as UTF-8.\n", .{n});
+    }
+
     pub const weak_key = "APP_KEY must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n";
 
     /// Production refuses to start without a strong APP_KEY.
@@ -171,6 +196,7 @@ pub fn tellAboutSettings(cfg: *const project.ProjectConfig, mode: *const ServeMo
     for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
     for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
     if (mode.old_name) |n| try out.print("{s} is now {s} (both work)\n", .{ n[0], n[1] });
+    try mode.tellStage(out);
 }
 
 /// The file `lynz serve` writes after each build: "ok <id>", or "error\n<what failed>". The app shows a failed build
@@ -548,9 +574,13 @@ pub const Host = struct {
         errdefer env.deinit();
         const env_path = try std.fs.path.join(allocator, &.{ opts.dir, ".env" });
         defer allocator.free(env_path);
-        if (opts.env_text) |t| try env.parse(t) else try env.loadFile(io, env_path);
+        if (opts.env_text) |t| try env.parse(t) else if (!try env.loadOrTell(io, env_path, out)) {
+            env.deinit();
+            return null;
+        }
         const mode = ServeMode.resolve(opts.environ, &env);
         mode.check() catch {
+            if (opts.tell) try mode.tellStage(out);
             try out.writeAll(ServeMode.weak_key);
             env.deinit();
             return null;
@@ -699,6 +729,7 @@ pub const Host = struct {
     /// The app's database from now on. One that is away gets the tables for this once it can be opened.
     pub fn attachDb(self: *Host, conn: *db_mod.Connection) !void {
         if (conn.isOpen()) try self.makeTables(conn) else conn.whenOpen(isBack, self);
+        conn.whenReplaced(isReplaced, self);
         self.queue.db = conn;
         self.scheduler.db = conn;
         self.auth.db = conn;
@@ -726,6 +757,12 @@ pub const Host = struct {
         const self: *Host = @ptrCast(@alignCast(raw.?));
         try self.makeTables(conn);
         if (self.set_up.load(.acquire)) try self.readRoles(conn);
+    }
+
+    /// (The roles are read again by themselves: `Permissions.refresh`.)
+    fn isReplaced(raw: ?*anyopaque, conn: *db_mod.Connection) anyerror!void {
+        const self: *Host = @ptrCast(@alignCast(raw.?));
+        try self.makeTables(conn);
     }
 
     /// What the Console changed stays, on top of what the setup has just said.
@@ -988,13 +1025,23 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
             var queues: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeScalar(u8, of orelse "default", ',');
             while (it.next()) |q| try queues.append(a, std.mem.trim(u8, q, " "));
-            const threads = std.fmt.parseInt(u16, flagValue(args, "--threads") orelse "1", 10) catch 1;
+            const asked = flagValue(args, "--threads") orelse "1";
+            const threads = for (asked) |c| {
+                if (!std.ascii.isDigit(c)) break 0;
+            } else std.fmt.parseInt(u16, asked, 10) catch 0;
+            if (threads == 0) {
+                try out.print("--threads takes the number of jobs at the same time, from 1 to 64, not \"{s}\"\n", .{asked});
+                return 1;
+            }
             const until_empty = hasFlag(args, "--stop-when-empty");
             if (h.queue.handlers.count() <= 1) try out.writeAll("warning: the app's setup registers no job handlers (s.queue.on(...)): every job will fail\n");
-            if (!until_empty) try out.print("Working on queue {s} ({d} job{s} at a time). Ctrl+C stops after the current one.\n", .{ of orelse "default", @max(1, threads), if (threads > 1) "s" else "" });
+            if (!until_empty) try out.print("Working on queue {s} ({d} job{s} at a time). Ctrl+C stops after the current one.\n", .{ of orelse "default", @min(threads, 64), if (threads > 1) "s" else "" });
             try out.flush();
             stopOnSignal(&h.stop);
-            const ran = try h.queue.runWorker(h.io, .{ .queues = queues.items, .stop_when_empty = until_empty, .threads = @min(threads, 64), .stop = &h.stop });
+            const ran = h.queue.runWorker(h.io, .{ .queues = queues.items, .stop_when_empty = until_empty, .threads = @min(threads, 64), .stop = &h.stop }) catch |err| {
+                try out.print("queue:work couldn't do its work: {s}\n", .{if (err == error.ResultNotKept) "the database didn't take how a job ended (the log says which one)" else db_mod.explain(err)});
+                return 1;
+            };
             try out.print("Ran {d} job(s).\n", .{ran});
             return 0;
         }
@@ -1059,7 +1106,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
         try out.print("Ran {d} task(s) due this minute.\n", .{n});
         const failed = h.scheduler.failures.load(.monotonic);
         if (failed > 0) try out.print("{d} failed: the log says why.\n", .{failed});
-        return 0;
+        return if (failed > 0) 1 else 0;
     }
     if (std.mem.eql(u8, cmd, "schedule:work")) {
         try out.print("Scheduler running {d} task(s). Ctrl+C stops it after the tasks that run.\n", .{h.scheduler.tasks.items.len});

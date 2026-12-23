@@ -1390,6 +1390,7 @@ test "the database is away: nobody gets in for that, everything says why, and al
         \\
     }}, &.{});
     const why = "unable to open database file";
+    const closed = "The app's accounts can't be read from its database, so nobody can come in. The app's log says why.";
     const stale = "_lyn_admin=" ++ @as([64]u8, @splat('a'));
 
     // Whether anybody needs to sign in is a question to the database, so the developer of this computer is no exception
@@ -1401,28 +1402,38 @@ test "the database is away: nobody gets in for that, everything says why, and al
         }) |x| {
             const got = try b.send(try std.fmt.allocPrint(b.a(), "/api/{s}", .{x[0]}), .{ .method = x[1], .cookie = cookie, .body = "{\"id\":\"x\",\"name\":\"x\",\"key\":\"x\"}" });
             errdefer std.debug.print("{s} {s}: {d} {s}\n", .{ x[1], x[0], got.status, got.text });
-            try T.expectEqual(@as(u16, if (cookie == null) 401 else 500), got.status);
-            try T.expectEqualStrings(if (cookie == null) "Unauthenticated" else why, got.say());
+            try T.expectEqual(@as(u16, 503), got.status);
+            try T.expectEqualStrings(closed, got.say());
         }
     }
-    const shown = try b.send("/login", .{});
-    try T.expectEqual(@as(u16, 200), shown.status);
-    try T.expect(std.mem.indexOf(u8, shown.text, "\"devAccounts\":[]") != null);
-    try T.expectEqual(@as(u16, 200), (try b.send("", .{})).status); // (the sign-in page)
-    try T.expectEqual(@as(u16, 500), (try b.send("", .{ .cookie = stale })).status);
+    for ([_][]const u8{ "/login", "" }) |at| for ([_]?[]const u8{ null, stale }) |cookie| {
+        const shown = try b.send(at, .{ .cookie = cookie });
+        errdefer std.debug.print("{s}: {d} {s}\n", .{ at, shown.status, shown.text });
+        try T.expectEqual(@as(u16, 403), shown.status);
+        try T.expect(std.mem.indexOf(u8, shown.text, "read from its database") != null);
+        try T.expect(std.mem.indexOf(u8, shown.text, why) == null);
+    };
     for ([_]Got{ try b.signIn("ada@x.test", password), try b.post("dev-login", .{ .id = "7" }) }) |got| {
-        try T.expectEqual(@as(u16, 500), got.status);
-        try T.expectEqualStrings(why, got.say());
+        try T.expectEqual(@as(u16, 503), got.status);
+        try T.expectEqualStrings(closed, got.say());
         try T.expectEqualStrings("", got.cookie);
     }
-    try T.expectEqual(@as(u16, 200), (try b.send("/api/logout", .{ .method = "POST", .cookie = stale })).status);
+    // Who can't be signed out isn't told that they are
+    const out = try b.send("/api/logout", .{ .method = "POST", .cookie = stale });
+    try T.expectEqual(@as(u16, 503), out.status);
+    try T.expect(std.mem.startsWith(u8, out.say(), "You are still signed in: "));
+    try T.expectEqualStrings("", out.cookie);
     try T.expectEqual(@as(usize, 0), b.perms.roles.count() + b.perms.groups.count() + b.perms.defs.count());
 
     // A password lets its owner in all the same. What is in the database can't be shown or changed
     b.adm.opts.admin_password = password;
+    for ([_][]const u8{ "/login", "" }) |at| try T.expectEqual(@as(u16, 200), (try b.send(at, .{ .cookie = stale })).status);
+    try T.expectEqual(@as(u16, 401), (try b.send("/api/schema", .{ .cookie = stale })).status);
     b.cookie = (try b.signIn("admin", password)).cookie;
     try T.expect(b.cookie.len > 0);
-    _ = try b.read("schema");
+    const overview = try b.read("schema");
+    for ([_][]const u8{ "roleCount", "groupCount", "permissionCount" }) |x| _ = x;
+    _ = overview;
     for ([_][]const u8{ "/api/docs", "" }) |x| try T.expectEqual(@as(u16, 200), try b.status(x, .{}));
     for ([_][2][]const u8{ .{ "rbac", "GET" }, .{ "rbac/inspect?userId=7", "GET" }, .{ "rbac/roles", "POST" }, .{ "rbac/groups", "POST" }, .{ "rbac/permissions", "POST" }, .{ "rbac/roles", "DELETE" }, .{ "rbac/groups", "DELETE" }, .{ "rbac/permissions", "DELETE" } }) |x| {
         const got = try b.send(try std.fmt.allocPrint(b.a(), "/api/{s}", .{x[0]}), .{ .method = x[1], .body = "{\"id\":\"x\",\"name\":\"x\",\"key\":\"x\"}" });
@@ -1475,7 +1486,7 @@ test "sessions that ended go when another one begins, in memory and in the datab
             const got = try s.get(a, token, 99);
             if (id) |want| try T.expectEqualStrings(want, got.?.id) else try T.expectEqual(null, got);
         }
-        for ([_][]const u8{ "two", "three", "never" }) |token| s.end(token);
+        for ([_][]const u8{ "two", "three", "never" }) |token| try s.end(token);
         try T.expectEqual(null, try s.get(a, "two", 99));
         try T.expectEqual(@as(usize, 0), s.all.count());
     }

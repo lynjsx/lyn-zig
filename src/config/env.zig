@@ -5,6 +5,10 @@ const std = @import("std");
 pub const Env = struct {
     allocator: std.mem.Allocator,
     vars: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    /// The file is there but can't be read: it may say that this is production, so it counts as production
+    unreadable: bool = false,
+    /// The first line that isn't UTF-8 text, or 0. The others are read, but such a file never means development
+    odd_line: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) Env {
         return .{ .allocator = allocator };
@@ -19,25 +23,54 @@ pub const Env = struct {
         self.vars.deinit(self.allocator);
     }
 
+    pub const max_file = 1024 * 1024;
+
+    /// Reads a `.env` file; none is fine. One that is there and can't be read (no right to, a folder, over 1 MB, not
+    /// text in UTF-8 such as UTF-16) is `error.EnvUnreadable`: nobody knows then whether this is production.
     pub fn loadFile(self: *Env, io: std.Io, path: []const u8) !void {
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(1024 * 1024)) catch return;
+        const cwd = std.Io.Dir.cwd();
+        const bytes = cwd.readFileAlloc(io, path, self.allocator, .limited(max_file)) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // (a link to a file that is gone isn't "no file")
+            if (err == error.FileNotFound or err == error.NotDir) if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| {} else |_| return;
+            self.unreadable = true;
+            return error.EnvUnreadable;
+        };
         defer self.allocator.free(bytes);
         try self.parse(bytes);
     }
 
-    pub fn parse(self: *Env, content: []const u8) !void {
+    /// `loadFile` for a command or a server: false when it can't go on, and `out` has the reason.
+    pub fn loadOrTell(self: *Env, io: std.Io, path: []const u8, out: *std.Io.Writer) !bool {
+        self.loadFile(io, path) catch |err| {
+            if (err != error.EnvUnreadable) return err;
+            try out.print("{s} is there but can't be read as text in UTF-8 of at most 1 MB. It may say that this is production, so nothing is started.\n", .{path});
+            return false;
+        };
+        return true;
+    }
+
+    pub fn parse(self: *Env, text: []const u8) !void {
+        const content = if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) text[3..] else text;
+        if (std.mem.indexOfScalar(u8, content, 0) != null or std.mem.startsWith(u8, content, "\xFF\xFE") or std.mem.startsWith(u8, content, "\xFE\xFF")) {
+            self.unreadable = true;
+            return error.EnvUnreadable;
+        }
         var lines = std.mem.splitScalar(u8, content, '\n');
+        var number: usize = 0;
         while (lines.next()) |raw_line| {
+            number += 1;
+            if (self.odd_line == 0 and !std.unicode.utf8ValidateSlice(raw_line)) self.odd_line = number;
             var line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            if (std.mem.startsWith(u8, line, "export ")) {
+            if (std.mem.startsWith(u8, line, "export ") or std.mem.startsWith(u8, line, "export\t")) {
                 line = std.mem.trimStart(u8, line[7..], " \t");
             }
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
             const key = std.mem.trim(u8, line[0..eq], " \t");
             if (key.len == 0) continue;
 
-            var raw_val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+            const raw_val = withoutComment(line[eq + 1 ..]);
             var val_buf: std.ArrayList(u8) = .empty;
             defer val_buf.deinit(self.allocator);
 
@@ -62,10 +95,6 @@ pub const Env = struct {
             } else if (raw_val.len >= 2 and raw_val[0] == '\'' and raw_val[raw_val.len - 1] == '\'') {
                 try val_buf.appendSlice(self.allocator, raw_val[1 .. raw_val.len - 1]);
             } else {
-                // Strip unquoted trailing comment ` # ...`
-                if (std.mem.indexOf(u8, raw_val, " #")) |cidx| {
-                    raw_val = std.mem.trimEnd(u8, raw_val[0..cidx], " \t");
-                }
                 try val_buf.appendSlice(self.allocator, raw_val);
             }
 
@@ -73,6 +102,28 @@ pub const Env = struct {
             defer self.allocator.free(expanded);
             try self.set(key, expanded);
         }
+    }
+
+    /// The value of a line: up to the comment, which begins with a `#` after a space or a tab, or after the closing
+    /// quote. In quotes a `#` is a character like any other.
+    fn withoutComment(after: []const u8) []const u8 {
+        const v = std.mem.trimStart(u8, after, " \t");
+        if (v.len > 0 and (v[0] == '"' or v[0] == '\'')) if (closingQuote(v)) |end| {
+            const rest = std.mem.trimStart(u8, v[end + 1 ..], " \t");
+            if (rest.len == 0 or rest[0] == '#') return v[0 .. end + 1];
+            // (`{"a": "b"}` in double quotes, say)
+            if (v[v.len - 1] == v[0]) return v;
+        };
+        for (after, 0..) |c, i| if (c == '#' and i > 0 and (after[i - 1] == ' ' or after[i - 1] == '\t')) return std.mem.trim(u8, after[0..i], " \t");
+        return std.mem.trim(u8, after, " \t");
+    }
+
+    fn closingQuote(v: []const u8) ?usize {
+        var i: usize = 1;
+        while (i < v.len) : (i += 1) {
+            if (v[i] == '\\' and v[0] == '"') i += 1 else if (v[i] == v[0]) return i;
+        }
+        return null;
     }
 
     fn expandVars(self: *const Env, input: []const u8) ![]u8 {
@@ -233,6 +284,75 @@ pub const Config = struct {
         return self.get(dot_key) orelse default_val;
     }
 };
+
+test "a value of .env ends at its closing quote or before a comment, and a file that can't be read says so" {
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "V=\"production\" # live", "production" },
+        .{ "V='production' # live", "production" },
+        .{ "V=\"production\"# live", "production" },
+        .{ "V=\"production\"\t# say \"hi\"", "production" },
+        .{ "V=production\t# live", "production" },
+        .{ "V=production # live\r", "production" },
+        .{ "V=production\r", "production" },
+        .{ "export\tV = production", "production" },
+        .{ "\xEF\xBB\xBFV=production", "production" },
+        .{ "V=production# live", "production# live" },
+        .{ "V=#ff0000", "#ff0000" },
+        .{ "V= # nothing", "" },
+        .{ "V=", "" },
+        .{ "V=\"a # b\"", "a # b" },
+        .{ "V=\"a \\\" # b\" # c", "a \" # b" },
+        .{ "V=\"{\"a\": \"b\"}\"", "{\"a\": \"b\"}" },
+        .{ "V='it''s' # c", "it''s" },
+        .{ "V=\"open # c", "\"open" },
+    }) |case| {
+        var env = Env.init(std.testing.allocator);
+        defer env.deinit();
+        try env.parse(case[0]);
+        std.testing.expectEqualStrings(case[1], env.get("V") orelse "(none)") catch |err| {
+            std.debug.print("{s}\n", .{case[0]});
+            return err;
+        };
+        try std.testing.expectEqual(@as(usize, 0), env.odd_line);
+    }
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(std.testing.allocator, &.{ dir, ".env" });
+    defer std.testing.allocator.free(path);
+    var said: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer said.deinit();
+    const Try = struct {
+        fn load(file: []const u8, w: *std.Io.Writer) !struct { bool, bool, usize } {
+            var env = Env.init(std.testing.allocator);
+            defer env.deinit();
+            const went = try env.loadOrTell(std.testing.io, file, w);
+            return .{ went, env.unreadable, env.odd_line };
+        }
+    };
+    // No file is fine, and Latin-1 letters are read as they are
+    try std.testing.expectEqual(.{ true, false, 0 }, try Try.load(path, &said.writer));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "A=1\nNAME=Caf\xe9\n" });
+    try std.testing.expectEqual(.{ true, false, 2 }, try Try.load(path, &said.writer));
+    try std.testing.expectEqualStrings("", said.written());
+    for ([_][]const u8{ "\xFF\xFEA\x00P\x00=\x001\x00", "\xFE\xFF\x00A\x00=", "A\x00=\x001\x00", &@as([Env.max_file + 1]u8, @splat('#')) }) |bytes| {
+        try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = bytes });
+        try std.testing.expectEqual(.{ false, true, 0 }, try Try.load(path, &said.writer));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, said.written(), "can't be read") != null);
+    // A folder of that name, and a link to nothing
+    try tmp.dir.deleteFile(io, ".env");
+    try tmp.dir.createDirPath(io, ".env");
+    try std.testing.expectEqual(.{ false, true, 0 }, try Try.load(path, &said.writer));
+    try tmp.dir.deleteDir(io, ".env");
+    if (@import("builtin").os.tag == .windows) return;
+    try tmp.dir.symLink(io, "gone", ".env", .{});
+    try std.testing.expectEqual(.{ false, true, 0 }, try Try.load(path, &said.writer));
+}
 
 test "env parsing, interpolation, typed getters, and secret masking" {
     const allocator = std.testing.allocator;

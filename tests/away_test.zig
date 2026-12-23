@@ -60,12 +60,12 @@ const Away = enum {
 };
 
 /// What an action of the tools answers when it can't: the status, and what it says.
-fn refused(x: *Site, path: []const u8, body: []const u8, why: []const u8) !void {
+fn refused(x: *Site, status: u16, path: []const u8, body: []const u8, why: []const u8) !void {
     const got = try x.ask(if (body.len > 0) "POST" else "GET", try std.fmt.allocPrint(x.a(), "/_lyn/{s}", .{path}), &.{
         .{ "X-Lyn-Studio", "1" }, .{ "X-Lyn-Admin", "1" }, .{ "Sec-Fetch-Site", "same-origin" }, .{ "Content-Type", "application/json" },
     }, body);
     errdefer std.debug.print("{s}: {d} {s}\n", .{ path, got.status, got.body });
-    try T.expectEqual(@as(u16, 500), got.status);
+    try T.expectEqual(status, got.status);
     try T.expectEqualStrings(why, (try x.field(got, "error")).string);
 }
 
@@ -109,9 +109,21 @@ test "an app whose database can't be used when it starts, and what it does once 
             const overview = try x.api("studio", "overview", null);
             try T.expect(!(try x.field(overview, "dbConnected")).bool);
             for ([_][]const u8{ "routes", "graph", "live", "schedules", "mail", "diagnostics", "profiler" }) |action| _ = try x.api("studio", action, null);
-            for ([_][]const u8{ "studio/api/db/tables", "studio/api/queue", "studio/api/impersonation" }) |path| try refused(&x, path, "", why);
-            try refused(&x, "studio/api/queue/work", "{}", why);
-            try refused(&x, "admin/api/dev-login", "{\"id\":\"1\"}", why);
+            for ([_][]const u8{ "studio/api/db/tables", "studio/api/queue", "studio/api/impersonation" }) |path| try refused(&x, 500, path, "", why);
+            try refused(&x, 500, "studio/api/queue/work", "{}", why);
+            // The console asks the accounts, which are away unless it is only the jobs' table
+            if (away != .view) {
+                const closed = "The app's accounts can't be read from its database, so nobody can come in. The app's log says why.";
+                for ([_][]const u8{ "dev-login", "login" }) |way| try refused(&x, 503, try std.fmt.allocPrint(x.a(), "admin/api/{s}", .{way}), "{\"id\":\"1\",\"username\":\"ada@example.com\",\"password\":\"x\"}", closed);
+                try refused(&x, 503, "admin/api/schema", "", closed);
+                for ([_][]const u8{ "", "/login" }) |at| for ([_][]const u8{ "", cookie }) |c| {
+                    const page = try x.ask("GET", try std.fmt.allocPrint(x.a(), "/_lyn/admin{s}", .{at}), &.{.{ "Cookie", c }}, "");
+                    errdefer std.debug.print("{s}: {d} {s}\n", .{ at, page.status, page.body });
+                    try T.expectEqual(@as(u16, 403), page.status);
+                    try T.expect(std.mem.indexOf(u8, page.body, "read from its database") != null);
+                    try T.expect(std.mem.indexOf(u8, page.body, why) == null);
+                };
+            }
             const run = try x.api("studio", "schedules/run", .{ .id = (try x.field(try x.api("studio", "schedules", null), "tasks.0.id")) });
             try T.expectEqualStrings(why, (try x.field(run, "error")).string);
             try T.expectEqual(@as(u16, 404), (try x.ask("GET", "/nothing", &.{}, "")).status);

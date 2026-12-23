@@ -136,14 +136,23 @@ pub const Sessions = struct {
         return if (now < s.expires_at) s else null;
     }
 
-    pub fn end(self: *Sessions, token: []const u8) void {
+    /// An error when the session may still be there.
+    pub fn end(self: *Sessions, token: []const u8) !void {
         const id = hashOf(token);
         {
             self.mu.lock();
             defer self.mu.unlock();
             self.drop(&id);
         }
-        if (self.db) |conn| _ = conn.execute("DELETE FROM \"" ++ table ++ "\" WHERE id_hash = ?", &.{.{ .text = &id }}) catch {};
+        if (self.db) |conn| {
+            if (!try conn.tableExists(table)) return;
+            _ = try conn.execute("DELETE FROM \"" ++ table ++ "\" WHERE id_hash = ?", &.{.{ .text = &id }});
+        }
+    }
+
+    /// Ends one that lets nobody in any more, or that a new one takes the place of.
+    fn endOld(self: *Sessions, token: []const u8) void {
+        self.end(token) catch |err| std.log.warn("admin: an old session is still in the database: {s}", .{@errorName(err)});
     }
 };
 
@@ -185,7 +194,7 @@ pub fn sessionOf(p: *AdminPanel, a: Allocator, req: *const Request) !?Session {
     const s = try p.sessions.get(a, token, p.nowSec()) orelse return null;
     if (try stillCounts(p, a, req, s)) return s;
     // (a quick one is over at the first request from elsewhere: it may be a tunnel's visitor who has it)
-    p.sessions.end(token);
+    p.sessions.endOld(token);
     return null;
 }
 
@@ -320,7 +329,7 @@ fn begin(c: *Call, made: Session) !Response {
     var raw: [32]u8 = undefined;
     try io.randomSecure(&raw);
     const token = std.fmt.bytesToHex(raw, .lower);
-    if (c.req.cookie(cookie_name)) |old| p.sessions.end(old);
+    if (c.req.cookie(cookie_name)) |old| p.sessions.endOld(old);
 
     var s = made;
     s.expires_at = p.nowSec() + ttl_sec;
@@ -342,9 +351,10 @@ fn setCookie(c: *const Call, res: *Response, value: []const u8, max_age: i64) !v
     try res.setCookie(cookie_name, value, .{ .http_only = true, .same_site = "Strict", .max_age = max_age, .secure = c.p.opts.production or c.req.is_https });
 }
 
-/// Ends the session on the server, not only in the browser (H-11), and the one of the app.
+/// Ends the session on the server, not only in the browser (H-11), and the one of the app. When that can't be done, it
+/// isn't said to be: the cookies stay, and whoever has them can try again.
 pub fn logout(c: *Call) anyerror!Response {
-    if (c.req.cookie(cookie_name)) |token| c.p.sessions.end(token);
+    if (c.req.cookie(cookie_name)) |token| try c.p.sessions.end(token);
     if (c.p.hasAccounts() and running.auth() == c.p.auth) try users_mod.logout(c.req);
     var res = try c.ok(.{ .ok = true });
     errdefer res.deinit();

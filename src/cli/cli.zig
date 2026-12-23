@@ -601,9 +601,10 @@ fn cmdServe(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, 
     defer env.deinit();
     const env_path = try std.fs.path.join(allocator, &.{ target, ".env" });
     defer allocator.free(env_path);
-    try env.loadFile(io, env_path);
+    if (!try env.loadOrTell(io, env_path, out)) return 1;
     const mode = ServeMode.resolve(environ, &env);
     mode.check() catch {
+        try mode.tellStage(out);
         try out.writeAll(ServeMode.weak_key);
         return 1;
     };
@@ -982,7 +983,7 @@ fn runApp(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []con
     defer env.deinit();
     const env_path = try std.fs.path.join(allocator, &.{ target, ".env" });
     defer allocator.free(env_path);
-    try env.loadFile(io, env_path);
+    if (!try env.loadOrTell(io, env_path, out)) return 1;
     const mode = ServeMode.resolve(environ, &env);
     const builder: AppBuild = .{ .allocator = allocator, .io = io, .target = target, .lyn_root = lyn_root, .environ = environ, .optimize = if (mode.production) "ReleaseSafe" else "Debug" };
     var failure: std.ArrayList(u8) = .empty;
@@ -1035,7 +1036,7 @@ fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const
     const a = arena_state.allocator();
     const target = firstPositional(args, ".");
     var env = env_mod.Env.init(a);
-    try env.loadFile(io, try std.fs.path.join(a, &.{ target, ".env" }));
+    if (!try env.loadOrTell(io, try std.fs.path.join(a, &.{ target, ".env" }), out)) return 1;
     const cfg = try project.ProjectConfig.loadOrDefault(a, io, target);
     try tellAboutSettings(&cfg, null, out);
     const env_db: ?[]const u8 = blk: {
@@ -1162,6 +1163,33 @@ test "serve mode: production from env or .env, strong secret required; the dev e
     const mode = ServeMode.resolve(null, &env);
     try std.testing.expect(mode.production);
     try std.testing.expectError(error.WeakSecret, mode.check());
+
+    // A name that nobody knows, and a file that isn't UTF-8 text or can't be read, are production too, and are told
+    const Odd = struct { []const u8, bool, []const u8 };
+    for ([_]Odd{
+        .{ "APP_ENV=staging", true, "APP_ENV=staging counts as production" },
+        .{ "LYN_ENV=\"pro\\ndution\"", true, "LYN_ENV=pro?dution counts as production" },
+        .{ "APP_ENV=production# live", true, "APP_ENV=production# live counts" },
+        .{ "APP_ENV=local\nNAME=Caf\xe9", true, "line 2 of .env" },
+        .{ "NAME=Caf\xe9\nAPP_ENV=production", true, "" },
+        .{ "LYN_ENV=\nAPP_ENV=Prod", true, "" },
+        .{ "APP_ENV=Testing", false, "" },
+        .{ "NAME=x", false, "" },
+    }) |case| {
+        var e = env_mod.Env.init(allocator);
+        defer e.deinit();
+        try e.parse(case[0]);
+        const m = ServeMode.resolve(null, &e);
+        try std.testing.expectEqual(case[1], m.production);
+        var w: std.Io.Writer.Allocating = .init(allocator);
+        defer w.deinit();
+        try m.tellStage(&w.writer);
+        if (case[2].len == 0) try std.testing.expectEqualStrings("", w.written()) else try std.testing.expect(std.mem.indexOf(u8, w.written(), case[2]) != null);
+    }
+    var gone = env_mod.Env.init(allocator);
+    defer gone.deinit();
+    try std.testing.expectError(error.EnvUnreadable, gone.parse("A\x00=\x00"));
+    try std.testing.expect(ServeMode.resolve(null, &gone).production);
 
     var env_map = std.process.Environ.Map.init(allocator);
     defer env_map.deinit();

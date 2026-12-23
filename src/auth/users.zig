@@ -126,10 +126,11 @@ pub fn login(req: *Request, user_id: []const u8) !void {
     req.user_id = try keep(req, user_id);
 }
 
-/// Ends the session on the server and removes the cookie.
+/// Ends the session on the server and removes the cookie. An error when the database couldn't end it: the person is still
+/// signed in then, and the cookie stays, so that they can try again.
 pub fn logout(req: *Request) !void {
     const mgr = running.auth() orelse return error.NoUsers;
-    if (req.cookie(session_cookie)) |c| _ = mgr.destroySession(c);
+    if (req.cookie(session_cookie)) |c| _ = try mgr.endSession(c);
     try req.setCookie(session_cookie, "", .{ .max_age = 0, .secure = running.production or req.is_https });
     req.user_id = null;
 }
@@ -279,13 +280,26 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
 
     try std.testing.expectEqualStrings(rows.rows.items[0].getText("password").?, (try storedPassword(&mgr, a, "7")).?);
     try std.testing.expectEqual(null, try storedPassword(&mgr, a, "8"));
-    try conn.exec("UPDATE users SET active = 0");
-    try std.testing.expectEqual(null, try storedPassword(&mgr, a, "7"));
+    try std.testing.expectEqualStrings("7", (try passwordOwner(&mgr, a, "ada@x.test", "pass word 1")).?);
+    for ([_][]const u8{ "0", "NULL", "'0'", "''", "0.0" }) |off| {
+        errdefer std.debug.print("active = {s}\n", .{off});
+        try conn.exec(try std.fmt.allocPrint(a, "UPDATE users SET active = {s}", .{off}));
+        try std.testing.expectEqual(null, try storedPassword(&mgr, a, "7"));
+        try std.testing.expectEqual(null, try passwordOwner(&mgr, a, "ada@x.test", "pass word 1"));
+    }
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);
     try conn.exec("UPDATE users SET active = 1");
     try std.testing.expect((try whoIs(&other, a, "", cookie)) != null);
     var out = try Request.init(a, "POST", "/");
     try out.addHeader("Cookie", cookie);
+    out.user_id = "7";
+    // When the database can't end the session, nobody is told that they are signed out
+    try conn.exec("CREATE TRIGGER refuses BEFORE DELETE ON \"_lyn_sessions\" BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    try std.testing.expectError(error.SqlStepFailed, logout(&out));
+    try std.testing.expectEqual(@as(usize, 0), out.out_cookies.items.len);
+    try std.testing.expectEqualStrings("7", id(&out).?);
+    try std.testing.expect((try whoIs(&other, a, "", cookie)) != null);
+    try conn.exec("DROP TRIGGER refuses");
     try logout(&out);
     try std.testing.expect(std.mem.indexOf(u8, out.out_cookies.items[0], "Max-Age=0") != null);
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);

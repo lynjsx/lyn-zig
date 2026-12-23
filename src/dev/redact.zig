@@ -72,9 +72,13 @@ pub const Secrets = struct {
         return isHash(text) or self.values.contains(text);
     }
 
+    /// With more secrets than this in one request, texts are hidden whole: to look for each in every text takes too long.
+    const most = 300;
+
     /// `text` without the values, as they are or as an address, JSON or HTML has them. (Not those so short that they are in
     /// every text.)
     pub fn forget(self: *const Secrets, text: []const u8) Allocator.Error![]const u8 {
+        if (self.values.count() > most) return if (text.len > 0) mask else text;
         var forms: std.ArrayList([]const u8) = .empty;
         for (self.values.keys()) |s| {
             if (s.len < 4) continue;
@@ -100,7 +104,57 @@ pub const Secrets = struct {
     pub fn redact(self: *const Secrets, text: []const u8) Allocator.Error![]const u8 {
         return redactText(self.a, try self.forget(text));
     }
+
+    /// A value as it is shown: without the values, and without the secrets of an address that it is or has in it, such as
+    /// the field `next=/reset?token=abc`.
+    pub fn shown(self: *const Secrets, text: []const u8) Allocator.Error![]const u8 {
+        const t = try self.forget(text);
+        if (!try holdsSecret(self.a, t)) return t;
+        const out = try redactText(self.a, t);
+        return if (try holdsSecret(self.a, out)) mask else out;
+    }
 };
+
+/// Whether `value` is or has an address with a secret, in its query (`/reset?token=abc`) or before its host
+/// (`https://app:secret@host`), however often it is encoded.
+fn holdsSecret(a: Allocator, value: []const u8) Allocator.Error!bool {
+    var v = value;
+    for (0..4) |_| {
+        for (v, 0..) |c, at| switch (c) {
+            '=' => {
+                const name = nameBefore(v[0..at], "=&?;#");
+                if (name.len == at or !oneOf(v[at - name.len - 1], "?&;")) continue;
+                const rest = v[at + 1 ..];
+                if (rest.len == 0 or oneOf(rest[0], "&;#") or std.ascii.isWhitespace(rest[0]) or std.mem.startsWith(u8, rest, mask)) continue;
+                if (isSecret(try percentDecoded(a, name))) return true;
+            },
+            ':' => if (std.mem.startsWith(u8, v[at..], "://")) if (ofUser(v[at + 3 ..])) |s| {
+                if (s.len > 0 and !std.mem.startsWith(u8, v[at + 3 + s.from ..], mask)) return true;
+            },
+            else => {},
+        };
+        const plain = try percentDecoded(a, v);
+        if (plain.len == v.len) return false;
+        v = plain;
+    }
+    // (encoded more often than any program does: what it says isn't known)
+    return true;
+}
+
+fn percentDecoded(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    var out: std.ArrayList(u8) = try .initCapacity(a, s.len);
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '%' and i + 2 < s.len) if (std.fmt.charToDigit(s[i + 1], 16) catch null) |high| if (std.fmt.charToDigit(s[i + 2], 16) catch null) |low| {
+            out.appendAssumeCapacity(high << 4 | low);
+            i += 2;
+            continue;
+        };
+        out.appendAssumeCapacity(s[i]);
+    }
+    return out.items;
+}
 
 /// A value that is no list or object as text.
 pub fn textOf(a: Allocator, v: Value) Allocator.Error![]const u8 {
@@ -159,28 +213,79 @@ fn isName(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
 }
 
+/// The password in `name:password@host`, the start of `rest`.
+fn ofUser(rest: []const u8) ?Span {
+    const host = rest[0 .. std.mem.indexOfAny(u8, rest, "/?# \n\"'") orelse rest.len];
+    const end = std.mem.lastIndexOfScalar(u8, host, '@') orelse host.len;
+    const colon = std.mem.indexOfScalar(u8, host[0..end], ':') orelse return null;
+    const value = host[colon + 1 .. end];
+    // (without the @, which may be cut off: a port is digits, and [::1] is an address)
+    if (end == host.len) {
+        if (host[0] == '[') return null;
+        for (value) |c| {
+            if (!std.ascii.isDigit(c)) break;
+        } else return null;
+    }
+    return .{ .from = colon + 1, .len = value.len };
+}
+
+/// A text that is read from its start to its end once: what was looked for already isn't looked for again, so that a long
+/// text takes no more time than its length. (`a:a:a:...` took half a minute for 24 KB.)
+const Reader = struct {
+    a: Allocator,
+    text: []const u8,
+    /// Up to here no value has an address with a secret in it, no `eyJ` starts a token, and `open` was looked for
+    checked: usize = 0,
+    no_token: usize = 0,
+    seen: usize = 0,
+    /// The `<` of the tag that isn't closed at `seen`
+    open: ?usize = null,
+    /// Where these come next, from the place asked for last
+    next: [marks.len]?struct { from: usize, at: ?usize } = @splat(null),
+
+    const marks = [_][]const u8{ ">", "value=", "content=", "\r\n\r\n", "\n\n", "\n--" };
+
+    /// The next `mark` from `from` on. (`from` only grows.)
+    fn find(self: *Reader, comptime mark: []const u8, from: usize) ?usize {
+        const i = comptime for (marks, 0..) |m, n| {
+            if (eql(u8, m, mark)) break n;
+        } else unreachable;
+        if (self.next[i]) |n| if (n.from <= from and (n.at == null or n.at.? >= from)) return n.at;
+        const at = std.mem.indexOfPos(u8, self.text, from, mark);
+        self.next[i] = .{ .from = from, .at = at };
+        return at;
+    }
+
+    /// Where the tag begins that `at` is in.
+    fn tagAt(self: *Reader, at: usize) ?usize {
+        for (self.text[self.seen..at], self.seen..) |c, i| {
+            if (c == '<') self.open = i else if (c == '>') self.open = null;
+        }
+        self.seen = at;
+        return self.open;
+    }
+
+    fn holds(self: *Reader, from: usize, len: usize) Allocator.Error!bool {
+        if (from < self.checked) return false;
+        const value = self.text[from .. from + len];
+        self.checked = from + len;
+        return std.mem.indexOfScalar(u8, value, '%') != null and try holdsSecret(self.a, try percentDecoded(self.a, value));
+    }
+};
+
 /// What to take out from `at` on, if anything.
-fn secretAt(a: Allocator, text: []const u8, at: usize) Allocator.Error!?Span {
+fn secretAt(r: *Reader, at: usize) Allocator.Error!?Span {
+    const text = r.text;
     const before = text[0..at];
     const rest = text[at..];
     switch (text[at]) {
         ':' => {
             if (std.mem.startsWith(u8, rest, "://")) {
                 // https://name:password@host
-                const host = rest[3 .. 3 + (std.mem.indexOfAny(u8, rest[3..], "/?# \n\"'") orelse (rest.len - 3))];
-                const end = std.mem.lastIndexOfScalar(u8, host, '@') orelse host.len;
-                const colon = std.mem.indexOfScalar(u8, host[0..end], ':') orelse return null;
-                const value = host[colon + 1 .. end];
-                // (without the @, which may be cut off: a port is digits, and [::1] is an address)
-                if (end == host.len) {
-                    if (host[0] == '[') return null;
-                    for (value) |c| {
-                        if (!std.ascii.isDigit(c)) break;
-                    } else return null;
-                }
-                return .{ .from = at + 3 + colon + 1, .len = value.len };
+                const s = ofUser(rest[3..]) orelse return null;
+                return .{ .from = at + 3 + s.from, .len = s.len };
             }
-            const name = nameBefore(std.mem.trimEnd(u8, before, " \t\r\n"), ",{}[]();=<>");
+            const name = nameBefore(std.mem.trimEnd(u8, before, " \t\r\n"), ",{}[]();=<>:");
             const value = std.mem.trimStart(u8, rest[1..], " \t\r\n");
             const from = text.len - value.len;
             // Where a list or an object ends isn't known, and arguments go by position: all that follows goes
@@ -192,16 +297,20 @@ fn secretAt(a: Allocator, text: []const u8, at: usize) Allocator.Error!?Span {
         },
         '=' => {
             const raw = nameBefore(before, "=&?;<>,({#");
-            const name = request.urlDecode(a, raw) catch raw;
-            if (eql(u8, name, "name") or eql(u8, name, "id")) return ofField(text, at);
-            return if (isSecret(name)) .{ .from = at + 1, .len = valueLength(rest[1..], "&;<>") } else null;
+            const name = request.urlDecode(r.a, raw) catch raw;
+            if (eql(u8, name, "name") or eql(u8, name, "id")) return ofField(r, at);
+            if (!isSecret(name) and at + 1 < r.checked) return null;
+            const long = valueLength(rest[1..], "&;<>");
+            return if (isSecret(name) or try r.holds(at + 1, long)) .{ .from = at + 1, .len = long } else null;
         },
         '$', 'p' => return if (isHash(rest)) .{ .from = at, .len = valueLength(rest, "\"'<>&,") } else null,
         'e' => {
-            if (!std.mem.startsWith(u8, rest, "eyJ") or (at > 0 and isName(before[at - 1]))) return null;
+            if (at < r.no_token or !std.mem.startsWith(u8, rest, "eyJ") or (at > 0 and isName(before[at - 1]))) return null;
             var long: usize = 0;
             while (long < rest.len and (std.ascii.isAlphanumeric(rest[long]) or oneOf(rest[long], "-_."))) long += 1;
-            return if (std.mem.countScalar(u8, rest[0..long], '.') >= 2) .{ .from = at, .len = long } else null;
+            if (std.mem.countScalar(u8, rest[0..long], '.') >= 2) return .{ .from = at, .len = long };
+            r.no_token = at + long;
+            return null;
         },
         else => return null,
     }
@@ -211,8 +320,9 @@ fn redactText(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var kept: usize = 0; // (up to here it is in `out`)
     var at: usize = 0;
+    var reader: Reader = .{ .a = a, .text = text };
     while (at < text.len) {
-        const s = try secretAt(a, text, at) orelse {
+        const s = try secretAt(&reader, at) orelse {
             at += 1;
             continue;
         };
@@ -236,25 +346,26 @@ fn redactText(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
 
 /// The value of a field with a secret name, whose `name=` ends at `at`: of a page (`<input name="token" value="...">`), or of a
 /// form with files, where it stands after an empty line and before the next `--`.
-fn ofField(text: []const u8, at: usize) ?Span {
+fn ofField(r: *Reader, at: usize) ?Span {
+    const text = r.text;
     const long = valueLength(text[at + 1 ..], ">;");
     if (!isSecret(std.mem.trim(u8, text[at + 1 ..][0..long], "\"'"))) return null;
     const after = at + 1 + long;
-    if (std.mem.lastIndexOfScalar(u8, text[0..at], '<')) |open| if (std.mem.indexOfScalar(u8, text[open..at], '>') == null) {
+    if (r.tagAt(at) != null) {
         // (before the name or after it: before it, it is out already when it is a secret that is known)
-        const tag_end = std.mem.indexOfScalarPos(u8, text, after, '>') orelse text.len;
+        const tag_end = r.find(">", after) orelse text.len;
         var from: ?usize = null;
-        for ([_][]const u8{ "value=", "content=" }) |k| if (std.mem.indexOfPos(u8, text[0..tag_end], after, k)) |i| {
+        inline for (.{ "value=", "content=" }) |k| if (r.find(k, after)) |i| if (i + k.len <= tag_end) {
             from = @min(from orelse text.len, i + k.len);
         };
         const f = from orelse return null;
         return .{ .from = f, .len = valueLength(text[f..tag_end], ">") };
-    };
-    const crlf = std.mem.indexOfPos(u8, text, after, "\r\n\r\n");
-    const lf = std.mem.indexOfPos(u8, text, after, "\n\n");
+    }
+    const crlf = r.find("\r\n\r\n", after);
+    const lf = r.find("\n\n", after);
     const from = @min(if (crlf) |i| i + 4 else text.len, if (lf) |i| i + 2 else text.len);
     if (crlf == null and lf == null) return null;
-    const end = std.mem.indexOfPos(u8, text, from, "\n--") orelse text.len;
+    const end = r.find("\n--", from) orelse text.len;
     return .{ .from = from, .len = std.mem.trimEnd(u8, text[from..end], if (end < text.len) "\r" else "").len };
 }
 
@@ -308,10 +419,68 @@ test "secrets in text that nothing can read" {
         .{ "", "" },
         .{ "name=", "name=" },
         .{ "\xff\xfe password=\xff", "\xff\xfe password=" ++ mask },
+        .{ "a:b:password: x", "a:b:password: " ++ mask },
+        // In an address inside an address, however often it is encoded
+        .{ "/login?next=%2Freset%3Ftoken%3Dabc&b=2", "/login?next=" ++ mask ++ "&b=2" },
+        .{ "/login?next=%252Fx%253Fa%253D1%2526token%253Dabc", "/login?next=" ++ mask },
+        .{ "/login?next=/x?a=1%26token=abc&b=2", "/login?next=" ++ mask ++ "&b=2" },
+        .{ "u=http%3A%2F%2Fa%3Apw%40h%2F next=/x?token=abc", "u=" ++ mask ++ " next=/x?token=" ++ mask },
+        .{ "/login?next=%2Fx%3Fpage%3D2&a=100%25&b=a%&c=%2Ftoken%3Dabc&d=%2Fx%3Ftoken%3D", "/login?next=%2Fx%3Fpage%3D2&a=100%25&b=a%&c=%2Ftoken%3Dabc&d=%2Fx%3Ftoken%3D" },
     }) |c| try T.expectEqualStrings(c[1], try none.redact(c[0]));
     // Cut off anywhere, it doesn't show the start of a secret that began
     const all = "\u{e9} {\"password\":\"hunter2-Zo\u{eb}\\\" x\"} &token=hunter2-\u{e9}&b='\u{1fad6}' <input name='pwd' value='hunter2'> https://a:hunter2@b";
     for (0..all.len) |i| try T.expect(std.mem.indexOf(u8, try none.redact(all[0..i]), "hunter2") == null);
+}
+
+test "a value that is an address keeps no secret, however often it is encoded" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const none: Secrets = .{ .a = arena.allocator() };
+    for ([_][2][]const u8{
+        .{ "/reset?token=abc", "/reset?token=" ++ mask },
+        .{ "%2Freset%3Ftoken%3Dabc", mask },
+        .{ "%252Freset%253Ftoken%253Dabc", mask },
+        .{ "%25252Freset%25253Ftoken%25253Dabc", mask },
+        .{ "http://a:pw@h/", "http://a:" ++ mask ++ "@h/" },
+        .{ "http%3A%2F%2Fa%3Apw%40h%2F", mask },
+        .{ "/x?token=a&next=%2Fy%3Ftoken%3Dz", "/x?token=" ++ mask ++ "&next=" ++ mask },
+        .{ "%2525252525252525", mask },
+        // What isn't one stays
+        .{ "/x?page=2", "/x?page=2" },
+        .{ "%2Fx%3Fpage%3D2", "%2Fx%3Fpage%3D2" },
+        .{ "100%25 of a%", "100%25 of a%" },
+        .{ "the password: is said here, token=abc", "the password: is said here, token=abc" },
+        .{ "/x?token=&http://h:80/", "/x?token=&http://h:80/" },
+        .{ "", "" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try T.expectEqualStrings(c[1], try none.shown(c[0]));
+    }
+}
+
+test "a long text takes no more time than its length" {
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none: Secrets = .{ .a = a };
+    const text = try a.alloc(u8, 400_000);
+    const clock = std.Io.Clock.awake;
+    for ([_][]const u8{ "a:\"", "a:", "x:y@", "a=", "a=%41", "a", " :", "\":", "\"=", "://", "eyJ-", "-eyJ.", "name=token ", "name=\"token\";", "<name=token ", "<p id=token>", "%25", "?a=%3F", "password", "$2a", ":[", "a:'" }) |word| {
+        errdefer std.debug.print("{s}\n", .{word});
+        for (text, 0..) |*c, i| c.* = word[i % word.len];
+        const before = clock.now(T.io);
+        _ = try none.redact(text);
+        _ = try none.shown(text);
+        try T.expect(@divTrunc(clock.now(T.io).nanoseconds - before.nanoseconds, std.time.ns_per_ms) < 3000);
+    }
+    // And one with very many secrets
+    var s: Secrets = .{ .a = a };
+    for (0..Secrets.most + 1) |i| {
+        try T.expectEqualStrings("a page", try s.forget("a page"));
+        try s.collect(.{ .string = try std.fmt.allocPrint(a, "hunter{d}", .{i}) }, "password");
+    }
+    try T.expectEqualStrings(mask, try s.forget("a page"));
+    try T.expectEqualStrings("", try s.forget(""));
 }
 
 test "a value that was taken out once is taken out wherever it is repeated" {

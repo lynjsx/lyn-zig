@@ -192,6 +192,7 @@ pub fn run(a: Allocator, conn: *Connection, sql: []const u8, opts: Options) !Out
     sqlite3_progress_handler(h, 10_000, Clock.over, &clock);
     defer sqlite3_progress_handler(h, 0, null, null);
 
+    if (!opts.read_only) conn.noteAccess(sql);
     const before = sqlite3_total_changes(h);
     var out: Answer = .{};
     var rest = sql;

@@ -331,6 +331,8 @@ test "a new project, served: its tools for this computer only, the documentation
     for (lyn.uikit.BUILTINS) |b| _ = try p.api("studio", "ui/add", .{ .name = b.name });
     _ = try p.api("studio", "ui/crud", .{ .model = "Book", .fields = "title:string, price:float, note:text?, sold:bool, due:date?", .virtual = true });
     _ = try p.api("studio", "ui/crud", .{ .model = "User" });
+    try p.write(name ++ "/database/migrations/900_crew.sql", "CREATE TABLE crew (id INTEGER PRIMARY KEY, name TEXT, email TEXT NOT NULL, password_hash TEXT NOT NULL, remember_token TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin INTEGER, age INTEGER, height REAL, fit BOOLEAN, note TEXT, nights INTEGER NOT NULL DEFAULT 0);\nINSERT INTO crew (name, email, password_hash, remember_token) VALUES ('Cy', 'cy@example.com', 'pbkdf2_THEHASH', 'REMEMBERME');\n");
+    _ = try p.api("studio", "ui/crud", .{ .model = "crew" });
     try p.write(name ++ "/ui/pages/kit.lzig",
         \\const lyn = @import("lyn");
         \\pub fn Kit() lyn.Node {
@@ -342,6 +344,32 @@ test "a new project, served: its tools for this computer only, the documentation
     _ = try p.api("studio", "migrations/run", none);
     try T.expect(holds((try p.until("/books", 200, name)).body, "<form"));
     try T.expect(holds((try p.until("/users", 200, name)).body, "ada@example.com"));
+    // Of a table with secrets and rights the page has the other columns, and what wasn't known stays unknown
+    const crew = (try p.until("/crew", 200, name)).body;
+    const save = struct {
+        fn f(x: *Place, form: []const u8) !Answer {
+            return x.ask("127.0.0.1", "POST", "/_lyn/rpc", &.{ .{ "Host", "localhost" }, .{ "Content-Type", "application/json" }, .{ "X-Lyn-Rpc", "1" } }, try std.fmt.allocPrint(x.a(), "{{\"fn\":\"saveCrew\",\"args\":[1,{s}]}}", .{form}));
+        }
+    }.f;
+    const renamed = try save(&p, "{\"name\":\"Cyra\",\"email\":\"cy@example.com\",\"age\":\"\",\"height\":\"\",\"fit\":false,\"note\":\"\",\"nights\":\"2\"}");
+    _ = try save(&p, "{\"name\":\"Eve\",\"email\":\"cy@example.com\",\"age\":\"\",\"height\":\"\",\"fit\":false,\"note\":\"\",\"nights\":\"2\",\"password_hash\":\"mine\",\"role\":\"admin\",\"is_admin\":1}");
+    for ([_][]const u8{ "1_0", "0x10", "1.5", "", "ten" }) |nights| {
+        const refused = try save(&p, try std.fmt.allocPrint(al, "{{\"name\":\"Cyra\",\"email\":\"cy@example.com\",\"age\":\"\",\"height\":\"\",\"fit\":false,\"note\":\"\",\"nights\":\"{s}\"}}", .{nights}));
+        errdefer std.debug.print("{s}: {s}\n", .{ nights, refused.body });
+        try T.expect(holds(refused.body, "Nights is a whole number"));
+    }
+    for ([_][]const u8{ "0x10", "1_0", "nan", "inf" }) |height| try T.expect(holds((try save(&p, try std.fmt.allocPrint(al, "{{\"name\":\"Cyra\",\"email\":\"cy@example.com\",\"age\":\"\",\"height\":\"{s}\",\"fit\":false,\"note\":\"\",\"nights\":\"1\"}}", .{height}))).body, "Height is a number"));
+    try T.expect(holds(crew, "cy@example.com") and holds(renamed.body, "Cyra"));
+    for ([_][]const u8{ crew, renamed.body }) |answer| for ([_][]const u8{ "THEHASH", "REMEMBERME", "password_hash", "is_admin" }) |secret| {
+        errdefer std.debug.print("{s} in {s}\n", .{ secret, answer });
+        try T.expect(!holds(answer, secret));
+    };
+    {
+        var conn = try lyn.db.Connection.openSqlite(T.allocator, try std.fs.path.join(al, &.{ p.dir, name, "database/app.sqlite" }), false);
+        defer conn.deinit();
+        const kept = try conn.query(al, "SELECT password_hash || ' ' || role || ' ' || (is_admin IS NULL) || (age IS NULL) || (height IS NULL) || (fit IS NULL) || (note IS NULL) || ' ' || nights AS it FROM crew", &.{});
+        try T.expectEqualStrings("pbkdf2_THEHASH member 11111 2", kept.rows.items[0].getText("it").?);
+    }
     // A file with the other extension is watched too, and its new name is another address
     try p.tmp.dir.rename(name ++ "/ui/pages/kit.lzig", p.tmp.dir, name ++ "/ui/pages/shelf.lzig", io);
     try T.expect(holds((try p.until("/shelf", 200, name)).body, "books"));

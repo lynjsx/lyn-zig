@@ -70,8 +70,9 @@ pub const People = struct {
 
     /// Fails when the app has a database and it can't be reached. (Its roles and groups are in there.)
     pub fn reach(self: *const People) anyerror!void {
+        // (which reads the file: `SELECT 1` doesn't)
         if (comptime db_mod.sqlite_enabled) if (self.db) |conn| {
-            var res = try conn.query(conn.allocator, "SELECT 1", &.{});
+            var res = try conn.query(conn.allocator, "SELECT count(*) FROM sqlite_master", &.{});
             res.deinit();
         };
     }
@@ -80,6 +81,7 @@ pub const People = struct {
     fn rolesOf(self: *const People, a: Allocator, id: []const u8, own: []const u8) ![]const u8 {
         if (own.len > 0) return own;
         const p = self.permissions orelse return "";
+        try p.refresh();
         p.lock();
         defer p.unlock();
         const roles = p.user_roles.get(id) orelse return "";
@@ -229,8 +231,8 @@ test "the accounts of a list, a table of the app's own, and a table users" {
     try T.expectEqualStrings("editor", (try people.find(a, "2")).?.role);
 
     // The app's own names, and one that is switched off
-    try conn.exec("CREATE TABLE members (nr TEXT PRIMARY KEY, username TEXT, enabled INTEGER)");
-    try conn.exec("INSERT INTO members VALUES ('a-1','ada',1), ('b-2','bo',0), (NULL,'nobody',1)");
+    try conn.exec("CREATE TABLE members (nr TEXT PRIMARY KEY, username TEXT, enabled)");
+    try conn.exec("INSERT INTO members VALUES ('a-1','ada',1), ('b-2','bo',0), ('c-3','cy','0'), ('d-4','di',''), ('e-5','ed',NULL), (NULL,'nobody',1)");
     var mgr = try auth_mod.AuthManager.init(T.allocator, "super-secret-signing-key-0123456789abcdef");
     defer mgr.deinit();
     mgr.db = &conn;

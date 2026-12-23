@@ -48,6 +48,7 @@ pub fn answer(c: *Call, action: []const u8) anyerror!Response {
     const p = c.p.permissions orelse return c.no(400, "The Admin Console has no permissions engine (attachAuth)", .{});
     // (roles that can't be read aren't "none")
     try c.p.people.reach();
+    try p.refresh();
     const held = try heldBy(c, p);
     if (std.mem.eql(u8, action, "rbac")) {
         try c.methods("GET");

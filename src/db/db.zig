@@ -50,6 +50,7 @@ extern "c" fn sqlite3_last_insert_rowid(db: *sqlite3) i64;
 extern "c" fn sqlite3_errmsg(db: *sqlite3) [*:0]const u8;
 extern "c" fn sqlite3_get_autocommit(db: *sqlite3) c_int;
 extern "c" fn sqlite3_errcode(db: *sqlite3) c_int;
+extern "c" fn sqlite3_file_control(db: *sqlite3, name: ?[*:0]const u8, op: c_int, arg: ?*anyopaque) c_int;
 
 pub const Dialect = enum {
     sqlite,
@@ -380,6 +381,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.SqlPrepareFailed, error.SqlStepFailed, error.SqlExecFailed, error.SqlBindFailed, error.SqliteOpenFailed => if (failure.len > 0) failure.said() else @errorName(err),
         error.DatabaseBusy => "The database is busy: another thread is in a transaction",
         error.NotConnected => "The database is closed",
+        error.TransactionEnded => "The database has undone this transaction because of an error before: roll it back, and begin again",
         else => @errorName(err),
     };
 }
@@ -398,7 +400,7 @@ fn writeNamed(err: anyerror, w: *std.Io.Writer) std.Io.Writer.Error!void {
 /// Whether an error is one that a connection gives (`explain` has its text).
 pub fn isDatabaseError(err: anyerror) bool {
     return switch (err) {
-        error.SqlPrepareFailed, error.SqlStepFailed, error.SqlExecFailed, error.SqlBindFailed, error.SqliteOpenFailed, error.DatabaseBusy, error.NotConnected => true,
+        error.SqlPrepareFailed, error.SqlStepFailed, error.SqlExecFailed, error.SqlBindFailed, error.SqliteOpenFailed, error.DatabaseBusy, error.NotConnected, error.TransactionEnded => true,
         else => false,
     };
 }
@@ -439,6 +441,9 @@ pub const Connection = struct {
     tx_count: u64 = 0,
     /// The file couldn't be opened yet: the next statement tries again.
     later: ?Later = null,
+    opened: Opened = .{ .wal = false },
+    /// Counts the statements that may have changed roles or permissions.
+    access: u64 = 0,
     /// The thread that opened it and still prepares it: others wait.
     opener: ?std.Thread.Id = null,
     log_bindings: bool = false,
@@ -461,11 +466,66 @@ pub const Connection = struct {
 
     const Later = struct { wal: bool, ready: ?ReadyFn = null, ctx: ?*anyopaque = null };
 
+    /// What tells a connection to the file that is there now from one to the file that was there before.
+    const Opened = struct {
+        wal: bool,
+        /// The file that SQLite writes first, beside the database: it must not be read as another database's
+        wal_inode: ?std.Io.File.INode = null,
+        again: ?ReadyFn = null,
+        ctx: ?*anyopaque = null,
+        times: u64 = 0,
+    };
+
+    /// Changes when roles or permissions may have: by another connection to the file, by a statement of this one that
+    /// names their tables, or because another file is there.
+    pub const Version = struct {
+        data: i64 = 0,
+        access: u64 = 0,
+        file: u64 = 0,
+    };
+
+    /// Null when it isn't known at once: another thread has the connection, and `wait` is false.
+    pub fn accessVersion(self: *Connection, wait: bool) !?Version {
+        if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
+        if (!wait) {
+            if (!self.mu.tryLock()) return null;
+            const owner = self.tx_owner orelse self.opener;
+            const ready = self.handle != null and (owner == null or owner.? == std.Thread.getCurrentId());
+            self.mu.unlock();
+            if (!ready) return null;
+        }
+        try self.acquire();
+        defer self.release();
+        const db = self.handle orelse return error.NotConnected;
+        const sql = "PRAGMA data_version";
+        var stmt: ?*sqlite3_stmt = null;
+        const ok = sqlite3_prepare_v2(db, sql, sql.len, &stmt, null) == SQLITE_OK;
+        defer if (stmt) |s| {
+            _ = sqlite3_finalize(s);
+        };
+        if (!ok or sqlite3_step(stmt.?) != SQLITE_ROW) {
+            failure.note(self, self.tx_count, sqlite3_errcode(db), std.mem.span(sqlite3_errmsg(db)));
+            return error.SqlStepFailed;
+        }
+        return .{ .data = sqlite3_column_int64(stmt.?, 0), .access = self.access, .file = self.opened.times };
+    }
+
+    /// For what runs a statement: it may change roles or permissions. (Also a ROLLBACK: what was read before it isn't so.)
+    pub fn noteAccess(self: *Connection, sql: []const u8) void {
+        for ([_][]const u8{ "lyn_role", "lyn_user_", "lyn_group_roles", "lyn_permission_", "rollback" }) |word| {
+            if (std.ascii.findIgnoreCase(sql, word) == null) continue;
+            const start = std.mem.trimStart(u8, sql, " \t\r\n(");
+            if (!std.ascii.startsWithIgnoreCase(start, "select")) self.access +%= 1;
+            return;
+        }
+    }
+
     pub fn openSqlite(allocator: std.mem.Allocator, path: []const u8, wal: bool) !Connection {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         var conn = try openLater(allocator, path, wal);
         errdefer conn.deinit();
         conn.handle = try conn.openFile(wal);
+        conn.opened.wal = wal;
         conn.later = null;
         return conn;
     }
@@ -485,6 +545,15 @@ pub const Connection = struct {
             l.ready = f;
             l.ctx = ctx;
         }
+    }
+
+    /// Has `f` called when another file has taken the place of the one that was open, before it is used: to make the tables
+    /// that it needs.
+    pub fn whenReplaced(self: *Connection, f: ReadyFn, ctx: ?*anyopaque) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.opened.again = f;
+        self.opened.ctx = ctx;
     }
 
     /// Whether the file has been opened. (It may be away again by now.)
@@ -535,7 +604,49 @@ pub const Connection = struct {
                 return error.SqliteOpenFailed;
             };
         }
+        self.opened.wal = l.wal;
+        self.opened.times += 1;
         self.later = null;
+    }
+
+    /// With `mu` held and outside a transaction: when the file isn't the one that was opened any more (a copy was put
+    /// back, or a new one deployed), that one is let go, as what is written there is lost, and the new one is opened.
+    /// While there is none, statements fail; the same file goes on when it is back.
+    fn checkFile(self: *Connection, db: *sqlite3) OpenError!void {
+        var moved: c_int = 0;
+        const has_moved = 20; // SQLITE_FCNTL_HAS_MOVED
+        if (sqlite3_file_control(db, "main", has_moved, &moved) != SQLITE_OK) return; // (a database in memory)
+        var buf: [4096]u8 = undefined;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const cwd = std.Io.Dir.cwd();
+        const beside = struct {
+            fn f(b: []u8, dsn: []const u8, end: []const u8) ?[]const u8 {
+                return std.fmt.bufPrint(b, "{s}{s}", .{ dsn, end }) catch null;
+            }
+        }.f;
+        if (moved == 0) {
+            if (self.opened.wal and self.opened.wal_inode == null) if (beside(&buf, self.dsn, "-wal")) |p| {
+                self.opened.wal_inode = if (cwd.statFile(io, p, .{})) |s| s.inode else |_| null;
+            };
+            return;
+        }
+        if (cwd.statFile(io, self.dsn, .{})) |_| {} else |_| {
+            failure.note(self, self.tx_count, 14, std.fmt.bufPrint(&buf, "the file {s} is gone", .{self.dsn}) catch "the file is gone");
+            return error.SqliteOpenFailed;
+        }
+        _ = sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", null, null, null); // (whole, wherever it was moved to)
+        _ = sqlite3_close_v2(db);
+        self.handle = null;
+        if (self.opened.wal_inode) |old| if (beside(&buf, self.dsn, "-wal")) |p| {
+            const now: ?std.Io.File.INode = if (cwd.statFile(io, p, .{})) |s| s.inode else |_| null;
+            if (now == old) {
+                // SQLite would take it for the new file's. (And `-shm` says what is in it)
+                cwd.deleteFile(io, p) catch {};
+                if (beside(&buf, self.dsn, "-shm")) |q| cwd.deleteFile(io, q) catch {};
+            }
+        };
+        self.opened.wal_inode = null;
+        self.later = .{ .wal = self.opened.wal, .ready = self.opened.again, .ctx = self.opened.ctx };
     }
 
     pub fn deinit(self: *Connection) void {
@@ -564,10 +675,11 @@ pub const Connection = struct {
         while (true) {
             self.mu.lock();
             const owner = self.tx_owner orelse self.opener orelse {
-                if (comptime build_options.enable_sqlite) if (self.handle == null and self.later != null) self.openNow(me) catch |err| {
-                    self.mu.unlock();
-                    return err;
-                };
+                if (comptime build_options.enable_sqlite) {
+                    errdefer self.mu.unlock();
+                    if (self.handle) |h| if (!self.inTransactionLocked()) try self.checkFile(h);
+                    if (self.handle == null and self.later != null) try self.openNow(me);
+                }
                 return;
             };
             if (owner == me) return;
@@ -752,9 +864,11 @@ pub const Connection = struct {
     fn execLocked(self: *Connection, sql: []const u8) !Ended {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         const db = self.handle orelse return error.NotConnected;
+        try self.stillThere(db);
         const zsql = try allocZ(self.allocator, sql);
         defer self.allocator.free(zsql);
         const start = trace.microseconds();
+        self.noteAccess(sql);
 
         var errmsg: ?[*:0]u8 = null;
         const rc = sqlite3_exec(db, zsql.ptr, null, null, &errmsg);
@@ -766,6 +880,12 @@ pub const Connection = struct {
         }
         self.recordQuery(sql, .{ .start = start, .rows = sqlite3_changes(db) });
         return self.afterRawStatementLocked(sql);
+    }
+
+    /// SQLite ends a transaction by itself after some errors (a full disk, `OR ROLLBACK`). What was to be all or nothing
+    /// must not go on one by one then: nothing runs until whoever began it has ended it.
+    pub fn stillThere(self: *const Connection, db: *sqlite3) error{TransactionEnded}!void {
+        if (self.tx_depth > 0 and sqlite3_get_autocommit(db) != 0) return error.TransactionEnded;
     }
 
     /// For `inspect.zig`, which runs statements of its own.
@@ -812,6 +932,8 @@ pub const Connection = struct {
     fn runLocked(self: *Connection, sql: []const u8, args: []const Value, ended: *Ended) !RunResult {
         if (comptime !build_options.enable_sqlite) return error.SqliteDisabled;
         const db = self.handle orelse return error.NotConnected;
+        try self.stillThere(db);
+        self.noteAccess(sql);
         const start = trace.microseconds();
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
@@ -845,6 +967,7 @@ pub const Connection = struct {
         try self.acquire();
         defer self.release();
         const db = self.handle orelse return error.NotConnected;
+        try self.stillThere(db);
         const start = trace.microseconds();
         var stmt: ?*sqlite3_stmt = null;
         if (sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null) != SQLITE_OK or stmt == null) {
@@ -2175,7 +2298,7 @@ pub const ModelRepo = struct {
         }
     }
 
-    pub const LoadError = error{ UnknownRelation, RelationHasNoKey, NoDatabase, OutOfMemory, SqliteDisabled, NotConnected, DatabaseBusy, SqlPrepareFailed, SqlStepFailed, SqlBindFailed, InvalidText, InvalidIdentifier, NoSpaceLeft, SqliteOpenFailed };
+    pub const LoadError = error{ UnknownRelation, RelationHasNoKey, NoDatabase, OutOfMemory, SqliteDisabled, NotConnected, DatabaseBusy, SqlPrepareFailed, SqlStepFailed, SqlBindFailed, InvalidText, InvalidIdentifier, NoSpaceLeft, SqliteOpenFailed, TransactionEnded };
 
     fn loadOne(allocator: std.mem.Allocator, res: *QueryResult, rel: *const Relation, nested: ?[]const u8) LoadError!void {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -2864,6 +2987,160 @@ test "a database that is away when the app starts is opened by the first stateme
     try T.expectError(error.SqliteOpenFailed, Connection.openSqlite(T.allocator, try std.fs.path.join(a, &.{ top, "other" }), true));
     try T.expectEqualStrings("file is not a database", explain(error.SqliteOpenFailed));
     try T.expect(isAboutDatabase(failure.code) and !isAboutDatabase(1) and isAboutDatabase(10 | (2 << 8)));
+}
+
+test "a file that takes the place of the database is used from the next statement on" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // (an open file can't be replaced there)
+    const T = std.testing;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const top = try tmp.dir.realPathFileAlloc(T.io, ".", a);
+    const paths: [2][]const u8 = .{ try std.fs.path.join(a, &.{ top, "app.sqlite" }), try std.fs.path.join(a, &.{ top, "new.sqlite" }) };
+    const Count = struct {
+        fn of(conn: *Connection, al: std.mem.Allocator, want: []const u8) !void {
+            const res = try conn.query(al, "SELECT group_concat(t, ' ') AS t FROM notes", &.{});
+            try T.expectEqualStrings(want, res.rows.items[0].getText("t") orelse "");
+        }
+        fn again(ctx: ?*anyopaque, conn: *Connection) anyerror!void {
+            const n: *usize = @ptrCast(@alignCast(ctx.?));
+            n.* += 1;
+            try conn.exec("CREATE TABLE IF NOT EXISTS needed (x)");
+        }
+    };
+    for ([_]bool{ true, false }) |wal| {
+        errdefer std.debug.print("wal: {}\n", .{wal});
+        for (paths, [_][]const u8{ "old", "new" }) |p, word| {
+            var c = try Connection.openSqlite(T.allocator, p, false);
+            defer c.deinit();
+            try c.exec("CREATE TABLE notes (t TEXT)");
+            _ = try c.execute("INSERT INTO notes VALUES (?)", &.{.{ .text = word }});
+        }
+        var conn = try Connection.openSqlite(T.allocator, paths[0], wal);
+        defer conn.deinit();
+        var times: usize = 0;
+        conn.whenReplaced(Count.again, &times);
+        _ = try conn.execute("INSERT INTO notes VALUES ('more')", &.{});
+        try Count.of(&conn, a, "old more");
+        const first = (try conn.accessVersion(true)).?;
+        try T.expectEqual(first, (try conn.accessVersion(false)).?);
+
+        // Away for a moment: nothing is lost, and nothing goes to a file that nobody will find
+        try tmp.dir.rename("app.sqlite", tmp.dir, "aside.sqlite", T.io);
+        try T.expectError(error.SqliteOpenFailed, conn.exec("INSERT INTO notes VALUES ('lost')"));
+        try T.expect(std.mem.endsWith(u8, explain(error.SqliteOpenFailed), "app.sqlite is gone"));
+        try T.expectError(error.SqliteOpenFailed, conn.accessVersion(true));
+        try T.expectError(error.FileNotFound, tmp.dir.statFile(T.io, "app.sqlite", .{}));
+        try tmp.dir.rename("aside.sqlite", tmp.dir, "app.sqlite", T.io);
+        try Count.of(&conn, a, "old more");
+        try T.expectEqual(@as(usize, 0), times);
+
+        // A transaction ends where it began
+        try conn.begin(true);
+        try tmp.dir.rename("app.sqlite", tmp.dir, "aside.sqlite", T.io);
+        try tmp.dir.rename("new.sqlite", tmp.dir, "app.sqlite", T.io);
+        // (without a -wal SQLite refuses this by itself)
+        if (wal) {
+            _ = try conn.execute("INSERT INTO notes VALUES ('last')", &.{});
+            try conn.commit();
+        } else {
+            try T.expectError(error.SqlStepFailed, conn.execute("INSERT INTO notes VALUES ('last')", &.{}));
+            try conn.rollback();
+        }
+        try Count.of(&conn, a, "new"); // (and what the old one's -wal has isn't put into it)
+        try T.expectEqual(@as(usize, 1), times);
+        try conn.exec("INSERT INTO needed VALUES (1); INSERT INTO notes VALUES ('kept')");
+        try T.expect((try conn.accessVersion(true)).?.file != first.file);
+        for ([_][2][]const u8{ .{ "aside.sqlite", if (wal) "old more last" else "old more" }, .{ "app.sqlite", "new kept" } }) |x| {
+            var c = try Connection.openSqlite(T.allocator, try std.fs.path.join(a, &.{ top, x[0] }), false);
+            defer c.deinit();
+            try Count.of(&c, a, x[1]);
+            var check = try c.query(a, "PRAGMA integrity_check", &.{});
+            try T.expectEqualStrings("ok", check.rows.items[0].getText("integrity_check").?);
+        }
+        // One that is no database: an error, until there is a good one
+        try tmp.dir.rename("app.sqlite", tmp.dir, "good.sqlite", T.io);
+        try tmp.dir.writeFile(T.io, .{ .sub_path = "app.sqlite", .data = "this is no database, whatever its name says" });
+        for (0..2) |_| try T.expectError(error.SqliteOpenFailed, conn.exec("SELECT 1"));
+        try tmp.dir.rename("good.sqlite", tmp.dir, "app.sqlite", T.io);
+        try Count.of(&conn, a, "new kept");
+        conn.deinit();
+        for ([_][]const u8{ "app.sqlite", "aside.sqlite", "app.sqlite-wal", "app.sqlite-shm" }) |n| tmp.dir.deleteFile(T.io, n) catch {};
+        conn = try Connection.openLater(T.allocator, paths[0], false);
+    }
+}
+
+test "a change by another connection, or to the tables of roles by this one, is noticed" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const n = try tmp.dir.realPath(T.io, &buf);
+    const path = try std.fmt.bufPrint(buf[n..], "{s}/app.sqlite", .{buf[0..n]});
+    var one = try Connection.openSqlite(std.heap.smp_allocator, path, true);
+    defer one.deinit();
+    var two = try Connection.openSqlite(T.allocator, path, true);
+    defer two.deinit();
+    try one.exec("CREATE TABLE lyn_user_roles (user_id TEXT); CREATE TABLE other (x)");
+    var at = (try one.accessVersion(true)).?;
+    const Step = struct { *Connection, []const u8, bool };
+    for ([_]Step{
+        .{ &one, "INSERT INTO other VALUES (1)", false },
+        .{ &one, "SELECT * FROM lyn_user_roles", false },
+        .{ &one, "DELETE FROM \"LYN_USER_ROLES\"", true },
+        .{ &two, "INSERT INTO lyn_user_roles VALUES ('7')", true },
+        .{ &one, "BEGIN", false },
+        .{ &one, "ROLLBACK", true },
+    }) |s| {
+        errdefer std.debug.print("{s}\n", .{s[1]});
+        try s[0].exec(s[1]);
+        const now = (try one.accessVersion(true)).?;
+        try T.expectEqual(s[2], !std.meta.eql(at, now));
+        at = now;
+    }
+    // While another thread is in a transaction, it isn't known, and nobody has to wait for that
+    const Other = struct {
+        fn f(c: *Connection, got: *?Connection.Version) void {
+            got.* = c.accessVersion(false) catch null;
+        }
+    };
+    try one.begin(true);
+    var got: ?Connection.Version = at;
+    (try std.Thread.spawn(.{}, Other.f, .{ &one, &got })).join();
+    try T.expectEqual(null, got);
+    try one.commit();
+    (try std.Thread.spawn(.{}, Other.f, .{ &one, &got })).join();
+    try T.expectEqual(at, got.?);
+}
+
+test "after SQLite has ended a transaction by itself, nothing of it is kept" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var conn = try Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE t (x TEXT UNIQUE)");
+    for (1..3) |deep| {
+        for (0..deep) |_| try conn.begin(true);
+        _ = try conn.execute("INSERT INTO t VALUES ('one')", &.{});
+        try T.expectError(error.SqlStepFailed, conn.execute("INSERT OR ROLLBACK INTO t VALUES ('one')", &.{}));
+        try T.expectError(error.TransactionEnded, conn.execute("INSERT INTO t VALUES ('two')", &.{}));
+        try T.expectError(error.TransactionEnded, conn.exec("INSERT INTO t VALUES ('two')"));
+        try T.expectError(error.TransactionEnded, conn.query(T.allocator, "SELECT * FROM t", &.{}));
+        try T.expectError(error.TransactionEnded, conn.begin(true));
+        try T.expect(isDatabaseError(error.TransactionEnded) and std.mem.indexOf(u8, explain(error.TransactionEnded), "undone") != null);
+        for (0..deep) |i| {
+            if (conn.commit()) |_| return error.Committed else |_| {}
+            try T.expectEqual(deep - 1 - i, conn.tx_depth);
+        }
+        try T.expect(!conn.inTransaction());
+        var res = try conn.query(T.allocator, "SELECT * FROM t", &.{});
+        defer res.deinit();
+        try T.expectEqual(@as(usize, 0), res.rows.items.len);
+    }
 }
 
 test "why a statement failed: of the thread that ran it, and not what a ROLLBACK says after it" {

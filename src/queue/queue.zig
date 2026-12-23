@@ -137,6 +137,9 @@ fn percentOf(row: *const db_mod.Row) u8 {
     return @min(100, number(u8, row, "progress_pct"));
 }
 
+/// What a page reads of a job that failed. Why is in Studio, in `queue:failed` and in the log.
+const failed_msg = "The job failed";
+
 /// A job that a handler of this process is working on now, so that its lease can be renewed.
 const Active = struct { id: i64, claim: i64, until_sec: i64 };
 
@@ -159,6 +162,9 @@ pub const Queue = struct {
     /// A handler that runs longer than this loses its lease.
     max_runtime_sec: i64 = 3600,
     active: std.ArrayList(Active) = .empty,
+    /// How long the worker goes on trying to write down how a job ended, when the database refuses. A job whose end isn't
+    /// written runs again.
+    keep_result_sec: i64 = 30,
 
     pub fn init(allocator: std.mem.Allocator) Queue {
         return .{ .allocator = allocator };
@@ -477,7 +483,7 @@ pub const Queue = struct {
         const q: db_mod.Value = .{ .text = queue_name };
         // The worker died on its last attempt each time: another run would take the next worker down too
         _ = try conn.execute(
-            "UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'The worker stopped while it ran', progress_msg = 'Failed', finished_at = ? " ++
+            "UPDATE \"_lyn_jobs\" SET status = 'failed', last_error = 'The worker stopped while it ran', progress_msg = '" ++ failed_msg ++ "', finished_at = ? " ++
                 "WHERE queue = ? AND status = 'running' AND reserved_until <= ? AND attempts >= max_attempts",
             &.{ now, q, now },
         );
@@ -533,7 +539,10 @@ pub const Queue = struct {
 
         const end = if (running.io) |io| running.secondsOf(io) else now_sec;
         if (outcome) |_| {
-            const changed = try conn.execute(
+            const changed = try self.writeEnd(
+                conn,
+                name,
+                id,
                 "UPDATE \"_lyn_jobs\" SET status = 'completed', reserved_until = 0, last_error = NULL, finished_at = ?1, updated_at = ?1, progress_pct = 100, progress_msg = 'Completed' WHERE id = ?2 AND claims = ?3 AND status = 'running'",
                 &.{ .{ .int = end }, .{ .int = id }, .{ .int = claim } },
             );
@@ -548,8 +557,11 @@ pub const Queue = struct {
             const missing = err == error.NoHandlerRegistered and handler == null;
             const again = !missing and attempts < max_attempts;
             const backoff: i64 = @as(i64, 1) << @intCast(@min(attempts, 10));
-            const msg: []const u8 = if (again) "Retrying with backoff" else "Failed";
-            const changed = try conn.execute(
+            const msg: []const u8 = if (again) "Retrying with backoff" else failed_msg;
+            const changed = try self.writeEnd(
+                conn,
+                name,
+                id,
                 "UPDATE \"_lyn_jobs\" SET status = ?, reserved_until = 0, available_at = ?, last_error = ?, finished_at = ?, progress_pct = 0, progress_msg = ?, updated_at = ? WHERE id = ? AND claims = ? AND status = 'running'",
                 &.{
                     .{ .text = if (again) "pending" else "failed" },
@@ -566,6 +578,27 @@ pub const Queue = struct {
             self.notifyProgress(job_id, 0, msg);
         }
         return true;
+    }
+
+    /// Writes how a job ended: the work is done, so a database that is locked or refuses is asked again for a while.
+    /// Returns the rows changed, none when another worker has the job by now.
+    fn writeEnd(self: *Queue, conn: *db_mod.Connection, name: []const u8, id: i64, sql: []const u8, params: []const db_mod.Value) !i64 {
+        const io = running.io;
+        const from = if (io) |x| std.Io.Clock.awake.now(x).nanoseconds else 0;
+        var said = false;
+        while (true) {
+            return conn.execute(sql, params) catch |err| {
+                const left = if (io) |x| self.keep_result_sec * std.time.ns_per_s - (std.Io.Clock.awake.now(x).nanoseconds - from) else 0;
+                if (left <= 0 or !db_mod.isDatabaseError(err)) {
+                    std.log.warn("queue: job {d} ({s}) has ended, and that couldn't be written to the database: {f}. It runs again when its lease is over", .{ id, name, db_mod.named(err) });
+                    return error.ResultNotKept;
+                }
+                if (!said) std.log.warn("queue: job {d} ({s}) has ended, and that can't be written to the database yet: {f}. Trying again for {d} s", .{ id, name, db_mod.named(err), self.keep_result_sec });
+                said = true;
+                sync_mod.sleepMs(100);
+                continue;
+            };
+        }
     }
 
     fn lostLease(name: []const u8, id: i64) bool {
@@ -591,6 +624,8 @@ pub const Queue = struct {
         opts: *const WorkerOptions,
         done: std.atomic.Value(usize) = .init(0),
         ran: std.atomic.Value(usize) = .init(0),
+        /// With `stop_when_empty`: what kept a thread from knowing whether a queue is empty, or from keeping a result
+        trouble: std.atomic.Value(u16) = .init(0),
 
         fn stopping(self: *const WorkerState) bool {
             return if (self.opts.stop) |s| s.load(.acquire) else false;
@@ -602,7 +637,9 @@ pub const Queue = struct {
                 var did = false;
                 for (self.opts.queues) |name| {
                     did = self.queue.workNext(name, running.secondsOf(self.io)) catch |err| blk: {
-                        std.log.warn("queue: looking for a job failed: {s}", .{@errorName(err)});
+                        self.trouble.store(@intFromError(err), .monotonic);
+                        if (err == error.ResultNotKept) break :blk true;
+                        std.log.warn("queue: looking for a job failed: {f}", .{db_mod.named(err)});
                         break :blk false;
                     };
                     if (did) break;
@@ -617,7 +654,8 @@ pub const Queue = struct {
         }
     };
 
-    /// Runs jobs until told to stop, or until there are none with `stop_when_empty`. Returns how many it ran.
+    /// Runs jobs until told to stop, or until there are none with `stop_when_empty`. Returns how many it ran. An error with
+    /// `stop_when_empty` when the database couldn't be asked, or couldn't be told how a job ended.
     pub fn runWorker(self: *Queue, io: std.Io, opts: WorkerOptions) !usize {
         var st = WorkerState{ .queue = self, .io = io, .opts = &opts };
         const n = @max(1, opts.threads);
@@ -640,6 +678,8 @@ pub const Queue = struct {
             }
         }
         for (threads[0..started]) |t| t.join();
+        const trouble = st.trouble.load(.monotonic);
+        if (opts.stop_when_empty and trouble != 0) return @errorCast(@errorFromInt(trouble));
         return st.ran.load(.monotonic);
     }
 
@@ -674,7 +714,7 @@ pub const Queue = struct {
             job.last_error = try self.allocator.dupe(u8, "No handler registered");
             self.mu.unlock();
             locked = false;
-            try self.reportProgress(job_id, 0, "Failed: missing handler", .failed, null);
+            try self.reportProgress(job_id, 0, failed_msg, .failed, null);
             return true;
         };
 
@@ -726,7 +766,7 @@ pub const Queue = struct {
             } else {
                 j.status = .failed;
                 self.mu.unlock();
-                try self.reportProgress(job_id, 0, "Dead-lettered after max retries", .failed, null);
+                try self.reportProgress(job_id, 0, failed_msg, .failed, null);
             }
         }
         return true;
@@ -1295,6 +1335,64 @@ test "a worker that lost its lease can't change the job, and a job that kills it
     try std.testing.expectEqual(@as(usize, 1), two.stats(1400).running);
     try std.testing.expect(!try two.workNext("default", 1600));
     try std.testing.expectEqual(@as(usize, 1), two.stats(1600).failed);
+
+    // A job that hangs keeps its lease up to `max_runtime_sec` and not longer, so that another worker gets to it
+    const hangs = try one.dispatch("slow", "{}", .{ .priority = 9 }, 3000);
+    _ = try conn.execute("UPDATE \"_lyn_jobs\" SET status = 'running', attempts = 1, claims = 1, reserved_until = 3300 WHERE id = ?", &.{.{ .int = @intCast(hangs) }});
+    try one.active.append(allocator, .{ .id = @intCast(hangs), .claim = 1, .until_sec = 3200 });
+    const until = struct {
+        fn f(c: *db_mod.Connection, job: u64) !i64 {
+            var res = try c.query(allocator, "SELECT reserved_until FROM \"_lyn_jobs\" WHERE id = ?", &.{.{ .int = @intCast(job) }});
+            defer res.deinit();
+            return res.rows.items[0].getInt("reserved_until").?;
+        }
+    }.f;
+    one.renewLeases(3200);
+    try std.testing.expectEqual(@as(i64, 3500), try until(&conn, hangs));
+    one.renewLeases(3201);
+    try std.testing.expectEqual(@as(i64, 3500), try until(&conn, hangs));
+}
+
+test "how a job ended is written down when the database takes it again, and a worker that can't say so fails" {
+    if (comptime !build_options.enable_sqlite) return error.SkipZigTest;
+    const T = std.testing;
+    T.log_level = .err;
+    defer T.log_level = .warn;
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    var q = Queue.init(T.allocator);
+    defer q.deinit();
+    try q.attachDb(&conn);
+    try q.on("counts", struct {
+        fn run(job: *JobContext) !void {
+            try job.progress(50, "half", null);
+            if (job.attempt > 1) return error.RanTwice;
+        }
+    }.run);
+    running.io = T.io;
+    defer running.io = null;
+    const refuse = "CREATE TRIGGER refuses BEFORE UPDATE ON \"_lyn_jobs\" WHEN NEW.status IN ('completed', 'failed') BEGIN SELECT RAISE(ABORT, 'not now'); END";
+    // For a moment only
+    _ = try q.dispatch("counts", "{}", .{}, 1000);
+    try conn.exec(refuse);
+    const again = try std.Thread.spawn(.{}, struct {
+        fn run(c: *db_mod.Connection) void {
+            sync_mod.sleepMs(250);
+            c.exec("DROP TRIGGER refuses") catch unreachable;
+        }
+    }.run, .{&conn});
+    const did = q.workNext("default", 1000);
+    again.join();
+    try T.expect(try did);
+    try T.expectEqual(@as(usize, 1), q.stats(1000).completed);
+    // For longer than the worker waits
+    q.keep_result_sec = 0;
+    _ = try q.dispatch("counts", "{}", .{}, 1000);
+    try conn.exec(refuse);
+    try T.expectError(error.ResultNotKept, q.runWorker(T.io, .{ .stop_when_empty = true }));
+    try T.expectEqual(@as(usize, 1), q.stats(1000).running);
+    try conn.exec("DROP TABLE \"_lyn_jobs\"");
+    try T.expectError(error.SqlPrepareFailed, q.runWorker(T.io, .{ .stop_when_empty = true, .threads = 2 }));
 }
 
 test "a job's reference can't be made up, and an owner's job is the owner's" {

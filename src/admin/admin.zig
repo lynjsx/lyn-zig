@@ -219,6 +219,11 @@ pub const AdminPanel = struct {
         return if (self.auth) |m| m.users != null and m.db != null else false;
     }
 
+    /// A password of the setup's or the app's own sign-in decides, and not the accounts in the database.
+    fn signsInWithoutAccounts(self: *const AdminPanel) bool {
+        return self.hasPassword() or self.opts.authenticate != null;
+    }
+
     pub fn canSignIn(self: *const AdminPanel) bool {
         return self.hasPassword() or self.opts.authenticate != null or self.hasAccounts();
     }
@@ -280,7 +285,12 @@ pub const AdminPanel = struct {
             if (!g(self.opts.guard_ctx, req)) return .{ .result = .guard };
             return .{ .result = .{ .in = if (req.user_id == null) .full else .user } };
         }
-        if (try signin.sessionOf(self, a, req)) |s| {
+        const session = signin.sessionOf(self, a, req) catch |err| blk: {
+            // (the setup's password and the app's own sign-in need no database, so they can still be asked for)
+            if (!db_mod.isDatabaseError(err) or !self.signsInWithoutAccounts()) return err;
+            break :blk null;
+        };
+        if (session) |s| {
             const limited = own != null and s.how == .account;
             return .{ .result = .{ .in = if (limited) .user else .full }, .session = s };
         }
@@ -326,6 +336,8 @@ pub const AdminPanel = struct {
         return res;
     }
 };
+
+const accounts_away = "The app's accounts can't be read from its database, so nobody can come in. The app's log says why.";
 
 /// A setting that says something.
 pub fn given(text: ?[]const u8) ?[]const u8 {
@@ -385,7 +397,7 @@ pub const Call = struct {
         const sub = if (std.mem.startsWith(u8, req.path, p.opts.prefix)) req.path[p.opts.prefix.len..] else "";
         if (std.mem.eql(u8, sub, "/login")) {
             try self.methods("GET, HEAD");
-            return self.loginPage();
+            return self.loginPage() catch |err| self.away(err, false, accounts_away);
         }
         const api: ?[]const u8 = if (std.mem.startsWith(u8, sub, "/api/")) sub["/api/".len..] else null;
         if (api) |action| {
@@ -393,17 +405,21 @@ pub const Call = struct {
             inline for (ways) |w| if (std.mem.eql(u8, action, w[0])) {
                 try self.isTheConsoles();
                 try self.methods("POST");
-                return w[1](self);
+                const ending = comptime std.mem.eql(u8, w[0], "logout");
+                return w[1](self) catch |err| self.away(err, true, if (ending) "You are still signed in: the session could not be ended in the app's database. Try again." else accounts_away);
             };
         }
 
-        const e = try p.enter(self.a, req, p.names());
+        const e = p.enter(self.a, req, p.names()) catch |err| return self.away(err, api != null, accounts_away);
         self.session = e.session;
         switch (e.result) {
             .in => |x| self.access = x,
             .sign_in => {
-                if (api != null or req.isJsonRequest()) return self.no(401, "Unauthenticated", .{});
-                return self.loginPage();
+                if (api != null or req.isJsonRequest()) {
+                    self.accountsAnswer() catch |err| return self.away(err, true, accounts_away);
+                    return self.no(401, "Unauthenticated", .{});
+                }
+                return self.loginPage() catch |err| self.away(err, false, accounts_away);
             },
             .guard => return self.forbidden(api != null, "Your request was rejected by the configured admin guard."),
             .nothing => return self.forbidden(api != null, "Nothing says who may use the Admin Console: set LYN_ADMIN_PASSWORD in .env, or an ability, a guard or a sign-in of the app."),
@@ -451,12 +467,26 @@ pub const Call = struct {
         if (!security.isOwnPage(self.req)) return self.no(403, "Cross-origin requests to Lyn Admin are not allowed", .{});
     }
 
+    /// Fails when only an account of the app can sign in, and the accounts can't be read.
+    fn accountsAnswer(self: *const Call) !void {
+        if (self.p.hasAccounts() and !self.p.signsInWithoutAccounts()) try self.p.people.reach();
+    }
+
+    /// Nobody comes in, the developer of this computer included, while the database can't say who somebody is. What the
+    /// database says about it is for the log.
+    fn away(self: *const Call, err: anyerror, api: bool, reason: []const u8) anyerror!Response {
+        if (!db_mod.isDatabaseError(err)) return err;
+        if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {f}", .{ security.logSafe(self.a, self.req.method), security.logSafe(self.a, self.req.path), db_mod.named(err) });
+        if (api or self.req.isJsonRequest()) return self.no(503, "{s}", .{reason});
+        return Response.html(self.req.allocator, 403, try pages.forbiddenPage(self.a, self.p.opts.prefix, self.p.opts.title, reason));
+    }
+
     fn loginPage(self: *const Call) !Response {
         const p = self.p;
+        try self.accountsAnswer();
         const quick = p.mayUseQuickLogin(self.req) and self.req.header("host") != null;
         var accounts = std.json.Array.init(self.a);
-        // (the page is there without them too, when they can't be read: whoever signs in is told why)
-        const them = if (quick) signin.administrators(p, self.a) catch |err| if (err == error.OutOfMemory) return err else &.{} else &.{};
+        const them = if (quick) try signin.administrators(p, self.a) else &.{};
         for (them) |one| try accounts.append(try people_mod.toJson(self.a, one));
         return Response.html(self.req.allocator, 200, try pages.loginPage(self.a, p.opts.prefix, p.opts.title, .{
             .studioUrl = if (p.opts.production) null else p.opts.studio_url,

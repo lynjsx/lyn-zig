@@ -306,7 +306,7 @@ fn sanitize(a: Allocator, v: Value, depth: usize, secrets: *const Secrets) Alloc
             return .{ .array = out };
         },
         .string => |s| {
-            const t = try secrets.forget(s);
+            const t = try secrets.shown(s);
             return if (t.len > 1024) try print(a, "{s}\u{2026}", .{cut(t, 1024)}) else str(t);
         },
         .integer => |n| return if (@abs(n) > (1 << 53) - 1) try print(a, "{d}", .{n}) else v,

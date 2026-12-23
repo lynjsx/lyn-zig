@@ -560,6 +560,9 @@ fn relImport(arena: std.mem.Allocator, from_rel: []const u8, to_rel: []const u8)
 // ---------------------------------------------------------------------------------------------------------------------
 // Files
 
+/// Around the place in the source of what comes after it, in what is made from markup. No source has this character.
+const place_mark = 1;
+
 const Edit = struct { start: usize, end: usize, text: []const u8, data_of: ?usize = null };
 
 const FileGen = struct {
@@ -641,10 +644,35 @@ const FileGen = struct {
     fn replaceSite(self: *FileGen, site: Site, text: []const u8, data_of: ?usize) !void {
         const a = self.arena();
         var t: std.ArrayList(u8) = .empty;
-        try t.appendSlice(a, text);
-        // As many lines as the markup had, so what follows stays on its line
+        // Each piece on the line where the markup has it (`CompGen.onLine`), and as many lines in all as the markup has, so
+        // that what follows stays on its own
+        var line: usize = 0;
+        var counted = site.start;
+        var want: usize = 0;
+        var rest = text;
+        while (true) {
+            const next = std.mem.indexOfScalar(u8, rest, place_mark) orelse rest.len;
+            const piece = rest[0..next];
+            const breaks = std.mem.count(u8, piece, "\n");
+            // (what was written for a line before this one, or is there twice, would push the others down)
+            const later = line + breaks > std.mem.count(u8, self.src[site.start..site.end], "\n");
+            const shown = if (line > want or later) try oneLine(a, piece) else piece;
+            line += std.mem.count(u8, shown, "\n");
+            try t.appendSlice(a, shown);
+            if (next == rest.len) break;
+            const end = std.mem.indexOfScalarPos(u8, rest, next + 1, place_mark).?;
+            const pos = std.fmt.parseInt(usize, rest[next + 1 .. end], 10) catch unreachable;
+            rest = rest[end + 1 ..];
+            if (pos < counted) {
+                counted = site.start;
+                want = 0;
+            }
+            want += std.mem.count(u8, self.src[counted..pos], "\n");
+            counted = pos;
+            while (line < want) : (line += 1) try t.append(a, '\n');
+        }
         const lines = std.mem.count(u8, self.src[site.start..site.end], "\n");
-        try t.appendNTimes(a, '\n', lines);
+        try t.appendNTimes(a, '\n', lines -| line);
         try self.edits.append(a, .{ .start = site.start, .end = site.end, .text = t.items, .data_of = data_of });
     }
 
@@ -3201,6 +3229,18 @@ const CompGen = struct {
 
     // --- markup on the server
 
+    /// What is written next belongs on the line of the source that has `pos`: Zig's errors, and those of a running app,
+    /// name it.
+    fn onLine(self: *CompGen, out: *std.ArrayList(u8), pos: usize) !void {
+        try out.print(self.alloc(), "\x01{d}\x01", .{pos});
+    }
+
+    /// Code of the source as it is, on its own line.
+    fn wAsIs(self: *CompGen, out: *std.ArrayList(u8), start: usize, end: usize) !void {
+        try self.onLine(out, start);
+        try self.w(out, self.source()[start..end]);
+    }
+
     fn w(self: *CompGen, out: *std.ArrayList(u8), s: []const u8) !void {
         try out.appendSlice(self.alloc(), s);
     }
@@ -3257,6 +3297,7 @@ const CompGen = struct {
                         if (el_id == null) el_id = self.nextEl();
                         try self.addAttrBinding(el_id.?, at.name, x);
                     }
+                    try self.onLine(&attrs, start);
                     try self.w(&attrs, "lyn.lynz.attr(");
                     try self.zigStr(&attrs, at.name);
                     try self.w(&attrs, ", (");
@@ -3269,6 +3310,7 @@ const CompGen = struct {
             if (attrs.items.len > 0) try self.w(&attrs, ", ");
             try attrs.print(a, "lyn.Attr.str(\"data-pe-e\", \"{d}\")", .{id});
         }
+        try self.onLine(out, el.start_loc.offset);
         try self.w(out, "lyn.node.el(");
         try self.zigStr(out, el.tag);
         try self.w(out, ", &.{");
@@ -3381,6 +3423,7 @@ const CompGen = struct {
             if (mode == .island and (try self.readsState(start, end) or zx.hasHandlerAttr(self.source(), start, end))) {
                 const n = self.nextSlot();
                 try self.addBlock(n, e);
+                try self.onLine(out, start);
                 try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
                 try self.zigMarkup(out, e, .block_server);
                 try self.w(out, ")");
@@ -3394,17 +3437,20 @@ const CompGen = struct {
             if (self.body.isMarkup(e)) {
                 // A local that holds markup
                 try self.addBlock(n, e);
+                try self.onLine(out, start);
                 try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
                 try self.zigMarkup(out, e, .block_server);
                 try self.w(out, ")");
                 return;
             }
             try self.addText(n, e);
+            try self.onLine(out, start);
             try out.print(self.alloc(), "lyn.lynz.textSlot({d}, (", .{n});
             try self.w(out, x);
             try self.w(out, "))");
             return;
         }
+        try self.onLine(out, start);
         try self.w(out, "lyn.lynz.child((");
         try self.w(out, x);
         try self.w(out, "))");
@@ -3417,8 +3463,9 @@ const CompGen = struct {
             .paren => |inner| return self.zigMarkup(out, inner, mode),
             .null_lit => return self.w(out, "lyn.node.empty()"),
             .if_expr => |f| {
+                try self.onLine(out, e.start);
                 try self.w(out, "(if (");
-                try self.w(out, src[f.cond.start..f.cond.end]);
+                try self.wAsIs(out, f.cond.start, f.cond.end);
                 try self.w(out, ")");
                 if (f.capture) |cap| try out.print(self.alloc(), " |{s}|", .{if (containsWord(src[f.then.start..f.then.end], cap)) cap else "_"});
                 try self.w(out, " ");
@@ -3437,7 +3484,7 @@ const CompGen = struct {
                 const body_src = src[body.start..body.end];
                 const item = if (containsWord(body_src, lam.params[0])) lam.params[0] else "_";
                 try out.print(self.alloc(), "(__lynz_b{d}: {{ var __lynz_l{d}: lyn.lynz.List = .{{}}; for (", .{ n, n });
-                try self.w(out, src[c.args[0].start..c.args[0].end]);
+                try self.wAsIs(out, c.args[0].start, c.args[0].end);
                 if (lam.params.len == 2) {
                     const idx = if (containsWord(body_src, lam.params[1])) lam.params[1] else "_";
                     try out.print(self.alloc(), ", 0..) |{s}, {s}| {{ __lynz_l{d}.add(", .{ item, idx, n });
@@ -3453,13 +3500,13 @@ const CompGen = struct {
         if (e.kind == .switch_expr and containsJsx(e)) {
             const sw = e.kind.switch_expr;
             try self.w(out, "(switch (");
-            try self.w(out, src[sw.subject.start..sw.subject.end]);
+            try self.wAsIs(out, sw.subject.start, sw.subject.end);
             try self.w(out, ") { ");
             for (sw.prongs) |p| {
                 if (p.patterns.len == 0) try self.w(out, "else");
                 for (p.patterns, 0..) |pat, i| {
                     if (i > 0) try self.w(out, ", ");
-                    try self.w(out, src[pat.from.start..if (pat.to) |to| to.end else pat.from.end]);
+                    try self.wAsIs(out, pat.from.start, if (pat.to) |to| to.end else pat.from.end);
                 }
                 try self.w(out, " => ");
                 if (p.capture) |cap| try out.print(self.alloc(), "|{s}| ", .{cap});
@@ -3469,6 +3516,7 @@ const CompGen = struct {
             return self.w(out, "})");
         }
         if (containsJsx(e)) return self.fail(e.start, code_structure, "markup in code can be in lyn.map(items, (item) => <li>...</li>), in if (cond) <p>...</p> else <p>...</p>, or on its own");
+        try self.onLine(out, e.start);
         try self.w(out, "lyn.lynz.child((");
         try self.w(out, src[e.start..e.end]);
         try self.w(out, "))");
@@ -3506,6 +3554,7 @@ const CompGen = struct {
         if (has_children and decl.param("children") == null) return self.failFmt(pos, code_structure, "<{s}> has content but no children: lyn.Node parameter to put it in", .{el.tag});
 
         var call: std.ArrayList(u8) = .empty;
+        try self.onLine(&call, pos);
         try call.print(a, "{s}(", .{callee});
         for (decl.params, 0..) |prm, i| {
             if (i > 0) try self.w(&call, ", ");
@@ -3529,6 +3578,7 @@ const CompGen = struct {
                 .string_lit => |s| try self.zigStr(&call, try decodeEntities(a, s)),
                 .bool_true => try self.w(&call, "true"),
                 .expr => |x| {
+                    try self.onLine(&call, self.offsetOf(x));
                     try self.w(&call, "(");
                     try self.w(&call, x);
                     try self.w(&call, ")");
@@ -4128,6 +4178,84 @@ test "the getting-started page becomes Zig and an island: state, a text, an inpu
         if (std.mem.startsWith(u8, line, "pub fn Index")) break;
     }
     try std.testing.expectEqual(@as(usize, 7), n);
+}
+
+test "every piece of markup is on its own line in the Zig that is made from it, and so is what comes after" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // `at_N` stands on line N
+    const still =
+        \\const lyn = @import("lyn");
+        \\pub fn Card(b: []const u8, a: []const u8, children: lyn.Node) lyn.Node { return (<b title={a}>{b}{children}</b>); }
+        \\pub fn Index() lyn.Node {
+        \\    const head = (<i>
+        \\        {at_5}
+        \\    </i>);
+        \\    const x = at_7;
+        \\    return (
+        \\        <main
+        \\            class={at_10}
+        \\            title={join(
+        \\                at_12,
+        \\                at_13,
+        \\            )}
+        \\        >
+        \\            text
+        \\            <p>{join(at_17,
+        \\                at_18,
+        \\            )}</p>
+        \\            {if (at_20)
+        \\                <b>{at_21}</b>
+        \\            else
+        \\                <b>{at_23}</b>}
+        \\            <ul>{lyn.map(at_24, (item) => <li
+        \\                class={at_25}>{item}
+        \\            </li>)}</ul>
+        \\            {switch (at_27) {
+        \\                .one => <b>{at_28}</b>,
+        \\                else => at_29,
+        \\            }}
+        \\            <Card
+        \\                a={at_32}
+        \\                b={join(
+        \\                    at_34,
+        \\                )}>
+        \\                {at_36}
+        \\            </Card>
+        \\        </main>
+        \\    );
+        \\}
+        \\const last = at_41;
+        \\
+    ;
+    const live = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, still, "    const x = at_7;", "    var n = lyn.state(at_7);"), "            text\n", "            <button onClick={() => n += 1}>{n}</button>\n");
+    for ([_][]const u8{ still, live }) |src| {
+        const r = try genOne(a, src);
+        for (r.diagnostics) |d| std.debug.print("{d}: {s}\n", .{ d.line, d.message });
+        try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+        const code = r.files[0].code;
+        errdefer std.debug.print("{s}\n", .{code});
+        try std.testing.expect(std.mem.indexOfScalar(u8, code, place_mark) == null);
+        var seen: usize = 0;
+        var lines = std.mem.splitScalar(u8, code, '\n');
+        var n: usize = 0;
+        while (lines.next()) |line| {
+            n += 1;
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, line, from, "at_")) |i| {
+                from = i + 3;
+                var end = from;
+                while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+                const want = std.fmt.parseInt(usize, line[from..end], 10) catch continue;
+                errdefer std.debug.print("at_{d} is on line {d}\n", .{ want, n });
+                // (an attribute that comes before the one that the component names first)
+                if (want == 32) try std.testing.expect(n >= 32 and n < 36) else try std.testing.expectEqual(want, n);
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 19), seen);
+    }
 }
 
 test "what the browser can't do is an error with its line, never code that does something else (DC-04, DC-05, DC-13)" {

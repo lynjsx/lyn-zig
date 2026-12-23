@@ -16,13 +16,25 @@ pub fn requireSecret(secret: []const u8) SecretError!void {
     if (secret.len < min_secret_len) return error.WeakSecret;
 }
 
-/// `LYN_ENV` / `APP_ENV` value means production ("production" or "prod", case-insensitive).
-pub fn isProductionValue(value: ?[]const u8) bool {
-    const v = std.mem.trim(u8, value orelse return false, " \t\r\n");
-    return std.ascii.eqlIgnoreCase(v, "production") or std.ascii.eqlIgnoreCase(v, "prod");
+fn isOneOf(value: []const u8, names: []const []const u8) bool {
+    const v = std.mem.trim(u8, value, " \t\r\n");
+    for (names) |n| if (std.ascii.eqlIgnoreCase(v, n)) return true;
+    return false;
 }
 
-/// Production is explicit (H-02): `LYN_ENV` or `APP_ENV` set to production in the process environment.
+/// Whether a value of `LYN_ENV` or `APP_ENV` means production: `production` and `prod`, and every name that isn't one of
+/// `development`, `dev`, `local`, `test` and `testing` (`staging`, or a misspelled `prodution`), in any case of the
+/// letters. Nothing, or an empty value, doesn't.
+pub fn isProductionValue(value: ?[]const u8) bool {
+    return !isOneOf(value orelse return false, &.{ "", "development", "dev", "local", "test", "testing" });
+}
+
+/// Whether a value counts as production only because nobody knows the name.
+pub fn isUnknownStage(value: ?[]const u8) bool {
+    return isProductionValue(value) and !isOneOf(value.?, &.{ "production", "prod" });
+}
+
+/// Whether `LYN_ENV` or `APP_ENV` in the process environment means production (H-02).
 pub fn isProductionEnv(environ: ?*const std.process.Environ.Map) bool {
     const m = environ orelse return false;
     return isProductionValue(m.get("LYN_ENV")) or isProductionValue(m.get("APP_ENV"));
@@ -477,8 +489,16 @@ test "security helpers: production, hosts, redirects, script JSON, secrets, prox
     const a = std.testing.allocator;
     try std.testing.expect(isProductionValue("Production"));
     try std.testing.expect(isProductionValue("prod"));
-    try std.testing.expect(!isProductionValue("local"));
-    try std.testing.expect(!isProductionValue(null));
+    for ([_]?[]const u8{ null, "", "  ", "development", "dev", " Local ", "TEST", "testing\r" }) |v| {
+        try std.testing.expect(!isProductionValue(v));
+        try std.testing.expect(!isUnknownStage(v));
+    }
+    // A name that nobody knows is production, and is told
+    for ([_][]const u8{ "staging", "prodution", "live", "develop", "production# live" }) |v| {
+        try std.testing.expect(isProductionValue(v));
+        try std.testing.expect(isUnknownStage(v));
+    }
+    try std.testing.expect(!isUnknownStage(" PROD "));
 
     try std.testing.expect(isLoopbackHost("localhost:8080"));
     try std.testing.expect(isLoopbackHost("[::1]:8080"));

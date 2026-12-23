@@ -409,17 +409,20 @@ pub const AuthManager = struct {
         return try allocator.dupe(u8, sess.effectiveUserId() orelse return null);
     }
 
-    /// Ends a session on the server (logout) (H-11). Returns whether it existed.
+    /// Ends a session on the server (logout) (H-11). Returns whether it existed. One that couldn't be ended in the
+    /// database is a line in the log; `endSession` says so.
     pub fn destroySession(self: *AuthManager, signed_cookie: []const u8) bool {
+        return self.endSession(signed_cookie) catch |err| {
+            std.log.err("auth: a session could not be ended in the database: {s}", .{@errorName(err)});
+            return false;
+        };
+    }
+
+    /// `destroySession`, and an error when the session is still in the database.
+    pub fn endSession(self: *AuthManager, signed_cookie: []const u8) !bool {
         const sid = verifyHmac(self.secret, "lyn.session.v1", signed_cookie) orelse return false;
-        var was_there = false;
-        if (self.db) |conn| {
-            const key = hashHex(sid);
-            was_there = (conn.execute("DELETE FROM \"_lyn_sessions\" WHERE id_hash = ?", &.{.{ .text = &key }}) catch |err| blk: {
-                std.log.err("auth: a session could not be ended in the database: {s}", .{@errorName(err)});
-                break :blk 0;
-            }) > 0;
-        }
+        const key = hashHex(sid);
+        const was_there = if (self.db) |conn| try conn.execute("DELETE FROM \"_lyn_sessions\" WHERE id_hash = ?", &.{.{ .text = &key }}) > 0 else false;
         self.mu.lock();
         defer self.mu.unlock();
         const kv = self.sessions.fetchRemove(sid) orelse return was_there;

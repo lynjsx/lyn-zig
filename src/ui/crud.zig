@@ -9,6 +9,7 @@ const db_mod = @import("../db/db.zig");
 const inspect = @import("../db/inspect.zig");
 const env_mod = @import("../config/env.zig");
 const files = @import("../core/files.zig");
+const redact = @import("../dev/redact.zig");
 const sync = @import("../core/sync.zig");
 
 const Allocator = std.mem.Allocator;
@@ -43,6 +44,8 @@ pub const Field = struct {
     name: []const u8,
     kind: Kind,
     optional: bool = false,
+    /// The column of a table that is there takes NULL: an empty field is that, and not 0 or an empty text
+    nullable: bool = false,
 
     /// `price:float`; `note:text?` (or `note:text:nullable`) for one that may be empty
     pub fn read(k: Kit, given: []const u8) !Field {
@@ -97,7 +100,7 @@ const Known = struct { conn: *db_mod.Connection, planned: bool };
 fn openFile(k: Kit, cfg: *const settings.ProjectConfig) !?*db_mod.Connection {
     if (comptime !db_mod.sqlite_enabled) return null;
     var env = env_mod.Env.init(k.a);
-    env.loadFile(k.io, try k.path(".env")) catch {};
+    env.loadFile(k.io, try k.path(".env")) catch |err| if (err != error.EnvUnreadable) return err else return k.refusal.no(422, ".env can't be read, and it may name the database", .{});
     const given = cfg.databasePath(env.get("DB_PATH")) orelse return null;
     const path = if (std.fs.path.isAbsolute(given)) given else try k.path(given);
     if ((files.kindOf(k.io, path) orelse return null) == .directory) return null;
@@ -134,10 +137,29 @@ fn holds(text: []const u8, words: []const []const u8) bool {
     return false;
 }
 
-const Shape = struct { table: []const u8, key: Key, fields: []const Field };
+const Shape = struct {
+    table: []const u8,
+    key: Key,
+    fields: []const Field,
+    /// The columns that the page leaves out and says so: secrets, rights, and others that a new row needs
+    left_out: []const []const u8,
+    /// A new row needs a value for one of them
+    lacks: bool,
+};
 
-/// The primary key of a table and its other columns, but for those that nobody should see on a page.
-fn shapeOf(k: Kit, conn: *db_mod.Connection, name: []const u8) !Shape {
+/// Whether a page made from a table leaves this column out: it holds a secret by its name (a password's hash, a token: the
+/// names that Studio masks), or says who may do what, which a form for everybody mustn't change.
+fn keptOff(column: []const u8) bool {
+    if (redact.isSecret(column)) return true;
+    var words = std.mem.tokenizeAny(u8, column, "_- ");
+    while (words.next()) |w| for ([_][]const u8{ "hash", "salt", "otp" }) |x| if (std.ascii.eqlIgnoreCase(w, x)) return true;
+    for ([_][]const u8{ "role", "roles", "is_admin", "is_staff", "is_superuser", "admin" }) |x| if (std.ascii.eqlIgnoreCase(column, x)) return true;
+    return std.ascii.endsWithIgnoreCase(column, "permission") or std.ascii.endsWithIgnoreCase(column, "permissions");
+}
+
+/// The primary key of a table and its other columns: those that `named` says (`email`, or `email:string` as for a new
+/// table), and without that all but the ones that nobody should see on a page.
+fn shapeOf(k: Kit, conn: *db_mod.Connection, name: []const u8, named: []const []const u8) !Shape {
     const a = k.a;
     var fine = name.len > 0 and std.ascii.isAlphabetic(name[0]);
     for (name) |c| fine = fine and (std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_- ", c) != null);
@@ -155,24 +177,47 @@ fn shapeOf(k: Kit, conn: *db_mod.Connection, name: []const u8) !Shape {
         };
     };
     if (keys != 1) return k.refusal.no(422, "The table {s} needs a primary key that is one column with a whole number or a text", .{name});
+    if (keptOff(key.column)) return k.refusal.no(422, "The primary key of {s} is {s}, which a page mustn't show: write this page yourself", .{ name, key.column });
     // (one with an index of its own isn't the number that SQLite gives each row)
     const indexes = try conn.query(a, try std.fmt.allocPrint(a, "PRAGMA index_list({s})", .{try inspect.quoted(a, name)}), &.{});
     for (indexes.rows.items) |*r| if (std.mem.eql(u8, r.getText("origin") orelse "", "pk")) {
         key.given = false;
     };
+    const wanted = try a.alloc([]const u8, named.len);
+    for (named, wanted) |n, *w| {
+        w.* = std.mem.trim(u8, n[0 .. std.mem.indexOfScalar(u8, n, ':') orelse n.len], " \t\r\n");
+        for (t.columns) |c| {
+            if (std.ascii.eqlIgnoreCase(c.name, w.*)) break;
+        } else return k.refusal.no(422, "The table {s} is there already, and has no column {s}: name some of its columns, or none for a page with all of them", .{ name, w.* });
+        for (t.columns) |c| if (std.ascii.eqlIgnoreCase(c.name, w.*)) {
+            if (c.pk) return k.refusal.no(422, "The page has {s}.{s} anyway: it is the primary key", .{ name, c.name });
+            if (plainProblem(c.name)) |why| return k.refusal.no(422, "{s}.{s} can't be on a page: {s}", .{ name, c.name, why });
+            if (holds(c.type, &.{"BLOB"})) return k.refusal.no(422, "{s}.{s} is a BLOB, which can't be on a page", .{ name, c.name });
+        };
+    }
     var fields: std.ArrayList(Field) = .empty;
+    var left_out: std.ArrayList([]const u8) = .empty;
+    var lacks = false;
+    var secrets = false;
     for (t.columns) |c| {
         if (std.mem.eql(u8, c.name, key.column)) continue;
-        const bad = plainProblem(c.name);
-        const left_out = bad != null or holds(c.name, &.{ "password", "token", "secret", "hash" }) or std.mem.endsWith(u8, c.name, "_at") or holds(c.type, &.{"BLOB"});
         const needed = !c.nullable and c.default == null;
-        if (left_out and needed) return k.refusal.no(422, "{s}.{s} needs a value, and {s}: write this page yourself", .{ name, c.name, if (bad != null) "can't be a name in Zig" else "is not for a page" });
-        if (left_out) continue;
+        const off = if (wanted.len > 0) for (wanted) |w| {
+            if (std.ascii.eqlIgnoreCase(c.name, w)) break false;
+        } else true else plainProblem(c.name) != null or keptOff(c.name) or std.mem.endsWith(u8, c.name, "_at") or holds(c.type, &.{"BLOB"});
+        if (off) {
+            const secret = wanted.len == 0 and keptOff(c.name);
+            secrets = secrets or secret;
+            lacks = lacks or needed;
+            if (secret or needed) try left_out.append(a, try std.fmt.allocPrint(a, "{s}{s}", .{ try oneWord(a, c.name), if (needed) " (needs a value)" else "" }));
+            continue;
+        }
         const kind: Kind = if (holds(c.type, &.{"BOOL"})) .bool else if (holds(c.type, &.{"INT"})) .int else if (holds(c.type, &.{ "REAL", "FLOA", "DOUB", "DEC", "NUM" })) .float else if (std.ascii.eqlIgnoreCase(c.type, "DATE")) .date else if (std.ascii.eqlIgnoreCase(c.type, "TEXT")) .text else .string;
-        try fields.append(a, .{ .name = c.name, .kind = kind, .optional = !needed });
+        try fields.append(a, .{ .name = c.name, .kind = kind, .optional = !needed, .nullable = c.nullable });
     }
+    if (fields.items.len == 0 and secrets) return k.refusal.no(422, "The columns of {s} hold secrets or rights by their names ({s}): name the ones that the page shows", .{ name, try std.mem.join(a, ", ", left_out.items) });
     if (fields.items.len == 0) return k.refusal.no(422, "The table {s} has no column for a page but its primary key", .{name});
-    return .{ .table = name, .key = key, .fields = fields.items };
+    return .{ .table = name, .key = key, .fields = fields.items, .left_out = left_out.items, .lacks = lacks };
 }
 
 // --- Names ------------------------------------------------------------------------------------------------------------
@@ -252,6 +297,15 @@ fn label(a: Allocator, name: []const u8) ![]const u8 {
     return out;
 }
 
+/// A column's name for a comment, which it can't end.
+fn oneWord(a: Allocator, name: []const u8) ![]const u8 {
+    const out = try a.dupe(u8, name);
+    for (out) |*c| if (!std.ascii.isAlphanumeric(c.*) and c.* != ' ' and c.* != '-') {
+        c.* = '_';
+    };
+    return out;
+}
+
 const Out = struct {
     a: Allocator,
     text: std.ArrayList(u8) = .empty,
@@ -286,6 +340,11 @@ pub fn migrationWith(k: Kit, dir: []const u8, part: []const u8, at_start: bool) 
         if (if (at_start) std.mem.startsWith(u8, e.name, part) else std.mem.endsWith(u8, e.name, part)) return try std.fmt.allocPrint(k.a, "{s}/{s}", .{ dir, e.name });
     }
     return null;
+}
+
+/// The migration that makes a table, by its name.
+fn createdIn(k: Kit, cfg: *const settings.ProjectConfig, table: []const u8) !?[]const u8 {
+    return migrationWith(k, cfg.migrations_dir, try std.fmt.allocPrint(k.a, "_create_{s}.sql", .{table}), false);
 }
 
 /// Where a new migration goes. Only the date orders them: two people who each add one don't both get 004.
@@ -350,13 +409,17 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
 
     var there: ?Shape = null;
     var is_planned = false;
+    var renewed: ?[]const u8 = null;
     for (known.items) |d| {
         const t = try tableOf(a, d.conn, resource) orelse continue;
-        there = try shapeOf(k, d.conn, t);
+        // (its migration didn't run yet: with force and fields it is written again)
+        const anew = d.planned and options.force and words.len > 0 and try createdIn(k, &cfg, t) != null;
+        renewed = if (anew) t else null;
+        if (!anew) there = try shapeOf(k, d.conn, t, words);
         is_planned = d.planned;
         break;
     }
-    const table = if (there) |t| t.table else blk: {
+    const table = if (there) |t| t.table else renewed orelse blk: {
         const name = try plural(a, try snake(a, resource));
         try plain(k, name);
         break :blk name;
@@ -365,12 +428,8 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
     const page = try source_file.target(a, k.io, k.dir, try std.fmt.allocPrint(a, "{s}/{s}", .{ cfg.pages_dir orelse cfg.sources_dir, slug }), cfg.extension);
     if (files.kindOf(k.io, try k.path(page)) != null and !options.force) return k.refusal.no(409, "{s} is already there (force writes over it)", .{page});
 
-    const migration_name = try std.fmt.allocPrint(a, "create_{s}", .{table});
-    const old = try migrationWith(k, cfg.migrations_dir, try std.fmt.allocPrint(a, "_{s}.sql", .{migration_name}), false);
-    // (its migration didn't run yet: with force and fields it is written again)
-    if (is_planned and options.force and words.len > 0 and old != null) there = null;
+    const old = try createdIn(k, &cfg, table);
     if (there == null and old != null and !options.force) return k.refusal.no(409, "{s} is there already, for the table {s}: run it with lynz migrate, or write over it with force", .{ old.?, table });
-    if (there != null and words.len > 0) return k.refusal.no(422, "The table {s} is there already: leave the fields out, and the page has its columns", .{table});
 
     var fields: []const Field = if (there) |t| t.fields else &.{};
     if (there == null) {
@@ -387,14 +446,14 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
     if (fields.len > max_fields) return k.refusal.no(422, "A page for {d} fields: {d} is the most", .{ fields.len, max_fields });
 
     const one = try singular(a, slug);
-    const source = try code(a, slug, one, table, if (there) |t| t.key else .{}, fields, options);
+    const source = try code(a, slug, one, table, there orelse .{ .table = table, .key = .{}, .fields = fields, .left_out = &.{}, .lacks = false }, options);
     // Another page has its address, or its functions' names
     if (try k.problemWith(&cfg, page, source)) |p| return k.refusal.no(422, "The page wouldn't work here, so nothing was written: {s}: {s}", .{ p.file, p.message });
 
     var made: std.ArrayList([]const u8) = .empty;
     if (known.items.len == 0 or known.items[0].planned) if (cfg.database == null) {
         var env = env_mod.Env.init(a);
-        env.loadFile(k.io, try k.path(".env")) catch {};
+        env.loadFile(k.io, try k.path(".env")) catch |err| if (err != error.EnvUnreadable) return err else return k.refusal.no(422, ".env can't be read, and it may name the database", .{});
         if (cfg.databasePath(env.get("DB_PATH")) == null) {
             const json = try withKey(k, "database", "database/app.sqlite") orelse return k.refusal.no(422, "lyn.json says that there is no database: write \"database\": \"database/app.sqlite\" there", .{});
             try k.write("lyn.json", json, true);
@@ -402,7 +461,7 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
         }
     };
     if (there == null) {
-        const path = old orelse try migrationPath(k, cfg.migrations_dir, migration_name);
+        const path = old orelse try migrationPath(k, cfg.migrations_dir, try std.fmt.allocPrint(a, "create_{s}", .{table}));
         try k.write(path, try tableSql(a, table, fields), options.force);
         try made.append(a, path);
     }
@@ -418,7 +477,9 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
     };
 }
 
-fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key: Key, fields: []const Field, options: Options) ![]const u8 {
+fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shape: Shape, options: Options) ![]const u8 {
+    const key = shape.key;
+    const fields = shape.fields;
     var o: Out = .{ .a = a };
     const name = try camel(a, one);
     const many = try camel(a, slug);
@@ -431,10 +492,16 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
     const is_new = if (key.text) "id.len == 0" else "id == 0";
     const adding = if (key.text) "editing.len == 0" else "editing == 0";
 
-    try o.put("// Written by lynz make:crud, to change as you like\nconst std = @import(\"std\");\nconst lyn = @import(\"lyn\");\n\npub const {s} = struct {{\n    id: {s},\n", .{ name, id_type });
+    try o.put("// Written by lynz make:crud, to change as you like\nconst std = @import(\"std\");\nconst lyn = @import(\"lyn\");\n\n", .{});
+    if (shape.left_out.len > 0) try o.put("// Left out: {s}. The page neither shows nor changes {s}.\n{s}\n", .{
+        try std.mem.join(a, ", ", shape.left_out),
+        if (shape.left_out.len == 1) "it" else "them",
+        if (shape.lacks) try std.fmt.allocPrint(a, "// A new row needs a value for what can't be empty: set it in save{s}.\n", .{name}) else "",
+    });
+    try o.put("pub const {s} = struct {{\n    id: {s},\n", .{ name, id_type });
     for (fields) |f| try o.put("    {s}: {s},\n", .{ f.name, switch (f.kind) {
-        .int => "i64",
-        .float => "f64",
+        .int => if (f.nullable) "?i64" else "i64",
+        .float => if (f.nullable) "?f64" else "f64",
         .bool => "bool",
         else => "[]const u8",
     } });
@@ -447,7 +514,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
     try o.put("// (No browser can call this one: only the page and the functions below do)\nfn list{s}(allocator: std.mem.Allocator) ![]const {s} {{\n    const db = try lyn.db.default();\n    var res = try db.query(allocator, \"SELECT {s} AS id", .{ many, name, id });
     for (fields) |f| {
         const c = try sqlName(a, f.name);
-        try o.put(", COALESCE({s}, {s}) AS {s}", .{ c, if (f.isText()) "''" else "0", c });
+        if (f.nullable and (f.kind == .int or f.kind == .float)) try o.put(", {s}", .{c}) else try o.put(", COALESCE({s}, {s}) AS {s}", .{ c, if (f.isText()) "''" else "0", c });
     }
     const only = if (key.given) "" else if (key.text) try std.fmt.allocPrint(a, " WHERE {s} <> ''", .{id}) else try std.fmt.allocPrint(a, " WHERE {s} <> 0", .{id});
     try o.put(" FROM {s}{s} ORDER BY {s}{s} LIMIT {d}\", &.{{}});\n    defer res.deinit();\n    return res.as({s}, allocator);\n}}\n\n", .{ from, only, id, if (key.text) "" else " DESC", @as(u32, if (options.virtual_list) 10_000 else 200), name });
@@ -460,8 +527,10 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
         const l = try label(a, f.name);
         switch (f.kind) {
             .bool => {},
-            .int => try o.put("    const {s}_value = std.fmt.parseInt(i64, std.mem.trim(u8, form.{s}, \" \"), 10) catch return .{{ .problem = \"{s} is a whole number\" }};\n", .{ f.name, f.name, l }),
-            .float => try o.put("    const {s}_value = std.fmt.parseFloat(f64, std.mem.trim(u8, form.{s}, \" \")) catch return .{{ .problem = \"{s} is a number\" }};\n    if (!std.math.isFinite({s}_value)) return .{{ .problem = \"{s} is a number\" }};\n", .{ f.name, f.name, l, f.name, l }),
+            .int, .float => {
+                const t, const reads, const what = if (f.kind == .int) .{ "i64", "wholeNumber", "whole number" } else .{ "f64", "decimalNumber", "number" };
+                if (f.nullable) try o.put("    const {s}_value: ?{s} = if (std.mem.trim(u8, form.{s}, \" \").len == 0) null else {s}(form.{s}) orelse return .{{ .problem = \"{s} is a {s}\" }};\n", .{ f.name, t, f.name, reads, f.name, l, what }) else try o.put("    const {s}_value = {s}(form.{s}) orelse return .{{ .problem = \"{s} is a {s}\" }};\n", .{ f.name, reads, f.name, l, what });
+            },
             else => {
                 try o.put("    const {s}_value = std.mem.trim(u8, form.{s}, \" \\t\\r\\n\");\n", .{ f.name, f.name });
                 if (!f.optional) try o.put("    if ({s}_value.len == 0) return .{{ .problem = \"{s} is missing\" }};\n", .{ f.name, l });
@@ -480,12 +549,12 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
         const c = try sqlName(a, f.name);
         try names.put("{s}{s}", .{ comma, c });
         try marks.put("{s}?", .{comma});
-        try sets.put("{s}{s} = ?", .{ comma, c });
+        // (a box that isn't ticked says nothing about a value that wasn't known)
+        if (f.nullable and f.kind == .bool) try sets.put("{s}{s} = CASE WHEN ? THEN 1 WHEN {s} IS NOT NULL THEN 0 END", .{ comma, c, c }) else try sets.put("{s}{s} = ?", .{ comma, c });
         try values.put("{s}{s}", .{ comma, switch (f.kind) {
             .bool => try std.fmt.allocPrint(a, ".{{ .bool_val = form.{s} }}", .{f.name}),
-            .int => try std.fmt.allocPrint(a, ".{{ .int = {s}_value }}", .{f.name}),
-            .float => try std.fmt.allocPrint(a, ".{{ .float = {s}_value }}", .{f.name}),
-            else => try std.fmt.allocPrint(a, ".{{ .text = {s}_value }}", .{f.name}),
+            .int, .float => if (f.nullable) try std.fmt.allocPrint(a, "if ({s}_value) |n| .{{ .{t} = n }} else .{{ .null_val = {{}} }}", .{ f.name, f.kind }) else try std.fmt.allocPrint(a, ".{{ .{t} = {s}_value }}", .{ f.kind, f.name }),
+            else => if (f.nullable) try std.fmt.allocPrint(a, "if ({s}_value.len > 0) .{{ .text = {s}_value }} else .{{ .null_val = {{}} }}", .{ f.name, f.name }) else try std.fmt.allocPrint(a, ".{{ .text = {s}_value }}", .{f.name}),
         } });
     }
     if (key.given) {
@@ -497,6 +566,15 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
     }
     try o.put("    }} else {{\n        const changed = db.execute(\"UPDATE {s} SET {s} WHERE {s} = ?\", &.{{ {s}, .{{ .{s} = id }} }}) catch return wrong;\n        if (changed == 0) return .{{ .problem = \"It isn't there any more\" }};\n    }}\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, sets.text.items, id, values.text.items, if (key.text) "text" else "int", many });
     try o.put("//lyn:permission {s}.delete label=\"Delete {s}\" group=\"{s}\"\n{s}pub fn delete{s}(allocator: std.mem.Allocator, id: {s}) !{s}Saved {{\n    const db = try lyn.db.default();\n    _ = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{.{{ .{s} = id }}}}) catch return .{{ .problem = \"The database doesn't let it go: something else needs it\" }};\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ slug, title, title, auth, name, id_type, many, from, id, if (key.text) "text" else "int", many });
+    // (Zig's own reading takes `1_0` and `0x10` too, which nobody types for a number)
+    for (fields) |f| if (f.kind == .int) {
+        try o.put("fn wholeNumber(text: []const u8) ?i64 {{\n    const t = std.mem.trim(u8, text, \" \");\n    for (t) |c| if (!std.ascii.isDigit(c) and c != '-' and c != '+') return null;\n    return std.fmt.parseInt(i64, t, 10) catch null;\n}}\n\n", .{});
+        break;
+    };
+    for (fields) |f| if (f.kind == .float) {
+        try o.put("fn decimalNumber(text: []const u8) ?f64 {{\n    const t = std.mem.trim(u8, text, \" \");\n    for (t) |c| if (std.mem.indexOfScalar(u8, \"0123456789+-.eE\", c) == null) return null;\n    const n = std.fmt.parseFloat(f64, t) catch return null;\n    return if (std.math.isFinite(n)) n else null;\n}}\n\n", .{});
+        break;
+    };
     for (fields) |f| if (f.kind == .date) {
         try o.put("fn isDate(text: []const u8) bool {{\n    if (text.len != 10) return false;\n    for (text, 0..) |c, i| if (if (i == 4 or i == 7) c != '-' else !std.ascii.isDigit(c)) return false;\n    return true;\n}}\n\n", .{});
         break;
@@ -545,7 +623,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, key:
     if (key.text) try o.put("<td>{{r.id}}</td>", .{});
     for (fields) |f| if (f.kind == .bool) try o.put("<td>{{if (r.{s}) \"yes\" else \"no\"}}</td>", .{f.name}) else try o.put("<td>{{r.{s}}}</td>", .{f.name});
     try o.put("<td><button type=\"button\" onClick={{() => {{ editing = r.id; problem = \"\";", .{});
-    for (fields) |f| try o.put(" new_{s} = {s}r.{s};", .{ f.name, if (f.kind == .int or f.kind == .float) "\"\" ++ " else "", f.name });
+    for (fields) |f| if (f.kind != .int and f.kind != .float) try o.put(" new_{s} = r.{s};", .{ f.name, f.name }) else if (f.nullable) try o.put(" new_{s} = if (r.{s}) |n| \"\" ++ n else \"\";", .{ f.name, f.name }) else try o.put(" new_{s} = \"\" ++ r.{s};", .{ f.name, f.name });
     try o.put(" }}}}>Edit</button> <button type=\"button\" onClick={{() => {{ const done = delete{s}(r.id); problem = done.problem; if (done.problem.len == 0) {{ rows = done.rows; }} }}}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
     return o.text.items;
 }
@@ -634,6 +712,8 @@ test "a table that is there is the one to use, whatever it is called" {
             \\CREATE TABLE loose (a TEXT);
             \\CREATE TABLE bare (id INTEGER PRIMARY KEY);
             \\CREATE TABLE secrets (id INTEGER PRIMARY KEY, name TEXT, api_token TEXT NOT NULL);
+            \\CREATE TABLE keys (id INTEGER PRIMARY KEY, role TEXT, api_key TEXT);
+            \\CREATE TABLE logins (token TEXT PRIMARY KEY, name TEXT);
             \\CREATE TABLE "tab;le" (id INTEGER PRIMARY KEY, name TEXT);
         );
     }
@@ -641,19 +721,41 @@ test "a table that is there is the one to use, whatever it is called" {
     try T.expectEqualStrings("person", person.table);
     try T.expect(!person.migrate and person.files.len == 1);
     const page = try box.read(person.page);
-    for ([_][]const u8{ "height: f64", "age: i64", "active: bool", "isDate(born_value)", "bio_value.len > 20000" }) |want| try T.expect(std.mem.indexOf(u8, page, want) != null);
-    for ([_][]const u8{ "password_hash", "photo", "created_at", "Odd" }) |no| try T.expect(std.mem.indexOf(u8, page, no) == null);
+    for ([_][]const u8{ "height: ?f64", "age: ?i64", "active: bool", "isDate(born_value)", "bio_value.len > 20000" }) |want| try T.expect(std.mem.indexOf(u8, page, want) != null);
+    try T.expect(std.mem.indexOf(u8, page, "\n// Left out: password_hash. The page neither shows nor changes it.\n\npub const Person") != null);
+    try T.expectEqual(1, std.mem.count(u8, page, "password_hash"));
+    for ([_][]const u8{ "photo", "created_at", "Odd" }) |no| try T.expect(std.mem.indexOf(u8, page, no) == null);
     const lines = try generate(k, "order-lines", &.{}, .{});
     try T.expectEqualStrings("order-lines", lines.table);
     try T.expectEqualStrings("/order_lines", lines.route);
     try T.expect(std.mem.indexOf(u8, try box.read(lines.page), "randomblob(16)") != null);
     try T.expect(std.mem.indexOf(u8, try box.read((try generate(k, "seat", &.{}, .{})).page), "COALESCE(MAX(") != null);
-    try box.expectRefused(422, "leave the fields out", generate(k, "seats", &.{"x"}, .{ .force = true }));
+    try box.expectRefused(422, "has no column x", generate(k, "seats", &.{"x"}, .{ .force = true }));
+    try box.expectRefused(422, "primary key", generate(k, "seats", &.{"row_no"}, .{ .force = true }));
+    try box.expectRefused(422, "BLOB", generate(k, "people", &.{"photo"}, .{ .force = true }));
+    try box.expectRefused(422, "can't be on a page", generate(k, "people", &.{"Odd Name"}, .{ .force = true }));
     try box.expectRefused(422, "primary key", generate(k, "pairs", &.{}, .{}));
     try box.expectRefused(422, "primary key", generate(k, "loose", &.{}, .{}));
     try box.expectRefused(422, "no column", generate(k, "bare", &.{}, .{}));
-    try box.expectRefused(422, "api_token needs a value", generate(k, "secret", &.{}, .{}));
+    const secret = try box.read((try generate(k, "secret", &.{}, .{})).page);
+    try T.expect(std.mem.indexOf(u8, secret, "// Left out: api_token (needs a value). The page neither shows nor changes it.\n// A new row needs a value for what can't be empty: set it in saveSecret.\n") != null);
+    // What the developer names is on the page, with the type that the table has
+    const named = try box.read((try generate(k, "secret", &.{"API_TOKEN:int"}, .{ .force = true })).page);
+    try T.expect(std.mem.indexOf(u8, named, "Left out") == null and std.mem.indexOf(u8, named, "    api_token: []const u8,\n") != null and std.mem.indexOf(u8, named, "name:") == null);
+    try box.expectRefused(422, "hold secrets or rights by their names (role, api_key)", generate(k, "keys", &.{}, .{}));
+    try box.expectRefused(422, "mustn't show", generate(k, "logins", &.{}, .{}));
     try box.expectRefused(422, "its name", generate(k, "tab;le", &.{}, .{}));
+}
+
+test "the columns that a page leaves out by their names" {
+    for ([_][]const u8{ "password", "password_hash", "PasswordHash", "remember_token", "api_key", "client_secret", "hash", "otp_code", "salt", "role", "Roles", "is_admin", "is_staff", "is_superuser", "admin", "permissions", "extra_permissions" }) |x| {
+        errdefer std.debug.print("{s}\n", .{x});
+        try T.expect(keptOff(x));
+    }
+    for ([_][]const u8{ "name", "email", "joined_by", "footprint", "hashtag", "rolex", "administrator_note", "desalted", "adminship", "is_active" }) |x| {
+        errdefer std.debug.print("{s}\n", .{x});
+        try T.expect(!keptOff(x));
+    }
 }
 
 test "the same page twice at once is made once" {

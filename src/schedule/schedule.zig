@@ -25,7 +25,7 @@ pub const CronExpression = struct {
     const bounds = [5][2]u8{ .{ 0, 59 }, .{ 0, 23 }, .{ 1, 31 }, .{ 1, 12 }, .{ 0, 7 } };
 
     fn fieldsOf(self: CronExpression) ?[5][]const u8 {
-        var it = std.mem.tokenizeScalar(u8, self.expr, ' ');
+        var it = std.mem.tokenizeAny(u8, self.expr, " \t");
         var out: [5][]const u8 = undefined;
         for (&out) |*f| f.* = it.next() orelse return null;
         return if (it.next() == null) out else null;
@@ -55,9 +55,13 @@ pub const CronExpression = struct {
         return fieldMatches(f[0], dt.minute, 0, 59) and fieldMatches(f[1], dt.hour, 0, 23);
     }
 
+    /// With a day of the month and a weekday either is enough, as in cron: `0 0 1 * 1` is the first and every Monday.
+    /// With one that begins with `*` both must hold.
     fn dayMatches(f: *const [5][]const u8, dt: DateTimeParts) bool {
-        return fieldMatches(f[2], dt.day, 1, 31) and fieldMatches(f[3], dt.month, 1, 12) and
-            (fieldMatches(f[4], dt.weekday, 0, 7) or (dt.weekday == 0 and fieldMatches(f[4], 7, 0, 7)));
+        if (!fieldMatches(f[3], dt.month, 1, 12)) return false;
+        const day = fieldMatches(f[2], dt.day, 1, 31);
+        const weekday = fieldMatches(f[4], dt.weekday, 0, 7) or (dt.weekday == 0 and fieldMatches(f[4], 7, 0, 7));
+        return if (f[2][0] == '*' or f[4][0] == '*') day and weekday else day or weekday;
     }
 
     /// The start of the next minute after `after` (seconds since 1970) in which it is due. Null when there is none within
@@ -111,7 +115,7 @@ fn partMatches(part: []const u8, value: u8, min_v: u8, max_v: u8) bool {
     var step: u8 = 1;
     if (std.mem.indexOfScalar(u8, part, '/')) |slash| {
         range_str = part[0..slash];
-        step = std.fmt.parseInt(u8, part[slash + 1 ..], 10) catch return false;
+        step = numberOf(part[slash + 1 ..]) orelse return false;
         if (step == 0) return false;
     }
 
@@ -120,14 +124,22 @@ fn partMatches(part: []const u8, value: u8, min_v: u8, max_v: u8) bool {
     }
 
     if (std.mem.indexOfScalar(u8, range_str, '-')) |dash| {
-        const lo = std.fmt.parseInt(u8, range_str[0..dash], 10) catch return false;
-        const hi = std.fmt.parseInt(u8, range_str[dash + 1 ..], 10) catch return false;
+        const lo = numberOf(range_str[0..dash]) orelse return false;
+        const hi = numberOf(range_str[dash + 1 ..]) orelse return false;
         if (lo < min_v or hi > max_v or lo > hi) return false;
         return value >= lo and value <= hi and ((value - lo) % step) == 0;
     }
 
-    const exact = std.fmt.parseInt(u8, range_str, 10) catch return false;
+    const exact = numberOf(range_str) orelse return false;
+    // `5/15` is from 5 to the end
+    if (range_str.len < part.len) return value >= exact and exact >= min_v and value <= max_v and ((value - exact) % step) == 0;
     return value == exact;
+}
+
+/// Digits and nothing else: Zig's own reading takes `+5` and `1_0` too.
+fn numberOf(text: []const u8) ?u8 {
+    for (text) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u8, text, 10) catch null;
 }
 
 pub const TaskFn = *const fn (ctx: ?*anyopaque) anyerror!void;
@@ -699,8 +711,8 @@ test "dailyAt and the check of cron expressions" {
     defer sched.deinit();
     const t = (try sched.call("x", "* * * * *", failTask, null)).dailyAt("02:30");
     try std.testing.expectEqualStrings("30 2 * * *", t.cron);
-    for ([_][]const u8{ "* * * * *", "*/15 9-17 1,15 * 1-5" }) |ok| try std.testing.expect((CronExpression{ .expr = ok }).valid());
-    for ([_][]const u8{ "", "* * * *", "0 * * * * *", "61 * * * *", "* 24 * * *", "x * * * *", "*/0 * * * *", "1,99 * * * *" }) |bad| try std.testing.expect(!(CronExpression{ .expr = bad }).valid());
+    for ([_][]const u8{ "* * * * *", "*/15 9-17 1,15 * 1-5", "5/15 * * * *", "0\t05 * * 7" }) |ok| try std.testing.expect((CronExpression{ .expr = ok }).valid());
+    for ([_][]const u8{ "", "* * * *", "0 * * * * *", "61 * * * *", "* 24 * * *", "x * * * *", "*/0 * * * *", "1,99 * * * *", "+5 * * * *", "1_0 * * * *", "0 0 -1 * *", "5/ * * * *", "5/+1 * * * *", "60/5 * * * *", "0 0 0/5 * *", "1- * * * *", "300 * * * *" }) |bad| try std.testing.expect(!(CronExpression{ .expr = bad }).valid());
 }
 
 test "the next time a task is due, as the scheduler itself reads its expression" {
@@ -722,6 +734,14 @@ test "the next time a task is due, as the scheduler itself reads its expression"
         .{ "0 0 * * 7", noon, 1798329600 },
         .{ "0 0 * * 6-7", 1798329599 - 24 * 3600, 1798329600 - 24 * 3600 },
         .{ "0 0 * * 5-7/2", 1798329599 - 24 * 3600, 1798329600 },
+        // The first of the month and every Monday; with a star both must hold, as in cron
+        .{ "0 0 1 * 1", noon, 1798416000 },
+        .{ "0 0 1 * 1", 1798416000 + 86400, 1798761600 },
+        .{ "0 0 */2 * 1", noon, 1799625600 },
+        .{ "0 0 25 12 */6", noon, 1829692800 },
+        .{ "5/15 * * * *", noon, noon - 30 + 5 * 60 },
+        .{ "5/15 * * * *", noon + 5 * 60, noon - 30 + 20 * 60 },
+        .{ "50/15 * * * *", noon + 50 * 60, noon - 30 + 110 * 60 },
         .{ "not a cron", noon, null },
         .{ "* * * * MON", noon, null },
     }) |c| {
