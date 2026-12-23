@@ -738,7 +738,8 @@ pub const Host = struct {
                 defer m.deinit();
                 try m.addDir(self.io, opts.migrations orelse try std.fs.path.join(self.scan.config.arena.allocator(), &.{ self.dir, self.scan.config.migrations_dir }));
                 _ = m.migrate() catch |err| {
-                    try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", db_mod.explain(err), @errorName(err) });
+                    const why = db_mod.explain(err);
+                    if (m.failed) |which| try out.print("the migration {s} failed: {s} ({s})\n", .{ which, why, @errorName(err) }) else try out.print("the migrations could not be run: {s} ({s})\n", .{ why, @errorName(err) });
                     return false;
                 };
             }

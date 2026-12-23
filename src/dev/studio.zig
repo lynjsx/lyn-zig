@@ -640,7 +640,8 @@ const Call = struct {
                 error.MigrationNotReversible => "it has no \"-- down\" part",
                 else => try self.a.dupe(u8, db_mod.explain(err)),
             };
-            return self.no(500, "The migration {s} failed: {s}", .{ it.m.failed orelse "that ran last", why });
+            const which = it.m.failed orelse return self.no(500, "The migrations could not be run: {s}", .{why});
+            return self.no(500, "The migration {s} failed: {s}", .{ which, why });
         };
         const done = it.m.done.items;
         const now = try self.states(&it.m);

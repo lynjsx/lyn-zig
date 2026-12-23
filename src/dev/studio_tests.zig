@@ -460,7 +460,7 @@ test "migrations: run, one that fails, twice at once, and back" {
     // (Windows line ends too)
     try b.box.put("database/migrations/001_teas.sql", "CREATE TABLE teas (id INTEGER);\r\nINSERT INTO teas VALUES (1);\r\n\r\n-- down\r\nDROP TABLE teas;\r\n");
     try b.box.put("database/migrations/002_broken.sql", "CREATE TABLE half (id INTEGER);\nINSERT INTO nowhere VALUES (1);\n-- down\nDROP TABLE half;\n");
-    try b.refused(500, "nowhere", "migrations/run", "");
+    try b.refused(500, "The migration 002_broken.sql failed: no such table: nowhere", "migrations/run", "");
     var now = try b.read("migrations");
     try T.expectEqualStrings("ran", now.str("migrations.0.status"));
     try T.expect(now.at("migrations.0.ran_at") == .string and now.int("migrations.0.batch") == 1);
@@ -484,13 +484,17 @@ test "migrations: run, one that fails, twice at once, and back" {
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &b, &applied });
     for (threads) |t| t.join();
     try T.expectEqual(@as(u32, 1), applied.load(.monotonic));
-    try b.refused(500, "-- down", "migrations/rollback", "");
+    try b.refused(500, "The migration 002_broken.sql failed: it has no \"-- down\" part", "migrations/rollback", "");
     try b.box.put("database/migrations/002_broken.sql", "CREATE TABLE half (id INTEGER);\n-- down\nDROP TABLE half;\n");
     try T.expectEqualStrings("002_broken.sql", (try b.done("migrations/rollback", empty)).str("rolledBack.0"));
     try std.Io.Dir.cwd().deleteFile(T.io, try std.fs.path.join(b.a(), &.{ b.box.dir, "database/migrations/001_teas.sql" }));
-    try b.refused(500, "isn't there any more", "migrations/rollback", "");
+    try b.refused(500, "The migration 001_teas.sql failed: its file isn't there any more", "migrations/rollback", "");
     now = try b.read("migrations");
     try T.expectEqual(@as(usize, 1), now.len("migrations"));
+    // The database takes no migration at all: none of them is blamed
+    try b.conn.?.exec("DROP TABLE _lyn_migrations; PRAGMA query_only = 1");
+    for ([_][]const u8{ "migrations/run", "migrations/rollback" }) |action| try b.refused(500, "The migrations could not be run: attempt to write a readonly database", action, "");
+    try b.conn.?.exec("PRAGMA query_only = 0");
 }
 
 fn fails(_: *queue_mod.JobContext) !void {

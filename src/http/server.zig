@@ -467,11 +467,12 @@ test "bodies over the limit get 413 before they are read; connections are capped
     t.join();
 }
 
-const TestServer = struct {
+/// For tests: an app that answers at a port of its own, in a thread of its own.
+pub const TestServer = struct {
     srv: HttpServer,
     thread: std.Thread,
 
-    fn start(self: *TestServer, app: *App, opts: ListenOptions) !u16 {
+    pub fn start(self: *TestServer, app: *App, opts: ListenOptions) !u16 {
         self.srv = HttpServer.init(std.testing.allocator, std.testing.io, app, opts);
         self.thread = try std.Thread.spawn(.{}, run, .{&self.srv});
         var waited: usize = 0;
@@ -485,7 +486,7 @@ const TestServer = struct {
         s.listenAndServe() catch {};
     }
 
-    fn stop(self: *TestServer) void {
+    pub fn stop(self: *TestServer) void {
         self.srv.stop();
         var buf: [64]u8 = undefined;
         _ = testRoundTrip(std.testing.io, self.srv.bound_port.load(.acquire), "", &buf) catch {};

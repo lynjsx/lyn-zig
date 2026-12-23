@@ -138,3 +138,25 @@ test "an app whose database can't be used when it starts, and what it does once 
         try T.expectEqualStrings("editor new printer", roles.rows.items[0].getText("ids").?);
     }
 }
+
+test "an app that is started with its migrations says which one fails, and doesn't start" {
+    if (comptime !lyn.db.sqlite_enabled) return error.SkipZigTest;
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(T.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer T.allocator.free(dir);
+    const plain: serve.Spec = .{ .lyn_json = "{}" };
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "CREATE TABLE b (id INTEGER)", "" },
+        .{ "INSERT INTO nowhere VALUES (1)", "the migration 002_b.sql failed: no such table: nowhere (SqlExecFailed)\n" },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "001_a.sql", .data = "CREATE TABLE a (id INTEGER);" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "002_b.sql", .data = case[0] });
+        var out: std.Io.Writer.Allocating = .init(T.allocator);
+        defer out.deinit();
+        const host = try serve.Host.create(T.allocator, io, &plain, .{ .env_text = "DB_PATH=:memory:\n", .migrate = true, .migrations = dir }, &out.writer);
+        defer if (host) |h| h.destroy();
+        try T.expectEqualStrings(case[1], out.written());
+        try T.expectEqual(case[1].len == 0, host != null);
+    }
+}

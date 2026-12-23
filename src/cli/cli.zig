@@ -1030,7 +1030,10 @@ fn cmdMigrate(gpa: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []const
 }
 
 fn migrationFailed(out: *std.Io.Writer, mig: *const db_mod.Migrator, conn: *db_mod.Connection, err: anyerror) !u8 {
-    const name = mig.failed orelse "?";
+    const name = mig.failed orelse {
+        try out.print("the migrations could not be run: {s} ({s})\n", .{ conn.lastError(), @errorName(err) });
+        return 1;
+    };
     switch (err) {
         error.MigrationNotReversible => try out.print("{s} has no `-- down` part: nothing was rolled back for it.\n", .{name}),
         error.MigrationMissing => try out.print("the file of the applied migration {s} is gone: it can't be rolled back.\n", .{name}),
@@ -1192,6 +1195,14 @@ test "migrate: the project's database, an older project's, and none" {
     try said.expect(0, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate:status", dir }, w, &environ), &.{ "applied (batch 1)  001_a", "0 pending" });
     try said.expect(1, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate:rollback", dir, "--steps", "all" }, w, &environ), &.{"--steps is a number"});
     try said.expect(0, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate:rollback", dir }, w, &environ), &.{"1"});
+    // One that fails is named, whatever is wrong with it
+    try box.put("migrations/002_b.sql", "CREATE TABLE b (id INTEGER);\nINSERT INTO nowhere VALUES (1);\n");
+    try said.expect(1, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate", dir }, w, &environ), &.{"002_b.sql failed and was undone: no such table: nowhere"});
+    try box.put("migrations/002_b.sql", "CREATE TABLE b (id INTEGER);\n");
+    try said.expect(0, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate", dir }, w, &environ), &.{"Applied 1 migration"});
+    try said.expect(1, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate:rollback", dir }, w, &environ), &.{"002_b.sql has no `-- down` part"});
+    try std.Io.Dir.cwd().deleteFile(t.io, try kit.path("migrations/002_b.sql"));
+    try said.expect(1, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate:rollback", dir }, w, &environ), &.{"the file of the applied migration 002_b.sql is gone"});
     // What the environment names comes first, then .env
     try box.put(".env", "DB_PATH=from-env.db\n");
     try said.expect(0, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate", dir }, w, &environ), &.{"from-env.db"});

@@ -1832,7 +1832,7 @@ pub const Migrator = struct {
     allocator: std.mem.Allocator,
     conn: *Connection,
     migrations: std.ArrayList(Migration) = .empty,
-    /// The migration that `migrate` or `rollback` stopped at.
+    /// The migration that `migrate` or `rollback` stopped at; null when they didn't get as far as one of them.
     failed: ?[]const u8 = null,
     owned: std.ArrayList([]u8) = .empty,
     /// The names of what the last `migrate` applied or the last `rollback` undid, in that order.
@@ -1904,6 +1904,7 @@ pub const Migrator = struct {
     }
 
     pub fn migrate(self: *Migrator) !usize {
+        self.failed = null;
         try self.ensureTable();
         self.done.clearRetainingCapacity();
         const next_batch = try self.lastBatch() + 1;
@@ -1933,6 +1934,7 @@ pub const Migrator = struct {
     /// Undoes the last `steps` batches (one batch is what one `migrate` applied), the newest migration first. Each
     /// migration is undone whole or not at all.
     pub fn rollback(self: *Migrator, steps: usize) !usize {
+        self.failed = null;
         try self.ensureTable();
         self.done.clearRetainingCapacity();
         var rolled: usize = 0;
@@ -1947,10 +1949,10 @@ pub const Migrator = struct {
             defer names.deinit();
             for (names.rows.items) |*row| {
                 const mname = row.getText("name") orelse continue;
+                self.failed = try self.own(try self.allocator.dupe(u8, mname));
                 const m = for (self.migrations.items) |m| {
                     if (std.mem.eql(u8, m.name, mname)) break m;
                 } else return error.MigrationMissing;
-                self.failed = m.name;
                 if (std.mem.trim(u8, m.down_sql, " \t\r\n;").len == 0) return error.MigrationNotReversible;
                 try self.conn.begin(true);
                 errdefer self.conn.rollback() catch {};
@@ -2445,7 +2447,28 @@ test "a rollback that fails changes nothing, and a migration without a way down 
     defer one_way.deinit();
     try one_way.add(.{ .name = "001_a", .up_sql = "", .down_sql = " \n" });
     try std.testing.expectError(error.MigrationNotReversible, one_way.rollback(1));
+    try std.testing.expectEqualStrings("001_a", one_way.failed.?);
     try std.testing.expectEqual(@as(usize, 0), try mig.migrate());
+    try std.testing.expect(mig.failed == null);
+
+    // The file of one is gone: that one is named, not the one that was undone before it
+    try mig.add(.{ .name = "002_b", .up_sql = "CREATE TABLE b (id INTEGER)", .down_sql = "DROP TABLE b" });
+    try mig.add(.{ .name = "003_c", .up_sql = "CREATE TABLE c (id INTEGER)", .down_sql = "DROP TABLE c" });
+    try std.testing.expectEqual(@as(usize, 2), try mig.migrate());
+    var part = Migrator.init(allocator, &conn);
+    defer part.deinit();
+    try part.add(mig.migrations.items[2]);
+    try std.testing.expectError(error.MigrationMissing, part.rollback(1));
+    try std.testing.expectEqualStrings("002_b", part.failed.?);
+    try std.testing.expectEqual(@as(usize, 1), part.done.items.len);
+    try std.testing.expect(conn.hasTable("b") and !conn.hasTable("c"));
+
+    // Nothing is named when it didn't get as far as one of them
+    try conn.exec("DROP TABLE _lyn_migrations; PRAGMA query_only = 1");
+    try std.testing.expectError(error.SqlExecFailed, part.migrate());
+    try std.testing.expect(part.failed == null);
+    try std.testing.expectError(error.SqlExecFailed, part.rollback(1));
+    try std.testing.expect(part.failed == null);
 }
 
 test "soft deletes store the time, and hidden columns stay out of JSON" {
