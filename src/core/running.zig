@@ -109,6 +109,12 @@ pub fn processId() u64 {
     };
 }
 
+/// Milliseconds since 1970, also in a program that gave no `io`.
+pub fn milliseconds() i64 {
+    const any = io orelse std.Io.Threaded.global_single_threaded.io();
+    return @intCast(@divTrunc(std.Io.Clock.real.now(any).nanoseconds, std.time.ns_per_ms));
+}
+
 pub fn secondsOf(i: std.Io) i64 {
     return @intCast(@divTrunc(std.Io.Clock.real.now(i).nanoseconds, std.time.ns_per_s));
 }

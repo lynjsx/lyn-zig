@@ -202,7 +202,7 @@ test "live/send: an event as the app sends it, to one channel, with JSON that pa
     try T.expect((try x.sent(" orders:7 ", "{\"a\":1}")).is("registered"));
     try T.expect(!(try x.sent("elsewhere", "1")).is("registered"));
     try T.expect(!(try x.sent("orders:1,orders:2", "1")).is("registered")); // (no page can follow such a one)
-    try T.expectEqual(@as(u64, 2), x.hub.versionOf("orders:7"));
+    try T.expect(x.hub.versionOf("orders:7") > 0);
 
     // Exactly what was written comes back
     for ([_][]const u8{
@@ -227,7 +227,7 @@ test "live/send: an event as the app sends it, to one channel, with JSON that pa
         _ = try b.done("live/send", .{ .channel = 12, .payload = 7 });
         break :blk (try b.read("live")).str("events.0.payload");
     });
-    const before = x.hub.global_seq;
+    const before = x.hub.versionOf("orders:7");
 
     const deep: [300]u8 = @splat('[');
     const closed: [300]u8 = @splat(']');
@@ -245,7 +245,8 @@ test "live/send: an event as the app sends it, to one channel, with JSON that pa
     for ([_][]const u8{ "", "  ", "\t" }) |none| try b.refused(400, "A channel is required", "live/send", try x.body(.{ .channel = none, .payload = "oops" }));
     for ([_][]const u8{ "*", "orders:*" }) |many| try b.refused(422, try std.fmt.allocPrint(b.a(), "\"{s}\" stands for many channels: write the name of one", .{many}), "live/send", try x.body(.{ .channel = many, .payload = "1" }));
     try b.refused(422, "NUL", "live/send", "{\"channel\":\"a\\u0000b\",\"payload\":\"1\"}");
-    try T.expectEqual(before + 1, x.hub.global_seq); // (only the one of 64 KiB)
+    try T.expectEqual(before, x.hub.versionOf("orders:7"));
+    try T.expectEqual(x.hub.global_seq, x.hub.versionOf("elsewhere")); // (the one of 64 KiB is the last)
     b.stu.live = null;
     try b.refused(409, "This app has no live channels", "live/send", "{\"channel\":\"orders\",\"payload\":\"1\"}");
     try b.refused(422, "\"payload\" isn't valid JSON", "live/send", "{\"channel\":\"orders\",\"payload\":\"{\"}");
@@ -262,11 +263,12 @@ test "live/send at the same moment: no event stands in for another" {
         }
     };
     x.hub.allocator = std.heap.smp_allocator;
+    const before = x.hub.global_seq;
     var threads: [8]std.Thread = undefined;
     for (&threads, 0..) |*t, n| t.* = try std.Thread.spawn(.{}, Sender.run, .{ &x.hub, n });
     for (threads) |t| t.join();
     try T.expectEqual(@as(usize, 400), x.hub.versions.count());
-    try T.expectEqual(@as(u64, 401), x.hub.global_seq);
+    try T.expect(x.hub.global_seq >= before + 400);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     for (x.hub.versions.values()) |v| try T.expect(!(try seen.getOrPut(x.b.a(), v)).found_existing);
 }
