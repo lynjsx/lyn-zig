@@ -381,4 +381,5 @@ test "a new project, served: its tools for this computer only, the documentation
 test {
     _ = @import("demo_test.zig");
     _ = @import("tasks_test.zig");
+    _ = @import("texts_test.zig");
 }

@@ -202,7 +202,7 @@ pub const AdminText = struct {
     ,
     permissionAttr: []const u8 = "//lyn:permission",
     rbacDbWarn: []const u8 = "<strong>Database not connected:</strong> Roles and User Groups are kept until the app restarts. To keep them, name a database: <code>\"database\": \"database/app.sqlite\"</code> in <code>lyn.json</code>.",
-    rbacNoPermissions: []const u8 = "No permission objects match. Put <code>//lyn:permission key</code> above a function, <code>&lt;div permission=\"key\"&gt;</code> or <code>isAllowed(\"key\")</code> in a <code>.lynz</code> component, or define a custom permission object in the Permission Objects tab.",
+    rbacNoPermissions: []const u8 = "No permission objects match. Put <code>//lyn:permission key</code> above a function, <code>&lt;div permission=\"key\"&gt;</code> in a component's markup or <code>isAllowed(\"key\")</code> in an event handler of a <code>.lynz</code> file, or define a custom permission object in the Permission Objects tab.",
 };
 
 pub const Middleware = struct { name: []const u8, usage: []const u8, description: []const u8 };

@@ -121,11 +121,15 @@ pub const FunctionDirectives = struct {
     middlewares: std.ArrayList([]const u8) = .empty,
     service: ?[]const u8 = null,
     doc_summary: ?[]const u8 = null,
+    /// The values that aren't written as they are (`"Tea \"to go\""`); the others are slices of the comments
+    texts: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *FunctionDirectives, allocator: std.mem.Allocator) void {
         self.permissions.deinit(allocator);
         self.fields.deinit(allocator);
         self.middlewares.deinit(allocator);
+        for (self.texts.items) |t| allocator.free(t);
+        self.texts.deinit(allocator);
     }
 
     /// The permission a visitor needs for this page or function.
@@ -285,8 +289,8 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         }
     } else if (std.ascii.eqlIgnoreCase(kind, "auth")) {
         var auth_d: AuthDirective = .{};
-        var it = TokenKvIter.init(args_str);
-        while (it.next()) |tok| {
+        var it: Values = .{ .of = .init(args_str), .allocator = allocator, .texts = &out.texts };
+        while (try it.next()) |tok| {
             if (tok.key) |k| {
                 if (std.ascii.eqlIgnoreCase(k, "redirect")) auth_d.redirect = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "ability")) auth_d.ability = tok.val;
@@ -301,8 +305,8 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         var group: ?[]const u8 = null;
         var desc: ?[]const u8 = null;
         var enforce = true;
-        var it = TokenKvIter.init(args_str);
-        while (it.next()) |tok| {
+        var it: Values = .{ .of = .init(args_str), .allocator = allocator, .texts = &out.texts };
+        while (try it.next()) |tok| {
             if (tok.key) |k| {
                 if (std.ascii.eqlIgnoreCase(k, "key")) key = tok.val;
                 if (std.ascii.eqlIgnoreCase(k, "label")) label = tok.val;
@@ -318,8 +322,8 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         }
     } else if (std.ascii.eqlIgnoreCase(kind, "admin")) {
         var adm: AdminDirective = out.admin orelse .{};
-        var it = TokenKvIter.init(args_str);
-        while (it.next()) |tok| {
+        var it: Values = .{ .of = .init(args_str), .allocator = allocator, .texts = &out.texts };
+        while (try it.next()) |tok| {
             if (tok.key) |k| {
                 if (std.ascii.eqlIgnoreCase(k, "group")) adm.group = tok.val;
                 if (isOneOf(k, &.{ "groupOrder", "group_order" })) adm.group_order = std.fmt.parseInt(i32, tok.val, 10) catch null;
@@ -342,8 +346,8 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
         out.admin = adm;
     } else if (std.ascii.eqlIgnoreCase(kind, "field")) {
         var f: FieldDirective = .{};
-        var it = TokenKvIter.init(args_str);
-        while (it.next()) |tok| {
+        var it: Values = .{ .of = .init(args_str), .allocator = allocator, .texts = &out.texts };
+        while (try it.next()) |tok| {
             const k = tok.key orelse {
                 if (f.param.len == 0) f.param = tok.val;
                 continue;
@@ -358,8 +362,8 @@ fn parseDirectiveLine(allocator: std.mem.Allocator, out: *FunctionDirectives, re
     } else if (std.ascii.eqlIgnoreCase(kind, "ratelimit")) {
         var rl: RateLimitDirective = .{};
         var pos_idx: usize = 0;
-        var it = TokenKvIter.init(args_str);
-        while (it.next()) |tok| {
+        var it: Values = .{ .of = .init(args_str), .allocator = allocator, .texts = &out.texts };
+        while (try it.next()) |tok| {
             if (tok.key) |k| {
                 if (std.ascii.eqlIgnoreCase(k, "max")) rl.max = std.fmt.parseInt(u32, tok.val, 10) catch 60;
                 if (std.ascii.eqlIgnoreCase(k, "decay") or std.ascii.eqlIgnoreCase(k, "decaySeconds")) {
@@ -460,6 +464,31 @@ pub fn written(a: std.mem.Allocator, e: anytype) ![]const []const u8 {
 const KvToken = struct {
     key: ?[]const u8,
     val: []const u8,
+    quoted: bool = false,
+};
+
+/// The words of a directive with their values as they are meant: in quotes, `\"`, `\'` and `\\` are the character after
+/// the backslash. Before anything else it is one itself.
+const Values = struct {
+    of: TokenKvIter,
+    allocator: std.mem.Allocator,
+    texts: *std.ArrayList([]u8),
+
+    fn next(self: *Values) !?KvToken {
+        var tok = self.of.next() orelse return null;
+        if (!tok.quoted or std.mem.indexOfScalar(u8, tok.val, '\\') == null) return tok;
+        try self.texts.ensureUnusedCapacity(self.allocator, 1);
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(self.allocator);
+        var i: usize = 0;
+        while (i < tok.val.len) : (i += 1) {
+            if (tok.val[i] == '\\' and i + 1 < tok.val.len and std.mem.indexOfScalar(u8, "\"'\\", tok.val[i + 1]) != null) i += 1;
+            try text.append(self.allocator, tok.val[i]);
+        }
+        tok.val = try text.toOwnedSlice(self.allocator);
+        self.texts.appendAssumeCapacity(@constCast(tok.val));
+        return tok;
+    }
 };
 
 const TokenKvIter = struct {
@@ -478,8 +507,7 @@ const TokenKvIter = struct {
 
         // Quoted standalone token
         if (self.s[self.pos] == '"' or self.s[self.pos] == '\'') {
-            const val = self.readQuoted();
-            return .{ .key = null, .val = val };
+            return .{ .key = null, .val = self.readQuoted(), .quoted = true };
         }
 
         const start = self.pos;
@@ -490,14 +518,13 @@ const TokenKvIter = struct {
         if (self.pos < self.s.len and (self.s[self.pos] == '=' or self.s[self.pos] == ':')) {
             self.pos += 1;
             while (self.pos < self.s.len and std.ascii.isWhitespace(self.s[self.pos])) self.pos += 1;
-            const val = if (self.pos < self.s.len and (self.s[self.pos] == '"' or self.s[self.pos] == '\''))
-                self.readQuoted()
-            else blk: {
+            const quoted = self.pos < self.s.len and (self.s[self.pos] == '"' or self.s[self.pos] == '\'');
+            const val = if (quoted) self.readQuoted() else blk: {
                 const vstart = self.pos;
                 while (self.pos < self.s.len and !std.ascii.isWhitespace(self.s[self.pos])) self.pos += 1;
                 break :blk std.mem.trimEnd(u8, self.s[vstart..self.pos], ",");
             };
-            return .{ .key = first, .val = val };
+            return .{ .key = first, .val = val, .quoted = quoted };
         }
         return .{ .key = null, .val = std.mem.trimEnd(u8, first, ",") };
     }
@@ -548,6 +575,38 @@ test "directive parser extracts route, auth, permission, admin, ratelimit, middl
     try std.testing.expectEqual(@as(usize, 2), d.middlewares.items.len);
     try std.testing.expectEqual(AdminPanelType.stats, inferAdminType("admin_workspace_kpis", "GET", false, false));
     try std.testing.expect(inferDanger("prune_expired_sessions", "POST"));
+}
+
+test "a value in quotes may have quotes and backslashes in it, written as in a Zig or JSON text" {
+    const allocator = std.testing.allocator;
+    const C = struct { []const u8, []const u8, []const u8 };
+    for ([_]C{
+        .{ "//lyn:admin group=\"Tea \\\"to go\\\"\" title=\"a \\\\ b\"", "Tea \"to go\"", "a \\ b" },
+        .{ "//lyn:admin group='Ann\\'s' title='say \"hi\"'", "Ann's", "say \"hi\"" },
+        .{ "//lyn:admin group=\"C:\\temp\" title=\"\\d+\\\\\"", "C:\\temp", "\\d+\\" },
+        .{ "//lyn:admin title=\"\\\"\\\"\\\"\" group=\"\"", "", "\"\"\"" },
+        // Without quotes around it: as it is
+        .{ "//lyn:admin group=a\\\\b title=\\\"", "a\\\\b", "\\\"" },
+        // Without an end: up to the end of the line
+        .{ "//lyn:admin group=x title=\"open \\\"", "x", "open \"" },
+        .{ "//lyn:admin group=x title=\"open\\", "x", "open\\" },
+        .{ "//lyn:admin group=x title=\"", "x", "" },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        var d = try parseCommentBlock(allocator, &.{c[0]});
+        defer d.deinit(allocator);
+        try std.testing.expectEqualStrings(c[1], d.admin.?.group);
+        try std.testing.expectEqualStrings(c[2], d.admin.?.title.?);
+    }
+    // Nothing is lost when there is no memory left
+    try std.testing.checkAllAllocationFailures(allocator, struct {
+        fn f(a: std.mem.Allocator) !void {
+            var d = try parseCommentBlock(a, &.{ "//lyn:permission a.b label=\"\\\"A\\\"\" group=\"\\\"G\\\"\"", "//lyn:field name label=\"\\\"N\\\"\"", "//lyn:middleware One,Two" });
+            defer d.deinit(a);
+            try std.testing.expectEqualStrings("\"A\"", d.permissions.items[0].label.?);
+            try std.testing.expectEqualStrings("\"N\"", d.fields.items[0].label.?);
+        }
+    }.f, .{});
 }
 
 test "the Admin Console reads what a function does from its name" {
