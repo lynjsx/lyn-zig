@@ -171,7 +171,7 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
 
     const headers = .{ .@"Content-Type" = "text/html; charset=utf-8" };
     var pages: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice", "/save", "/admin/users", "/admin/roles" }) |path| {
+    for ([_][]const u8{ "/", "/counter", "/lists", "/items/abc", "/hostile", "/live", "/shop", "/focus", "/numbers", "/fields", "/if/forms", "/if/markup", "/if/returns", "/if/secrets", "/if/held", "/if/compared", "/if/twice", "/save", "/admin/users", "/admin/roles" }) |path| {
         const html = try f.body(a, path);
         try pages.put(a, path, try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .status = 200, .headers = headers, .body = html }, .{}), .{}));
     }
@@ -237,6 +237,93 @@ test "the pages of a lynz project work in a browser: getting-started, Counter, l
         std.debug.print("{s}{s}\n", .{ run.stdout, run.stderr });
         return error.NodeFailed;
     }
+}
+
+/// `html` with the runtime's scripts in it, instead of their addresses.
+fn withScriptsInline(a: std.mem.Allocator, html: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var rest = html;
+    while (std.mem.indexOf(u8, rest, "<script src=\"")) |at| {
+        const from = at + "<script src=\"".len;
+        const to = std.mem.indexOfScalarPos(u8, rest, from, '"').?;
+        const end = std.mem.indexOfPos(u8, rest, to, "</script>").? + "</script>".len;
+        const name = std.fs.path.basename(rest[from .. std.mem.indexOfScalarPos(u8, rest[0..to], from, '?') orelse to]);
+        const code = if (std.mem.eql(u8, name, "lyn.js")) lyn.runtime.coreScript() else if (std.mem.eql(u8, name, "nav.js")) lyn.runtime.navScript() else {
+            std.debug.print("another script: {s}\n", .{rest[at..end]});
+            return error.UnknownScript;
+        };
+        try out.print(a, "{s}<script>{s}</script>", .{ rest[0..at], try std.mem.replaceOwned(u8, a, code, "</script", "<\\/script") });
+        rest = rest[end..];
+    }
+    try out.appendSlice(a, rest);
+    return out.items;
+}
+
+test "what a visitor typed or chose before the page's scripts ran stays, when the server wrote the field for that value (runs node)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = std.testing.io;
+    var f: Fixture = undefined;
+    try f.init(std.testing.allocator);
+    defer f.deinit();
+    f.setup.spa = false;
+    const page = try withScriptsInline(a, try f.body(a, "/typed"));
+    errdefer std.debug.print("{s}\n", .{page});
+    try std.testing.expect(has(page, "<input id=\"keep-text\" value=\"saved\"") and has(page, "<input id=\"copy-text\" value=\"saved\""));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2][]const u8{
+        .{ "package.json", "{\"type\":\"commonjs\"}" },
+        .{ "fake-dom.js", @embedFile("js/fake-dom.js") },
+        .{ "typed-before.js", @embedFile("js/typed-before.js") },
+        .{ "page.html", page },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    // jsdom has a browser's own rules for fields; the small DOM is what lyn.testing's users have
+    const modules = try std.fs.path.join(a, &.{ try std.Io.Dir.cwd().realPathFileAlloc(io, ".", a), "node_modules" });
+    const jsdom = if (std.Io.Dir.cwd().access(io, "node_modules/jsdom", .{})) true else |_| false;
+    if (!jsdom and std.testing.environ.getPosix("CI") != null) return error.NoJsdom; // npm ci --ignore-scripts
+    var env = try std.testing.environ.createMap(a);
+    try env.put("NODE_PATH", modules);
+    for ([_][]const u8{ "fake", "jsdom" }) |dom| {
+        if (!jsdom and std.mem.eql(u8, dom, "jsdom")) continue;
+        for ([_][]const u8{ "inputs", "untouched", "typed", "reported", "chosen", "anotherState", "anotherChoice", "chosenFile" }) |case| {
+            const run = std.process.run(a, io, .{ .argv = &.{ "node", "typed-before.js", "page.html", case, dom }, .cwd = .{ .dir = tmp.dir }, .environ_map = &env }) catch |err| switch (err) {
+                error.FileNotFound => return error.SkipZigTest, // no node
+                else => return err,
+            };
+            if (run.term.success() and std.mem.eql(u8, std.mem.trim(u8, run.stdout, "\n"), try std.fmt.allocPrint(a, "{s}: ok", .{case}))) continue;
+            std.debug.print("{s} in {s}: {s}{s}\n", .{ case, dom, run.stdout, run.stderr });
+            return error.NodeFailed;
+        }
+    }
+}
+
+test "<textarea value> is the text and <select value> marks the option in a served page" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var f: Fixture = undefined;
+    try f.init(std.testing.allocator);
+    defer f.deinit();
+    const html = try f.body(arena_state.allocator(), "/fields");
+    errdefer std.debug.print("{s}\n", .{html});
+    for ([_][]const u8{
+        "id=\"plain\" data-pe-e=\"2\">saved &lt;text&gt;</textarea>",
+        "id=\"block\">saved &lt;text&gt;</textarea>",
+        "id=\"inner\">saved &lt;text&gt;</textarea>",
+        "id=\"both\">saved &lt;text&gt;</textarea>",
+        "id=\"lines\">\n\nsecond</textarea>",
+        "id=\"none\"></textarea>",
+        "id=\"yes\">1</textarea>",
+        "id=\"no\"></textarea>",
+        "class=\"row\">two</textarea>",
+    }) |want| {
+        errdefer std.debug.print("{s} isn't in\n", .{want});
+        try std.testing.expect(has(html, want));
+    }
+    const chosen = "<option>s</option><option selected>m</option><option value=\"l\">large</option>";
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, html, chosen));
 }
 
 test "nested layouts, the page's title and meta, and what lyn.call starts with" {

@@ -134,6 +134,29 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
+  /** Text boxes and selects have their value when the page has started, and in every re-render, in markup of every kind */
+  async fields() {
+    const p = open('/fields', true);
+    const box = (id) => p.$('[id="' + id + '"]');
+    const values = () => ['plain', 'block', 'inner', 'child', 'both', 'lines', 'none', 'yes', 'no'].map((id) => box(id).value).concat(p.$$('[class="row"]').map((el) => el.value), box('size-block').value);
+    const saved = ['saved <text>', 'saved <text>', 'saved <text>', 'saved <text>', 'saved <text>', '\nsecond', '', '1', '', 'one', 'two', 'm'];
+    assert.deepStrictEqual(values(), saved, 'as the server wrote them');
+    // (the small DOM doesn't read a select's value from its options: the option that the server marked is what a browser shows)
+    assert.deepStrictEqual(box('size').querySelectorAll('option').filter((o) => o.hasAttribute('selected')).map((o) => o.textContent), ['m']);
+    const same = box('block');
+    await p.click('[id="more"]');
+    assert.strictEqual(p.text('[id="more"]'), '1');
+    assert.deepStrictEqual(values(), saved, 'after a re-render');
+    assert.strictEqual(box('block'), same, 'the same element');
+    await p.type('[id="block"]', 'typed');
+    assert.deepStrictEqual(values().slice(0, 5), ['typed', 'typed', 'typed', 'typed', 'typed']);
+    await p.click('[id="new"]');
+    assert.deepStrictEqual(values(), ['new', 'new', 'new', 'new', 'new', ...saved.slice(5, 11), 'l']);
+    assert.strictEqual(box('size').value, 'l');
+    assert.deepStrictEqual(['block', 'inner'].map((id) => box(id).defaultValue), ['new', 'new'], 'what a form\'s reset brings back');
+    assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
+  },
+
   /** A route parameter on the page, and a context shared with the layout (DC-10, DC-12) */
   async item() {
     const p = open('/items/abc');

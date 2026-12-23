@@ -1,0 +1,73 @@
+const std = @import("std");
+const lyn = @import("lyn");
+
+const Row = struct { id: []const u8, n: i64 };
+
+// Every kind of input inside a block, for what a visitor typed or chose before the page's scripts ran
+// (tests/js/typed-before.js): in markup with a condition (keep), and in a condition inside another one (copy)
+pub fn Typed() lyn.Node {
+    var n = lyn.state(0);
+    var open = lyn.state(true);
+    var text = lyn.state("saved");
+    var mail = lyn.state("saved@example.com");
+    var num = lyn.state(5);
+    var day = lyn.state("2026-01-02");
+    var none = lyn.state(@as(?[]const u8, null));
+    var no = lyn.state(false);
+    var zero = lyn.state(0);
+    var yes = lyn.state(true);
+    var pick = lyn.state("a");
+    var rows = lyn.state([_]Row{ .{ .id = "row-1", .n = 1 }, .{ .id = "row-2", .n = 2 }, .{ .id = "row-3", .n = 3 } });
+    return (
+        <form>
+            <p id="n">{n}</p>
+            <div>{if (open) <section>{n}
+                <input id="keep-text" value={text} onInput={(e) => text = e.target.value} />
+                <input id="keep-search" type="search" value={text} />
+                <input id="keep-email" type="email" value={mail} />
+                <input id="keep-number" type="number" value={num} onInput={(e) => num = parseInt(e.target.value, 10)} />
+                <input id="keep-range" type="range" value={num} />
+                <input id="keep-date" type="date" value={day} />
+                <input id="keep-null" value={none} />
+                <input id="keep-false" value={no} />
+                <input id="keep-zero" value={zero} />
+                <input id="keep-true" value={yes} />
+                <input id="keep-free" type="range" />
+                <input id="keep-hidden" type="hidden" value={text} />
+                <input id="keep-file" type="file" />
+                <input id="keep-on" type="checkbox" value={text} checked={yes} onChange={(e) => yes = e.target.checked} />
+                <input id="keep-off" type="checkbox" value={none} checked={no} />
+                <input id="keep-left" type="checkbox" checked={yes} />
+                <input id="keep-alone" type="radio" value={none} checked={yes} />
+                <input id="keep-a" type="radio" name="keep" value="a" checked={std.mem.eql(u8, pick, "a")} />
+                <input id="keep-b" type="radio" name="keep" value="b" checked={std.mem.eql(u8, pick, "b")} />
+                <input id="keep-c" type="radio" name="keep" value="c" checked={std.mem.eql(u8, pick, "c")} />
+                <input id="both-keep" type="radio" name="both" checked={std.mem.eql(u8, pick, "b")} />
+            </section> else null}</div>
+            <div>{if (open) <section><b>x</b><i>{n}</i>{if (n >= 0) <u>
+                <input id="copy-text" value={text} onInput={(e) => text = e.target.value} />
+                <input id="copy-search" type="search" value={text} />
+                <input id="copy-email" type="email" value={mail} />
+                <input id="copy-number" type="number" value={num} onInput={(e) => num = parseInt(e.target.value, 10)} />
+                <input id="copy-range" type="range" value={num} />
+                <input id="copy-date" type="date" value={day} />
+                <input id="copy-null" value={none} />
+                <input id="copy-false" value={no} />
+                <input id="copy-zero" value={zero} />
+                <input id="copy-true" value={yes} />
+                <input id="copy-free" type="range" />
+                <input id="copy-hidden" type="hidden" value={text} />
+                <input id="copy-file" type="file" />
+                <input id="copy-on" type="checkbox" value={text} checked={yes} onChange={(e) => yes = e.target.checked} />
+                <input id="copy-off" type="checkbox" value={none} checked={no} />
+                <input id="copy-left" type="checkbox" checked={yes} />
+                <input id="copy-alone" type="radio" value={none} checked={yes} />
+                <input id="copy-a" type="radio" name="copy" value="a" checked={std.mem.eql(u8, pick, "a")} />
+                <input id="copy-b" type="radio" name="copy" value="b" checked={std.mem.eql(u8, pick, "b")} />
+                <input id="copy-c" type="radio" name="copy" value="c" checked={std.mem.eql(u8, pick, "c")} />
+                <input id="both-copy" type="radio" name="both" checked={std.mem.eql(u8, pick, "a")} />
+            </u> else null}</section> else null}</div>
+            <ul>{lyn.map(rows, (r) => <li key={r.id}><b>{n}</b>{if (r.n > 0) <u><input id={r.id} type="radio" name="row" checked={r.n == zero + 1} /></u> else null}</li>)}</ul>
+        </form>
+    );
+}
