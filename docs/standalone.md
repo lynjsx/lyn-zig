@@ -471,6 +471,7 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **`Response.redirectExternal` refuses every control character**, not only CR, LF and NUL. | Nothing, for an address without them. |
 | **A value in quotes in a directive** may have `\"` and `\\` in it, for a quote and a backslash. They were shown as written before. | Nothing, unless a title counted on the backslash. |
 | **`Queue.countsOf` and `Queue.runAgain`** are `stats` and `retryFailed` with the database's error, where those answer `0`. | Use them where `0` and "can't tell" differ. |
+| **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
 
 ---
 

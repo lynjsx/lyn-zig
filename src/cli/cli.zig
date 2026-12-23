@@ -944,7 +944,13 @@ fn runApp(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, args: []con
     };
     try out.flush();
     if (std.process.can_replace) {
-        const err = std.process.replace(io, .{ .argv = argv.items, .cwd = .{ .path = target } });
+        // (not with the `cwd` of `replace`, which Zig 0.17 leaves out on Linux: the app would look for its lyn.json and its
+        // database in the folder where the command was typed)
+        std.process.setCurrentPath(io, target) catch |err| {
+            try out.print("could not open {s}: {s}\n", .{ target, @errorName(err) });
+            return 1;
+        };
+        const err = std.process.replace(io, .{ .argv = argv.items });
         try out.print("could not start {s}: {s}\n", .{ exe, @errorName(err) });
         return 1;
     }
