@@ -863,6 +863,30 @@ pub const Permissions = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// The users who have a role that `named` says yes to, or one with the permission `*`, of their own or by a group.
+    pub fn usersWithRole(self: *const Permissions, a: std.mem.Allocator, named: *const fn (role_id: []const u8) bool) ![]const []const u8 {
+        self.lock();
+        defer self.unlock();
+        var those: std.StringHashMapUnmanaged(void) = .empty;
+        for (self.roles.values()) |*r| {
+            const all = for (r.permissions.items) |k| {
+                if (std.mem.eql(u8, k, "*")) break true;
+            } else false;
+            if (all or named(r.id)) try those.put(a, r.id, {});
+        }
+        const has = struct {
+            fn f(t: *const std.StringHashMapUnmanaged(void), ids: []const []u8) bool {
+                return for (ids) |id| {
+                    if (t.contains(id)) break true;
+                } else false;
+            }
+        }.f;
+        var out: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (self.user_roles.keys(), self.user_roles.values()) |id, list| if (has(&those, list.items) and !out.contains(id)) try out.put(a, try a.dupe(u8, id), {});
+        for (self.groups.values()) |*g| if (has(&those, g.role_ids.items)) for (g.member_ids.items) |id| if (!out.contains(id)) try out.put(a, try a.dupe(u8, id), {});
+        return out.keys();
+    }
+
     pub fn effectivePermissionsJson(self: *const Permissions, allocator: std.mem.Allocator, user_id: ?[]const u8) ![]u8 {
         const list = try self.effectivePermissions(allocator, user_id);
         defer {

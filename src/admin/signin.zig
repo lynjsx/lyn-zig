@@ -226,12 +226,7 @@ fn maySignIn(p: *AdminPanel, a: Allocator, id: []const u8) !bool {
 
 /// Up to 50 accounts whose role is an administrator's, for signing in with one click in development.
 pub fn administrators(p: *AdminPanel, a: Allocator) ![]const people_mod.Account {
-    var out: std.ArrayList(people_mod.Account) = .empty;
-    for (try p.people.accounts(a, 5000)) |one| {
-        if (out.items.len == 50) break;
-        if (p.isAdministrator(one.id, one.role)) try out.append(a, one);
-    }
-    return out.items;
+    return p.people.administrators(a, 50);
 }
 
 fn wait(c: *const Call, seconds: i64) error{ Refused, OutOfMemory } {

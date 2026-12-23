@@ -48,19 +48,53 @@ pub const People = struct {
     db: ?*db_mod.Connection = null,
     permissions: ?*perms_mod.Permissions = null,
 
+    /// Which accounts are asked for. (In the database, so that nobody is missed for being behind a thousand others.)
+    const Which = union(enum) {
+        all,
+        id: []const u8,
+        email: []const u8,
+        /// Whose role may be an administrator's, by `role` alone
+        administrators,
+
+        fn fits(self: Which, p: *const Account) bool {
+            return switch (self) {
+                .all => true,
+                .id => |id| std.mem.eql(u8, id, p.id),
+                .email => |email| std.ascii.eqlIgnoreCase(email, p.email),
+                .administrators => isAdministrator(p.role),
+            };
+        }
+    };
+
     /// Up to `limit` accounts. (Use an arena.)
     pub fn accounts(self: *const People, a: Allocator, limit: usize) anyerror![]const Account {
-        return self.read(a, null, limit);
+        return self.read(a, .all, limit);
+    }
+
+    /// Up to `limit` accounts with the role of an administrator or, by a role or a group of `s.permissions`, the
+    /// permission `*`.
+    pub fn administrators(self: *const People, a: Allocator, limit: usize) anyerror![]const Account {
+        var out: std.ArrayList(Account) = .empty;
+        try out.appendSlice(a, try self.read(a, .administrators, limit));
+        const p = self.permissions orelse return out.items;
+        try p.refresh();
+        for (try p.usersWithRole(a, isAdministrator)) |id| {
+            if (out.items.len >= limit) break;
+            for (out.items) |x| {
+                if (std.mem.eql(u8, x.id, id)) break;
+            } else if (try self.find(a, id)) |one| if (isAdministrator(one.role) or p.holds(id, "*")) try out.append(a, one);
+        }
+        return out.items;
     }
 
     pub fn find(self: *const People, a: Allocator, id: []const u8) anyerror!?Account {
-        const found = try self.read(a, id, 1);
+        const found = try self.read(a, .{ .id = id }, 1);
         return if (found.len > 0) found[0] else null;
     }
 
     pub fn findByEmail(self: *const People, a: Allocator, email: []const u8) anyerror!?Account {
-        for (try self.accounts(a, 100_000)) |p| if (std.ascii.eqlIgnoreCase(p.email, email)) return p;
-        return null;
+        const found = try self.read(a, .{ .email = email }, 1);
+        return if (found.len > 0) found[0] else null;
     }
 
     /// Whether there is anybody to look an id up in.
@@ -101,14 +135,15 @@ pub const People = struct {
         return .{ .conn = conn, .table = t, .id = id, .email = if (users) |u| u.login else "email", .active = if (users) |u| u.active else null };
     }
 
-    fn read(self: *const People, a: Allocator, id: ?[]const u8, limit: usize) ![]const Account {
+    fn read(self: *const People, a: Allocator, which: Which, limit: usize) ![]const Account {
         var out: std.ArrayList(Account) = .empty;
         if (self.list) |f| {
             for (try f(a)) |p| {
                 if (out.items.len >= limit) break;
-                if (id) |want| if (!std.mem.eql(u8, want, p.id)) continue;
+                if (which != .administrators and !which.fits(&p)) continue;
                 var copy = p;
                 copy.role = try self.rolesOf(a, p.id, p.role);
+                if (!which.fits(&copy)) continue;
                 try out.append(a, copy);
             }
             return out.items;
@@ -122,16 +157,34 @@ pub const People = struct {
         try sql.print(a, " FROM {s} WHERE {s} IS NOT NULL", .{ try inspect.quoted(a, src.table.name), try inspect.quoted(a, src.id) });
         // (one that is switched off can't sign in either)
         if (src.active) |c| if (src.table.columnNamed(c) != null) try sql.print(a, " AND COALESCE({s}, 0) NOT IN (0, '', '0')", .{try inspect.quoted(a, c)});
-        if (id != null) try sql.print(a, " AND CAST({s} AS TEXT) = ?", .{try inspect.quoted(a, src.id)});
-        try sql.print(a, " ORDER BY {s} LIMIT {d}", .{ try inspect.quoted(a, src.id), limit });
-        const args: []const db_mod.Value = if (id) |want| &.{.{ .text = want }} else &.{};
+        const column = switch (which) {
+            .all, .id => src.id,
+            .email => src.email,
+            .administrators => "role",
+        };
+        if (src.table.columnNamed(column) == null) return &.{};
+        const quoted = try inspect.quoted(a, column);
+        switch (which) {
+            .all => {},
+            .id => try sql.print(a, " AND CAST({s} AS TEXT) = ?", .{quoted}),
+            .email => try sql.print(a, " AND lower(CAST({s} AS TEXT)) = lower(?)", .{quoted}),
+            // (more than those: "administrator2" too)
+            .administrators => try sql.print(a, " AND (instr(lower({s}), 'admin') OR instr(lower({s}), 'super') OR instr(lower({s}), 'owner'))", .{ quoted, quoted, quoted }),
+        }
+        try sql.print(a, " ORDER BY {s} LIMIT {d}", .{ try inspect.quoted(a, src.id), if (which == .administrators) 100_000 else limit });
+        const args: []const db_mod.Value = switch (which) {
+            .id, .email => |want| &.{.{ .text = want }},
+            else => &.{},
+        };
         const rows = src.conn.query(a, sql.items, args) catch |err| switch (@as(anyerror, err)) {
             error.InvalidText => return &.{},
             else => return err,
         };
         for (rows.rows.items) |*r| {
             const own = r.getText("id") orelse continue;
-            try out.append(a, .{ .id = own, .name = r.getText("name") orelse "", .email = r.getText("email") orelse "", .role = try self.rolesOf(a, own, r.getText("role") orelse "") });
+            const one: Account = .{ .id = own, .name = r.getText("name") orelse "", .email = r.getText("email") orelse "", .role = try self.rolesOf(a, own, r.getText("role") orelse "") };
+            if (which == .administrators and (!which.fits(&one) or out.items.len >= limit)) continue;
+            try out.append(a, one);
         }
         return out.items;
     }
@@ -196,6 +249,50 @@ test "only this app's cookie counts, for a while, at this computer" {
     for ([_][]const u8{ "", ".", "Nw.99999999999.", "Nw.99999999999.AAAA" }) |bad| try T.expect(try of(a, key, bad, "127.0.0.1", null, 1001) == null);
     // Signed, but not what this wrote
     for ([_][]const u8{ "Nw", "Nw.x", "!!.99999999999" }) |bad| try T.expect(try of(a, key, try auth_mod.signHmac(a, key, domain, bad), "127.0.0.1", null, 1001) == null);
+}
+
+test "an administrator and an account's address are found behind any number of others" {
+    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = try db_mod.Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec(
+        \\CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, role TEXT);
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 6000)
+        \\INSERT INTO users SELECT i, 'C' || i, 'c' || i || '@x.test', iif(i % 2, 'customer', NULL) FROM n;
+        \\INSERT INTO users VALUES (7001,'Ada','Ada@x.test','editor, Admin'), (7002,'Not','n@x.test','administrator2'), (7003,'By role','r@x.test',NULL),
+        \\  (7004,'By group','g@x.test',NULL), (7005,'Named','m@x.test',NULL), (7006,'Own','o@x.test','customer'), (7007,'Mod','p@x.test','superowner');
+    );
+    var perms = perms_mod.Permissions.init(T.allocator);
+    defer perms.deinit();
+    for ([_][2][]const u8{ .{ "all", "*" }, .{ "some", "cards.*" }, .{ "owner", "x" } }) |r| try perms.saveRole(r[0], r[0], "", &.{r[1]});
+    for ([_][2][]const u8{ .{ "7003", "all" }, .{ "1", "some" }, .{ "7005", "owner" }, .{ "7006", "owner" }, .{ "7001", "all" }, .{ "9999", "all" } }) |x| try perms.assignRoleToUser(x[0], x[1]);
+    try perms.saveUserGroup("staff", "Staff", "", &.{"all"}, &.{ "7004", "7003" });
+    const people: People = .{ .db = &conn, .permissions = &perms };
+    const them = try people.administrators(a, 50);
+    var ids: std.ArrayList([]const u8) = .empty;
+    for (them) |x| try ids.append(a, x.id);
+    try T.expectEqualStrings("7001 7003 7005 7004", try std.mem.join(a, " ", ids.items));
+    try T.expectEqual(@as(usize, 2), (try people.administrators(a, 2)).len);
+    for ([_][2][]const u8{ .{ "ada@X.test", "7001" }, .{ "P@x.test", "7007" }, .{ "c6000@x.test", "6000" } }) |x| try T.expectEqualStrings(x[1], (try people.findByEmail(a, x[0])).?.id);
+    try T.expect(try people.findByEmail(a, "") == null);
+    // An app that lists its accounts itself
+    const listed: People = .{ .permissions = &perms, .list = struct {
+        fn f(al: Allocator) ![]const Account {
+            const all = try al.alloc(Account, 6001);
+            for (all) |*x| x.* = .{ .id = "c", .email = "c@x.test" };
+            all[6000] = .{ .id = "7005", .email = "last@x.test" };
+            return all;
+        }
+    }.f };
+    try T.expectEqualStrings("7005", (try listed.administrators(a, 50))[0].id);
+    try T.expectEqualStrings("7005", (try listed.findByEmail(a, "Last@x.test")).?.id);
+    // Accounts without a role or an address of their own
+    try conn.exec("DROP TABLE users; CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (7003)");
+    try T.expectEqual(@as(usize, 1), (try people.administrators(a, 50)).len);
+    try T.expect(try people.findByEmail(a, "x") == null);
 }
 
 test "an administrator by role" {
