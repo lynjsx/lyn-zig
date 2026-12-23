@@ -261,6 +261,7 @@ pub const LspServer = struct {
             var jw: std.json.Stringify = .{ .writer = &w.writer };
             try jw.beginArray();
             for (compiled.functions.items) |f| {
+                if (f.name.len == 0) continue; // `pub fn` and no more yet: an editor refuses the whole outline for it
                 const ln = if (f.line > 0) f.line - 1 else 0;
                 try jw.beginObject();
                 try jw.objectField("name");
@@ -538,6 +539,16 @@ test "LSP 3.17 initialize, real-time diagnostics, completion, and documentSymbol
     const sym_reply = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app/ui/Index.lynz\"}}}")).?;
     defer allocator.free(sym_reply);
     try std.testing.expect(std.mem.indexOf(u8, sym_reply, "\"Index\"") != null);
+
+    // Half-written: `pub fn` without a name yet
+    const half =
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///app/ui/Half.lynz","text":"pub fn save() !i64 { return 1; }\n\npub fn "}}}
+    ;
+    if (try lsp.handleMessage(allocator, half)) |r| allocator.free(r);
+    const half_reply = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app/ui/Half.lynz\"}}}")).?;
+    defer allocator.free(half_reply);
+    try std.testing.expect(std.mem.indexOf(u8, half_reply, "\"save\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, half_reply, "\"name\":\"\"") == null);
 }
 
 test "LSP: lyn.call is offered, compiles without a diagnostic, and has a hover" {
