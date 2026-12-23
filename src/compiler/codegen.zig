@@ -560,8 +560,20 @@ fn relImport(arena: std.mem.Allocator, from_rel: []const u8, to_rel: []const u8)
 // ---------------------------------------------------------------------------------------------------------------------
 // Files
 
-/// Around the place in the source of what comes after it, in what is made from markup. No source has this character.
+/// Around the place in the source of what comes after it, in what is made from markup. No Zig has this character, though a
+/// source that isn't right may.
 const place_mark = 1;
+
+/// The place that `text` begins with, between two marks, and how long that is.
+fn placeAt(text: []const u8, site: Site) ?struct { usize, usize } {
+    const end = std.mem.indexOfScalarPos(u8, text, 1, place_mark) orelse return null;
+    const pos = std.fmt.parseInt(usize, text[1..end], 10) catch return null;
+    return if (pos >= site.start and pos <= site.end) .{ pos, end + 1 } else null;
+}
+
+fn orderOf(pos: usize, line_end: usize) std.math.Order {
+    return std.math.order(pos, line_end);
+}
 
 const Edit = struct { start: usize, end: usize, text: []const u8, data_of: ?usize = null };
 
@@ -646,33 +658,31 @@ const FileGen = struct {
         var t: std.ArrayList(u8) = .empty;
         // Each piece on the line where the markup has it (`CompGen.onLine`), and as many lines in all as the markup has, so
         // that what follows stays on its own
+        var breaks: std.ArrayList(usize) = .empty; // (where the lines of the markup end)
+        for (self.src[site.start..site.end], site.start..) |c, i| if (c == '\n') try breaks.append(a, i);
         var line: usize = 0;
-        var counted = site.start;
         var want: usize = 0;
         var rest = text;
         while (true) {
             const next = std.mem.indexOfScalar(u8, rest, place_mark) orelse rest.len;
             const piece = rest[0..next];
-            const breaks = std.mem.count(u8, piece, "\n");
             // (what was written for a line before this one, or is there twice, would push the others down)
-            const later = line + breaks > std.mem.count(u8, self.src[site.start..site.end], "\n");
+            const later = line + std.mem.count(u8, piece, "\n") > breaks.items.len;
             const shown = if (line > want or later) try oneLine(a, piece) else piece;
             line += std.mem.count(u8, shown, "\n");
             try t.appendSlice(a, shown);
             if (next == rest.len) break;
-            const end = std.mem.indexOfScalarPos(u8, rest, next + 1, place_mark).?;
-            const pos = std.fmt.parseInt(usize, rest[next + 1 .. end], 10) catch unreachable;
-            rest = rest[end + 1 ..];
-            if (pos < counted) {
-                counted = site.start;
-                want = 0;
-            }
-            want += std.mem.count(u8, self.src[counted..pos], "\n");
-            counted = pos;
+            const pos, const long = placeAt(rest[next..], site) orelse {
+                // The source's own, which Zig refuses with its place
+                try t.append(a, place_mark);
+                rest = rest[next + 1 ..];
+                continue;
+            };
+            rest = rest[next + long ..];
+            want = std.sort.lowerBound(usize, breaks.items, pos, orderOf);
             while (line < want) : (line += 1) try t.append(a, '\n');
         }
-        const lines = std.mem.count(u8, self.src[site.start..site.end], "\n");
-        try t.appendNTimes(a, '\n', lines -| line);
+        try t.appendNTimes(a, '\n', breaks.items.len -| line);
         try self.edits.append(a, .{ .start = site.start, .end = site.end, .text = t.items, .data_of = data_of });
     }
 
@@ -3408,7 +3418,21 @@ const CompGen = struct {
         }
     }
 
-    fn zigExprChild(self: *CompGen, out: *std.ArrayList(u8), x: []const u8, mode: Mode) Err!void {
+    /// `x` without a comment at its end, which would hide what is written behind it.
+    fn withoutLastComment(self: *CompGen, x: []const u8) []const u8 {
+        const start = self.offsetOf(x);
+        var lex = zx.Lexer{ .src = self.source(), .pos = start, .limit = start + x.len };
+        var end: usize = 0;
+        while (true) {
+            const t = lex.next();
+            if (t.tag == .eof) break;
+            end = t.end - start;
+        }
+        return if (end > 0 and std.mem.startsWith(u8, std.mem.trimStart(u8, x[end..], " \t\r\n"), "//")) x[0..end] else x;
+    }
+
+    fn zigExprChild(self: *CompGen, out: *std.ArrayList(u8), given: []const u8, mode: Mode) Err!void {
+        const x = self.withoutLastComment(given);
         const start = self.offsetOf(x);
         const end = start + x.len;
         try self.checkServerCode(start, end);
@@ -4255,6 +4279,24 @@ test "every piece of markup is on its own line in the Zig that is made from it, 
             }
         }
         try std.testing.expectEqual(@as(usize, 19), seen);
+    }
+}
+
+test "a control character in a source is Zig's to refuse, on its line, and stops nothing here" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{ "\x01", "\x017\x01", "\x0199999999999999999999999\x01", "\x01x\x01", "\x01-1\x01" }) |odd| {
+        errdefer std.debug.print("{x}\n", .{odd});
+        const src = try std.mem.replaceOwned(u8, a, "const lyn = @import(\"lyn\");\npub fn A(a: []const u8) lyn.Node {\n    return (<p title=\"?\">?\n    {// ?\n    a // ?\n    }</p>);\n}\nconst last = 1;\n", "?", odd);
+        const code = (try genOne(a, src)).files[0].code;
+        var it = std.mem.splitScalar(u8, code, '\n');
+        for (0..3) |_| _ = it.next();
+        try std.testing.expect(std.mem.endsWith(u8, it.next().?, try std.fmt.allocPrint(a, "((// {s}", .{odd})));
+        // (a comment at the end would take the brackets behind it with it)
+        try std.testing.expectEqualStrings("    a))})", it.next().?);
+        for (0..2) |_| _ = it.next();
+        try std.testing.expectEqualStrings("const last = 1;", it.next().?);
     }
 }
 
