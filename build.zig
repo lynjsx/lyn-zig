@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the lynz CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const test_filters = b.option([]const []const u8, "test-filter", "Only the tests of src/, and of `zig build apps`, whose name has this text") orelse &.{};
+    const test_filters = b.option([]const []const u8, "test-filter", "Only the tests of src/, and of `zig build lynz` and `zig build apps`, whose name has this text") orelse &.{};
     const mod_tests = b.addTest(.{
         .root_module = lyn_mod,
         .filters = test_filters,
@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
 
     // `.lynz` projects as `lynz` turns them into apps: the examples must compile, and tests/lynz/app is rendered and
-    // run (in Node) by tests/lynz_test.zig
+    // run (in Node) by tests/lynz_test.zig, which also has tests/pages_test.zig: Studio over what tests/lynz/shop answers
     const examples_step = b.step("examples", "Compile the apps of examples/* as lynz builds them");
     for ([_][]const u8{ "site", "taskboard", "roster", "coop", "kanban" }) |name| {
         const app_main = lynzApp(b, exe, b.fmt("examples/{s}", .{name}));
@@ -155,6 +155,7 @@ pub fn build(b: *std.Build) void {
         examples_step.dependOn(&app_exe.step);
     }
     const lynz_tests = b.addTest(.{
+        .filters = test_filters,
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/lynz_test.zig"),
             .target = target,
@@ -167,6 +168,20 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                     .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+                }) },
+                .{ .name = "shop_app", .module = b.createModule(.{
+                    .root_source_file = lynzApp(b, exe, "tests/lynz/shop"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "lyn", .module = lyn_mod },
+                        .{ .name = "bootstrap", .module = b.createModule(.{
+                            .root_source_file = b.path("tests/lynz/shop/app/boot.zig"),
+                            .target = target,
+                            .optimize = optimize,
+                            .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+                        }) },
+                    },
                 }) },
             },
         }),
@@ -220,7 +235,7 @@ pub fn build(b: *std.Build) void {
 
     const unit_step = b.step("unit", "Run only the unit tests of src/ (-Dtest-filter=... for some of them)");
     unit_step.dependOn(&run_mod_tests.step);
-    const lynz_step = b.step("lynz", "Run only the tests of a .lynz project, tests/lynz/app (its browser part needs node)");
+    const lynz_step = b.step("lynz", "Run only the tests of two .lynz projects, tests/lynz (their browser part needs node)");
     lynz_step.dependOn(&run_lynz_tests.step);
 
     const apps_step = b.step("apps", "Run only the tests that make, build and serve projects with lynz");

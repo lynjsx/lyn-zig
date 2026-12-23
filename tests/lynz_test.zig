@@ -480,3 +480,7 @@ test "the dev server's tools answer the developer at this computer, not the visi
         try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 40"));
     }
 }
+
+test {
+    _ = @import("pages_test.zig");
+}

@@ -953,15 +953,21 @@ const Call = struct {
     }
 
     /// What the compiler says of the project's files as they are now, and which files it looked at.
+    /// A file as every list shows it: in the project's folder, however that one was given.
+    fn inProject(self: Call, path: []const u8) []const u8 {
+        const rest = if (std.mem.startsWith(u8, path, self.s.project_dir)) path[self.s.project_dir.len..] else path;
+        return std.mem.trimStart(u8, rest, "/\\");
+    }
+
     fn diagnostics(self: Call) anyerror!Response {
         const Row = struct { message: []const u8, file: []const u8, line: usize, column: usize, severity: []const u8 = "error" };
         const Checked = struct { file: []const u8, errors: usize = 0, warnings: usize = 0 };
         const scan = try project.ProjectScan.scan(self.a, self.kit.io, self.s.project_dir);
         var rows: std.ArrayList(Row) = .empty;
         for (scan.config.problems.items) |p| try rows.append(self.a, .{ .message = p.message, .file = "lyn.json", .line = 1, .column = 1 });
-        for (scan.diagnostics.items) |d| try rows.append(self.a, .{ .message = d.message, .file = d.file, .line = d.line, .column = d.col, .severity = if (d.severity == .err) "error" else "warning" });
+        for (scan.diagnostics.items) |d| try rows.append(self.a, .{ .message = d.message, .file = self.inProject(d.file), .line = d.line, .column = d.col, .severity = if (d.severity == .err) "error" else "warning" });
         var checked: std.StringArrayHashMapUnmanaged(Checked) = .empty;
-        for (scan.files.items) |*f| try checked.put(self.a, f.source_path, .{ .file = f.source_path });
+        for (scan.files.items) |*f| try checked.put(self.a, self.inProject(f.source_path), .{ .file = self.inProject(f.source_path) });
         for (rows.items) |r| if (r.file.len > 0) {
             // (also one that is no component: lyn.json)
             const of = try checked.getOrPutValue(self.a, r.file, .{ .file = r.file });

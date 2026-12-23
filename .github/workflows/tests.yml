@@ -29,6 +29,8 @@ jobs:
         experimental: [false]
         include:
           - { os: ubuntu-latest, zig: '0.17.1', sqlite: false, experimental: false }
+          # (what a demo's sandbox forbids goes by the processor's own numbers)
+          - { os: ubuntu-24.04-arm, zig: '0.17.1', sqlite: true, experimental: false }
           - { os: ubuntu-latest, zig: master, sqlite: true, experimental: true }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -42,6 +44,14 @@ jobs:
       - name: Install SQLite
         if: runner.os == 'Linux' && matrix.sqlite
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install jsdom, for the tests of pages in a browser
+        run: npm ci --ignore-scripts
 
       - name: Unit and end-to-end tests
         run: zig build test -Dsqlite=${{ matrix.sqlite }} --summary all
@@ -75,6 +85,14 @@ jobs:
           cmake -S "$RUNNER_TEMP/kcov" -B "$RUNNER_TEMP/kcov/build" -DCMAKE_BUILD_TYPE=Release
           make -C "$RUNNER_TEMP/kcov/build" -j"$(nproc)"
           sudo make -C "$RUNNER_TEMP/kcov/build" install
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install jsdom, for the tests of pages in a browser
+        run: npm ci --ignore-scripts
 
       - name: Line coverage of src/
         run: zig build coverage -Dsqlite=true --summary all

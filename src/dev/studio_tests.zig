@@ -776,9 +776,12 @@ test "routes, middlewares and services, as the sources have them" {
     const g = try b.read("graph");
     try T.expect(g.len("components") >= 2);
     const d = try b.read("diagnostics");
-    try T.expect(d.int("files") == 2 and d.len("problems") > 0 and std.mem.indexOf(u8, d.str("problems.0.file"), "bad.lynz") != null and d.int("problems.0.line") == 3);
-    // Every file that was looked at, the worst first
-    try T.expect(d.len("checked") == 2 and std.mem.endsWith(u8, d.str("checked.0.file"), "bad.lynz") and std.mem.endsWith(u8, d.str("checked.1.file"), "index.lynz"));
+    try T.expect(d.int("files") == 2 and d.len("problems") > 0 and d.int("problems.0.line") == 3);
+    // Every file that was looked at, the worst first, in the project's folder as the other lists have them
+    try T.expect(d.len("checked") == 2);
+    for ([_][2][]const u8{ .{ "problems.0.file", "ui/pages/bad.lynz" }, .{ "checked.0.file", "ui/pages/bad.lynz" }, .{ "checked.1.file", "ui/pages/index.lynz" } }) |x| try T.expectEqualStrings(x[1], d.str(x[0]));
+    b.stu.project_dir = try std.mem.concat(b.a(), u8, &.{ b.box.dir, "/." });
+    try T.expectEqualStrings("ui/pages/bad.lynz", (try b.read("diagnostics")).str("checked.0.file"));
     try T.expect(d.int("checked.0.errors") == @as(i64, @intCast(d.len("problems"))) and d.int("checked.0.warnings") == 0 and d.int("checked.1.errors") == 0);
 }
 

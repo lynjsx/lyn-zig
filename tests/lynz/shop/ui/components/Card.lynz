@@ -1,0 +1,12 @@
+const lyn = @import("lyn");
+
+pub fn Card(title: []const u8, count: i64) lyn.Node {
+    return (<div permission="cards.view"><h2>{title}</h2><p>{count}</p></div>);
+}
+
+//lyn:auth admin
+//lyn:admin group=Cards type=action title="Save a card" confirm="Sure?" danger=true
+pub fn save_card(title: []const u8, copies: ?i64) ![]const u8 {
+    _ = copies;
+    return title;
+}
