@@ -232,6 +232,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(outbound_step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "tools", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/coverage.zig"),
+        .target = b.graph.host,
+    }) })).step);
 
     const unit_step = b.step("unit", "Run only the unit tests of src/ (-Dtest-filter=... for some of them)");
     unit_step.dependOn(&run_mod_tests.step);
@@ -249,8 +253,9 @@ pub fn build(b: *std.Build) void {
 
     // `zig build coverage`: the tests once more, each under kcov (Linux, macOS), which notes the lines of src/ they
     // reach; the merged report goes to zig-out/coverage/merged (index.html, coverage.json), and fewer lines than
-    // -Dcoverage-min percent is an error (the default: just under what CI reaches, 91.5%). Zig compiles
-    // only what is used, so a function nothing calls isn't counted.
+    // -Dcoverage-min percent is an error (the default: just under what CI reaches). Zig compiles only what is used, so a
+    // function nothing calls isn't counted. The step names the lines that no test reached, and with
+    // -Dcoverage-since=<commit> those among the lines changed since then once more, with their share.
     const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 91)") orelse "91";
     const coverage_step = b.step("coverage", "Run the tests under kcov and check the line coverage of src/ (needs kcov)");
     const merge = b.addSystemCommand(&.{ "kcov", "--merge", "zig-out/coverage/merged" });
@@ -288,6 +293,11 @@ pub fn build(b: *std.Build) void {
     }) }));
     cov_check.addArg("zig-out/coverage/merged/kcov-merged/coverage.json");
     cov_check.addArg(coverage_min);
+    if (b.option([]const u8, "coverage-since", "With `zig build coverage`: say how many of the lines changed since this commit are reached")) |since| {
+        const diff = b.addSystemCommand(&.{ "git", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", since, "--", "src" });
+        diff.has_side_effects = true;
+        cov_check.addFileArg(diff.captureStdOut(.{}));
+    }
     cov_check.has_side_effects = true;
     cov_check.step.dependOn(&merge.step);
     coverage_step.dependOn(&cov_check.step);

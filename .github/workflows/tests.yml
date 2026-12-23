@@ -71,6 +71,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 2 # with what a pull request is merged into, or the commit before this one
 
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -95,7 +96,7 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Line coverage of src/
-        run: zig build coverage -Dsqlite=true --summary all
+        run: zig build coverage -Dsqlite=true -Dcoverage-since=HEAD^1 --summary all
 
   runtime:
     name: browser runtime (dist up to date)
