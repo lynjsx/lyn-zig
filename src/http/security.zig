@@ -285,9 +285,19 @@ fn isLocalHop(hop: []const u8) bool {
     return isThisComputer(nameOf(hop) orelse return false);
 }
 
+/// One `name=value` of Forwarded, the value without its quotes. Null when there is anything else: nobody can say then
+/// what a proxy wrote, and what the visitor.
+fn forwardedPair(text: []const u8) ?struct { name: []const u8, value: []const u8 } {
+    const eq = std.mem.indexOfScalar(u8, text, '=') orelse return null;
+    const name = std.mem.trim(u8, text[0..eq], " \t");
+    const value = unquoted(text[eq + 1 ..]);
+    if (!isToken(name) or std.mem.indexOfAny(u8, value, "\" \t\\") != null) return null;
+    return .{ .name = name, .value = value };
+}
+
 /// Forwarded (RFC 7239): each proxy on the way says for whom, and it is this computer; and so is the `host` that the
-/// visitor asked for, when it is said. Separators in quotes count too, so
-/// that a quote which the visitor left open can't hide what the proxy wrote after it.
+/// visitor asked for, when it is said. Separators in quotes count too, so that a quote which the visitor left open can't
+/// hide what the proxy wrote after it; and a header that isn't made of names and values says nothing good.
 fn isLocalForwarded(req: *const Request, names: Names, value: []const u8) bool {
     var elements = std.mem.splitScalar(u8, value, ',');
     while (elements.next()) |element| {
@@ -295,11 +305,11 @@ fn isLocalForwarded(req: *const Request, names: Names, value: []const u8) bool {
         var said = false;
         var pairs = std.mem.splitScalar(u8, element, ';');
         while (pairs.next()) |pair| {
-            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-            const what = std.mem.trim(u8, pair[0..eq], " \t");
-            if (std.ascii.eqlIgnoreCase(what, "host") and !isNameOf(req, names, unquoted(pair[eq + 1 ..]))) return false;
-            if (!std.ascii.eqlIgnoreCase(what, "for")) continue;
-            if (!isLocalHop(unquoted(pair[eq + 1 ..]))) return false;
+            if (std.mem.trim(u8, pair, " \t").len == 0) continue;
+            const p = forwardedPair(pair) orelse return false;
+            if (std.ascii.eqlIgnoreCase(p.name, "host") and !isNameOf(req, names, p.value)) return false;
+            if (!std.ascii.eqlIgnoreCase(p.name, "for")) continue;
+            if (!isLocalHop(p.value)) return false;
             said = true;
         }
         if (!said) return false;
@@ -582,6 +592,15 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         &.{.{ "Forwarded", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\"" }},
         &.{.{ "Forwarded", "for=127.0.0.1;by=\", for=203.0.113.9" }},
         &.{.{ "Forwarded", "for=\"127.0.0.1" }},
+        // More than names and values: what the proxy wrote can't be told from what the visitor did
+        &.{.{ "Forwarded", "for=127.0.0.1;proto=https for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;by=\"x\" for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;by=\"\\\"; for=203.0.113.9\"" }},
+        &.{.{ "Forwarded", "for=127.0.0.1; by 203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;b\"y=x" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;ext=\"a, for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=\"\"" }},
         // It doesn't say for whom
         &.{.{ "Forwarded", "proto=https;host=localhost" }},
         &.{.{ "Forwarded", "for=127.0.0.1, proto=https;by=10.0.0.1" }},
@@ -602,6 +621,7 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "127.0.0.1" }, .{ "X-Forwarded-Host", "localhost:8080" }, .{ "X-Forwarded-Proto", "http" } },
         &.{ .{ "Host", "app.localhost" }, .{ "Forwarded", "for = \"[::1]:4711\" ; proto=http , For=127.0.0.1;by=\"10.0.0.1\"," }, .{ "X-Real-IP", "::1" } },
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "::1, , \"127.0.0.1:9000\"" }, .{ "Via", "1.1 local" } },
+        &.{ .{ "Host", "localhost" }, .{ "Forwarded", ";for=127.0.0.1; ;proto=https;secret=_a.b-c;host=\"localhost:8080\";" } },
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "" }, .{ "X-Real-IP", " " }, .{ "X-Forwarded-For-Note", "203.0.113.9" } },
     }) |headers| {
         try T.expect(null, "127.0.0.1", headers);

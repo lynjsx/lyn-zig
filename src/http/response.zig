@@ -205,8 +205,10 @@ pub const Response = struct {
         return redirectExternal(allocator, location, status);
     }
 
-    /// Redirects to any URL the application chose (never pass user input here without an allow-list).
+    /// Redirects to any URL the application chose (never pass user input here without an allow-list). It has no control
+    /// characters: what a browser drops could make another address of it than the one that was checked.
     pub fn redirectExternal(allocator: std.mem.Allocator, location: []const u8, status: u16) !Response {
+        for (location) |c| if (c < 0x20 or c == 0x7f) return error.InvalidHeaderValue;
         var res = Response.init(allocator, if (status == 0) 302 else status);
         errdefer res.deinit();
         try res.setHeader("Location", location);
@@ -285,6 +287,22 @@ test "response refuses header splitting and off-site redirects (H-08, H-09)" {
     var ok = try Response.redirect(allocator, "/dashboard", 302);
     defer ok.deinit();
     try std.testing.expectEqualStrings("/dashboard", ok.getHeader("Location").?);
+    // A browser drops some of these, and "//evil.example" is left; no server or proxy on the way makes another path of it
+    for ([_][]const u8{ "\x00", "\t", "\r", "\n", "\r\n", "\x01", "\x0b", "\x1f", "\x7f", "\\" }) |c| {
+        for ([_][]const u8{ "/{s}/evil.example", "{s}//evil.example", "{s}/ok", "/ok{s}", "/ok?next={s}" }) |form| {
+            const at = try std.mem.replaceOwned(u8, allocator, form, "{s}", c);
+            defer allocator.free(at);
+            try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, at, 302));
+            if (c[0] != '\\') try std.testing.expectError(error.InvalidHeaderValue, Response.redirectExternal(allocator, at, 302));
+        }
+    }
+    for ([_][]const u8{ "", " //evil.example", " /ok", "ok", "?ok", "javascript:alert(1)", "/\\evil.example" }) |at| try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, at, 302));
+    for ([_][]const u8{ "/", "/a//b", "/caf\xc3\xa9?x=//evil.example#y", "/a b" }) |at| {
+        var res = try Response.redirect(allocator, at, 0);
+        defer res.deinit();
+        try std.testing.expectEqualStrings(at, res.getHeader("location").?);
+        try std.testing.expectEqual(@as(u16, 302), res.status);
+    }
 
     var res = Response.init(allocator, 200);
     defer res.deinit();
