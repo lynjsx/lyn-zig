@@ -355,7 +355,8 @@ pub const QueryLogEntry = struct {
 
 /// What SQLite said about the last statement of this thread that failed, or the last file it couldn't open.
 const Failure = struct {
-    of: ?*const Connection = null,
+    /// `Connection.serial`: a later connection can be at the address of one that was closed
+    of: u64 = 0,
     code: c_int = 0,
     /// The transaction that it was in (`Connection.tx_count`)
     tx: u64 = 0,
@@ -363,7 +364,7 @@ const Failure = struct {
     text: [1000]u8 = undefined,
 
     fn note(self: *Failure, of: ?*const Connection, tx: u64, code: c_int, text: []const u8) void {
-        self.* = .{ .of = of, .code = code & 0xff, .tx = tx, .len = @min(text.len, self.text.len) };
+        self.* = .{ .of = if (of) |c| c.serial else 0, .code = code & 0xff, .tx = tx, .len = @min(text.len, self.text.len) };
         @memcpy(self.text[0..self.len], text[0..self.len]);
     }
 
@@ -373,6 +374,7 @@ const Failure = struct {
 };
 
 threadlocal var failure: Failure = .{};
+var serials: std.atomic.Value(u64) = .init(0);
 
 /// What an error of the database means, for people: SQLite's own words where it had any, else the error's name. For the
 /// thread that got the error, before its next statement; copy it to keep it.
@@ -441,6 +443,8 @@ pub const Connection = struct {
     tx_count: u64 = 0,
     /// The file couldn't be opened yet: the next statement tries again.
     later: ?Later = null,
+    /// Its number in this process
+    serial: u64,
     opened: Opened = .{ .wal = false },
     /// Counts the statements that may have changed roles or permissions.
     access: u64 = 0,
@@ -533,7 +537,7 @@ pub const Connection = struct {
     /// A connection to a file that is opened when the first statement needs it, and again at the next one when that
     /// failed: an app can start while its database is away.
     pub fn openLater(allocator: std.mem.Allocator, path: []const u8, wal: bool) !Connection {
-        return .{ .allocator = allocator, .dsn = try allocator.dupe(u8, path), .dialect = .sqlite, .later = .{ .wal = wal } };
+        return .{ .allocator = allocator, .dsn = try allocator.dupe(u8, path), .dialect = .sqlite, .later = .{ .wal = wal }, .serial = serials.fetchAdd(1, .monotonic) + 1 };
     }
 
     /// Has `f` called once the file is open, before any statement but its own runs. When it fails, the file is closed and
@@ -896,7 +900,7 @@ pub const Connection = struct {
     /// What the database said about the last statement of this thread that failed, or "". It is there until the next one
     /// that fails; a ROLLBACK that fails after it doesn't count.
     pub fn lastError(self: *const Connection) []const u8 {
-        return if (failure.of == self) failure.said() else "";
+        return if (failure.of == self.serial) failure.said() else "";
     }
 
     /// Runs one statement and returns the number of rows it changed.
@@ -1073,7 +1077,7 @@ pub const Connection = struct {
         // SQLite may have ended the transaction itself (a full disk, a trigger with RAISE(ROLLBACK)), and then refuses to
         // do it again: what is worth knowing is the statement that failed before
         const cause = failure;
-        errdefer if (cause.of == self and cause.tx == self.tx_count and cause.len > 0) {
+        errdefer if (cause.of == self.serial and cause.tx == self.tx_count and cause.len > 0) {
             failure = cause;
         };
         self.tx_depth -= 1;
@@ -3163,6 +3167,11 @@ test "why a statement failed: of the thread that ran it, and not what a ROLLBACK
     (try std.Thread.spawn(.{}, Other.f, .{ &conn, &ok })).join();
     try T.expect(ok);
     try T.expectEqualStrings("no such column: nope", conn.lastError());
+    // The next connection, at the same address, didn't fail
+    conn.deinit();
+    conn = try Connection.openSqlite(std.heap.smp_allocator, ":memory:", false);
+    try T.expectEqualStrings("", conn.lastError());
+    try conn.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT UNIQUE NOT NULL)");
 
     // SQLite ends the transaction by itself, and its answer to ROLLBACK is "no transaction is active"
     try conn.begin(true);
