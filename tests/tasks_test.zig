@@ -150,6 +150,13 @@ const Works = struct {
         _ = try self.p.until("/", 200, "works");
     }
 
+    /// What there is to know when a command did something else than it should have.
+    fn tell(self: *Works, said: *const Place.Said, ms: i64) void {
+        std.debug.print("after {d} ms it ended with {?d} and said:\n{s}\nthe notes:\n{s}\n", .{ ms, said.code, said.text, self.p.read("works/notes.txt") catch "none" });
+        const rows = self.p.api("studio", "db/query", .{ .sql = "SELECT name, last_slot, locked_until, owner, strftime('%s', 'now') AS now FROM _lyn_schedule" }) catch return;
+        std.debug.print("the locks: {f}\n", .{std.json.fmt(rows, .{})});
+    }
+
     /// The subjects of the mails in Studio's list, newest first.
     fn mails(self: *Works) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
@@ -249,7 +256,9 @@ test "Run now and mail of an app that runs: its processes, a scheduler and a wor
         try w.expectRun(name, "skipped", "Not run: it is still running");
         try T.expect(at(try w.task(name), "running").bool);
         if (std.mem.eql(u8, name, "busy")) {
+            const from = std.Io.Clock.awake.now(io);
             const said = try p.lynz(&.{ "schedule:run", "works", "busy" });
+            errdefer w.tell(&said, from.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds());
             try T.expectEqual(@as(?u8, 1), said.code);
             try T.expectEqualStrings("busy is still running.\n", said.text);
         }

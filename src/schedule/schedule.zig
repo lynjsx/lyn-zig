@@ -730,6 +730,9 @@ test "tasks of one name are two tasks, also with a database" {
     sched.finish(io);
     try T.expectEqual(@as(usize, 0), try sched.tick(io, 6000));
     try T.expect(runs[0] == 1 and runs[1] == 1);
+    // The first has the row that every version of Lyn knows it by
+    try T.expectEqual(1, try conn.execute("UPDATE \"_lyn_schedule\" SET owner = '' WHERE name = 'clean-up'", &.{}));
+    try T.expectEqual(1, try conn.execute("UPDATE \"_lyn_schedule\" SET owner = '' WHERE name = 'clean-up' || char(10) || '2'", &.{}));
     // One that runs doesn't lock the other
     const owner = try Scheduler.newOwner(io);
     try T.expect(try sched.lockTask(sched.tasks.items[1], &owner, null, 6060));
