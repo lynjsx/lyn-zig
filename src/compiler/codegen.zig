@@ -4300,6 +4300,29 @@ test "a control character in a source is Zig's to refuse, on its line, and stops
     }
 }
 
+test "long markup takes no more time than its length" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const line = "    <p>one of very many lines like it</p>\n";
+    const lines = 20_000;
+    const src = try a.alloc(u8, line.len * lines);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..lines) |i| {
+        @memcpy(src[i * line.len ..][0..line.len], line);
+        try text.print(a, "\x01{d}\x01.{{}}, ", .{i * line.len + 4});
+    }
+    var p: Project = .{ .arena = a, .files = &.{} };
+    var fg: FileGen = .{ .p = &p, .file = 0, .src = src };
+    const clock = std.Io.Clock.awake;
+    const before = clock.now(std.testing.io);
+    try fg.replaceSite(.{ .start = 0, .end = src.len, .el = undefined }, text.items, null);
+    try std.testing.expect(@divTrunc(clock.now(std.testing.io).nanoseconds - before.nanoseconds, std.time.ns_per_ms) < 3000);
+    const out = fg.edits.items[0].text;
+    try std.testing.expectEqual(lines, std.mem.count(u8, out, ".{}, \n"));
+    try std.testing.expectEqual(lines, std.mem.count(u8, out, "\n"));
+}
+
 test "what the browser can't do is an error with its line, never code that does something else (DC-04, DC-05, DC-13)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
