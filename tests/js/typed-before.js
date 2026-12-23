@@ -235,6 +235,30 @@ const cases = {
     assert.deepStrictEqual(BOTH.map((block) => p.$(block + '-file').value), ['C:\\fakepath\\a.txt', 'C:\\fakepath\\a.txt']);
     return p;
   },
+
+  // (This port's own.) Texts and values next to each other, before a field: what follows them stays, and each of them
+  // changes on its own
+  async mixedText() {
+    let bold, input;
+    const p = await open(($) => {
+      [bold, input] = [$('bold'), $('mixed-in')];
+      input.value = 'typed';
+      input.focus();
+    });
+    const text = () => p.$('mixed').textContent;
+    const focused = () => p.win.document.activeElement === input;
+    assert.ok(p.$('bold') === bold && p.$('mixed-in') === input, 'the server\'s elements');
+    assert.deepStrictEqual([text(), input.value, focused()], ['b 0 of 5!', 'typed', true]);
+    Object.assign(p.S, { n: 12, num: 6 });
+    await p.settle();
+    assert.ok(p.$('bold') === bold && p.$('mixed-in') === input, 'and still');
+    assert.deepStrictEqual([text(), focused()], ['b 12 of 6!', true]);
+    // A text where there was none (what follows null is matched by its new position, and may be built again)
+    Object.assign(p.S, { none: '-', empty: '+' });
+    await p.settle();
+    assert.deepStrictEqual([text(), p.$('mixed-in').value], ['+-b 12 of 6!-', 'saved']);
+    return p;
+  },
 };
 
 cases[name]().then((p) => {

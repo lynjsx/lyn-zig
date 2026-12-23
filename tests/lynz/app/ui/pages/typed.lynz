@@ -13,6 +13,7 @@ pub fn Typed() lyn.Node {
     var num = lyn.state(5);
     var day = lyn.state("2026-01-02");
     var none = lyn.state(@as(?[]const u8, null));
+    var empty = lyn.state("");
     var no = lyn.state(false);
     var zero = lyn.state(0);
     var yes = lyn.state(true);
@@ -67,6 +68,7 @@ pub fn Typed() lyn.Node {
                 <input id="copy-c" type="radio" name="copy" value="c" checked={std.mem.eql(u8, pick, "c")} />
                 <input id="both-copy" type="radio" name="both" checked={std.mem.eql(u8, pick, "a")} />
             </u> else null}</section> else null}</div>
+            <div>{if (open) <p id="mixed">{empty}{none}<b id="bold">b</b> {n} of {num}!{none}<input id="mixed-in" value={text} /></p> else null}</div>
             <ul>{lyn.map(rows, (r) => <li key={r.id}><b>{n}</b>{if (r.n > 0) <u><input id={r.id} type="radio" name="row" checked={r.n == zero + 1} /></u> else null}</li>)}</ul>
         </form>
     );

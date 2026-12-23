@@ -182,11 +182,24 @@ const scenarios = {
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 
-  /** Live values start with what the server rendered (DC-15) */
+  /** Live values start with what the server rendered (DC-15). The page then asks for the events from the beginning, so
+   * one that came while the server was still making the page is told */
   async live() {
     const p = open('/live');
     assert.strictEqual(p.text('[id="status"]'), 'Idle');
     assert.strictEqual(p.text('[id="stock"]'), '7');
+    const since = [];
+    global.fetch = async (u) => {
+      const url = new URL(String(u), 'http://localhost');
+      if (url.pathname !== '/_lyn/live') return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{"ok":true,"result":8}' };
+      since.push(url.searchParams.get('since'));
+      const event = { id: 4, channel: 'stock', event: 'change', payload: null };
+      return { ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ cursor: 4, events: since.length === 1 ? [event] : [] }) };
+    };
+    await window.__lyn.live.refresh();
+    for (let i = 0; i < 50 && p.text('[id="stock"]') !== '8'; i++) await p.settle(20);
+    assert.strictEqual(p.text('[id="stock"]'), '8', 'the value is asked for again');
+    assert.strictEqual(since[0], '0');
     assert.strictEqual(p.errors.length, 0, JSON.stringify(p.errors));
   },
 

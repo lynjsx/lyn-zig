@@ -288,7 +288,7 @@ test "what a visitor typed or chose before the page's scripts ran stays, when th
     try env.put("NODE_PATH", modules);
     for ([_][]const u8{ "fake", "jsdom" }) |dom| {
         if (!jsdom and std.mem.eql(u8, dom, "jsdom")) continue;
-        for ([_][]const u8{ "inputs", "untouched", "typed", "reported", "chosen", "anotherState", "anotherChoice", "chosenFile" }) |case| {
+        for ([_][]const u8{ "inputs", "untouched", "typed", "reported", "chosen", "anotherState", "anotherChoice", "chosenFile", "mixedText" }) |case| {
             const run = std.process.run(a, io, .{ .argv = &.{ "node", "typed-before.js", "page.html", case, dom }, .cwd = .{ .dir = tmp.dir }, .environ_map = &env }) catch |err| switch (err) {
                 error.FileNotFound => return error.SkipZigTest, // no node
                 else => return err,
