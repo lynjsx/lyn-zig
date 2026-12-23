@@ -860,6 +860,8 @@ pub const QueryBuilder = struct {
     conn: *Connection,
     table_name: []const u8,
     select_cols: []const u8 = "*",
+    /// The column that has to be null in every row, whatever `where` and `orWhere` say: a model's `deleted_at`
+    always_null: ?[]const u8 = null,
     wheres: std.ArrayList(WhereClause) = .empty,
     joins: std.ArrayList(JoinClause) = .empty,
     group_cols: []const []const u8 = &.{},
@@ -1351,8 +1353,17 @@ pub const QueryBuilder = struct {
     }
 
     fn appendWhereSql(self: *const QueryBuilder, allocator: std.mem.Allocator, sql: *std.ArrayList(u8), args: *std.ArrayList(Value)) !void {
-        if (self.wheres.items.len == 0) return;
+        if (self.wheres.items.len == 0 and self.always_null == null) return;
         try sql.appendSlice(allocator, " WHERE ");
+        // (in brackets, or an `orWhere` would be beside what always holds)
+        const brackets = self.always_null != null and self.wheres.items.len > 1;
+        if (self.always_null) |col| {
+            const qcol = try self.quoteCol(allocator, col);
+            defer allocator.free(qcol);
+            try sql.print(allocator, "{s} IS NULL", .{qcol});
+            if (self.wheres.items.len > 0) try sql.appendSlice(allocator, " AND ");
+        }
+        if (brackets) try sql.append(allocator, '(');
         for (self.wheres.items, 0..) |w, idx| {
             if (idx > 0) try sql.appendSlice(allocator, if (w.is_or) " OR " else " AND ");
             if (w.list) |vals| if (vals.len == 0) {
@@ -1382,6 +1393,7 @@ pub const QueryBuilder = struct {
                 try sql.append(allocator, ')');
             }
         }
+        if (brackets) try sql.append(allocator, ')');
     }
 };
 
@@ -1882,11 +1894,10 @@ pub const ModelRepo = struct {
         return out;
     }
 
-    /// A query over the rows that aren't soft deleted; `get` it with the repo's `fetch` to keep `hidden` out of JSON.
+    /// A query over the rows that aren't soft deleted, whatever `orWhere` says; `get` it with the repo's `fetch` to keep `hidden` out of JSON.
     pub fn query(self: *const ModelRepo) !QueryBuilder {
         var qb = (try self.connection()).table(self.table_name);
-        errdefer qb.deinit();
-        if (self.soft_deletes) _ = try qb.whereNull("deleted_at");
+        if (self.soft_deletes) qb.always_null = "deleted_at";
         return qb;
     }
 
@@ -2359,7 +2370,37 @@ test "joins, whereIn, groups, pluck, pages and rows as structs" {
     try std.testing.expectEqual(@as(?f64, 7), try inc.max("stars"));
 }
 
+test "soft-deleted rows stay away from every query of a model, also after orWhere" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var conn = try Connection.openSqlite(a, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE cups (id INTEGER PRIMARY KEY, a INT, b INT, deleted_at TEXT);" ++
+        "INSERT INTO cups VALUES (1, 1, 0, NULL), (2, 0, 2, NULL), (3, 0, 2, 'x'), (4, 1, 0, 'x'), (5, 9, 9, NULL);");
+    const cups = ModelRepo{ .conn = &conn, .table_name = "cups", .soft_deletes = true };
+    var all = try cups.query();
+    defer all.deinit();
+    try std.testing.expectEqual(@as(i64, 3), try all.count());
+    var first = try cups.query();
+    defer first.deinit();
+    _ = try first.orWhere("b", "=", .{ .int = 2 });
+    try std.testing.expectEqual(@as(i64, 1), try first.count());
+    var q = try cups.query();
+    defer q.deinit();
+    _ = try (try q.where("a", .{ .int = 1 })).orWhere("b", "=", .{ .int = 2 });
+    const ids = try q.orderBy("id", "ASC").pluck(i64, a, "id");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 2 }, ids);
+    try std.testing.expectEqual(@as(i64, 2), try q.increment("a", 0));
+    try std.testing.expectEqual(@as(i64, 2), try q.update(&.{"b"}, &.{.{ .int = 2 }}));
+    try std.testing.expectEqual(@as(i64, 2), try q.delete());
+    var left = conn.table("cups");
+    defer left.deinit();
+    try std.testing.expectEqual(@as(i64, 3), try left.count());
+}
+
 test "update, delete and increment refuse what they would leave out of the SQL" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var conn = try Connection.openSqlite(a, ":memory:", false);
     defer conn.deinit();
