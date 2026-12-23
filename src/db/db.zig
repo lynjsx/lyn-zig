@@ -2557,8 +2557,10 @@ test "a rollback that fails changes nothing, and a migration without a way down 
 
     // Nothing is named when it didn't get as far as one of them
     try conn.exec("DROP TABLE _lyn_migrations; PRAGMA query_only = 1");
+    part.failed = "an earlier one";
     try std.testing.expectError(error.SqlExecFailed, part.migrate());
     try std.testing.expect(part.failed == null);
+    part.failed = "an earlier one";
     try std.testing.expectError(error.SqlExecFailed, part.rollback(1));
     try std.testing.expect(part.failed == null);
 }

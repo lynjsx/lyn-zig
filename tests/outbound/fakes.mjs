@@ -166,6 +166,12 @@ try {
         else if (cmd === 'SET') { store.set(key, a[1]); assert.equal(a[2], 'EX'); sock.write('+OK\r\n'); }
         else if (cmd === 'GET') { const v = store.get(key); sock.write(v === undefined ? '$-1\r\n' : `$${v.length}\r\n${v}\r\n`, 'latin1'); }
         else if (cmd === 'DEL') sock.write(`:${store.delete(key) ? 1 : 0}\r\n`);
+        else if (cmd === 'EVAL' && a[1] === '0') { // the cache's own script: SCAN with a pattern, and DEL of what it finds
+          assert.match(a[0], /'SCAN', n, 'MATCH', ARGV\[1\].*'DEL', k/);
+          const like = new RegExp('^' + a[2].replace(/\\?[^]/g, (c) => c === '*' ? '[^]*' : c === '?' ? '[^]' : (c.length > 1 ? c[1] : c).replace(/[^\w]/, '\\$&')) + '$');
+          for (const k of [...store.keys()]) if (k.startsWith(String(db)) && like.test(k.slice(String(db).length))) store.delete(k);
+          sock.write(':1\r\n');
+        }
         else if (cmd === 'INCRBY' || cmd === 'EVAL') { const [k, by] = cmd === 'EVAL' ? [db + a[2], a[3]] : [key, a[1]]; const v = +(store.get(k) ?? 0) + +by; store.set(k, String(v)); sock.write(`:${v}\r\n`); }
         else sock.write('-ERR unknown\r\n');
       }
