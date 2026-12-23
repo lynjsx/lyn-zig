@@ -346,7 +346,7 @@ test "print an admin password hash" {
 5. Every `//lyn:auth <ability>` and `//lyn:permission` has a guard registered with `app.rpc.setGuard(...)`, or those routes and RPCs are denied (see [Auth & Middleware](auth-and-middleware.md)).
 6. `ContextRegistry.strict_mode = true` if you export shared context values.
 7. Built with `-Doptimize=ReleaseSafe`.
-8. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing).
+8. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing). To restore one, stop the server and remove the old `-wal` and `-shm` files beside the database before you put the backup there.
 9. Read the repository's `SECURITY.md` to learn how to report a vulnerability privately.
 
 ---
@@ -494,6 +494,7 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **`LYNZ011` finds more**: guards that only look like one (`//lyn-auth admin`, `// @lyn:auth`), a `type=`, `order=` or `danger=` of `//lyn:admin` with a wrong value, a method that doesn't exist, `//lyn:ratelimit` without numbers and `//lyn:service` without a name. | Run `lynz check` and follow the messages. |
 | **`make:crud` for a table that is there** leaves out columns that hold secrets (`password_hash`, `remember_token`, `api_key`) or rights (`role`, `is_admin`, `permissions`), and a field that is empty stays `NULL`. A comment in the page names what is left out. Name columns to have them on the page: `lynz make:crud users name email role`. | Make pages of Studio's or `make:crud`'s again (`--force`) if they show a table with such columns. |
 | **Pages of `make:crud` keep whole numbers and ids as texts** (`"id":"7"`). A browser rounds those past 9007199254740991, and the page changed another row. A text that nobody touched keeps its spaces, and a row that the database leaves out isn't told as saved or deleted. | Pages that are there go on as they are. Make them again (`--force`) if a table has such numbers. |
+| **`<meta name="lyn-permissions">` is only on pages whose browser code asks**: with `isAllowed`, or a `permission` in markup that the browser renders again. It was on every page of an app with permissions. | Nothing, unless a script of your own reads it. |
 | **`lyn.uikit.addComponent`, `installBundle` and `exportBundle` are gone.** | Use `lynz ui:add`, `ui:install` and `ui:export`. |
 | **`lynz build --out` takes a full path** as it is. It was put below the project's folder. | Nothing. |
 | **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |

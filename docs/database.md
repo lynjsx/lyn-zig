@@ -109,7 +109,7 @@ defer conn.deinit();
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA journal_mode = WAL;` and `PRAGMA synchronous = NORMAL;` (whenever `wal == true` and path is not `":memory:"`).
 
-To put another file in the place of the database while the app runs, copy it beside the old one and then rename it (`cp backup.sqlite database/new.sqlite && mv database/new.sqlite database/app.sqlite`): each process opens the new file at its next use, makes Lyn's own tables there if they are missing, and saves the roles again that the app's setup made after `useUsers` (as at a start). A copy straight over the file (`cp backup.sqlite database/app.sqlite`) changes it under the app's hands: stop the app for that.
+To put another file in the place of the database while the app runs, copy it beside the old one and then rename it (`cp backup.sqlite database/new.sqlite && mv database/new.sqlite database/app.sqlite`): each process opens the new file at its next use, makes Lyn's own tables there if they are missing, and saves the roles again that the app's setup made after `useUsers` (as at a start). A copy straight over the file (`cp backup.sqlite database/app.sqlite`) changes it under the app's hands: stop the app for that. To restore a backup with the app stopped, first remove the old `database/app.sqlite-wal` and `database/app.sqlite-shm`: SQLite would take them for the restored file's.
 
 > Building freestanding without C/SQLite? Pass `zig build -Dsqlite=false`. Calling `openSqlite` in that mode returns `error.SqliteDisabled` cleanly.
 

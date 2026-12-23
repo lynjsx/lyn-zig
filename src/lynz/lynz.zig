@@ -644,7 +644,7 @@ pub const PageSetup = struct {
     /// What `lyn.context` starts with
     contexts: ?*const context_mod.ContextRegistry = null,
     csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
-    /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser
+    /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser: asked for when the page's browser code does
     grants_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 = null,
     /// Where a component that fails is told, for a page that isn't one without it (null: it is logged)
     failure: ?*Failure = null,
@@ -703,7 +703,6 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
     pg.spa = setup.spa;
     pg.status = status;
     if (setup.csp_nonce_for) |f| pg.csp_nonce = f(req);
-    if (setup.grants_for) |f| pg.permissions_json = f(setup.setup_ctx, req);
     if (layouts.len > 0) pg.layout_name = names.items;
     if (setup.stylesheet_href) |href| {
         const link = try std.fmt.allocPrint(a, "<link rel=\"stylesheet\" href=\"{s}\">", .{href});
@@ -717,6 +716,10 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
         }
         for (d.helpers) |h| try pg.useHelper(h);
     }
+    // Only for browser code that asks: finding out takes the database, which other pages may not need
+    if (setup.grants_for) |f| for (pg.used_helpers.items) |h| {
+        if (std.mem.eql(u8, h, "isAllowed")) pg.permissions_json = f(setup.setup_ctx, req);
+    };
     const doc = try pg.renderDocument(a, html);
     return Response.htmlOwned(a, status, doc);
 }

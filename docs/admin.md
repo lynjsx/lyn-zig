@@ -275,7 +275,7 @@ pub fn setupRbac(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !lyn.pe
 ### On the page and on the server
 
 - An element or component with a `permission` that the visitor doesn't have isn't in the HTML at all, and the attribute itself is never sent.
-- `<meta name="lyn-permissions" content="[...]">` has what this visitor may do, for `isAllowed` in browser code. In a hand-written app, `pg.permissions_json = try perms.effectivePermissionsJson(allocator, req.user_id);` writes it.
+- `<meta name="lyn-permissions" content="[...]">` has what this visitor may do, for `isAllowed` in browser code (and a `permission` in markup that the browser renders again). Only the pages with such code carry it: the others don't look for it. In a hand-written app, `pg.permissions_json = try perms.effectivePermissionsJson(allocator, req.user_id);` writes it.
 - Changing that list in the browser shows a button, and no more: the server function or endpoint asks again, and answers `403`.
 
 ### Access Control

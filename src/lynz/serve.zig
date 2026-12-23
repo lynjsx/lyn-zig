@@ -823,8 +823,11 @@ pub const Host = struct {
         app.hot = self.hot;
         app.debug = !self.production;
         app.production = self.production;
-        app.on_request = studio_mod.Profiler.recordHook;
-        app.on_request_ctx = &self.profiler;
+        // Studio lists the requests, and there is no Studio in production: nothing is kept of them there
+        if (!self.production) {
+            app.on_request = studio_mod.Profiler.recordHook;
+            app.on_request_ctx = &self.profiler;
+        }
 
         if (running.setting("LYN_CA_FILE")) |p| if (outbound.extra_ca_file == null or !std.mem.eql(u8, outbound.extra_ca_file.?, p)) {
             outbound.extra_ca_file = try std.heap.smp_allocator.dupe(u8, p);
