@@ -334,8 +334,9 @@ test "a new project, served: its tools for this computer only, the documentation
     try p.write(name ++ "/database/migrations/900_crew.sql", "CREATE TABLE crew (id INTEGER PRIMARY KEY, name TEXT, email TEXT NOT NULL, password_hash TEXT NOT NULL, remember_token TEXT, role TEXT NOT NULL DEFAULT 'member', is_admin INTEGER, age INTEGER, height REAL, fit BOOLEAN, note TEXT, nights INTEGER NOT NULL DEFAULT 0);\nINSERT INTO crew (name, email, password_hash, remember_token) VALUES ('Cy', 'cy@example.com', 'pbkdf2_THEHASH', 'REMEMBERME');\n");
     _ = try p.api("studio", "ui/crud", .{ .model = "crew" });
     // A table with the name of a word of SQL, numbers that a browser rounds, and rules of its own
-    try p.write(name ++ "/database/migrations/901_group.sql", "CREATE TABLE \"group\" (id INTEGER PRIMARY KEY, title TEXT NOT NULL, \"order\" INTEGER, code VARCHAR(400), any);\nINSERT INTO \"group\" VALUES (9007199254740993, '  as it was ', 9007199254740995, NULL, 5), (9007199254740992, 'its neighbour', 1, '', NULL), (1, 'stays', 2, NULL, NULL);\nUPDATE \"group\" SET code = printf('%.300c', 'x') WHERE id = 1;\nCREATE TRIGGER no_insert BEFORE INSERT ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_update BEFORE UPDATE ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_delete BEFORE DELETE ON \"group\" WHEN OLD.id = 1 BEGIN SELECT RAISE(IGNORE); END;\n");
+    try p.write(name ++ "/database/migrations/901_group.sql", "CREATE TABLE \"big things\" (id INTEGER PRIMARY KEY, first_name TEXT);\nINSERT INTO \"big things\" VALUES (7, 'one');\nCREATE TABLE \"group\" (id INTEGER PRIMARY KEY, title TEXT NOT NULL, \"order\" INTEGER, code VARCHAR(400), any);\nINSERT INTO \"group\" VALUES (9007199254740993, '  as it was ', 9007199254740995, NULL, 5), (9007199254740992, 'its neighbour', 1, '', NULL), (1, 'stays', 2, NULL, NULL);\nUPDATE \"group\" SET code = printf('%.300c', 'x') WHERE id = 1;\nCREATE TRIGGER no_insert BEFORE INSERT ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_update BEFORE UPDATE ON \"group\" WHEN NEW.title = 'no' BEGIN SELECT RAISE(IGNORE); END;\nCREATE TRIGGER no_delete BEFORE DELETE ON \"group\" WHEN OLD.id = 1 BEGIN SELECT RAISE(IGNORE); END;\n");
     _ = try p.api("studio", "ui/crud", .{ .model = "group" });
+    _ = try p.api("studio", "ui/crud", .{ .model = "big things" });
     try p.write(name ++ "/ui/pages/kit.lzig",
         \\const lyn = @import("lyn");
         \\pub fn Kit() lyn.Node {
@@ -392,10 +393,20 @@ test "a new project, served: its tools for this computer only, the documentation
         }
         try T.expect(holds(try rpc(&p, "{\"fn\":\"deleteGroup\",\"args\":[\"1\"]}"), "doesn't let it go"));
         try T.expect(holds(try rpc(&p, "{\"fn\":\"deleteGroup\",\"args\":[\"9007199254740992\"]}"), "\"problem\":\"\""));
+        // Once more: nothing was deleted, and the row beside it is still there
+        const gone = try rpc(&p, "{\"fn\":\"deleteGroup\",\"args\":[\"9007199254740992\"]}");
+        try T.expect(holds(gone, "isn't there any more") and holds(gone, "\"id\":\"9007199254740993\""));
         var conn = try lyn.db.Connection.openSqlite(T.allocator, try std.fs.path.join(al, &.{ p.dir, name, "database/app.sqlite" }), false);
         defer conn.deinit();
         const kept = try conn.query(al, "SELECT group_concat(id || ' ' || quote(title) || ' ' || \"order\" || ' ' || quote(iif(length(code) > 99, length(code), code)) || ' ' || quote(\"any\"), '; ' ORDER BY id) AS it FROM \"group\"", &.{});
         try T.expectEqualStrings("1 'stays' 3 300 NULL; 9007199254740993 '  as it was ' 9007199254740995 'typed' 5", kept.rows.items[0].getText("it").?);
+    }
+    {
+        // A name with a space in it, and the page written again while the app has it
+        try T.expect(holds((try p.until("/big_things", 200, name)).body, "\"id\":\"7\",\"first_name\":\"one\""));
+        const again = try p.api("studio", "ui/crud", .{ .model = "group", .force = true });
+        try T.expectEqualStrings("ui/pages/group.lynz", again.object.get("path").?.string);
+        try T.expect(holds((try p.until("/group", 200, name)).body, "\"id\":\"9007199254740993\""));
     }
     // A file with the other extension is watched too, and its new name is another address
     try p.tmp.dir.rename(name ++ "/ui/pages/kit.lzig", p.tmp.dir, name ++ "/ui/pages/shelf.lzig", io);

@@ -578,8 +578,8 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     const row_value = if (key.text) ".{ .text = id }" else ".{ .int = row }";
     try o.put("    }} else {{\n        const changed = db.execute(\"UPDATE {s} SET {s} WHERE {s} = ?\", &.{{ {s}, {s} }}) catch return wrong;\n        if (changed == 0) return .{{ .problem = \"Nothing was changed: it isn't there any more, or the database refuses it\" }};\n    }}\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, sets.text.items, id, changes.text.items, row_value, many });
     try o.put("//lyn:permission {s}.delete label=\"Delete {s}\" group=\"{s}\"\n{s}pub fn delete{s}(allocator: std.mem.Allocator, id: []const u8) !{s}Saved {{\n", .{ slug, title, title, auth, name, many });
-    if (!key.text) try o.put("    const row = wholeNumber(id) orelse return .{{ .problem = \"It isn't there any more\" }};\n", .{});
-    try o.put("    const db = try lyn.db.default();\n    const refused: {s}Saved = .{{ .problem = \"The database doesn't let it go: something else needs it\" }};\n    _ = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{{s}}}) catch return refused;\n    const still = try db.query(allocator, \"SELECT 1 FROM {s} WHERE {s} = ?\", &.{{{s}}});\n    if (still.rows.items.len > 0) return refused;\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ many, from, id, row_value, from, id, row_value, many });
+    if (!key.text) try o.put("    const row = wholeNumber(id) orelse return .{{ .problem = \"It isn't there any more\", .rows = try list{s}(allocator) }};\n", .{many});
+    try o.put("    const db = try lyn.db.default();\n    const deleted = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{{s}}}) catch 0;\n    const still = try db.query(allocator, \"SELECT 1 FROM {s} WHERE {s} = ?\", &.{{{s}}});\n    const problem = if (still.rows.items.len > 0) \"The database doesn't let it go: something else needs it\" else if (deleted == 0) \"It isn't there any more\" else \"\";\n    return .{{ .problem = problem, .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, id, row_value, from, id, row_value, many });
     // (Zig's own reading takes `1_0` and `0x10` too, which nobody types for a number)
     if (whole) {
         try o.put("fn wholeNumber(text: []const u8) ?i64 {{\n    const t = std.mem.trim(u8, text, \" \");\n    for (t) |c| if (!std.ascii.isDigit(c) and c != '-' and c != '+') return null;\n    return std.fmt.parseInt(i64, t, 10) catch null;\n}}\n\n", .{});
@@ -637,7 +637,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     for (fields) |f| if (f.kind == .bool) try o.put("<td>{{if (r.{s}) \"yes\" else \"no\"}}</td>", .{f.name}) else try o.put("<td>{{r.{s}}}</td>", .{f.name});
     try o.put("<td><button type=\"button\" onClick={{() => {{ editing = r.id; problem = \"\";", .{});
     for (fields) |f| if (f.kind != .float) try o.put(" new_{s} = r.{s};", .{ f.name, f.name }) else if (f.nullable) try o.put(" new_{s} = if (r.{s}) |n| \"\" ++ n else \"\";", .{ f.name, f.name }) else try o.put(" new_{s} = \"\" ++ r.{s};", .{ f.name, f.name });
-    try o.put(" }}}}>Edit</button> <button type=\"button\" onClick={{() => {{ const done = delete{s}(r.id); problem = done.problem; if (done.problem.len == 0) {{ rows = done.rows; }} }}}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
+    try o.put(" }}}}>Edit</button> <button type=\"button\" onClick={{() => {{ const done = delete{s}(r.id); problem = done.problem; rows = done.rows; }}}}>Delete</button></td></tr>)}}</tbody>\n            </table>\n        </main>\n    );\n}}\n", .{name});
     return o.text.items;
 }
 
