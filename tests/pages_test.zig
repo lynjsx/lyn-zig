@@ -36,18 +36,20 @@ const Header = [2][]const u8;
 const Answer = struct { status: u16, body: []const u8, cookie: []const u8 };
 
 /// An app in a folder of its own, asked as the two pages ask: what it answered is kept for them.
-const Site = struct {
+pub const Site = struct {
     arena: std.heap.ArenaAllocator,
     tmp: std.testing.TmpDir,
     dir: []const u8,
     spec: *const serve.Spec,
     github: lyn.ui_remote.FakeGitHub = .{ .pages = &github_pages },
     host: ?*serve.Host = null,
+    /// What it said when it started
+    said: []const u8 = "",
     cookie: []const u8 = "",
     studio: std.ArrayList(Header) = .empty,
     admin: std.ArrayList(Header) = .empty,
 
-    fn init(self: *Site, spec: *const serve.Spec, files: []const Header) !void {
+    pub fn init(self: *Site, spec: *const serve.Spec, files: []const Header) !void {
         self.* = .{ .arena = .init(T.allocator), .tmp = std.testing.tmpDir(.{}), .dir = "", .spec = spec };
         errdefer self.deinit();
         self.dir = try self.tmp.dir.realPathFileAlloc(io, ".", self.arena.allocator());
@@ -58,34 +60,35 @@ const Site = struct {
         try self.start();
     }
 
-    fn deinit(self: *Site) void {
+    pub fn deinit(self: *Site) void {
         self.stop();
         self.tmp.cleanup();
         self.arena.deinit();
     }
 
-    fn a(self: *Site) Allocator {
+    pub fn a(self: *Site) Allocator {
         return self.arena.allocator();
     }
 
-    fn write(self: *Site, path: []const u8, text: []const u8) !void {
+    pub fn write(self: *Site, path: []const u8, text: []const u8) !void {
         if (std.fs.path.dirname(path)) |d| try self.tmp.dir.createDirPath(io, d);
         try self.tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
     }
 
-    fn start(self: *Site) !void {
+    pub fn start(self: *Site) !void {
         var out: std.Io.Writer.Allocating = .init(self.a());
         errdefer std.debug.print("{s}\n", .{out.written()});
         self.host = try serve.Host.create(T.allocator, io, self.spec, .{ .dir = self.dir, .hot = true, .keep = true, .status_path = "tests/lynz/no-build.txt" }, &out.writer) orelse return error.AppDidNotStart;
+        self.said = out.written();
         self.github.attach(&self.host.?.stu.remote);
     }
 
-    fn stop(self: *Site) void {
+    pub fn stop(self: *Site) void {
         if (self.host) |h| h.destroy();
         self.host = null;
     }
 
-    fn ask(self: *Site, method: []const u8, path: []const u8, headers: []const Header, body: []const u8) !Answer {
+    pub fn ask(self: *Site, method: []const u8, path: []const u8, headers: []const Header, body: []const u8) !Answer {
         var arena: std.heap.ArenaAllocator = .init(T.allocator);
         defer arena.deinit();
         var req = try lyn.Request.init(arena.allocator(), method, path);
@@ -101,7 +104,7 @@ const Site = struct {
     }
 
     /// One action of an API: a GET, or a POST with `value`. The answer is what the contract says.
-    fn api(self: *Site, tool: []const u8, action: []const u8, value: anytype) !Answer {
+    pub fn api(self: *Site, tool: []const u8, action: []const u8, value: anytype) !Answer {
         const get = @TypeOf(value) == @TypeOf(null);
         const got = try self.ask(if (get) "GET" else "POST", try std.fmt.allocPrint(self.a(), "/_lyn/{s}/api/{s}", .{ tool, action }), &.{
             .{ "X-Lyn-Studio", "1" }, .{ "X-Lyn-Admin", "1" }, .{ "Sec-Fetch-Site", "same-origin" }, .{ "Content-Type", "application/json" },
@@ -119,7 +122,7 @@ const Site = struct {
         for (actions) |action| try to.append(self.a(), .{ action, (try self.api(tool, action, null)).body });
     }
 
-    fn field(self: *Site, answer: Answer, path: []const u8) !Value {
+    pub fn field(self: *Site, answer: Answer, path: []const u8) !Value {
         var v = try std.json.parseFromSliceLeaky(Value, self.a(), answer.body, .{});
         var it = std.mem.tokenizeScalar(u8, path, '.');
         while (it.next()) |key| v = if (std.fmt.parseInt(usize, key, 10)) |i| v.array.items[i] else |_| v.object.get(key).?;

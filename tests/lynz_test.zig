@@ -483,4 +483,5 @@ test "the dev server's tools answer the developer at this computer, not the visi
 
 test {
     _ = @import("pages_test.zig");
+    _ = @import("away_test.zig");
 }
