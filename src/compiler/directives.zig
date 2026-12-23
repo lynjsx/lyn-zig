@@ -665,3 +665,16 @@ test "a field of a form, and what is wrong with one" {
     }
     try T.expect(directiveProblem(looksLikeDirective("//lyn:field a input=email label='E-mail'").?) == null);
 }
+
+test "guards are shown as they are written" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const Guards = struct { auth_required: bool = true, auth_ability: ?[]const u8 = null, permission_key: ?[]const u8 = null, rate_limit_max: u32 = 0, rate_limit_decay: u32 = 0, middlewares: []const []const u8 = &.{}, service_name: ?[]const u8 = null };
+    for ([_]struct { Guards, []const u8 }{
+        .{ .{}, "//lyn:auth" },
+        .{ .{ .auth_ability = "admin" }, "//lyn:auth admin" },
+        .{ .{ .auth_required = false }, "" },
+        .{ .{ .auth_required = false, .permission_key = "a.b", .rate_limit_max = 5, .rate_limit_decay = 60, .middlewares = &.{ "A", "B" }, .service_name = "x" }, "//lyn:permission a.b|//lyn:ratelimit 5 60|//lyn:middleware A|//lyn:middleware B|//lyn:service x" },
+    }) |c| try T.expectEqualStrings(c[1], try std.mem.join(arena.allocator(), "|", try written(arena.allocator(), c[0])));
+}

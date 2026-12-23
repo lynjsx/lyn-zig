@@ -1230,6 +1230,7 @@ test "roles, groups and permissions: saved, shown, changed and taken away" {
     try T.expect(!(try delete(&b, "roles", "{\"id\":\"desk-script-caf\"}")).is("deleted"));
     // Its assignments went with it
     try T.expectEqual(@as(usize, 0), (try b.read("rbac/inspect?userId=7")).len("permissions"));
+    _ = try b.done("rbac/roles", .{ .name = "Long", .permissions = [_][]const u8{&@as([189]u8, @splat('a'))} });
 }
 
 test "a limited admin can't grant, change or hand out more than they hold (H-45)" {

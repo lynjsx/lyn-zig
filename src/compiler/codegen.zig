@@ -4427,3 +4427,31 @@ test "markup may be nested two hundred deep, with the brackets of its code; more
         }
     }
 }
+
+fn repeated(a: std.mem.Allocator, text: []const u8, n: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..n) |_| try out.appendSlice(a, text);
+    return out.items;
+}
+
+test "what counts as deep: elements in each other and code together, but no brackets in texts and comments" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const half = jsx.max_depth / 2;
+    const all: [jsx.max_depth]u8 = @splat('(');
+    const elements = try std.fmt.allocPrint(a, "{s}{{(<i>x</i>)}}{s}", .{ try repeated(a, "<p>", half), try repeated(a, "</p>", half) });
+    for ([_]struct { []const u8, usize }{
+        .{ elements, 0 },
+        .{ try std.fmt.allocPrint(a, "{s}{{{s}<i>x</i>{s}}}{s}", .{ try repeated(a, "<p>", half), try repeated(a, "(", half), try repeated(a, ")", half), try repeated(a, "</p>", half) }), 1 },
+        .{ "<p>{if (std.mem.eql(u8, \"" ++ all ++ "\\\"(\", \"\")) <i>x</i> else null}</p>", 0 },
+        .{ "<p>{if (true) // " ++ all ++ "\n <i>x</i> else null}</p>", 0 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const src = try std.fmt.allocPrint(a, "const lyn = @import(\"lyn\");\nconst std = @import(\"std\");\npub fn P() lyn.Node {{\n    return ({s});\n}}\n", .{c[0]});
+        var deep: usize = 0;
+        for ((try genOne(a, src)).diagnostics) |d| deep += @intFromBool(std.mem.eql(u8, d.message, jsx.too_deep));
+        try T.expectEqual(c[1], deep);
+    }
+}
