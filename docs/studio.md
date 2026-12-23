@@ -230,17 +230,22 @@ Then mount `app.mountStudio(lyn.studio.Studio.handleHttp, &stu);` on a stable ad
 
 ### `.lynz`-Mapped Dev Error Page
 
-For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup):
+What went wrong is for you alone: the error's name on a failed page and the errors of a build that failed are shown to a browser at `localhost` on the computer that runs the server, by the same rule as Studio. A visitor from elsewhere, a colleague on your network or somebody behind a tunnel, sees a plain `500` page that says where the developer finds the rest: the terminal always has it. In production nobody sees more than `Internal Server Error`.
+
+For custom error handlers during development, render a dark-themed diagnostic page showing the exact `.lynz` file and line number (the error name, file and message are HTML-escaped, so source snippets or request data in them can't inject markup). Ask `app.showsErrorsTo(req)` first: it is false in production and for everybody else.
 
 ```zig
-const err_html = try lyn.studio.renderDevErrorPage(
-    req.allocator,
-    "SqlStepFailed",
-    "ui/pages/tasks.lynz",
-    42,
-    "UNIQUE constraint failed: tasks.slug",
-);
-return lyn.Response.htmlOwned(req.allocator, 500, err_html);
+if (app.showsErrorsTo(req)) {
+    const err_html = try lyn.studio.renderDevErrorPage(
+        req.allocator,
+        "SqlStepFailed",
+        "ui/pages/tasks.lynz",
+        42,
+        "UNIQUE constraint failed: tasks.slug",
+    );
+    return lyn.Response.htmlOwned(req.allocator, 500, err_html);
+}
+return lyn.Response.text(req.allocator, 500, "Internal Server Error");
 ```
 
 ---

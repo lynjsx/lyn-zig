@@ -382,6 +382,17 @@ pub fn explain(err: anyerror) []const u8 {
     };
 }
 
+/// An error in a line of the log (`{f}`): its name, and what SQLite said.
+pub fn named(err: anyerror) std.fmt.Alt(anyerror, writeNamed) {
+    return .{ .data = err };
+}
+
+fn writeNamed(err: anyerror, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    try w.writeAll(@errorName(err));
+    const why = explain(err);
+    if (!std.mem.eql(u8, why, @errorName(err))) try w.print(": {s}", .{why});
+}
+
 /// Whether an error is one that a connection gives (`explain` has its text).
 pub fn isDatabaseError(err: anyerror) bool {
     return switch (err) {

@@ -14,6 +14,7 @@ const security = @import("security.zig");
 const node_mod = @import("../core/node.zig");
 const sync_mod = @import("../core/sync.zig");
 const trace_mod = @import("../core/trace.zig");
+const db_mod = @import("../db/db.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -162,6 +163,25 @@ pub const App = struct {
     /// Error names in 500 responses only in development (H-02).
     pub fn showErrorDetails(self: *const App) bool {
         return !self.production and (self.debug or self.hot);
+    }
+
+    /// Whether the answer to this visitor may say what went wrong: in development, to the developer at this computer.
+    /// Everybody else gets what production says. For an error page of your own, too.
+    pub fn showsErrorsTo(self: *const App, req: *const Request) bool {
+        return self.showErrorDetails() and security.mayReadErrors(req);
+    }
+
+    /// The answer when a handler returned an error that isn't the visitor's. What it was is always in the log.
+    pub fn failed(self: *const App, req: *const Request, err: anyerror) !Response {
+        const a = req.allocator;
+        if (!@import("builtin").is_test) std.log.err("{s} {s}: {f}", .{ req.method, security.logSafe(a, req.path), db_mod.named(err) });
+        if (self.showsErrorsTo(req)) {
+            const said = try std.fmt.allocPrint(a, "Internal Server Error: {s}", .{@errorName(err)});
+            defer a.free(said);
+            return Response.text(a, 500, said);
+        }
+        const on_page = self.showErrorDetails() and std.mem.indexOf(u8, req.header("accept") orelse "", "text/html") != null;
+        return Response.text(a, 500, if (on_page) "Internal Server Error\n\n" ++ security.where_errors_are else "Internal Server Error");
     }
 
     /// Body limit for a request path (H-06): RPC/JSON calls are small, endpoints/uploads larger.
@@ -382,7 +402,10 @@ pub const App = struct {
                 defer req.allocator.free(rl_key);
                 const check = try self.rate_limiter.hit(rl_key, route.rate_limit_max, route.rate_limit_decay, self.currentEpochSec());
                 if (!check.allowed) {
-                    var res = try Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too Many Requests\"}");
+                    var res = if (route.kind == .endpoint or req.isJsonRequest())
+                        try Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too Many Requests\"}")
+                    else
+                        try Response.text(req.allocator, 429, "Too Many Requests");
                     var buf: [32]u8 = undefined;
                     const retry = std.fmt.bufPrint(&buf, "{d}", .{check.retry_after_sec}) catch "60";
                     try res.setHeader("Retry-After", retry);
@@ -615,6 +638,93 @@ test "App fails closed without a guard, sends default security headers, honours 
     try std.testing.expectEqualStrings("203.0.113.9", req4.remote_ip);
     try std.testing.expect(req4.is_https);
     try std.testing.expect(!req4.isLoopback());
+}
+
+test "what went wrong is told to the developer at this computer, and to nobody else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    const Case = struct { told: bool, ip: []const u8 = "127.0.0.1", headers: []const [2][]const u8 = &.{} };
+    const at = [2][]const u8{ "Host", "localhost:8080" };
+    const cases = [_]Case{
+        .{ .told = true },
+        .{ .told = true, .ip = "::1", .headers = &.{ at, .{ "Sec-Fetch-Site", "same-origin" }, .{ "Origin", "http://localhost:8080" } } },
+        .{ .told = true, .headers = &.{ at, .{ "X-Forwarded-For", "127.0.0.1" } } },
+        // A link on another site, or a provider's way back: the site can't read the page that opens
+        .{ .told = true, .headers = &.{ at, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        // ...but its script could, where the app allows that (CORS)
+        .{ .told = false, .headers = &.{ at, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "cors" } } },
+        .{ .told = false, .headers = &.{ at, .{ "Origin", "https://other.example" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        .{ .told = false, .ip = "192.0.2.7" },
+        .{ .told = false, .ip = "192.0.2.7", .headers = &.{ at, .{ "X-Forwarded-For", "127.0.0.1" } } },
+        .{ .told = false, .ip = "" },
+        .{ .told = false, .headers = &.{ at, .{ "X-Forwarded-For", "192.0.2.7" } } },
+        .{ .told = false, .headers = &.{ at, .{ "X-Forwarded-For", "192.0.2.7" }, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        .{ .told = false, .headers = &.{.{ "Host", "rebound.example" }} },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for ([_][]const u8{ "text/html,application/xhtml+xml,*/*;q=0.8", "application/json", "" }) |wants| {
+            var req = try Request.init(a, "GET", "/print");
+            req.remote_ip = c.ip;
+            for (c.headers) |h| try req.addHeader(h[0], h[1]);
+            if (wants.len > 0) try req.addHeader("Accept", wants);
+            const plain = "Internal Server Error";
+            const elsewhere = if (std.mem.startsWith(u8, wants, "text/html")) plain ++ "\n\n" ++ security.where_errors_are else plain;
+            for ([_]struct { debug: bool, hot: bool, production: bool, says: []const u8 }{
+                .{ .debug = true, .hot = false, .production = false, .says = if (c.told) plain ++ ": NoPaper" else elsewhere },
+                .{ .debug = false, .hot = true, .production = false, .says = if (c.told) plain ++ ": NoPaper" else elsewhere },
+                .{ .debug = false, .hot = false, .production = false, .says = plain },
+                .{ .debug = true, .hot = true, .production = true, .says = plain },
+            }) |s| {
+                app.debug = s.debug;
+                app.hot = s.hot;
+                app.production = s.production;
+                const res = try app.failed(&req, error.NoPaper);
+                try std.testing.expectEqual(@as(u16, 500), res.status);
+                try std.testing.expectEqualStrings(s.says, res.body);
+            }
+        }
+    }
+    // The visitor whom a trusted proxy names isn't the one who connected
+    app.debug = true;
+    app.production = false;
+    app.trusted_proxies = &.{"192.0.2.1"};
+    try app.routes.addPage("/", "Index", homePage, null);
+    var req = try Request.init(a, "GET", "/");
+    req.remote_ip = "192.0.2.1";
+    try req.addHeader("X-Forwarded-For", "127.0.0.1");
+    _ = try app.handle(&req);
+    try std.testing.expectEqualStrings("127.0.0.1", req.remote_ip);
+    try std.testing.expect(!app.showsErrorsTo(&req));
+}
+
+test "too often: a page says so in words, an endpoint in JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/page", .kind = .page, .name = "Page", .handler = homePage, .rate_limit_max = 1, .rate_limit_decay = 60 });
+    try app.routes.add(.{ .method = "GET", .pattern = "/data", .kind = .endpoint, .name = "data", .handler = homePage, .rate_limit_max = 1, .rate_limit_decay = 60 });
+    const json = "{\"error\":\"Too Many Requests\"}";
+    for ([_]struct { []const u8, []const u8, u16, []const u8 }{
+        .{ "/page", "text/html", 200, "<h1>" },
+        .{ "/page", "text/html", 429, "Too Many Requests" },
+        .{ "/page", "application/json", 429, json },
+        .{ "/data", "text/html", 200, "<h1>" },
+        .{ "/data", "text/html", 429, json },
+    }) |c| {
+        var req = try Request.init(a, "GET", c[0]);
+        try req.addHeader("Accept", c[1]);
+        const res = try app.handle(&req);
+        try std.testing.expectEqual(c[2], res.status);
+        try std.testing.expect(std.mem.startsWith(u8, res.body, c[3]));
+        try std.testing.expectEqual(c[2] == 429, res.getHeader("Retry-After") != null);
+        if (c[2] == 429) try std.testing.expectEqual(c[3].len == json.len, std.mem.startsWith(u8, res.getHeader("Content-Type").?, "application/json"));
+    }
 }
 
 test "static paths refuse dotfiles and traversal (H-10)" {

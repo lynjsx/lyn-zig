@@ -198,6 +198,17 @@ pub fn isDevRequestAllowed(req: *const Request) bool {
     return devRequestRefusal(req) == null;
 }
 
+/// Whether a development server may tell this visitor what went wrong (an error's name and message, paths, source lines):
+/// only the developer, at this computer. A link on another site, or a sign-in that comes back from its provider, opens in
+/// the developer's own browser as well, and that site can't read the page.
+pub fn mayReadErrors(req: *const Request) bool {
+    const why = devRequestRefusal(req) orelse return true;
+    return why == .cross_site and req.header("origin") == null and std.ascii.eqlIgnoreCase(req.header("sec-fetch-mode") orelse "", "navigate");
+}
+
+/// What everybody else is told, on a page of a development server.
+pub const where_errors_are = "The developer finds what went wrong in the terminal of this server, or here at localhost in a browser on the same computer.";
+
 /// The 403 for a request that `devRequestRefusal` refuses: `{"error": what}`, and which header told, if one did.
 pub fn devRefusalResponse(req: *const Request, what: []const u8) !Response {
     return devRefusalResponseAs(req, .{}, what);

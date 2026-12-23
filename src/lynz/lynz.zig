@@ -11,6 +11,7 @@ const res_mod = @import("../http/response.zig");
 const runtime = @import("../runtime/embed.zig");
 const context_mod = @import("../core/context.zig");
 const queue_mod = @import("../queue/queue.zig");
+const mask = @import("../core/mask.zig");
 
 pub const serve = @import("serve.zig");
 pub const once = @import("once.zig");
@@ -649,7 +650,11 @@ pub fn renderPage(setup: *const PageSetup, app_title: []const u8, status: u16, r
 pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16, layouts: []const Layout, render: PageFn, req: *Request) !Response {
     const a = req.allocator;
     if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
-        return Response.htmlOwned(a, 500, try errorPage(a, text));
+        if (!security.mayReadErrors(req)) return Response.html(a, 500, "<!DOCTYPE html>\n<title>Error</title><h1>500 Internal Server Error</h1><p>" ++ security.where_errors_are ++ "</p>\n");
+        // (what an address or a setting in it has of a password isn't shown to anybody)
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        return Response.htmlOwned(a, 500, try errorPage(a, try mask.secrets(arena.allocator(), .ofApp(), text)));
     };
 
     var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts, .failure = setup.failure };
@@ -733,6 +738,32 @@ test "values in markup are shown as the browser shows them (DC-16)" {
     try std.testing.expectEqual(@as(i64, 0), s);
     const t: []const u8 = state("x");
     try std.testing.expectEqualStrings("x", t);
+}
+
+test "a build that failed is shown to the developer at this computer alone, without the passwords in it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Build = struct {
+        fn said(_: ?*anyopaque, _: std.mem.Allocator) ?[]const u8 {
+            return "ui/pages/index.lynz:3:5: error: no answer from postgres://app:S3cr/et@1@db.example/shop\n    const shop = <b>;\n";
+        }
+        fn page(_: *Request) anyerror!Node {
+            return node.text("the page");
+        }
+    };
+    const setup: PageSetup = .{ .error_text = Build.said, .hot = true };
+    for ([_]struct { []const u8, ?[]const u8, bool }{ .{ "127.0.0.1", null, true }, .{ "192.0.2.7", null, false }, .{ "127.0.0.1", "192.0.2.7", false } }) |c| {
+        var req = try Request.init(a, "GET", "/");
+        req.remote_ip = c[0];
+        if (c[1]) |ip| try req.addHeader("X-Forwarded-For", ip);
+        const res = try renderPage(&setup, "Shop", 200, Build.page, &req);
+        try std.testing.expectEqual(@as(u16, 500), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "S3cr") == null and std.mem.indexOf(u8, res.body, "et@1") == null);
+        for ([_][]const u8{ "Build failed", "ui/pages/index.lynz:3:5", "postgres://" ++ mask.text ++ "@db.example/shop", "const shop = &lt;b&gt;;", "/_lyn/hmr.js" }) |part|
+            try std.testing.expectEqual(c[2], std.mem.indexOf(u8, res.body, part) != null);
+        try std.testing.expectEqual(!c[2], std.mem.indexOf(u8, res.body, security.where_errors_are) != null);
+    }
 }
 
 test "an island is its root element marked, then its state, escaped for a script element" {

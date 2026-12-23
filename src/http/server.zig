@@ -303,15 +303,7 @@ pub const HttpServer = struct {
             var res = if (too_large)
                 (Response.jsonRaw(arena, 413, "{\"error\":\"Payload Too Large\"}") catch break)
             else
-                self.app.handle(&req) catch |err| blk: {
-                    // Error names only in development (H-02); production gets a generic body and the error is logged.
-                    if (!@import("builtin").is_test) std.log.err("{s} {s}: {s}", .{ req.method, security.logSafe(arena, req.path), @errorName(err) });
-                    const msg = if (self.app.showErrorDetails())
-                        std.fmt.allocPrint(arena, "Internal Server Error: {s}", .{@errorName(err)}) catch "Internal Server Error"
-                    else
-                        "Internal Server Error";
-                    break :blk Response.text(arena, 500, msg) catch break;
-                };
+                self.app.handle(&req) catch |err| (self.app.failed(&req, err) catch break);
             defer res.deinit();
 
             var extra_headers: std.ArrayList(std.http.Header) = .empty;
@@ -615,6 +607,72 @@ test "a connection without a known address is not served: it could pass for the 
         try std.testing.expectEqual(reset, peerAddress(stream) == null);
         srv.serveStream(stream);
         try std.testing.expectEqual(@as(usize, 1), asked);
+    }
+}
+
+test "what went wrong in the app or in a service of it is told to the developer, not to a tunnel's visitor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const rpc = @import("rpc.zig");
+    const Split = @import("../service/split.zig").Split;
+    const running = @import("../core/running.zig");
+    running.io = io;
+    defer running.io = null;
+    const F = struct {
+        fn breaks(_: ?*anyopaque, _: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc.RpcResult {
+            return error.NoPaper;
+        }
+        fn says(_: ?*anyopaque, _: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc.RpcResult {
+            return .{ .err = .{ .status = 500, .message = "Out of paper" } };
+        }
+        fn app(service: ?[]const u8) !App {
+            var out = App.init(a);
+            errdefer out.deinit();
+            out.debug = true;
+            out.io = io;
+            try out.rpc.register(.{ .name = "breaks", .handler = breaks, .service_name = service });
+            try out.rpc.register(.{ .name = "says", .handler = says, .service_name = service });
+            return out;
+        }
+    };
+    const key = "mesh-secret-0123456789abcdef0123456789";
+    var alone = try F.app(null);
+    defer alone.deinit();
+    var billing = try F.app("billing");
+    defer billing.deinit();
+    var of_billing = try Split.init(a, &billing, key);
+    defer of_billing.deinit();
+    try of_billing.attach("billing", null);
+    var service: TestServer = undefined;
+    const service_port = try service.start(&billing, .{ .port = 0 });
+    defer service.stop();
+    var main = try F.app("billing");
+    defer main.deinit();
+    var of_main = try Split.init(a, &main, key);
+    defer of_main.deinit();
+    var spec: [64]u8 = undefined;
+    try of_main.attach(null, try std.fmt.bufPrint(&spec, "billing=http://127.0.0.1:{d}", .{service_port}));
+
+    for ([_]*App{ &alone, &main }) |app| {
+        var ts: TestServer = undefined;
+        const port = try ts.start(app, .{ .port = 0 });
+        defer ts.stop();
+        for ([_]struct { []const u8, []const u8, []const u8 }{
+            .{ "breaks", "", "Internal Server Error: NoPaper" },
+            .{ "breaks", "X-Forwarded-For: 192.0.2.7\r\n", "Internal Server Error" },
+            // What the app says itself is for everybody
+            .{ "says", "", "{\"error\":\"Out of paper\"}" },
+            .{ "says", "X-Forwarded-For: 192.0.2.7\r\n", "{\"error\":\"Out of paper\"}" },
+        }) |c| {
+            var ask: [512]u8 = undefined;
+            var body: [64]u8 = undefined;
+            const call = try std.fmt.bufPrint(&body, "{{\"fn\":\"{s}\",\"args\":[]}}", .{c[0]});
+            var buf: [4096]u8 = undefined;
+            const got = try testRoundTrip(io, port, try std.fmt.bufPrint(&ask, "POST /_lyn/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lyn-Rpc: 1\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c[1], call.len, call }), &buf);
+            try std.testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500"));
+            const end = std.mem.indexOf(u8, got, "\r\n\r\n").?;
+            try std.testing.expectEqualStrings(c[2], got[end + 4 ..]);
+        }
     }
 }
 

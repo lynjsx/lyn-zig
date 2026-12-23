@@ -711,8 +711,8 @@ pub fn invoke(c: *Call) anyerror!Response {
     var res = run(c, it, args) catch |err| {
         if (err == error.OutOfMemory or err == error.Refused) return err;
         const status: u16 = if (err == error.InvalidArguments) 422 else 500;
-        if (!@import("builtin").is_test) std.log.err("admin: {s} failed: {s}", .{ it.id, @errorName(err) });
-        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (c.p.opts.production) "Internal Server Error" else try c.shown(db_mod.explain(err));
+        if (!@import("builtin").is_test) std.log.err("admin: {s} failed: {f}", .{ it.id, db_mod.named(err) });
+        const message = if (err == error.InvalidArguments) "Invalid arguments" else if (!c.p.showsErrorsTo(c.req)) "Internal Server Error" else try c.shown(db_mod.explain(err));
         return Response.jsonValue(c.req.allocator, status, .{ .ok = false, .status = status, .@"error" = message, .durationMs = msSince(start) });
     };
     defer res.deinit();

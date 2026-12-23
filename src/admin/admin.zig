@@ -233,6 +233,11 @@ pub const AdminPanel = struct {
         return !self.opts.production and !self.isConfiguredForProduction() and self.opts.allow_loopback_dev;
     }
 
+    /// Whether an answer may say what went wrong: in development, to the developer at this computer.
+    pub fn showsErrorsTo(self: *const AdminPanel, req: *const Request) bool {
+        return !self.opts.production and security.mayReadErrors(req);
+    }
+
     /// The developer, at this computer and at its own name, in an app that has no other way in.
     pub fn mayUseQuickLogin(self: *const AdminPanel, req: *const Request) bool {
         return self.devModeActive() and security.isDevRequestAllowed(req);
@@ -295,8 +300,8 @@ pub const AdminPanel = struct {
         var res = call.answer() catch |err| blk: {
             if (err == error.OutOfMemory) return err;
             if (err != error.Refused) {
-                if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {s}", .{ security.logSafe(a, req.method), security.logSafe(a, req.path), @errorName(err) });
-                if (!self.opts.production) refusal.message = db_mod.explain(err);
+                if (!@import("builtin").is_test) std.log.err("admin: {s} {s}: {f}", .{ security.logSafe(a, req.method), security.logSafe(a, req.path), db_mod.named(err) });
+                if (self.showsErrorsTo(req)) refusal.message = db_mod.explain(err);
             }
             var out = try Response.jsonValue(req.allocator, refusal.status, .{ .ok = false, .@"error" = try call.shown(refusal.message) });
             errdefer out.deinit();

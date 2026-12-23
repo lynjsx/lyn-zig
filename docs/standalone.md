@@ -230,7 +230,7 @@ What the server already does for you, before your handlers run:
 - Requests that two servers could read differently are refused and the connection is closed: both `Content-Length` and `Transfer-Encoding`, repeated or odd lengths, spaces before the `:` of a header (`400`), headers that are too large (`431`).
 - A connection that does not finish its headers in 30 seconds (`header_timeout_ms`), or its body or response in 30 seconds plus 1 second per 1,000 bytes (`transfer_timeout_ms`), is closed, so slow clients can't use up the 512 connections. At most 32 streaming connections (`max_streams`) are open at once.
 - JSON bodies may nest 128 levels and have 10,000 keys.
-- When a handler returns an error, the error name is written to the server log. The browser only sees `Internal Server Error` unless you are in development (`app.debug` or `app.hot`, and not `app.production`).
+- When a handler returns an error, the error's name is written to the server log, with what SQLite said when it is the database's. The browser only sees `Internal Server Error`. In development (`app.debug` or `app.hot`, and not `app.production`) you see the name too, in a browser at `localhost` on the computer that runs the server. Visitors from elsewhere, those of a tunnel or proxy included, don't: they see what production shows, and one sentence about where the developer finds the rest.
 
 ---
 
@@ -313,7 +313,7 @@ What changes in production mode:
 | `APP_KEY` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_KEY must be set to at least 32 random bytes in production` and exits with status `1`. |
 | Lyn Studio (`/_lyn/studio`) | On (local requests only) | Off, even if mounted |
 | HMR (`/_lyn/hmr`) | On (local requests only) | Off |
-| `500` responses | Include the Zig error name | Plain `Internal Server Error` (the error name goes to the log) |
+| `500` responses | Include the Zig error name, for local requests only | Plain `Internal Server Error` (the error name goes to the log) |
 | `//lyn:auth`, `//lyn:permission` | Local requests pass | Need a login to Lyn Admin, `401` otherwise |
 | `LYNZ011` (a guard that would not run) | Printed | The server does not start |
 | Lyn Admin (`/_lyn/admin`) | You, at this computer; with users, a click on an administrator's account | `403` that says why, until something says [who may come in](admin.md#step-3-who-can-open-it); cookie gets `Secure` |
@@ -471,6 +471,8 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **`Response.redirectExternal` refuses every control character**, not only CR, LF and NUL. | Nothing, for an address without them. |
 | **A value in quotes in a directive** may have `\"` and `\\` in it, for a quote and a backslash. They were shown as written before. | Nothing, unless a title counted on the backslash. |
 | **`Queue.countsOf` and `Queue.runAgain`** are `stats` and `retryFailed` with the database's error, where those answer `0`. | Use them where `0` and "can't tell" differ. |
+| **What went wrong is shown at this computer only.** In development, the error's name on a failed page, in the answer of a server function or an endpoint and in the Admin Console, and the page with the errors of a build that failed, are for local requests, as Studio is. Everybody else gets what production answers. Passwords in the text of a build's errors are hidden. | Open the app at `localhost`, or read the terminal. An error page of your own asks `app.showsErrorsTo(req)`. |
+| **A page over its `//lyn:ratelimit`** answers `429` in words. It was JSON before. Endpoints and requests that ask for JSON get JSON as before. | Nothing. |
 | **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
 
 ---

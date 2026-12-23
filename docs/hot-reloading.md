@@ -117,7 +117,7 @@ pub fn attachHmr(allocator: std.mem.Allocator, io: std.Io, app: *lyn.App) !lyn.h
 
 - Always run production builds with `pg.hot = false` / `app.hot = false` (never mount `HmrHub` in production). With `app.production = true` (what `LYN_ENV=production` does for `lynz serve`) the App never routes to `/_lyn/hmr`, even if a hub is mounted.
 - `/_lyn/hmr` and its SSE stream only answer local requests: a loopback peer, a loopback `Host` (`localhost`, `127.0.0.1`, `[::1]`), no header of a tunnel or proxy that names somebody elsewhere, and not cross-site. Anything else gets `403 {"error":"Lyn HMR is restricted to localhost in development mode"}`.
-- The compile-error overlay HTML-escapes the error text, so a source snippet in it can't inject markup.
+- The compile-error page and overlay are for local requests too: a visitor from elsewhere gets a plain `500` page without the errors. They HTML-escape the text, so a source snippet in it can't inject markup, and hide passwords in it (`postgres://••••••••@db.example`).
 - In production, browsers keep `/_lyn/*.js` for a year, but only under the address with the version of the runtime (`/_lyn/lyn.js?v=...`), which changes when an upgrade changes the runtime. Any other address is answered with `Cache-Control: no-cache`.
 
 ---

@@ -248,7 +248,7 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 ### What Reaches the Browser (Security)
 
 - Only the `lyn.Response` status, headers, and body you return leave the server.
-- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production (`app.production = true`, or `app.debug` and `app.hot` both off) returns a generic `"Internal Server Error"` text body instead of leaking internal Zig error names. The error name is written to the server log instead.
+- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production (`app.production = true`, or `app.debug` and `app.hot` both off) returns a generic `"Internal Server Error"` text body instead of leaking internal Zig error names. So does a development server for a visitor who isn't at its computer. The error name is written to the server log in every case.
 - Every response also carries the default security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`) unless your handler set its own.
 
 ---

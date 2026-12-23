@@ -559,9 +559,13 @@ test "a sign-in of the app's own, and a guard" {
     }.f });
     defer b.deinit();
     try T.expectEqual(@as(u16, 401), (try b.signIn("ada", "x")).status);
-    const away = try b.signIn("broken", "x");
-    try T.expectEqual(@as(u16, 500), away.status);
-    try T.expectEqualStrings("Internal Server Error", away.say());
+    for ([_]struct { bool, []const u8, []const u8 }{ .{ true, "127.0.0.1", "Internal Server Error" }, .{ false, "192.0.2.7", "Internal Server Error" }, .{ false, "127.0.0.1", "DirectoryIsAway" } }) |c| {
+        b.adm.opts.production = c[0];
+        const away = try b.send("/api/login", .{ .method = "POST", .ip = c[1], .body = "{\"username\":\"broken\",\"password\":\"x\"}" });
+        try T.expectEqual(@as(u16, 500), away.status);
+        try T.expectEqualStrings(c[2], away.say());
+    }
+    b.adm.opts.production = true;
     const in = try b.signIn("ada", "ldap");
     try T.expectEqual(@as(u16, 200), in.status);
     try T.expectEqualStrings("ada", in.str("user.name"));
@@ -992,9 +996,19 @@ test "calling a panel: arguments by name, the answer, and what the function refu
     try T.expectEqual(@as(u16, 404), (try call(&b, "endpoint:GET:/api/admin/hidden", empty)).status);
     for ([_][]const u8{ "", "[]", "{", "{}", "{\"id\":\"\"}", "{\"id\":\" \"}", "{\"id\":null}" }) |body| try T.expectEqual(@as(u16, 400), try b.status("/api/invoke", .{ .method = "POST", .body = body }));
     for ([_][]const u8{ "{\"id\":[]}", "{\"id\":\"registered:cache\",\"args\":\"x\"}", "{\"id\":\"registered:cache\",\"args\":[1]}" }) |body| try T.expectEqual(@as(u16, 422), try b.status("/api/invoke", .{ .method = "POST", .body = body }));
-    // In production the reason stays in the log
-    b.adm.opts.production = true;
+    // Who isn't at this computer isn't told the reason, whoever that is, and in production nobody is: it stays in the log
     b.adm.opts.guard = admits;
+    const fail = "{\"id\":\"registered:cache\",\"args\":{\"fail\":true}}";
+    try T.expectEqualStrings("OutOfPaper", (try b.send("/api/invoke", .{ .method = "POST", .body = fail })).say());
+    for ([_]Ask{ .{ .ip = "192.0.2.7" }, .{ .headers = &.{.{ "X-Forwarded-For", "192.0.2.7" }} } }) |from| {
+        var ask = from;
+        ask.method = "POST";
+        ask.body = fail;
+        const got = try b.send("/api/invoke", ask);
+        try T.expectEqual(@as(u16, 500), got.status);
+        try T.expectEqualStrings("Internal Server Error", got.say());
+    }
+    b.adm.opts.production = true;
     try T.expectEqualStrings("Internal Server Error", (try call(&b, "registered:cache", .{ .fail = true })).say());
 }
 

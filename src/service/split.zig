@@ -82,6 +82,9 @@ pub const Split = struct {
                 return try unavailable(a);
             };
             defer res.deinit();
+            // The service, asked from this computer, says what went wrong. What the app itself says is JSON
+            if (res.status == 500 and !self.app.showsErrorsTo(req) and std.mem.startsWith(u8, res.header("content-type") orelse "", "text/plain"))
+                return try Response.text(a, 500, "Internal Server Error");
             var out = Response.init(a, res.status);
             errdefer out.deinit();
             try out.setHeader("Content-Type", res.header("content-type") orelse "application/json; charset=utf-8");
