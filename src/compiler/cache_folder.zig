@@ -128,7 +128,7 @@ const Work = struct {
                 if (self.isOurs(name)) try self.delete(at, e.kind);
             } else if (self.isOurs(try std.fmt.allocPrint(self.a, "{s}/", .{name}))) {
                 try self.delete(at, e.kind);
-            } else if (std.mem.eql(u8, name, "app") and self.app or std.mem.eql(u8, name, "studio-demos") or std.mem.eql(u8, name, "studio") or std.mem.eql(u8, name, "studio/mail") or std.mem.eql(u8, name, "studio/runs")) {
+            } else if ((std.mem.eql(u8, name, "app") and self.app) or std.mem.eql(u8, name, "studio-demos") or std.mem.eql(u8, name, "studio") or std.mem.eql(u8, name, "studio/mail") or std.mem.eql(u8, name, "studio/runs")) {
                 try self.sweep(at, name);
                 Dir.cwd().deleteDir(self.io, at) catch {};
             }
