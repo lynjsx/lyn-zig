@@ -147,6 +147,7 @@ fn forgetOld(k: Kit, demos: []const u8) void {
     defer d.close(k.io);
     var it = d.iterate();
     while (it.next(k.io) catch return) |e| {
+        if (e.name.len != 32 + ".html".len or !std.mem.endsWith(u8, e.name, ".html")) continue; // not a page of ours
         const s = d.statFile(k.io, e.name, .{ .follow_symlinks = false }) catch continue;
         all.append(k.a, .{ .name = k.a.dupe(u8, e.name) catch return, .at = s.mtime.nanoseconds }) catch return;
     }
@@ -204,7 +205,7 @@ test "a demo is made in a folder of its own, without the app's environment, once
     try T.expectEqual(null, files.kindOf(T.io, dir));
 
     // The newest pages are kept
-    for (0..kept_pages + 4) |i| try box.put(try std.fmt.allocPrint(a, ".lyn-cache/studio-demos/{d}.html", .{i}), "x");
+    for (0..kept_pages + 4) |i| try box.put(try std.fmt.allocPrint(a, ".lyn-cache/studio-demos/{d:0>32}.html", .{i}), "x");
     _ = try page(k, lynz, &env, "// a third one\n", demo_source, "Third");
     var d = try std.Io.Dir.cwd().openDir(T.io, try std.fs.path.join(a, &.{ box.dir, ".lyn-cache/studio-demos" }), .{ .iterate = true });
     defer d.close(T.io);

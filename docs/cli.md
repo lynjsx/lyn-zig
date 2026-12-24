@@ -116,7 +116,7 @@ Applied 1 migration(s) to ./database/app.sqlite.
 | `lynz list [target]` | `--json` | Lists all discovered pages, endpoints, server RPCs, and Permission Objects. |
 | `lynz compile <file or dir>` | `--out-zig=<path>`, `--app-out=<dir>` | For one `.lynz` or `.lzig` file: prints the Zig it becomes (or writes it with `--out-zig`); an island's browser code is the `.js` string of its `lyn.lynz.IslandDef`. For a project: writes its app into `<cache>/app/` (or `--app-out`) without building it. |
 | `lynz cache [target]` | none | Alias for `lynz compile [target]`: writes `<cache>/app/`. |
-| `lynz clear [target]` | none | Deletes `<target>/<cache>` (`.lyn-cache` by default). |
+| `lynz clear [target]` | none | Deletes `<target>/<cache>` (`.lyn-cache` by default). Of a folder with another name only what `lynz` made goes; when the folder is the app's, or holds something of the app (`"cache": "ui"`), nothing is deleted and the command says why and exits with `1`. |
 | `lynz build [target]` | `--out dist`, `--optimize ReleaseSafe` | Checks the project, builds its app and copies it to `<target>/<out>/app`: one program that serves the project (run it in the project folder: it reads `.env` and serves `public/`). `--static` is not supported and exits with an error. |
 | `lynz test [target]` | `--filter name` | Runs the static checks and then the tests in `tests/*.zig`, with the whole app and an empty database in memory ([Testing](testing.md)). |
 

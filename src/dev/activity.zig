@@ -238,7 +238,7 @@ pub const Store = struct {
         const dir = self.folder("mail", .mend) orelse return;
         defer dir.close(self.io);
         for ([_][]const u8{ ".json", ".tmp" }) |end| {
-            for (self.names(arena.allocator(), dir, end) catch return) |name| dir.deleteFile(self.io, name) catch {};
+            for (self.names(arena.allocator(), dir, end) catch return) |name| if (isOurs(name)) dir.deleteFile(self.io, name) catch {};
         }
     }
 
@@ -254,6 +254,7 @@ pub const Store = struct {
     /// The names of the mails that stay, newest first.
     fn prune(self: *const Store, a: Allocator, dir: Dir) Allocator.Error![]const []const u8 {
         for (try self.names(a, dir, ".tmp")) |name| {
+            if (!isOurs(name)) continue;
             const s = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch continue;
             // Of a process that died while it wrote
             if (@divFloor(s.mtime.nanoseconds, std.time.ns_per_s) < self.nowSec() - 60) dir.deleteFile(self.io, name) catch {};
@@ -266,6 +267,7 @@ pub const Store = struct {
         while (i > 0) {
             i -= 1;
             const name = all[i];
+            if (!isOurs(name)) continue; // somebody else's, in a cache folder that others use too
             const s = dir.statFile(self.io, name, .{ .follow_symlinks = false }) catch continue;
             if (s.kind != .file) continue;
             const wrong = !self.isPossible(name);
@@ -593,6 +595,14 @@ const run_name_len = 25 + 1 + 40 + ".run".len;
 
 fn runName(stamp: *const Stamp, key: *const Key) [run_name_len]u8 {
     return stamp.* ++ "-".* ++ key.* ++ ".run".*;
+}
+
+/// The name of a kept mail, or of one that is being written.
+fn isOurs(name: []const u8) bool {
+    if (std.mem.endsWith(u8, name, ".json")) return isStamp(name[0 .. name.len - ".json".len]);
+    if (!std.mem.endsWith(u8, name, ".tmp") or name.len != 12 + ".tmp".len) return false;
+    for (name[0..12]) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
 }
 
 fn isStamp(s: []const u8) bool {
@@ -971,14 +981,14 @@ test "files that are broken, or somebody else's, are passed over and replaced" {
     }
 
     // What a process left that died while it wrote: gone after a minute, not at once (it may still be writing)
-    try f.put("/mail/new.tmp", "x");
-    try f.put("/mail/old.tmp", "x");
-    var old = try Dir.cwd().openFile(T.io, f.at("/mail/old.tmp"), .{ .mode = .read_write });
+    try f.put("/mail/0123456789ab.tmp", "x");
+    try f.put("/mail/ba9876543210.tmp", "x");
+    var old = try Dir.cwd().openFile(T.io, f.at("/mail/ba9876543210.tmp"), .{ .mode = .read_write });
     try old.setTimestamps(T.io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, f.store.nowSec() - 90) * std.time.ns_per_s } } });
     old.close(T.io);
     f.store.tidy();
-    try T.expectError(error.FileNotFound, Dir.cwd().statFile(T.io, f.at("/mail/old.tmp"), .{}));
-    _ = try Dir.cwd().statFile(T.io, f.at("/mail/new.tmp"), .{});
+    try T.expectError(error.FileNotFound, Dir.cwd().statFile(T.io, f.at("/mail/ba9876543210.tmp"), .{}));
+    _ = try Dir.cwd().statFile(T.io, f.at("/mail/0123456789ab.tmp"), .{});
     f.store.clearMails();
     try T.expectEqual(1, (try f.files("/mail")).len);
     try T.expectEqualStrings("readme.txt", (try f.files("/mail"))[0]);

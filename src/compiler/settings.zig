@@ -23,6 +23,8 @@ pub const ProjectConfig = struct {
     extension: []const u8 = source_file.extensions[0],
     public_dir: []const u8 = "public",
     cache_dir: []const u8 = ".lyn-cache",
+    /// The cache folder as lyn.json has it, when that can't be used: `lynz clear` says so.
+    cache_wanted: ?[]const u8 = null,
     /// "spa" or "mpa"
     navigation: []const u8 = "spa",
     bootstrap: ?[]const u8 = null,
@@ -154,8 +156,9 @@ pub const ProjectConfig = struct {
             if (pathOf(v)) |p| self.public_dir = p else try self.problem(at.line("public"), "\"public\" has to be a folder: \"{s}\" is used", .{self.public_dir});
         }
         if (obj.get("cache")) |v| {
-            // (`lynz clear` deletes this folder: it can't be the project, or one around it)
+            // (The app is written there: it can't be the project, or a folder around it)
             const p = pathOf(v);
+            if (p != null and leadsOut(p.?)) self.cache_wanted = p;
             if (p != null and !leadsOut(p.?)) self.cache_dir = p.? else try self.problem(at.line("cache"), "\"cache\" has to be a folder of its own in the project: \"{s}\" is used", .{self.cache_dir});
         }
         if (obj.get("navigation")) |v| {

@@ -6,6 +6,7 @@ const build_options = @import("lyn_build_options");
 const compiler = @import("../compiler/compiler.zig");
 const jsx_parser = @import("../compiler/jsx_parser.zig");
 const project = @import("../compiler/project.zig");
+const cache_folder = @import("../compiler/cache_folder.zig");
 const host_check = @import("../lsp/host_check.zig");
 const codegen = @import("../compiler/codegen.zig");
 const source_file = @import("../compiler/source_file.zig");
@@ -282,20 +283,33 @@ fn cmdCompile(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
     if (scan.hasErrors()) return 1;
     const lyn_root = if (flagValue(args, "--lyn-root")) |r| try allocator.dupe(u8, r) else (try findLynRoot(allocator, io, environ)) orelse return noLynRoot(out);
     defer allocator.free(lyn_root);
-    const app_dir = try scan.emitApp(io, .{ .lyn_root = lyn_root, .sqlite = build_options.enable_sqlite, .out_dir = flagValue(args, "--app-out") });
+    const app_dir = scan.emitApp(io, .{ .lyn_root = lyn_root, .sqlite = build_options.enable_sqlite, .out_dir = flagValue(args, "--app-out") }) catch |err| {
+        if (err != error.FolderHasOtherCode) return err;
+        try out.print("The app can't be written: {s}{s} has code that lynz didn't make. Name an empty folder.\n", .{ flagValue(args, "--app-out") orelse scan.config.cache_dir, if (flagValue(args, "--app-out") == null) "/app" else "" });
+        return 1;
+    };
     defer allocator.free(app_dir);
     try out.print("Compiled {d} source file(s) into {s}/ (gen/ has the Zig of each file; `zig build` there builds the app)\n", .{ scan.files.items.len, app_dir });
     return 0;
 }
 
+/// `lynz clear`: deletes what lynz made in the cache folder, never anything of the app (`cache_folder`).
 fn cmdClear(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
     const target = firstPositional(args, ".");
     var cfg = try project.ProjectConfig.loadOrDefault(allocator, io, target);
     defer cfg.deinit(allocator);
-    const cache_path = try std.fs.path.join(allocator, &.{ target, cfg.cache_dir });
-    defer allocator.free(cache_path);
-    std.Io.Dir.cwd().deleteTree(io, cache_path) catch {};
-    try out.print("Cleared {s}\n", .{cache_path});
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    switch (try cache_folder.clear(arena.allocator(), io, target, &cfg)) {
+        .cleared => {
+            if (cfg.cache_wanted != null) for (cfg.problems.items) |p| if (std.mem.startsWith(u8, p.message, "lyn.json: \"cache\"")) try out.print("{s}\n", .{p.message});
+            try out.print("Cleared {s}\n", .{try std.fs.path.join(arena.allocator(), &.{ target, cfg.cache_dir })});
+        },
+        .refused, .failed => |why| {
+            try out.print("{s}\n", .{why});
+            return 1;
+        },
+    }
     return 0;
 }
 
@@ -405,7 +419,11 @@ const AppBuild = struct {
         };
         defer lock.release(self.io);
         const app_dir = scan.emitApp(self.io, .{ .lyn_root = self.lyn_root, .sqlite = self.sqlite }) catch |err| {
-            try failure.print(allocator, "could not write the app: {s}{s}\n", .{ @errorName(err), if (err == error.BootstrapNotFound) " (the \"bootstrap\" file of lyn.json)" else "" });
+            try failure.print(allocator, "could not write the app: {s}{s}\n", .{ @errorName(err), switch (err) {
+                error.BootstrapNotFound => " (the \"bootstrap\" file of lyn.json)",
+                error.FolderHasOtherCode => " (the app/ folder in the \"cache\" folder of lyn.json has code that lynz didn't make)",
+                else => "",
+            } });
             return null;
         };
         const zig_exe = if (self.environ) |e| e.get("ZIG") orelse "zig" else "zig";
@@ -1308,6 +1326,90 @@ test "migrate: the project's database, an older project's, and none" {
     try said.expect(0, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate", dir }, w, &environ), &.{"from-env.db"});
     try environ.put("DB_PATH", "database");
     try said.expect(1, try runWithEnv(gpa, t.io, &.{ "lynz", "migrate", dir }, w, &environ), &.{"could not open the database"});
+}
+
+test "clear never deletes the app" {
+    const t = std.testing;
+    const own = [_][]const u8{ ".env", ".git/HEAD", "app/boot.zig", "app/src/tax.zig", "app/gen/a.zig", "bin/run.sh", "data/prices.csv", "database/app.sqlite", "database/migrations/001_a.sql", "public/a.css", "storage/a.pdf", "ui/pages/index.lynz" };
+    const Case = struct { cache: []const u8, holds: []const u8 };
+    for ([_]Case{
+        .{ .cache = ".", .holds = "the app itself" },            .{ .cache = "./", .holds = "the app itself" },
+        .{ .cache = "..", .holds = "the app itself" },           .{ .cache = "ui/..", .holds = "the app itself" },
+        .{ .cache = "ABSOLUTE", .holds = "the app itself" },     .{ .cache = "self", .holds = "the app itself" },
+        .{ .cache = "ui", .holds = "the app's ui" },             .{ .cache = "ui/", .holds = "the app's ui" },
+        .{ .cache = "ui/pages", .holds = "the app's ui/pages" }, .{ .cache = "public", .holds = "the app's public" },
+        .{ .cache = "to-public", .holds = "the app's public" },  .{ .cache = "database", .holds = "the app's database" },
+        .{ .cache = "app", .holds = "the app's app" },           .{ .cache = "storage", .holds = "the app's storage" },
+        .{ .cache = ".git", .holds = "the app's .git" },
+    }) |c| {
+        var box: uikit.Sandbox = undefined;
+        const kit = try box.init();
+        defer box.deinit();
+        var said: Said = .{ .w = .init(kit.a) };
+        for (own) |f| try box.put(f, f);
+        try box.tmp.dir.symLink(t.io, ".", "self", .{ .is_directory = true });
+        try box.tmp.dir.symLink(t.io, "public", "to-public", .{ .is_directory = true });
+        const cache = if (std.mem.eql(u8, c.cache, "ABSOLUTE")) try std.Io.Dir.cwd().realPathFileAlloc(t.io, kit.dir, kit.a) else c.cache;
+        try box.put("lyn.json", try std.fmt.allocPrint(kit.a, "{{\"bootstrap\": \"app/boot.zig\", \"database\": \"database/app.sqlite\", \"cache\": \"{s}\"}}", .{cache}));
+        const why = try std.fmt.allocPrint(kit.a, "lyn.json's \"cache\" is {s}, which holds {s}", .{ std.mem.trimEnd(u8, cache, "/"), c.holds });
+        try said.expect(1, try cmdClear(t.allocator, t.io, &.{kit.dir}, &said.w.writer), &.{ why, ": nothing was deleted" });
+        for (own) |f| try t.expectEqualStrings(f, try box.read(f));
+    }
+}
+
+test "clear deletes what lynz made, and leaves what others have in the folder" {
+    const t = std.testing;
+    const made = [_][]const u8{ "app/build.zig", "app/main.zig", "app/build.zig.zon", "app/gen/pages/index.zig", "app/src/lyn.json", "app/status/build.txt", "app/zig-out/bin/app", "app/.zig-cache/x/y", "app.lock", "studio-compile.json", "remote-ui-0123456789abcdef.json", "studio-demos/0123456789abcdef.html", "demo-zig/runs", "studio/on.json", "studio/schedule.json", "studio/mail/1766580000000000-0a1b2c3d.json" };
+    const others = [_][]const u8{ "mine.txt", "app/notes.txt", "studio/mail/letter.json", "studio-demos/index.html", "remote-ui-mine.json", "data/a.csv" };
+    var box: uikit.Sandbox = undefined;
+    const kit = try box.init();
+    defer box.deinit();
+    var said: Said = .{ .w = .init(kit.a) };
+    const w = &said.w.writer;
+    const there = struct {
+        fn f(k: uikit.Kit, dir: []const u8, name: []const u8) !bool {
+            return files.kindOf(k.io, try k.path(try std.fs.path.join(k.a, &.{ dir, name }))) != null;
+        }
+    }.f;
+    try box.put("outside/letter.txt", "mum");
+    for ([_][]const u8{ "tmp/lyn", "to-shared", ".lyn-cache" }) |cache| {
+        const folder = if (std.mem.eql(u8, cache, "to-shared")) "shared" else cache;
+        try box.put("lyn.json", try std.fmt.allocPrint(kit.a, "{{\"cache\": \"{s}\"}}", .{cache}));
+        try said.expect(0, try cmdClear(t.allocator, t.io, &.{kit.dir}, w), &.{"Cleared "}); // it isn't there yet
+        for (made ++ others) |f| try box.put(try std.fs.path.join(kit.a, &.{ folder, f }), if (std.mem.eql(u8, f, "app/build.zig")) cache_folder.made_by else "x");
+        if (folder.ptr != cache.ptr) try box.tmp.dir.symLink(t.io, folder, cache, .{ .is_directory = true });
+        try box.tmp.dir.symLink(t.io, try kit.a.dupe(u8, if (std.mem.eql(u8, folder, "tmp/lyn")) "../../../../outside" else "../../../outside"), try std.fs.path.join(kit.a, &.{ folder, "app/gen/link" }), .{ .is_directory = true });
+        try said.expect(0, try cmdClear(t.allocator, t.io, &.{kit.dir}, w), &.{"Cleared "});
+        for (made) |f| try t.expect(!try there(kit, folder, f));
+        const whole = std.mem.eql(u8, cache, ".lyn-cache");
+        for (others) |f| try t.expectEqual(!whole, try there(kit, folder, f));
+        try t.expectEqual(!whole, try there(kit, "", cache)); // (a link stays, too)
+        try t.expectEqualStrings("mum", try box.read("outside/letter.txt"));
+    }
+    // A folder of Lyn's alone goes with what is in it; without lynz's build.zig, `app` is somebody else's
+    try box.put("lyn.json", "{\"cache\": \"alone\"}");
+    try box.put("alone/app.lock", "");
+    try said.expect(0, try cmdClear(t.allocator, t.io, &.{kit.dir}, w), &.{});
+    try t.expect(!try there(kit, "", "alone"));
+    try box.put("alone/app/gen/theirs.zig", "x");
+    try said.expect(0, try cmdClear(t.allocator, t.io, &.{kit.dir}, w), &.{});
+    try t.expect(try there(kit, "alone", "app/gen/theirs.zig"));
+    // A build doesn't empty it either, nor does --app-out
+    try box.put("ui/pages/index.lynz", "const lyn = @import(\"lyn\");\npub fn Index() lyn.Node {\n    return (<main>Home</main>);\n}\n");
+    var environ = std.process.Environ.Map.init(kit.a);
+    try environ.put("LYN_ZIG_ROOT", ".");
+    try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "cache", kit.dir }, w, &environ), &.{"alone/app has code that lynz didn't make"});
+    try said.expect(1, try runWithEnv(t.allocator, t.io, &.{ "lynz", "compile", kit.dir, "--app-out", try kit.path("alone/app") }, w, &environ), &.{"has code that lynz didn't make"});
+    try t.expect(try there(kit, "alone", "app/gen/theirs.zig"));
+    // What can't be deleted is named
+    try box.put(".lyn-cache/app/gen/a.zig", "x");
+    try box.put("lyn.json", "{}");
+    var locked = try std.Io.Dir.cwd().openDir(t.io, try kit.path(".lyn-cache/app/gen"), .{ .iterate = true });
+    defer locked.close(t.io);
+    try locked.setPermissions(t.io, .fromMode(0o500));
+    defer locked.setPermissions(t.io, .fromMode(0o700)) catch {};
+    if (locked.createFile(t.io, "b", .{})) |f| f.close(t.io) else |_| // (root can)
+    try said.expect(1, try cmdClear(t.allocator, t.io, &.{kit.dir}, w), &.{ "app/gen/a.zig", "can't be deleted" });
 }
 
 test "lynz serve that can't start says why, before it builds" {

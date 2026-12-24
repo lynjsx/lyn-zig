@@ -68,7 +68,7 @@ Every key may be left out; the default is used then. `lynz new` writes them all,
 | `components` | The components folder: where `lynz ui:add`, Studio's UI kit and the generators put components | `ui/components` |
 | `extension` | What the generators name source files: `"lynz"` or `"lzig"`, without a dot. [Files of both](#file-extensions) are always read | `"lynz"` |
 | `public` | Static files, served as they are (never dotfiles) | `public` |
-| `cache` | The Zig made of your files, and its builds. Don't commit it | `.lyn-cache` |
+| `cache` | The Zig made of your files, and its builds. Don't commit it. Give it a folder of its own: [`lynz clear`](cli.md) refuses one that holds the app's files | `.lyn-cache` |
 | `navigation` | `"spa"`: links load the next page in the background and keep shared layouts alive; `"mpa"`: every link loads a whole page. See [Pages](pages.md) | `"spa"` |
 | `bootstrap` | The code that runs before the app serves: users, jobs, middlewares. A Zig file with `pub fn setup` ([below](#the-code-entry-appbootzig)) | none |
 | `database` | The SQLite database that the app opens, and that `lynz migrate` and Studio use. `DB_PATH` in the environment or `.env` can name another one | none (`lynz new` writes `database/app.sqlite`) |
