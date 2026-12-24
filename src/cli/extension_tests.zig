@@ -213,7 +213,7 @@ test "lynz new --ext names every source, and lyn.json remembers it" {
         try lynz(&box, 1, &.{ "new", made, wrong }, &.{ "Unknown extension '", ".lynz or .lzig" });
         try T.expect(!try there(kit, "other"));
     }
-    try lynz(&box, 1, &.{ "new", made, "--ext" }, &.{"Usage: lynz new"});
+    try lynz(&box, 1, &.{ "new", made, "--ext" }, &.{"--ext needs a value: --ext=..."});
     try T.expect(!try there(kit, "other"));
     // Written again with the other extension: over the files that are there
     try lynz(&box, 0, &.{ "new", try kit.path("plain"), "--force", "--ext=lzig" }, &.{"  + ui/pages/index.lynz\n"});

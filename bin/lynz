@@ -1,8 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# The file itself, when this is a link to it
+SELF="${BASH_SOURCE[0]}"
+while [[ -L "$SELF" ]]; do
+  LINK="$(readlink "$SELF")"
+  case "$LINK" in /*) SELF="$LINK" ;; *) SELF="$(dirname "$SELF")/$LINK" ;; esac
+done
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
 BIN="$ROOT/zig-out/bin/lynz"
+export LYNZ_COMMAND="$ROOT/bin/lynz" # (what `lynz new` prints to run next)
+
+ZIG="${ZIG:-zig}"
+# (`lynz` runs Zig for each app too)
+case "${1:-help}" in
+  serve | dev | build | test) NEEDED=yes ;;
+  *) NEEDED="$([[ -x "$BIN" ]] || echo yes)" ;;
+esac
+if [[ -n "$NEEDED" ]]; then
+  if ! command -v "$ZIG" >/dev/null; then
+    echo "lynz: Zig isn't here, or not on the PATH. Install Zig 0.17.1: https://ziglang.org/download/ (on a Mac: brew install zig)" >&2
+    exit 1
+  fi
+  FOUND=""
+  for f in /usr/lib/libsqlite3.so /usr/lib64/libsqlite3.so /usr/lib/*/libsqlite3.so /usr/local/lib/libsqlite3.so; do
+    [[ -e "$f" ]] && FOUND=yes
+  done
+  # (another library folder, as NixOS has them, is for the linker to find)
+  if [[ -z "$FOUND" && "$(uname)" == Linux ]] && command -v ldconfig >/dev/null; then
+    echo "lynz: the files for programs that use SQLite are missing. On Ubuntu or Debian: sudo apt install libsqlite3-dev" >&2
+    exit 1
+  fi
+fi
 if [[ ! -x "$BIN" ]]; then
-  (cd "$ROOT" && zig build)
+  echo "lynz: building it (once, about a minute)" >&2
+  (cd "$ROOT" && "$ZIG" build)
 fi
 exec "$BIN" "$@"

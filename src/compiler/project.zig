@@ -396,6 +396,7 @@ pub const ProjectScan = struct {
             \\        .root_source_file = b.path("main.zig"),
             \\        .target = target,
             \\        .optimize = optimize,
+            \\        .strip = b.option(bool, "strip", "Without debug information, which takes much less memory"),
             \\        .imports = &.{.{ .name = "lyn", .module = lyn }},
             \\    });
             \\

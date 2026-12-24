@@ -6,6 +6,8 @@ const uikit = @import("uikit.zig");
 const settings = @import("../compiler/settings.zig");
 const source_file = @import("../compiler/source_file.zig");
 const db_mod = @import("../db/db.zig");
+const migration_files = @import("../db/migration_files.zig");
+const project = @import("../compiler/project.zig");
 const inspect = @import("../db/inspect.zig");
 const env_mod = @import("../config/env.zig");
 const files = @import("../core/files.zig");
@@ -20,6 +22,8 @@ pub const Options = struct {
     force: bool = false,
     /// Add `//lyn:auth` to the page and its functions, which have a `//lyn:permission` each
     auth: bool = false,
+    /// Without `//lyn:permission` and `//lyn:auth`: everybody can open the page and change the rows
+    public: bool = false,
     /// For many rows: up to 10,000 of them, of which the page shows 50 at a time
     virtual_list: bool = false,
     /// The database of the app that runs; otherwise the file that `.env` or lyn.json names
@@ -323,39 +327,25 @@ fn sqlName(a: Allocator, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "\\\"{s}\\\"", .{name});
 }
 
-/// `20261222_101112`, by which migrations are ordered.
-pub fn stamp(sec: u64) [15]u8 {
-    const es: std.time.epoch.EpochSeconds = .{ .secs = sec };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    var buf: [15]u8 = undefined;
-    _ = std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}_{d:0>2}{d:0>2}{d:0>2}", .{ yd.year, md.month.numeric(), @as(u32, md.day_index) + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() }) catch unreachable;
-    return buf;
-}
-
-/// The migration whose file name starts or ends like this: its path in the project.
-pub fn migrationWith(k: Kit, dir: []const u8, part: []const u8, at_start: bool) !?[]const u8 {
+/// The migration whose file name ends like this: its path in the project.
+fn migrationWith(k: Kit, dir: []const u8, part: []const u8) !?[]const u8 {
     var d = std.Io.Dir.cwd().openDir(k.io, try k.path(dir), .{ .iterate = true }) catch return null;
     defer d.close(k.io);
     var it = d.iterate();
     while (try it.next(k.io)) |e| {
-        if (if (at_start) std.mem.startsWith(u8, e.name, part) else std.mem.endsWith(u8, e.name, part)) return try std.fmt.allocPrint(k.a, "{s}/{s}", .{ dir, e.name });
+        if (std.mem.endsWith(u8, e.name, part)) return try std.fmt.allocPrint(k.a, "{s}/{s}", .{ dir, e.name });
     }
     return null;
 }
 
 /// The migration that makes a table, by its name.
 fn createdIn(k: Kit, cfg: *const settings.ProjectConfig, table: []const u8) !?[]const u8 {
-    return migrationWith(k, cfg.migrations_dir, try std.fmt.allocPrint(k.a, "_create_{s}.sql", .{table}), false);
+    return migrationWith(k, cfg.migrations_dir, try std.fmt.allocPrint(k.a, "_create_{s}.sql", .{table}));
 }
 
 /// Where a new migration goes. Only the date orders them: two people who each add one don't both get 004.
 pub fn migrationPath(k: Kit, dir: []const u8, name: []const u8) ![]const u8 {
-    var sec: u64 = @intCast(@max(0, @divTrunc(std.Io.Clock.real.now(k.io).nanoseconds, std.time.ns_per_s)));
-    // (two made in one second would run in the order of their names)
-    while (try migrationWith(k, dir, &stamp(sec), true) != null) sec += 1;
-    return std.fmt.allocPrint(k.a, "{s}/{s}_{s}.sql", .{ dir, &stamp(sec), name });
+    return std.fmt.allocPrint(k.a, "{s}/{s}_{s}.sql", .{ dir, &migration_files.next(k.io, try k.path(dir), migration_files.now(k.io)), name });
 }
 
 pub fn tableSql(a: Allocator, table: []const u8, fields: []const Field) ![]const u8 {
@@ -480,6 +470,41 @@ pub fn generate(k: Kit, resource_given: []const u8, words: []const []const u8, o
     };
 }
 
+/// Who may open the page, and what lets somebody in: said when it was written.
+pub fn wayIn(k: Kit, cfg: *const settings.ProjectConfig, made: Crud, options: Options) ![]const u8 {
+    const a = k.a;
+    const slug = made.route[1..];
+    if (options.public) return "Everybody can open it and change the rows: before others can reach the app, write it again without --public.\n";
+    const who = try std.fmt.allocPrint(a, "Only accounts with the permissions {s}.view, {s}.save and {s}.delete can open it and change the rows.", .{ slug, slug, slug });
+    const boot = if (cfg.bootstrap) |b| files.read(a, k.io, try k.path(b), 1024 * 1024) catch "" else "";
+    if (std.mem.indexOf(u8, boot, "useUsers(") == null) return std.fmt.allocPrint(a, "{s}\nThis app has no sign-in (docs/auth-and-middleware.md): while you develop, you may open it on this computer; in production only who is signed in to the Admin Console may. With --public everybody can.\n", .{who});
+    var scan = try project.ProjectScan.scan(a, k.io, k.dir);
+    defer scan.deinit();
+    var register = false;
+    var login = false;
+    for (scan.routes.items) |r| {
+        register = register or std.mem.eql(u8, r.path, "/register");
+        login = login or std.mem.eql(u8, r.path, "/login");
+    }
+    const at = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{cfg.port});
+    return std.fmt.allocPrint(a,
+        \\{s}
+        \\{s}{s}{s}
+        \\{s}The role "admin" has every permission. To give it to an account, run this in Studio ({s}/_lyn/studio, Database, with "Allow write queries"):
+        \\  INSERT INTO lyn_user_roles (user_id, role_id) SELECT id, 'admin' FROM users WHERE email = 'you@example.com'
+        \\Or make a role of your own with these permissions in the Admin Console ({s}/_lyn/admin, Access Control). With --public everybody can open the page.
+        \\
+    , .{
+        who,
+        if (register) "Make an account at " else if (login) "Sign in at " else "The app has no sign-in page (/login): docs/auth-and-middleware.md has one.",
+        if (register or login) at else "",
+        if (register) "/register" else if (login) "/login" else "",
+        if (std.mem.indexOf(u8, boot, "\"admin\"") != null) "" else try std.fmt.allocPrint(a, "Put this into setup in {s}:\n  try s.permissions.saveRole(\"admin\", \"Admin\", \"May do everything\", &.{{\"*\"}});\n", .{cfg.bootstrap.?}),
+        at,
+        at,
+    });
+}
+
 fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shape: Shape, options: Options) ![]const u8 {
     const key = shape.key;
     const fields = shape.fields;
@@ -526,9 +551,14 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     const only = if (key.given) "" else if (key.text) try std.fmt.allocPrint(a, " WHERE {s} <> ''", .{row_id}) else try std.fmt.allocPrint(a, " WHERE {s} IS NOT NULL", .{row_id});
     try o.put(" FROM {s}{s} ORDER BY {s}{s} LIMIT {d}\", &.{{}});\n    defer res.deinit();\n    return res.as({s}, allocator);\n}}\n\n", .{ from, only, row_id, if (key.text) "" else " DESC", @as(u32, if (options.virtual_list) 10_000 else 200), name });
 
-    const auth = if (options.auth) "//lyn:auth\n" else "";
-    try o.put("/// {s}\n//lyn:permission {s}.save label=\"Add and change {s}\" group=\"{s}\"\n{s}pub fn save{s}(allocator: std.mem.Allocator, id: []const u8, form: {s}Form) !{s}Saved {{\n", .{
-        if (key.text) try std.fmt.allocPrint(a, "With an empty id, a new one: `new_id` is its {s}, and one is made when that is empty too", .{id_label}) else "With an empty id, a new one", slug, title, title, auth, name, name, many,
+    const auth = if (options.auth and !options.public) "//lyn:auth\n" else "";
+    const Need = struct {
+        fn line(al: Allocator, open: bool, of: []const u8, what: []const u8, says: []const u8, group: []const u8) ![]const u8 {
+            return if (open) "" else std.fmt.allocPrint(al, "//lyn:permission {s}.{s} label=\"{s} {s}\" group=\"{s}\"\n", .{ of, what, says, group, group });
+        }
+    };
+    try o.put("/// {s}\n{s}{s}pub fn save{s}(allocator: std.mem.Allocator, id: []const u8, form: {s}Form) !{s}Saved {{\n", .{
+        if (key.text) try std.fmt.allocPrint(a, "With an empty id, a new one: `new_id` is its {s}, and one is made when that is empty too", .{id_label}) else "With an empty id, a new one", try Need.line(a, options.public, slug, "save", "Add and change", title), auth, name, name, many,
     });
     for (fields) |f| {
         const l = try label(a, f.name);
@@ -577,7 +607,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     }
     const row_value = if (key.text) ".{ .text = id }" else ".{ .int = row }";
     try o.put("    }} else {{\n        const changed = db.execute(\"UPDATE {s} SET {s} WHERE {s} = ?\", &.{{ {s}, {s} }}) catch return wrong;\n        if (changed == 0) return .{{ .problem = \"Nothing was changed: it isn't there any more, or the database refuses it\" }};\n    }}\n    return .{{ .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, sets.text.items, id, changes.text.items, row_value, many });
-    try o.put("//lyn:permission {s}.delete label=\"Delete {s}\" group=\"{s}\"\n{s}pub fn delete{s}(allocator: std.mem.Allocator, id: []const u8) !{s}Saved {{\n", .{ slug, title, title, auth, name, many });
+    try o.put("{s}{s}pub fn delete{s}(allocator: std.mem.Allocator, id: []const u8) !{s}Saved {{\n", .{ try Need.line(a, options.public, slug, "delete", "Delete", title), auth, name, many });
     if (!key.text) try o.put("    const row = wholeNumber(id) orelse return .{{ .problem = \"It isn't there any more\", .rows = try list{s}(allocator) }};\n", .{many});
     try o.put("    const db = try lyn.db.default();\n    const deleted = db.execute(\"DELETE FROM {s} WHERE {s} = ?\", &.{{{s}}}) catch 0;\n    const still = try db.query(allocator, \"SELECT 1 FROM {s} WHERE {s} = ?\", &.{{{s}}});\n    const problem = if (still.rows.items.len > 0) \"The database doesn't let it go: something else needs it\" else if (deleted == 0) \"It isn't there any more\" else \"\";\n    return .{{ .problem = problem, .rows = try list{s}(allocator) }};\n}}\n\n", .{ from, id, row_value, from, id, row_value, many });
     // (Zig's own reading takes `1_0` and `0x10` too, which nobody types for a number)
@@ -594,7 +624,7 @@ fn code(a: Allocator, slug: []const u8, one: []const u8, table: []const u8, shap
     };
 
     // The page
-    try o.put("//lyn:route GET /{s}\n//lyn:permission {s}.view label=\"View {s}\" group=\"{s}\"\n{s}pub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try list{s}(allocator));\n    var editing = lyn.state(\"\");\n    var problem = lyn.state(\"\");\n", .{ slug, slug, title, title, auth, name, many });
+    try o.put("//lyn:route GET /{s}\n{s}{s}pub fn {s}Page(allocator: std.mem.Allocator) !lyn.Node {{\n    var rows = lyn.state(try list{s}(allocator));\n    var editing = lyn.state(\"\");\n    var problem = lyn.state(\"\");\n", .{ slug, try Need.line(a, options.public, slug, "view", "View", title), auth, name, many });
     if (options.virtual_list) try o.put("    var from = lyn.state(@as(usize, 0));\n", .{});
     if (key.text) try o.put("    var new_id = lyn.state(\"\");\n", .{});
     for (fields) |f| try o.put("    var new_{s} = lyn.state({s});\n", .{ f.name, if (f.kind == .bool) "false" else "\"\"" });

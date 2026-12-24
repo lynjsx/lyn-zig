@@ -9,6 +9,20 @@ pub const Problem = struct { line: usize, message: []const u8 };
 
 pub const default_port: u16 = 8080;
 
+/// `my-shop` as "My Shop". (Letters, digits and spaces: nothing that .env or JSON reads as something else.)
+pub fn titleOf(a: std.mem.Allocator, folder: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var start = true;
+    for (folder) |c| {
+        if (std.ascii.isAlphanumeric(c) or c >= 0x80) {
+            if (start and out.items.len > 0) try out.append(a, ' ');
+            try out.append(a, if (start) std.ascii.toUpper(c) else c);
+            start = false;
+        } else start = true;
+    }
+    return if (out.items.len == 0 or !std.unicode.utf8ValidateSlice(out.items)) "Lyn App" else out.items;
+}
+
 pub const ProjectConfig = struct {
     arena: *std.heap.ArenaAllocator,
     /// The app's name: the Admin Console's title, and the pages' titles without one of their own.
