@@ -244,6 +244,8 @@ pub fn queryExamples(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !vo
 }
 ```
 
+`update`, `delete` and `increment` change every row that the conditions match. After `limit`, `offset`, `join`, `groupBy` or `havingOp` they return an error (`error.LimitNotSupported`, ...) and change nothing: read the ids first, then `whereIn("id", ids)`.
+
 ### Raw Parameterized Queries
 
 The builder also has `join`, `leftJoin`, `whereIn`, `whereNotIn`, `groupBy`, `havingOp`, `thenBy`, `sum`, `avg`, `min`, `max`, `exists`, `pluck(T, allocator, col)`, `increment` and `paginate(allocator, page, per_page)`. For CTEs and the rest of SQL, use `conn.query` and `conn.execute` with `lyn.db.Value` bindings:
@@ -328,7 +330,7 @@ const id = try tasks_repo.create(
     &.{ .{ .text = "Study Zig" }, .{ .text = "high" }, .{ .int = 0 }, .{ .text = "ignored" } },
 );
 
-// Automatically adds `WHERE deleted_at IS NULL` when soft_deletes = true
+// Automatically adds `WHERE deleted_at IS NULL` when soft_deletes = true, around your own conditions, so an `orWhere` brings no deleted row back
 // Returns `error.ModelNotFound` if missing or soft-deleted
 var row_res = try tasks_repo.findOrFail(allocator, id);
 defer row_res.deinit();
