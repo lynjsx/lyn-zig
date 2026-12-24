@@ -350,7 +350,7 @@ Identifier quoting doubles any closing quote inside the name (`a"b` becomes `"a"
 
 ### Read/Write Hooks & Built-In Query Log
 
-- `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`.
+- `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`. `id_filter` is set only when the query can read no other row: `where("id", 7)`, not `id > 7`, and not with an `orWhere` after it.
 - `conn.setWriteHook(hook, ctx)` fires on every `insertGetId`, `update`, `delete`, and `upsert` with `{ .table, .action, .row_id }` — this is how `LiveHub.bindDb(&conn)` automatically pushes live UI updates! Inside a transaction it fires after `COMMIT` (see Step 4).
 - `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`; of a statement the first 10,000 bytes) for profiling and debugging.
 - `lyn.db.explain(err)` is what an error of the database means, in SQLite's own words where it has any (`no such table: tasks`). Ask on the thread that got the error, before its next statement, and don't send the text to visitors.

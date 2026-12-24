@@ -324,6 +324,7 @@ fn valueAs(comptime T: type, allocator: std.mem.Allocator, v: Value) RowError!T 
 
 pub const ReadEvent = struct {
     table: []const u8,
+    /// Set when the query reads this one row at most (`where("id", …)`, with nothing after an `orWhere`)
     id_filter: ?[]const u8 = null,
 };
 
@@ -1435,8 +1436,12 @@ pub const QueryBuilder = struct {
         if (self.conn.read_hook) |hook| {
             var id_val_buf: [32]u8 = undefined;
             var id_filter: ?[]const u8 = null;
+            // Only what holds for every row: `id > 1` names no row, and beside an OR the query reads others as well
+            const either = for (self.wheres.items, 0..) |w, i| {
+                if (i > 0 and w.is_or) break true;
+            } else false;
             for (self.wheres.items) |w| {
-                if (std.mem.eql(u8, w.col, "id") and w.val != null) {
+                if (!either and std.mem.eql(u8, w.col, "id") and std.mem.eql(u8, w.op, "=") and w.val != null) {
                     id_filter = switch (w.val.?) {
                         .int => |v| std.fmt.bufPrint(&id_val_buf, "{d}", .{v}) catch null,
                         .text => |t| t,
@@ -2951,6 +2956,43 @@ const ReadCounter = struct {
         self.reads += 1;
     }
 };
+
+test "the read hook names a row only when the query reads no other one" {
+    if (comptime !sqlite_enabled) return error.SkipZigTest;
+    const T = std.testing;
+    var conn = try Connection.openSqlite(T.allocator, ":memory:", false);
+    defer conn.deinit();
+    try conn.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT); INSERT INTO notes VALUES (1,'a'),(2,'b'),(3,'a')");
+    const Seen = struct {
+        buf: [32]u8 = undefined,
+        id: ?[]const u8 = null,
+        fn hook(ctx: ?*anyopaque, ev: ReadEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.id = if (ev.id_filter) |id| std.fmt.bufPrint(&self.buf, "{s}", .{id}) catch unreachable else null;
+        }
+    };
+    var seen = Seen{};
+    conn.setReadHook(Seen.hook, &seen);
+    const Case = struct { op: []const u8 = "=", then: enum { nothing, an_and, an_or, first_or } = .nothing, rows: usize, id: ?[]const u8 };
+    for ([_]Case{
+        .{ .rows = 1, .id = "1" },
+        .{ .then = .an_and, .rows = 1, .id = "1" },
+        .{ .then = .an_or, .rows = 2, .id = null },
+        .{ .then = .first_or, .rows = 1, .id = "1" }, // (nothing stands before it: no OR in the SQL)
+        .{ .op = ">", .rows = 2, .id = null },
+        .{ .op = "!=", .rows = 2, .id = null },
+    }) |case| {
+        var q = QueryBuilder.init(T.allocator, &conn, "notes");
+        defer q.deinit();
+        _ = if (case.then == .first_or) try q.orWhere("id", case.op, .{ .int = 1 }) else try q.whereOp("id", case.op, .{ .int = 1 });
+        if (case.then == .an_and) _ = try q.where("title", .{ .text = "a" });
+        if (case.then == .an_or) _ = try q.orWhere("title", "=", .{ .text = "a" });
+        var res = try q.get(T.allocator);
+        defer res.deinit();
+        try T.expectEqual(case.rows, res.rows.items.len);
+        if (case.id) |id| try T.expectEqualStrings(id, seen.id orelse "none") else try T.expectEqual(@as(?[]const u8, null), seen.id);
+    }
+}
 
 test "relations are loaded with one query each, nested too, without hidden columns or soft-deleted rows" {
     if (comptime !sqlite_enabled) return error.SkipZigTest;
