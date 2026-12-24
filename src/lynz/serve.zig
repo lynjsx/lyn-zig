@@ -138,6 +138,8 @@ pub const ServeMode = struct {
 
     /// `LYN_ENV` or `APP_ENV`, and its value, when that is no name that anybody knows: it counts as production.
     unknown_stage: ?[2][]const u8 = null,
+    /// `LYN_ENV` or `APP_ENV` says something
+    named_stage: bool = false,
     /// The line of `.env` that isn't UTF-8 text, when it is only for this that the app runs as in production
     odd_line: ?usize = null,
 
@@ -150,6 +152,7 @@ pub const ServeMode = struct {
         };
         for ([_][]const u8{ "LYN_ENV", "APP_ENV" }) |key| {
             const v = lookupEnv(environ, env, key);
+            if (v) |x| out.named_stage = out.named_stage or std.mem.trim(u8, x, " \t\r\n").len > 0;
             if (security.isProductionValue(v)) out.production = true;
             if (security.isUnknownStage(v) and out.unknown_stage == null) out.unknown_stage = .{ key, std.mem.trim(u8, v.?, " \t\r\n") };
         }
@@ -571,6 +574,8 @@ pub const Host = struct {
         lynz: ?[]const u8 = null,
         /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
         service: ?[]const u8 = null,
+        /// The program of `lynz build`: it runs as in production where neither `LYN_ENV` nor `APP_ENV` says anything
+        built: bool = false,
         /// Keep the last mails and the last runs of scheduled tasks for Studio, in development: the app's server and its
         /// commands do, tests don't
         keep: bool = false,
@@ -586,10 +591,13 @@ pub const Host = struct {
             env.deinit();
             return null;
         }
-        const mode = ServeMode.resolve(opts.environ, &env);
+        var mode = ServeMode.resolve(opts.environ, &env);
+        const by_itself = opts.built and !mode.named_stage and !mode.production;
+        if (by_itself) mode.production = true;
         mode.check() catch {
             if (opts.tell) try mode.tellStage(out);
             try out.writeAll(ServeMode.weak_key);
+            if (by_itself) try out.writeAll("(A built app runs as in production unless LYN_ENV or APP_ENV says something else: APP_ENV=development is for your own computer.)\n");
             env.deinit();
             return null;
         };
@@ -911,7 +919,11 @@ pub const Host = struct {
         }
         if (!self.production) app.mountStudio(studio_mod.Studio.handleHttp, &self.stu);
 
-        const app_name = self.env.get("APP_NAME") orelse scan.config.name orelse "Lyn-Zig App";
+        // (a page without a title of its own has it)
+        const app_name = self.env.get("APP_NAME") orelse scan.config.name orelse folder: {
+            const whole = std.Io.Dir.cwd().realPathFileAlloc(io, self.dir, scan.config.arena.allocator()) catch break :folder "Lyn App";
+            break :folder try settings_mod.titleOf(scan.config.arena.allocator(), std.fs.path.basename(whole));
+        };
         self.pages = .{
             .stylesheet_href = detectStylesheetHref(allocator, io, self.dir, scan.config.public_dir),
             .spa = app.spa,
@@ -1228,8 +1240,54 @@ pub fn portIsFree(io: std.Io, host: []const u8, port: u16, out: *std.Io.Writer) 
     return false;
 }
 
+/// What the app's own program takes. (`--status`, `--supervised` and `--lynz` come from `lynz serve`, `--studio` from Studio.)
+const own_commands = [_][]const u8{ "queue:work", "queue:status", "queue:failed", "queue:retry", "queue:forget", "schedule:list", "schedule:run", "schedule:work" };
+const own_values = [_][]const u8{ "--host", "--port", "--service", "--queue", "--threads", "--status", "--lynz", "--studio" };
+const own_flags = [_][]const u8{ "--poll", "--no-hot", "--work", "--stop-when-empty", "--all", "--supervised" };
+
+fn isOne(word: []const u8, of: []const []const u8) bool {
+    for (of) |x| if (std.mem.eql(u8, x, word)) return true;
+    return false;
+}
+
+/// False when the program was called with something that it doesn't know, which `out` was told.
+fn understands(args: []const []const u8, out: *std.Io.Writer) !bool {
+    if (args.len > 0 and args[0].len > 0 and args[0][0] != '-' and !isOne(args[0], &own_commands)) {
+        try out.print("Unknown command: {s}. Without one, the app is served; there are queue:work, queue:status, queue:failed, queue:retry, queue:forget, schedule:list, schedule:run and schedule:work too\n", .{args[0]});
+        return false;
+    }
+    for (args, 0..) |w, i| {
+        if (w.len < 2 or w[0] != '-' or (i > 0 and isOne(args[i - 1], &own_values))) continue;
+        const eq = std.mem.indexOfScalar(u8, w, '=');
+        if (isOne(w[0 .. eq orelse w.len], &own_values) and (eq != null or i + 1 < args.len)) continue;
+        if (isOne(w, &own_flags)) continue;
+        if (isOne(w, &own_values)) try out.print("{s} needs a value: {s}=...\n", .{ w, w }) else try out.print("Unknown option {s}. There are --host=, --port=, --service=, --work, and --queue=, --threads=, --stop-when-empty and --all for the commands of the queue\n", .{w});
+        return false;
+    }
+    return true;
+}
+
+test "the program of an app refuses what it doesn't know" {
+    const T = std.testing;
+    var said: std.Io.Writer.Allocating = .init(T.allocator);
+    defer said.deinit();
+    for ([_][]const []const u8{ &.{}, &.{ "--port", "8080", "--host=::1" }, &.{ "queue:retry", "12" }, &.{ "--status", "-x", "--supervised" }, &.{ "schedule:run", "tidy" } }) |ok| try T.expect(try understands(ok, &said.writer));
+    try T.expectEqualStrings("", said.written());
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{"--prot=80"}, "Unknown option --prot=80. There are --host=" },
+        .{ &.{"--port"}, "--port needs a value" },
+        .{ &.{"--work=1"}, "Unknown option --work=1" },
+        .{ &.{"migrate"}, "Unknown command: migrate." },
+    }) |c| {
+        said.clearRetainingCapacity();
+        try T.expect(!try understands(c[0], &said.writer));
+        try T.expect(std.mem.indexOf(u8, said.written(), c[1]) != null);
+    }
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
     const cmd: ?[]const u8 = if (args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) args[0] else null;
+    if (!try understands(args, out)) return 1;
     const poll_mode = hasFlag(args, "--poll");
     if (cmd) |c| if (std.mem.eql(u8, c, "schedule:run")) if (flagValue(args, tasks_mod.flag)) |x| return runForStudio(allocator, io, x, out, environ, spec);
     if (hasFlag(args, "--supervised")) {
@@ -1245,6 +1303,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .tell = !hasFlag(args, "--supervised"),
         .lynz = flagValue(args, "--lynz"),
         .keep = true,
+        .built = @import("builtin").mode != .debug,
     }, out)) orelse return 1;
     defer h.destroy();
     if (cmd) |c| return command(h, c, args[1..], out) catch |err| {

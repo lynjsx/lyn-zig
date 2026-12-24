@@ -5,6 +5,8 @@ const files_mod = @import("../core/files.zig");
 const project = @import("../compiler/project.zig");
 const crud = @import("../ui/crud.zig");
 const uikit = @import("../ui/uikit.zig");
+const migration_files = @import("../db/migration_files.zig");
+const command_line = @import("command_line.zig");
 
 const Field = struct {
     name: []const u8,
@@ -129,10 +131,8 @@ const Make = struct {
 
     fn migration(self: *const Make, name: []const u8, table: ?[]const u8, fields: []const Field) !void {
         // Only the date orders them: two people who each add one don't both get 004
-        var sec: u64 = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_s));
-        // (two made in one second would run in the order of their names)
-        while (try self.migrationWith(&stamp(sec), true)) sec += 1;
-        const rel = try std.fmt.allocPrint(self.a, "{s}/{s}_{s}.sql", .{ self.cfg.migrations_dir, stamp(sec), name });
+        const stamp = migration_files.next(self.io, try self.path(self.cfg.migrations_dir), migration_files.now(self.io));
+        const rel = try std.fmt.allocPrint(self.a, "{s}/{s}_{s}.sql", .{ self.cfg.migrations_dir, stamp, name });
         var sql: std.ArrayList(u8) = .empty;
         if (table) |t| {
             try sql.print(self.a, "-- up\nCREATE TABLE {s} (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n", .{t});
@@ -142,22 +142,12 @@ const Make = struct {
         _ = try self.write(rel, sql.items);
     }
 
-    fn stamp(sec: u64) [15]u8 {
-        const es: std.time.epoch.EpochSeconds = .{ .secs = sec };
-        const yd = es.getEpochDay().calculateYearDay();
-        const md = yd.calculateMonthDay();
-        const ds = es.getDaySeconds();
-        var buf: [15]u8 = undefined;
-        _ = std.fmt.bufPrint(&buf, "{d:0>4}{d:0>2}{d:0>2}_{d:0>2}{d:0>2}{d:0>2}", .{ yd.year, md.month.numeric(), @as(u32, md.day_index) + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute() }) catch unreachable;
-        return buf;
-    }
-
-    /// Whether there is a migration whose file name starts or ends like this.
-    fn migrationWith(self: *const Make, part: []const u8, at_start: bool) !bool {
+    /// Whether there is a migration whose file name ends like this.
+    fn migrationWith(self: *const Make, part: []const u8) !bool {
         var d = std.Io.Dir.cwd().openDir(self.io, try self.path(self.cfg.migrations_dir), .{ .iterate = true }) catch return false;
         defer d.close(self.io);
         var it = d.iterate();
-        while (try it.next(self.io)) |e| if (if (at_start) std.mem.startsWith(u8, e.name, part) else std.mem.endsWith(u8, e.name, part)) return true;
+        while (try it.next(self.io)) |e| if (std.mem.endsWith(u8, e.name, part)) return true;
         return false;
     }
 
@@ -305,7 +295,7 @@ fn fieldOf(arg: []const u8) !Field {
 }
 
 /// `make:crud`: the page that Studio's CRUD generator writes too, for a new table or for one that is there.
-fn page(a: std.mem.Allocator, io: std.Io, dir: []const u8, words: []const []const u8, options: crud.Options, out: *std.Io.Writer) !u8 {
+fn page(a: std.mem.Allocator, io: std.Io, dir: []const u8, words: []const []const u8, options: crud.Options, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     var refusal: uikit.Refusal = .{ .a = a };
     const kit: uikit.Kit = .{ .a = a, .io = io, .dir = dir, .refusal = &refusal };
     const made = crud.generate(kit, words[0], words[1..], options) catch |err| {
@@ -314,21 +304,34 @@ fn page(a: std.mem.Allocator, io: std.Io, dir: []const u8, words: []const []cons
         return 1;
     };
     for (made.files) |f| try out.print("Wrote {s}\n", .{f});
-    try out.print("Next: {s}open {s}. Its page and functions need the permissions {s}.view, {s}.save and {s}.delete{s}.\n", .{
-        if (made.migrate) "lynz migrate, then " else "", made.route, made.route[1..], made.route[1..], made.route[1..], if (options.auth) ", and a signed-in user" else "",
-    });
+    const lynz = try command_line.program(a, io, environ);
+    const cfg = try kit.config();
+    try out.writeAll("Next:\n");
+    if (!std.mem.eql(u8, dir, ".")) try out.print("  cd {s}\n", .{try command_line.quoted(a, dir)});
+    if (made.migrate) try out.print("  {s} migrate\n", .{lynz});
+    try out.print("  {s} serve\nThen open http://127.0.0.1:{d}{s}\n", .{ lynz, cfg.port, made.route });
+    try out.writeAll(try crud.wayIn(kit, &cfg, made, options));
     return 0;
 }
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer) !u8 {
+pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var words: std.ArrayList([]const u8) = .empty;
     var more: std.ArrayList([]const u8) = .empty;
     var flags: crud.Options = .{};
+    var list_next = false;
     for (args) |w| {
+        if (list_next) {
+            list_next = false;
+            var it = std.mem.tokenizeScalar(u8, w, ',');
+            while (it.next()) |f| try more.append(a, std.mem.trim(u8, f, " "));
+            continue;
+        }
         if (std.mem.eql(u8, w, "--force")) flags.force = true;
+        if (std.mem.eql(u8, w, "--public")) flags.public = true;
+        if (std.mem.eql(u8, w, "--fields")) list_next = true;
         if (std.mem.eql(u8, w, "--auth")) flags.auth = true;
         if (std.mem.eql(u8, w, "--virtual")) flags.virtual_list = true;
         // As lyn-php has them: `--fields=title:string,done:bool`
@@ -343,10 +346,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
         try out.print("Unknown command: {s} (make:model, make:migration, make:crud, make:job, make:mail)\n", .{cmd});
         return 1;
     };
+    if (flags.public and flags.auth) {
+        try out.writeAll("--public or --auth, not both: the page is open to everybody, or to who signed in\n");
+        return 1;
+    }
     if (words.items.len == 0 or !nameOk(words.items[0])) {
         try out.print("Usage: lynz {s} {s}{s} [--force]\n", .{ cmd, if (what == .migration) "create_notes" else "Note", switch (what) {
             .model, .migration => " [title:string body:text count:int price:float done:bool]",
-            .crud => " [title:string body:text? count:int price:float done:bool due:date] [--auth] [--virtual]",
+            .crud => " [title:string body:text? count:int price:float done:bool due:date] [--public] [--auth] [--virtual]",
             else => "",
         } });
         return 1;
@@ -355,7 +362,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
     for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
     for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
     // (it has types of its own, and says itself what is wrong with a field)
-    if (what == .crud) return page(a, io, dir, words.items, flags, out);
+    if (what == .crud) return page(a, io, dir, words.items, flags, out, environ);
     var fields: std.ArrayList(Field) = .empty;
     for (words.items[1..]) |w| {
         const f = fieldOf(w) catch |err| {
@@ -385,7 +392,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cmd: []const u8,
             if (fields.items.len == 0) try fields.append(a, .{ .name = "title", .kind = .string });
             const mig = try std.fmt.allocPrint(a, "create_{s}", .{table});
             // (made twice, it doesn't create the table twice)
-            if (!try m.migrationWith(try std.fmt.allocPrint(a, "_{s}.sql", .{mig}), false)) try m.migration(mig, table, fields.items);
+            if (!try m.migrationWith(try std.fmt.allocPrint(a, "_{s}.sql", .{mig}))) try m.migration(mig, table, fields.items);
             try m.model(name, table, fields.items);
         },
         .job => try m.job(name, snake),
@@ -410,10 +417,10 @@ test "make: names, and files that join the app's setup once" {
     const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     try tmp.dir.writeFile(t.io, .{ .sub_path = "lyn.json", .data = "{\n  \"sources\": \"ui\"\n}\n" });
     var w: std.Io.Writer.Allocating = .init(a);
-    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer));
-    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:model", &.{ "Note", "title:string", "done:bool" }, &w.writer));
+    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer, null));
+    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:model", &.{ "Note", "title:string", "done:bool" }, &w.writer, null));
     const again = w.written().len;
-    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer));
+    try t.expectEqual(@as(u8, 0), try run(a, t.io, dir, "make:job", &.{"SendReport"}, &w.writer, null));
     try t.expect(std.mem.indexOf(u8, w.written()[again..], "exists: not changed") != null);
     const setup = try tmp.dir.readFileAlloc(t.io, "app/boot.zig", a, .limited(10_000));
     try t.expectEqual(@as(usize, 1), std.mem.count(u8, setup, "try s.queue.on(SendReport.name, SendReport.run);"));
@@ -421,7 +428,7 @@ test "make: names, and files that join the app's setup once" {
     try t.expect(std.mem.indexOf(u8, setup, "_ = s;") == null);
     const cfg = try tmp.dir.readFileAlloc(t.io, "lyn.json", a, .limited(10_000));
     try t.expectEqualStrings("app/boot.zig", (try std.json.parseFromSliceLeaky(struct { bootstrap: []const u8, sources: []const u8 }, a, cfg, .{})).bootstrap);
-    try t.expectEqual(@as(u8, 1), try run(a, t.io, dir, "make:model", &.{"../evil"}, &w.writer));
+    try t.expectEqual(@as(u8, 1), try run(a, t.io, dir, "make:model", &.{"../evil"}, &w.writer, null));
 }
 
 test "make:crud writes the page of Studio's generator, and says what is missing" {
@@ -432,14 +439,19 @@ test "make:crud writes the page of Studio's generator, and says what is missing"
     defer box.deinit();
     try box.put("lyn.json", "{\n  \"sources\": \"web\",\n  \"pages\": \"web/pages\"\n}\n");
     var w: std.Io.Writer.Allocating = .init(k.a);
-    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "title:string", "done:bool", "--auth" }, &w.writer));
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "title:string", "done:bool", "--auth" }, &w.writer, null));
     errdefer std.debug.print("{s}\n", .{w.written()});
-    for ([_][]const u8{ "Wrote web/pages/notes.lynz", "lynz migrate, then open /notes", "notes.save", "signed-in user" }) |want| try t.expect(std.mem.indexOf(u8, w.written(), want) != null);
+    for ([_][]const u8{ "Wrote web/pages/notes.lynz", " migrate\n", "Then open http://127.0.0.1:8080/notes\n", "notes.save", "This app has no sign-in" }) |want| try t.expect(std.mem.indexOf(u8, w.written(), want) != null);
     try t.expect(std.mem.indexOf(u8, try box.read("web/pages/notes.lynz"), "//lyn:auth\n") != null);
-    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{"Note"}, &w.writer));
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{"Note"}, &w.writer, null));
     try t.expect(std.mem.indexOf(u8, w.written(), "(--force writes it again)") != null);
-    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "note", "--force", "--virtual", "--fields=title:string, done:bool, note:text?, due:date" }, &w.writer));
-    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "a:blob", "--force" }, &w.writer));
-    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{}, &w.writer));
-    try t.expect(std.mem.endsWith(u8, w.written(), "[--auth] [--virtual] [--force]\n"));
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "note", "--force", "--virtual", "--fields=title:string, done:bool, note:text?, due:date" }, &w.writer, null));
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "a:blob", "--force" }, &w.writer, null));
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{ "Note", "--public", "--auth", "--force" }, &w.writer, null));
+    try t.expectEqual(@as(u8, 0), try run(k.a, t.io, k.dir, "make:crud", &.{ "Tea", "--public", "--fields", "name,price:float" }, &w.writer, null));
+    try t.expect(std.mem.indexOf(u8, w.written(), "Everybody can open it and change the rows") != null);
+    const open = try box.read("web/pages/teas.lynz");
+    try t.expect(std.mem.indexOf(u8, open, "//lyn:permission") == null and std.mem.indexOf(u8, open, "//lyn:auth") == null and std.mem.indexOf(u8, open, "price: f64") != null);
+    try t.expectEqual(@as(u8, 1), try run(k.a, t.io, k.dir, "make:crud", &.{}, &w.writer, null));
+    try t.expect(std.mem.endsWith(u8, w.written(), "[--public] [--auth] [--virtual] [--force]\n"));
 }

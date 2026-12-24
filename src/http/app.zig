@@ -445,8 +445,15 @@ pub const App = struct {
                         if (route.auth_redirect) |redir| {
                             return Response.redirect(req.allocator, redir, 302);
                         }
+                        // (whoever is signed in and may not see the page is told so: signing in again wouldn't help)
+                        if (req.user_id == null and self.hasSignIn(req)) return Response.redirect(req.allocator, "/login", 302);
                     }
                     const code: u16 = if (req.user_id == null) 401 else 403;
+                    if (route.kind == .page and code == 403 and !self.production) if (route.permission_key) |key| {
+                        const said = try std.fmt.allocPrint(req.allocator, "Forbidden: this account needs the permission {s}. While you develop, give it a role that has it in the Admin Console: /_lyn/admin, Access Control\n", .{key});
+                        defer req.allocator.free(said);
+                        return Response.text(req.allocator, code, said);
+                    };
                     return if (route.kind == .endpoint or req.isJsonRequest())
                         Response.jsonRaw(req.allocator, code, if (code == 401) "{\"error\":\"Unauthorized\"}" else "{\"error\":\"Forbidden\"}")
                     else
@@ -487,6 +494,16 @@ pub const App = struct {
             return res;
         }
         return Response.html(req.allocator, 404, "<!DOCTYPE html><html><head><title>404 Not Found</title></head><body><h1>404 Not Found</h1></body></html>");
+    }
+
+    /// Whether the app has a page to sign in at, which this request isn't for already, and which is open.
+    fn hasSignIn(self: *const App, req: *const Request) bool {
+        if (!std.ascii.eqlIgnoreCase(req.method, "GET") and !std.ascii.eqlIgnoreCase(req.method, "HEAD")) return false;
+        if (std.mem.eql(u8, router_mod.normalizePath(req.path), "/login")) return false;
+        for (self.routes.routes.items) |*r| {
+            if (r.kind == .page and std.mem.eql(u8, router_mod.normalizePath(r.pattern), "/login")) return !r.auth_required and r.auth_ability == null and r.permission_key == null;
+        }
+        return false;
     }
 
     fn tryServeStatic(self: *const App, io: std.Io, req: *const Request) !?Response {

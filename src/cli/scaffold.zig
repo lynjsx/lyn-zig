@@ -2,7 +2,9 @@
 const std = @import("std");
 const files_mod = @import("../core/files.zig");
 const make = @import("make.zig");
+const settings = @import("../compiler/settings.zig");
 const source_file = @import("../compiler/source_file.zig");
+const command_line = @import("command_line.zig");
 
 pub const Preset = enum { fullstack, minimal, api, saas };
 
@@ -14,6 +16,11 @@ const gitignore =
     \\!.env.example
     \\.lyn-cache/
     \\dist/
+    \\build/
+    \\.zig-cache/
+    \\zig-out/
+    \\*.sqlite
+    \\*.sqlite-*
     \\database/*.sqlite
     \\database/*.sqlite-*
     \\*.db
@@ -78,6 +85,7 @@ const index =
     \\            <Counter start={0} />
     \\            <button onClick={() => greeting = greetServer("Zig")}>Ping Server RPC</button>
     \\            <p>Server says: {greeting}</p>
+    \\            <p><a href="/register">Make an account</a> or <a href="/login">sign in</a> to see <a href="/dashboard">your dashboard</a>.</p>
     \\        </section>
     \\    );
     \\}
@@ -109,13 +117,13 @@ const home_test =
     \\const std = @import("std");
     \\const lyn = @import("lyn");
     \\
-    \\// `lynz test` runs this: the whole app, with a database of its own in memory
+    \\// `lynz test` runs this: the whole app, with a database of its own in memory and the project's migrations
     \\test "the home page" {
     \\    var t = try lyn.testing.start(&@import("app").spec, .{});
     \\    defer t.deinit();
     \\    var home = try t.http.get("/");
     \\    defer home.deinit();
-    \\    _ = try (try home.assertOk()).assertSee("Welcome to Lyn-Zig!");
+    \\    _ = try home.assertOk();
     \\}
     \\
 ;
@@ -206,7 +214,7 @@ const projects_table =
     \\
 ;
 
-const saas_boot =
+const accounts_boot =
     \\const lyn = @import("lyn");
     \\
     \\/// Runs when the app starts, in every process of it: the server, `lynz queue:work`, `lynz schedule:work`, a test.
@@ -214,6 +222,9 @@ const saas_boot =
     \\pub fn setup(s: *lyn.lynz.serve.Setup) !void {
     \\    // The app's users are the rows of `users` (database/migrations): they sign in with their email
     \\    try s.useUsers(.{});
+    \\    // Who has this role may do everything. Accounts get it in the Admin Console (Access Control) or in Studio's database tab:
+    \\    // INSERT INTO lyn_user_roles (user_id, role_id) SELECT id, 'admin' FROM users WHERE email = 'you@example.com'
+    \\    try s.permissions.saveRole("admin", "Admin", "May do everything", &.{"*"});
     \\}
     \\
 ;
@@ -227,38 +238,22 @@ const saas_index =
     \\        <section>
     \\            <h1>Welcome to Lyn-Zig!</h1>
     \\            <Counter start={0} />
-    \\            <p><a href="/login">Sign in or make an account</a>, then see <a href="/dashboard">your projects</a>.</p>
+    \\            <p><a href="/register">Make an account</a> or <a href="/login">sign in</a>, then see <a href="/projects">your projects</a>.</p>
     \\        </section>
     \\    );
     \\}
     \\
 ;
 
-const saas_login =
+const login_page =
     \\const std = @import("std");
     \\const lyn = @import("lyn");
     \\
-    \\pub fn signIn(req: *lyn.Request, email: []const u8, password: []const u8) !bool {
-    \\    return lyn.auth.attempt(req, email, password);
-    \\}
-    \\
-    \\/// "" when it worked: the new user is signed in.
-    \\//lyn:ratelimit 10 60
-    \\pub fn signUp(allocator: std.mem.Allocator, req: *lyn.Request, email: []const u8, password: []const u8) ![]const u8 {
-    \\    const address = std.mem.trim(u8, email, " \t\r\n");
-    \\    if (address.len > 255 or std.mem.indexOfScalar(u8, address, '@') == null) return "Give an email address";
-    \\    if (password.len < 12) return "A password has at least 12 characters";
-    \\    const conn = try lyn.db.default();
-    \\    const taken = try conn.query(allocator, "SELECT id FROM users WHERE email = ?", &.{.{ .text = address }});
-    \\    if (taken.rows.items.len > 0) return "Sign in: there is an account with this address";
-    \\    const hash = try lyn.auth.hash(allocator, password);
-    \\    const id = try conn.insert("INSERT INTO users (name, email, password) VALUES (?, ?, ?)", &.{ .{ .text = address }, .{ .text = address }, .{ .text = hash } });
-    \\    try lyn.auth.login(req, try std.fmt.allocPrint(allocator, "{d}", .{id}));
-    \\    return "";
-    \\}
-    \\
-    \\pub fn signOut(req: *lyn.Request) !void {
-    \\    try lyn.auth.logout(req);
+    \\/// "" when it worked. Ten tries a minute for an account and an address, and it takes as long when there is no such account.
+    \\pub fn signIn(allocator: std.mem.Allocator, req: *lyn.Request, email: []const u8, password: []const u8) ![]const u8 {
+    \\    const address = try std.ascii.allocLowerString(allocator, std.mem.trim(u8, email, " \t\r\n"));
+    \\    const found = lyn.auth.attempt(req, address, password) catch |err| return if (err == error.TooManyAttempts) "Too many tries: wait a minute" else err;
+    \\    return if (found) "" else "Wrong email or password";
     \\}
     \\
     \\//lyn:route GET /login
@@ -268,26 +263,127 @@ const saas_login =
     \\    var problem = lyn.state("");
     \\    lyn.title("Sign in");
     \\    return (
-    \\        <form onSubmit={(e) => { e.preventDefault(); if (signIn(email, password)) lyn.navigate("/dashboard") else problem = "Wrong email or password"; }}>
+    \\        <form onSubmit={(e) => { e.preventDefault(); problem = signIn(email, password); if (problem == "") lyn.navigate("/dashboard"); }}>
     \\            <h1>Sign in</h1>
-    \\            <p><label>Email <input type="email" value={email} onInput={(e) => email = e.target.value} /></label></p>
-    \\            <p><label>Password <input type="password" value={password} onInput={(e) => password = e.target.value} /></label></p>
+    \\            <p><label>Email <input name="email" type="email" autocomplete="username" required value={email} onInput={(e) => email = e.target.value} /></label></p>
+    \\            <p><label>Password <input name="password" type="password" autocomplete="current-password" required value={password} onInput={(e) => password = e.target.value} /></label></p>
     \\            <button type="submit">Sign in</button>
-    \\            <button type="button" onClick={() => { problem = signUp(email, password); if (problem == "") lyn.navigate("/dashboard"); }}>Make an account</button>
-    \\            <p>{problem}</p>
+    \\            <p role="alert">{problem}</p>
+    \\            <p>No account yet? <a href="/register">Make one</a></p>
     \\        </form>
     \\    );
     \\}
     \\
 ;
 
-const saas_dashboard =
+const register_page =
     \\const std = @import("std");
     \\const lyn = @import("lyn");
     \\
-    \\const User = struct { id: i64, email: []const u8 };
+    \\/// "" when it worked: the new user is signed in.
+    \\//lyn:ratelimit 10 60
+    \\pub fn signUp(allocator: std.mem.Allocator, req: *lyn.Request, name: []const u8, email: []const u8, password: []const u8) ![]const u8 {
+    \\    const called = std.mem.trim(u8, name, " \t\r\n");
+    \\    const address = try std.ascii.allocLowerString(allocator, std.mem.trim(u8, email, " \t\r\n"));
+    \\    if (called.len == 0 or called.len > 80) return "Give a name of 80 letters at most";
+    \\    if (address.len > 255 or address.len < 3 or std.mem.indexOfScalar(u8, address[1 .. address.len - 1], '@') == null) return "Give an email address";
+    \\    if (password.len < 8 or password.len > 1024) return "A password has at least 8 characters";
+    \\    // (before anything is looked up: the answer takes as long when there is an account already)
+    \\    const hash = try lyn.auth.hash(allocator, password);
+    \\    const conn = try lyn.db.default();
+    \\    const added = try conn.execute("INSERT INTO users (name, email, password) VALUES (?, ?, ?) ON CONFLICT (email) DO NOTHING", &.{ .{ .text = called }, .{ .text = address }, .{ .text = hash } });
+    \\    if (added == 0) return "This address can't be used. If it is yours, sign in";
+    \\    const row = try conn.query(allocator, "SELECT CAST(id AS TEXT) AS id FROM users WHERE email = ?", &.{.{ .text = address }});
+    \\    if (row.rows.items.len == 0) return error.NoSuchUser;
+    \\    try lyn.auth.login(req, row.rows.items[0].getText("id") orelse return error.NoSuchUser);
+    \\    return "";
+    \\}
+    \\
+    \\//lyn:route GET /register
+    \\pub fn RegisterPage() lyn.Node {
+    \\    var name = lyn.state("");
+    \\    var email = lyn.state("");
+    \\    var password = lyn.state("");
+    \\    var problem = lyn.state("");
+    \\    lyn.title("Make an account");
+    \\    return (
+    \\        <form onSubmit={(e) => { e.preventDefault(); problem = signUp(name, email, password); if (problem == "") lyn.navigate("/dashboard"); }}>
+    \\            <h1>Make an account</h1>
+    \\            <p><label>Name <input name="name" autocomplete="name" required value={name} onInput={(e) => name = e.target.value} /></label></p>
+    \\            <p><label>Email <input name="email" type="email" autocomplete="username" required value={email} onInput={(e) => email = e.target.value} /></label></p>
+    \\            <p><label>Password <input name="password" type="password" autocomplete="new-password" minlength="8" required value={password} onInput={(e) => password = e.target.value} /></label></p>
+    \\            <button type="submit">Make the account</button>
+    \\            <p role="alert">{problem}</p>
+    \\            <p>There is one already? <a href="/login">Sign in</a></p>
+    \\        </form>
+    \\    );
+    \\}
+    \\
+;
+
+const sign_out =
+    \\const lyn = @import("lyn");
+    \\
+    \\pub fn signOut(req: *lyn.Request) !void {
+    \\    try lyn.auth.logout(req);
+    \\}
+    \\
+    \\pub fn SignOut() lyn.Node {
+    \\    return (<button type="button" onClick={() => { signOut(); lyn.navigate("/login"); }}>Sign out</button>);
+    \\}
+    \\
+;
+
+const dashboard_page =
+    \\const lyn = @import("lyn");
+    \\
+    \\const User = struct { id: i64, name: []const u8 };
+    \\
+    \\//lyn:route GET /dashboard
+    \\//lyn:auth redirect=/login
+    \\pub fn Dashboard(req: *lyn.Request) !lyn.Node {
+    \\    const me = try lyn.auth.user(User, req) orelse return error.SignedOut;
+    \\    lyn.title("Dashboard");
+    \\    return (
+    \\        <section>
+    \\            <h1>Hello, {me.name}</h1>
+    \\            <p>Only who signed in sees this page.</p>
+    \\            <SignOut />
+    \\        </section>
+    \\    );
+    \\}
+    \\
+;
+
+const saas_dashboard =
+    \\const lyn = @import("lyn");
+    \\
+    \\const User = struct { id: i64, name: []const u8 };
+    \\
+    \\//lyn:route GET /dashboard
+    \\//lyn:auth redirect=/login
+    \\pub fn Dashboard(req: *lyn.Request) !lyn.Node {
+    \\    const me = try lyn.auth.user(User, req) orelse return error.SignedOut;
+    \\    lyn.title("Dashboard");
+    \\    return (
+    \\        <section>
+    \\            <h1>Hello, {me.name}</h1>
+    \\            <p>Only who signed in sees this page.</p>
+    \\            <p><a href="/projects">Projects</a> <a href="/settings">Settings</a></p>
+    \\            <SignOut />
+    \\        </section>
+    \\    );
+    \\}
+    \\
+;
+
+const saas_projects =
+    \\const std = @import("std");
+    \\const lyn = @import("lyn");
+    \\
     \\const Project = struct { id: i64, name: []const u8 };
     \\
+    \\// (No browser can call this one: only the page and the functions below do)
     \\fn projectsOf(allocator: std.mem.Allocator, req: *lyn.Request) ![]Project {
     \\    const conn = try lyn.db.default();
     \\    var res = try conn.query(allocator, "SELECT id, name FROM projects WHERE user_id = ? ORDER BY id DESC LIMIT 200", &.{.{ .text = req.user_id orelse return error.SignedOut }});
@@ -296,6 +392,7 @@ const saas_dashboard =
     \\}
     \\
     \\//lyn:auth
+    \\//lyn:ratelimit 30 60
     \\pub fn addProject(allocator: std.mem.Allocator, req: *lyn.Request, name: []const u8) ![]Project {
     \\    const clean = std.mem.trim(u8, name, " \t\r\n");
     \\    if (clean.len > 0 and clean.len <= 255) {
@@ -305,22 +402,69 @@ const saas_dashboard =
     \\    return projectsOf(allocator, req);
     \\}
     \\
-    \\//lyn:route GET /dashboard
+    \\// Each function that a handler calls has its own line for who may call it, as the page's isn't about them: anyone can
+    \\// call them. And each keeps to the caller's own rows
+    \\//lyn:auth
+    \\pub fn removeProject(allocator: std.mem.Allocator, req: *lyn.Request, id: i64) ![]Project {
+    \\    const conn = try lyn.db.default();
+    \\    _ = try conn.execute("DELETE FROM projects WHERE id = ? AND user_id = ?", &.{ .{ .int = id }, .{ .text = req.user_id orelse return error.SignedOut } });
+    \\    return projectsOf(allocator, req);
+    \\}
+    \\
+    \\//lyn:route GET /projects
     \\//lyn:auth redirect=/login
-    \\pub fn Dashboard(allocator: std.mem.Allocator, req: *lyn.Request) !lyn.Node {
-    \\    const me = try lyn.auth.user(User, req) orelse return error.SignedOut;
+    \\pub fn Projects(allocator: std.mem.Allocator, req: *lyn.Request) !lyn.Node {
     \\    var projects = lyn.state(try projectsOf(allocator, req));
     \\    var name = lyn.state("");
-    \\    lyn.title("Your projects");
+    \\    lyn.title("Projects");
     \\    return (
     \\        <section>
-    \\            <h1>Your projects</h1>
-    \\            <p>{me.email}</p>
+    \\            <h1>Projects</h1>
     \\            <form onSubmit={(e) => { e.preventDefault(); projects = addProject(name); name = ""; }}>
-    \\                <input value={name} onInput={(e) => name = e.target.value} />
+    \\                <input name="name" aria-label="Name" placeholder="Name" required value={name} onInput={(e) => name = e.target.value} />
     \\                <button type="submit">Add</button>
     \\            </form>
-    \\            <ul>{lyn.map(projects, (p) => <li key={p.id}>{p.name}</li>)}</ul>
+    \\            <ul>{lyn.map(projects, (p) => <li key={p.id}>{p.name} <button type="button" onClick={() => projects = removeProject(p.id)}>Delete</button></li>)}</ul>
+    \\            <p><a href="/dashboard">Dashboard</a></p>
+    \\        </section>
+    \\    );
+    \\}
+    \\
+;
+
+const saas_settings =
+    \\const std = @import("std");
+    \\const lyn = @import("lyn");
+    \\
+    \\const User = struct { id: i64, name: []const u8, email: []const u8 };
+    \\
+    \\//lyn:auth
+    \\//lyn:ratelimit 30 60
+    \\pub fn saveName(req: *lyn.Request, name: []const u8) ![]const u8 {
+    \\    const clean = std.mem.trim(u8, name, " \t\r\n");
+    \\    if (clean.len == 0 or clean.len > 80) return "Give a name of 80 letters at most";
+    \\    const conn = try lyn.db.default();
+    \\    _ = try conn.execute("UPDATE users SET name = ? WHERE id = ?", &.{ .{ .text = clean }, .{ .text = req.user_id orelse return error.SignedOut } });
+    \\    return "Saved";
+    \\}
+    \\
+    \\//lyn:route GET /settings
+    \\//lyn:auth redirect=/login
+    \\pub fn Settings(req: *lyn.Request) !lyn.Node {
+    \\    const me = try lyn.auth.user(User, req) orelse return error.SignedOut;
+    \\    var name = lyn.state(me.name);
+    \\    var message = lyn.state("");
+    \\    lyn.title("Settings");
+    \\    return (
+    \\        <section>
+    \\            <h1>Settings</h1>
+    \\            <p>{me.email}</p>
+    \\            <form onSubmit={(e) => { e.preventDefault(); message = saveName(name); }}>
+    \\                <p><label>Name <input name="name" autocomplete="name" required value={name} onInput={(e) => name = e.target.value} /></label></p>
+    \\                <button type="submit">Save</button>
+    \\                <p role="status">{message}</p>
+    \\            </form>
+    \\            <p><a href="/dashboard">Dashboard</a> <SignOut /></p>
     \\        </section>
     \\    );
     \\}
@@ -336,16 +480,23 @@ const pages = [_]File{
     .{ .path = "ui/pages/not_found.lynz", .text = not_found },
     .{ .path = "ui/components/counter.lynz", .text = counter },
 };
+/// Signing up, signing in and out, and a page for who is signed in.
+const accounts = [_]File{
+    .{ .path = make.boot_file, .text = accounts_boot },
+    .{ .path = "ui/pages/login.lynz", .text = login_page },
+    .{ .path = "ui/pages/register.lynz", .text = register_page },
+    .{ .path = "ui/components/sign_out.lynz", .text = sign_out },
+    .{ .path = "database/migrations/001_create_users.sql", .text = users_table },
+};
 const boot: File = .{ .path = make.boot_file, .text = make.setup_template };
 const no_migrations: File = .{ .path = "database/migrations/.gitkeep", .text = "" };
 
 /// The files of a preset, but for the two that differ in each project.
 pub fn filesOf(preset: Preset) []const File {
     return switch (preset) {
-        .fullstack => &(base ++ pages ++ [_]File{
-            boot,
-            no_migrations,
+        .fullstack => &(base ++ pages ++ accounts ++ [_]File{
             .{ .path = "ui/pages/index.lynz", .text = index },
+            .{ .path = "ui/pages/dashboard.lynz", .text = dashboard_page },
             .{ .path = "ui/api/health.lynz", .text = health },
             .{ .path = "tests/app_test.zig", .text = home_test },
         }),
@@ -363,32 +514,19 @@ pub fn filesOf(preset: Preset) []const File {
             .{ .path = "database/migrations/001_create_items.sql", .text = items_table },
             .{ .path = "tests/app_test.zig", .text = api_test },
         }),
-        .saas => &(base ++ pages ++ [_]File{
-            .{ .path = make.boot_file, .text = saas_boot },
+        .saas => &(base ++ pages ++ accounts ++ [_]File{
             .{ .path = "ui/pages/index.lynz", .text = saas_index },
-            .{ .path = "ui/pages/login.lynz", .text = saas_login },
             .{ .path = "ui/pages/dashboard.lynz", .text = saas_dashboard },
+            .{ .path = "ui/pages/projects.lynz", .text = saas_projects },
+            .{ .path = "ui/pages/settings.lynz", .text = saas_settings },
             .{ .path = "ui/api/health.lynz", .text = health },
-            .{ .path = "database/migrations/001_create_users.sql", .text = users_table },
             .{ .path = "database/migrations/002_create_projects.sql", .text = projects_table },
             .{ .path = "tests/app_test.zig", .text = home_test },
         }),
     };
 }
 
-/// `my-shop` as "My Shop". (Letters, digits and spaces: nothing that .env or JSON reads as something else.)
-pub fn titleOf(a: std.mem.Allocator, folder: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    var start = true;
-    for (folder) |c| {
-        if (std.ascii.isAlphanumeric(c) or c >= 0x80) {
-            if (start and out.items.len > 0) try out.append(a, ' ');
-            try out.append(a, if (start) std.ascii.toUpper(c) else c);
-            start = false;
-        } else start = true;
-    }
-    return if (out.items.len == 0 or !std.unicode.utf8ValidateSlice(out.items)) "Lyn App" else out.items;
-}
+pub const titleOf = settings.titleOf;
 
 /// lyn.json with every key there is, so that they are easy to find and change.
 fn settingsOf(a: std.mem.Allocator, title: []const u8, extension: []const u8) ![]const u8 {
@@ -425,14 +563,14 @@ fn dotEnv(a: std.mem.Allocator, title: []const u8, key: []const u8) ![]const u8 
 
 const usage = "Usage: lynz new <dir> [--minimal|--api|--saas] [--ext=lzig] [--force]\n";
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer) !u8 {
+pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const cwd = std.Io.Dir.cwd();
 
     var dir: []const u8 = "";
-    var preset: Preset = .fullstack;
+    var preset: ?Preset = null;
     var force = false;
     var extension: []const u8 = source_file.extensions[0];
     var value_next = false;
@@ -447,13 +585,24 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         } else if (std.mem.eql(u8, arg, "--ext")) {
             value_next = true;
         } else if (!std.mem.startsWith(u8, arg, "--")) {
-            if (dir.len == 0) dir = arg;
+            if (dir.len > 0) {
+                try out.print("One folder at a time, not {s} and {s} (a name with spaces goes in quotes)\n{s}", .{ dir, arg, usage });
+                return 1;
+            }
+            dir = arg;
         } else if (std.mem.eql(u8, arg, "--force")) {
             force = true;
-        } else preset = std.meta.stringToEnum(Preset, arg[2..]) orelse {
-            try out.print("There is no {s}.\n{s}", .{ arg, usage });
-            return 1;
-        };
+        } else {
+            const one = if (std.mem.eql(u8, arg, "--default")) Preset.fullstack else std.meta.stringToEnum(Preset, arg[2..]) orelse {
+                try out.print("There is no {s}.\n{s}", .{ arg, usage });
+                return 1;
+            };
+            if (preset != null and preset.? != one) {
+                try out.print("One preset at a time: --default, --minimal, --api or --saas\n{s}", .{usage});
+                return 1;
+            }
+            preset = one;
+        }
     }
     if (dir.len == 0 or value_next) {
         try out.writeAll(usage);
@@ -463,7 +612,9 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         var d = opened;
         defer d.close(io);
         var it = d.iterate();
-        if (try it.next(io) != null) {
+        while (try it.next(io)) |e| {
+            // (a repository that was just made, and what a Mac's Finder leaves)
+            if (std.mem.eql(u8, e.name, ".git") or std.mem.eql(u8, e.name, ".DS_Store")) continue;
             try out.print("{s} is there already and not empty: nothing was written (--force writes into it, over the files that lynz new makes)\n", .{dir});
             return 1;
         }
@@ -481,8 +632,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         .{ .path = "lyn.json", .text = try settingsOf(a, title, extension) },
         .{ .path = ".env", .text = try dotEnv(a, title, &key) },
     };
-    try out.print("Created {s} ({s}) in {s}:\n", .{ title, @tagName(preset), dir });
-    for ([_][]const File{ &own, filesOf(preset) }) |files| for (files) |given| {
+    try out.print("Created {s} ({s}) in {s}:\n", .{ title, @tagName(preset orelse .fullstack), dir });
+    for ([_][]const File{ &own, filesOf(preset orelse .fullstack) }) |files| for (files) |given| {
         var f = given;
         if (source_file.stem(f.path)) |stem| f.path = try source_file.target(a, io, dir, stem, extension);
         // (a project that is there keeps its secrets: another key would sign everybody out)
@@ -496,16 +647,14 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *s
         };
         try out.print("  + {s}\n", .{f.path});
     };
-    try out.print("\nNext:\n  cd {s}\n{s}  lynz serve\n  Open http://127.0.0.1:8080 and http://127.0.0.1:8080/_lyn/studio\n", .{ try quoted(a, dir), if (preset == .api or preset == .saas) "  lynz migrate\n" else "" });
+    const lynz = try command_line.program(a, io, environ);
+    // (`cd` takes a name that begins with - for an option)
+    const to = if (dir[0] == '-') try std.fmt.allocPrint(a, "./{s}", .{dir}) else dir;
+    try out.writeAll("\nNext:\n");
+    if (!std.mem.eql(u8, dir, ".")) try out.print("  cd {s}\n", .{try command_line.quoted(a, to)});
+    if (preset != .minimal) try out.print("  {s} migrate\n", .{lynz});
+    try out.print("  {s} serve\nThen open http://127.0.0.1:8080, and Studio at http://127.0.0.1:8080/_lyn/studio\n", .{lynz});
     return 0;
-}
-
-/// A path as a shell reads it: in quotes when it has a space in it, or another special character.
-fn quoted(a: std.mem.Allocator, path: []const u8) ![]const u8 {
-    for (path) |c| {
-        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-/", c) == null) break;
-    } else return path;
-    return std.fmt.allocPrint(a, "'{s}'", .{try std.mem.replaceOwned(u8, a, path, "'", "'\\''")});
 }
 
 fn write(a: std.mem.Allocator, io: std.Io, dir: []const u8, f: File) !void {
@@ -531,13 +680,6 @@ test "an app's name comes from its folder" {
     }) |c| try T.expectEqualStrings(c[1], try titleOf(arena.allocator(), c[0]));
 }
 
-test "a folder's name as a shell reads it" {
-    var arena = std.heap.ArenaAllocator.init(T.allocator);
-    defer arena.deinit();
-    try T.expectEqualStrings("my-shop/v1.2", try quoted(arena.allocator(), "my-shop/v1.2"));
-    try T.expectEqualStrings("'it'\\''s; $here'", try quoted(arena.allocator(), "it's; $here"));
-}
-
 test "lynz new writes the standard folders, once, and only into an empty folder" {
     const io = T.io;
     var arena = std.heap.ArenaAllocator.init(T.allocator);
@@ -549,7 +691,7 @@ test "lynz new writes the standard folders, once, and only into an empty folder"
     for ([_][]const u8{ "--fullstack", "--minimal", "--api", "--saas" }) |preset| {
         const dir = try std.fmt.allocPrint(a, "{s}/my shop{s}", .{ root, preset });
         var w: std.Io.Writer.Allocating = .init(a);
-        try T.expectEqual(@as(u8, 0), try run(T.allocator, io, &.{ dir, preset }, &w.writer));
+        try T.expectEqual(@as(u8, 0), try run(T.allocator, io, &.{ dir, preset }, &w.writer, null));
         var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
         defer d.close(io);
         for ([_][]const u8{ "lyn.json", ".env", ".gitignore", "ui/pages", "ui/components", "public", "database/migrations", "app/boot.zig" }) |p| {
@@ -573,10 +715,10 @@ test "lynz new writes the standard folders, once, and only into an empty folder"
         // A second time, it says no and changes nothing; with --force the key stays
         try d.writeFile(io, .{ .sub_path = "app/boot.zig", .data = "// mine\n" });
         w.clearRetainingCapacity();
-        try T.expectEqual(@as(u8, 1), try run(T.allocator, io, &.{ dir, preset }, &w.writer));
+        try T.expectEqual(@as(u8, 1), try run(T.allocator, io, &.{ dir, preset }, &w.writer, null));
         try T.expect(std.mem.indexOf(u8, w.written(), "nothing was written") != null);
         try T.expectEqualStrings("// mine\n", try d.readFileAlloc(io, "app/boot.zig", a, .limited(4096)));
-        try T.expectEqual(@as(u8, 0), try run(T.allocator, io, &.{ dir, preset, "--force" }, &w.writer));
+        try T.expectEqual(@as(u8, 0), try run(T.allocator, io, &.{ dir, preset, "--force" }, &w.writer, null));
         try T.expectEqualStrings(env, try d.readFileAlloc(io, ".env", a, .limited(4096)));
         try T.expect(!std.mem.eql(u8, "// mine\n", try d.readFileAlloc(io, "app/boot.zig", a, .limited(4096))));
     }
@@ -595,12 +737,33 @@ test "lynz new says what it can't do" {
     for ([_]struct { []const []const u8, []const u8 }{
         .{ &.{}, "Usage: lynz new" },
         .{ &.{ "x", "--sass" }, "There is no --sass" },
+        .{ &.{ "x", "--api", "--saas" }, "One preset at a time" },
+        .{ &.{ "my", "shop" }, "One folder at a time, not my and shop" },
         .{ &.{try std.fmt.allocPrint(a, "{s}/file", .{root})}, "can't make a project" },
         .{ &.{ try std.fmt.allocPrint(a, "{s}/blocked", .{root}), "--force" }, "could not write" },
     }) |c| {
         var w: std.Io.Writer.Allocating = .init(a);
-        try T.expectEqual(@as(u8, 1), try run(T.allocator, io, c[0], &w.writer));
+        try T.expectEqual(@as(u8, 1), try run(T.allocator, io, c[0], &w.writer, null));
         errdefer std.debug.print("{s}\n", .{w.written()});
         try T.expect(std.mem.indexOf(u8, w.written(), c[1]) != null);
     }
+}
+
+test "lynz new writes into a folder that has only a repository, and its steps can be copied" {
+    const io = T.io;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = T.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "it's mine/.git");
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/it's mine", .{tmp.sub_path});
+    var w: std.Io.Writer.Allocating = .init(a);
+    try T.expectEqual(@as(u8, 0), try run(T.allocator, io, &.{ dir, "--default" }, &w.writer, null));
+    const lynz = try command_line.program(a, io, null);
+    const steps = try std.fmt.allocPrint(a, "\nNext:\n  cd {s}\n  {s} migrate\n  {s} serve\nThen open http://127.0.0.1:8080, and Studio at http://127.0.0.1:8080/_lyn/studio\n", .{ try command_line.quoted(a, dir), lynz, lynz });
+    errdefer std.debug.print("{s}\n", .{w.written()});
+    try T.expect(std.mem.endsWith(u8, w.written(), steps));
+    // The files that make an app of the ones with accounts
+    for ([_][]const u8{ "login", "register", "dashboard" }) |page| try tmp.dir.access(io, try std.fmt.allocPrint(a, "it's mine/ui/pages/{s}.lynz", .{page}), .{});
 }

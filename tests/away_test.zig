@@ -299,3 +299,24 @@ test "an app that is started with its migrations says which one fails, and doesn
         try T.expectEqual(case[1].len == 0, host != null);
     }
 }
+
+test "a program of lynz build runs as in production, unless a stage is named" {
+    const plain: serve.Spec = .{ .lyn_json = "{}" };
+    const key = "APP_KEY=0123456789abcdef0123456789abcdef\nDB_PATH=:memory:\n";
+    for ([_]struct { []const u8, bool, ?bool }{
+        .{ key, true, true },
+        .{ key, false, false },
+        .{ key ++ "APP_ENV=development\n", true, false },
+        .{ key ++ "LYN_ENV=local\n", true, false },
+        .{ "DB_PATH=:memory:\n", true, null },
+        .{ "DB_PATH=:memory:\n", false, false },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var out: std.Io.Writer.Allocating = .init(T.allocator);
+        defer out.deinit();
+        const host = try serve.Host.create(T.allocator, io, &plain, .{ .env_text = c[0], .built = c[1] }, &out.writer);
+        defer if (host) |h| h.destroy();
+        try T.expectEqual(c[2], if (host) |h| h.production else null);
+        if (c[2] == null) for ([_][]const u8{ "APP_KEY", "runs as in production unless LYN_ENV or APP_ENV" }) |word| try T.expect(std.mem.indexOf(u8, out.written(), word) != null);
+    }
+}

@@ -12,7 +12,7 @@ How `lynz` turns the folder into a program, and what the setup function can do, 
 my-app/
 ├── lyn.json              the project's settings (below)
 ├── .env                  APP_NAME, APP_ENV, APP_KEY (random); never committed
-├── .gitignore            .env, the cache, database/*.sqlite, dist/
+├── .gitignore            .env, the cache, databases, dist/, build/
 ├── ui/
 │   ├── pages/            pages: ui/pages/index.lynz is /, ui/pages/layout.lynz wraps them
 │   ├── components/       components the pages use
@@ -122,12 +122,12 @@ Every preset writes the same base: `lyn.json` with every key above (`--ext=lzig`
 
 | Preset | Pages | Other |
 | --- | --- | --- |
-| default | `layout`, `index`, `not_found`, with the component `counter` | `ui/api/health.lynz`, `tests/app_test.zig` |
+| default | `layout`, `index`, `not_found`, `register`, `login`, `dashboard`, with the components `counter` and `sign_out` | `useUsers` and the role `admin` in `app/boot.zig`, a migration for `users`, `ui/api/health.lynz`, `tests/app_test.zig` |
 | `--minimal` | `layout`, `index`, `not_found`, with the component `counter` | |
 | `--api` | none | `ui/api/health.lynz`, `ui/api/items.lynz` with a migration for the table `items`, `tests/app_test.zig` |
-| `--saas` | those of the default, `login` and `dashboard` | `useUsers` in `app/boot.zig`, migrations for `users` and `projects`, `ui/api/health.lynz`, `tests/app_test.zig` |
+| `--saas` | those of the default, `projects` and `settings` | those of the default, and a migration for `projects` |
 
-`--api` and `--saas` need `lynz migrate` before `lynz serve`. The app's name comes from its folder: `lynz new my-shop` names it "My Shop" in `lyn.json` and `.env`. A folder that already has files is refused without `--force`, which writes over the files of the preset, keeps the `APP_KEY` of a `.env` that is there, and leaves other files alone.
+All but `--minimal` need `lynz migrate` before `lynz serve`. No account is made in advance. The app's name comes from its folder: `lynz new my-shop` names it "My Shop" in `lyn.json` and `.env`. A folder that already has files (more than `.git`) is refused without `--force`, which writes over the files of the preset, keeps the `APP_KEY` of a `.env` that is there, and leaves other files alone.
 
 ## Upgrading an existing project
 
