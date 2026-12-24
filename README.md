@@ -2,6 +2,8 @@
 
 **Systems-grade speed meets full-stack JSX ergonomics.** A zero-dependency full-stack **Zig 0.17+** framework for interactive web apps — no JavaScript framework, no bundler, and **no Node.js required** at runtime.
 
+**[Lyn Zig on lynjsx.com](https://lynjsx.com/zig)** · [Guides](https://lynjsx.com/zig/docs) · [Live demos](https://lynjsx.com/zig/demo)
+
 Write reactive UI components as typed Zig functions with JSX-style markup (`.lynz`, or [`.lzig`](docs/project-structure.md#file-extensions)), zero `async`/`await` (server RPCs auto-await), realtime `lyn.live()` database subscriptions (SQLite write hooks, ETag `304`, native SSE `?stream=1`), durable background job queues with live progress tracking, multipart uploads & pure-Zig AWS SigV4 S3/R2 storage, Mailer (`.lynz` HTML emails, SMTP with TLS, Resend/Postmark/Mailgun), 5-field Cron Scheduler, OAuth 2.0 PKCE S256, a microservices mesh (`Mesh`, `ServiceAuth`), native SQLite3 + multi-dialect Query Builder / Migrator / ORM, a built-in LSP 3.17 server (`lynz lsp`), HTTP & headless Chrome CDP E2E testing (`AppTester` & `BrowserSession`), an Application Admin Console (`/_lyn/admin`) with RFC-4180 CSV Import & Granular RBAC Permission Objects, and **Lyn Studio (`/_lyn/studio`)** — compiled into a **single native Zig binary** with the browser runtime embedded via `@embedFile`. `lynz serve` turns your project into that program (one generated `.zig` file per `.lynz` file, built with `zig build`) and rebuilds it as you edit; `lynz build` writes it to `dist/app`.
 
 - **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn Zig**)
