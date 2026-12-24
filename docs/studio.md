@@ -145,7 +145,7 @@ curl -H 'X-Lyn-Studio: 1' -H 'Content-Type: application/json' -d '{"sql":"SELECT
 | `cache/forget`, `cache/flush` | `{"key": "teas"}` to forget one |
 | `profiler/clear` | |
 | `ui/add` | `{"name": "Pagination"}`; `"force": true` writes over a file |
-| `ui/crud` | `{"model": "product", "fields": "title price:float", "auth": true}`, without `fields` for a table that is there |
+| `ui/crud` | `{"model": "product", "fields": "title price:float", "auth": true}` (`auth` adds `//lyn:auth`; the page needs its permissions either way), without `fields` for a table that is there |
 | `ui/export`, `ui/install` | `{"file": "ui/components/Price.lynz"}`; `{"bundle": "..."}` |
 | `ui/remote/install` | `{"file": "...", "commit": "..."}` |
 

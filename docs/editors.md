@@ -9,7 +9,7 @@ Lyn-Zig ships a zero-dependency **LSP 3.17 (Language Server Protocol)** JSON-RPC
 In this guide you will learn:
 
 1. What LSP 3.17 features `lynz lsp` provides out of the box.
-2. How to set up **VS Code / Cursor / Antigravity** with the unified Lyn extension (`phpeir/editors/vscode`, v0.8.0+).
+2. How to set up **VS Code / Cursor / Antigravity** with the unified Lyn extension (from [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors)).
 3. Step-by-step setup for **Neovim**, **Helix**, and **Zed**.
 4. How to verify and troubleshoot `lynz lsp` if diagnostics do not appear.
 
@@ -23,7 +23,7 @@ An **LSP server** is a background program your code editor launches over `stdin`
 
 | LSP Method | What You Get in Your Editor |
 | --- | --- |
-| `initialize` | Advertises `lynz-lsp` v0.8.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
+| `initialize` | Advertises `lynz-lsp` v0.9.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
 | `textDocument/didOpen` & `didChange` -> `publishDiagnostics` | Runs the `.lynz` compiler live on every edit, reporting `LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`, and `LYNZ011` at exact zero-indexed `line:character` positions. The rest of `LYNZ012`/`LYNZ013`, and `LYNZ014`, need the whole project: run `lynz check`. |
 | Zig's own errors (open, change, save) | For a page, `lynz lsp` also asks Zig. The Zig the page becomes (translated as `lynz serve` does it, with the project's other files as your editor has them, saved or not) goes to `zig ast-check`: syntax errors such as `x = a +;`, names declared nowhere (`use of undeclared identifier`) and unused locals appear at the page's line, in Zig's words, a moment after you type. On open and save, when nothing else is wrong, a background `zig build check` of the project's app adds type errors (a few seconds; needs the lyn-zig checkout `lynz` was built from). It needs `zig` on the `PATH`, or `ZIG` set to it; without one, the editor shows Lyn's errors only and `lynz lsp` says so once on stderr. |
 | `textDocument/didClose` | Clears the file's diagnostics. |
@@ -38,7 +38,7 @@ An **LSP server** is a background program your code editor launches over `stdin`
 
 ### VS Code / Cursor / Antigravity
 
-Install the unified **Lyn (Multi-Language JSX)** VS Code extension (`phpeir/editors/vscode`, v0.8.0+) for full `.lynz` support out of the box:
+Install the unified **Lyn (Multi-Language JSX)** VS Code extension (from [lynjsx/lyn-editors](https://github.com/lynjsx/lyn-editors)) for full `.lynz` support out of the box:
 
 - Dedicated **Zig + JSX TextMate grammar** (`//lyn:route`, `//lyn:admin`, `//lyn:permission`, `//lyn:service`, Zig `@builtins` and types, `lyn.Node`, `lyn.state`/`context`/`live`/`call`, `isAllowed`, JSX tags, `on*` events, and `permission="..."`)
 - Custom **`.lynz` light & dark SVG file icons** and idiomatic Zig snippets (`zcomp`, `zscomp`, `zpage`, `zstate`, `zlive`, `zcall`, `zroute`, `zadmin`, `zperm`, `zservice`)

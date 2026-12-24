@@ -9,6 +9,20 @@ pub const Problem = struct { line: usize, message: []const u8 };
 
 pub const default_port: u16 = 8080;
 
+/// `my-shop` as "My Shop". (Letters, digits and spaces: nothing that .env or JSON reads as something else.)
+pub fn titleOf(a: std.mem.Allocator, folder: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var start = true;
+    for (folder) |c| {
+        if (std.ascii.isAlphanumeric(c) or c >= 0x80) {
+            if (start and out.items.len > 0) try out.append(a, ' ');
+            try out.append(a, if (start) std.ascii.toUpper(c) else c);
+            start = false;
+        } else start = true;
+    }
+    return if (out.items.len == 0 or !std.unicode.utf8ValidateSlice(out.items)) "Lyn App" else out.items;
+}
+
 pub const ProjectConfig = struct {
     arena: *std.heap.ArenaAllocator,
     /// The app's name: the Admin Console's title, and the pages' titles without one of their own.
@@ -23,6 +37,8 @@ pub const ProjectConfig = struct {
     extension: []const u8 = source_file.extensions[0],
     public_dir: []const u8 = "public",
     cache_dir: []const u8 = ".lyn-cache",
+    /// The cache folder as lyn.json has it, when that can't be used: `lynz clear` says so.
+    cache_wanted: ?[]const u8 = null,
     /// "spa" or "mpa"
     navigation: []const u8 = "spa",
     bootstrap: ?[]const u8 = null,
@@ -154,8 +170,9 @@ pub const ProjectConfig = struct {
             if (pathOf(v)) |p| self.public_dir = p else try self.problem(at.line("public"), "\"public\" has to be a folder: \"{s}\" is used", .{self.public_dir});
         }
         if (obj.get("cache")) |v| {
-            // (`lynz clear` deletes this folder: it can't be the project, or one around it)
+            // (The app is written there: it can't be the project, or a folder around it)
             const p = pathOf(v);
+            if (p != null and leadsOut(p.?)) self.cache_wanted = p;
             if (p != null and !leadsOut(p.?)) self.cache_dir = p.? else try self.problem(at.line("cache"), "\"cache\" has to be a folder of its own in the project: \"{s}\" is used", .{self.cache_dir});
         }
         if (obj.get("navigation")) |v| {

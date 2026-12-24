@@ -2,6 +2,7 @@
 //! Cache Code Generator (`.lyn-cache/gen/`), and Diagnostic Formatter (`text|github|json`).
 const std = @import("std");
 const files_mod = @import("../core/files.zig");
+const cache_folder = @import("cache_folder.zig");
 const jsx = @import("jsx_parser.zig");
 const compiler = @import("compiler.zig");
 const directives = @import("directives.zig");
@@ -352,7 +353,10 @@ pub const ProjectScan = struct {
             const before = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ src_dir, rel }), a, .limited(8 * 1024 * 1024)) catch "";
             if (!std.mem.eql(u8, before, now)) self.changed += 1;
         }
-        // gen/ and src/ from scratch: a file that is gone must not stay
+        // gen/ and src/ from scratch: a file that is gone must not stay. (Never those of somebody else)
+        if (!try cache_folder.canWriteApp(a, io, app_dir)) return error.FolderHasOtherCode;
+        const build_path = try std.fs.path.join(a, &.{ app_dir, "build.zig" });
+        if (files_mod.kindOf(io, build_path) == null) try files_mod.replace(io, build_path, cache_folder.made_by ++ "\n");
         cwd.deleteTree(io, gen_dir) catch {};
         cwd.deleteTree(io, src_dir) catch {};
         try files_mod.makeFolder(io, gen_dir, .default_dir);
@@ -396,6 +400,7 @@ pub const ProjectScan = struct {
             \\        .root_source_file = b.path("main.zig"),
             \\        .target = target,
             \\        .optimize = optimize,
+            \\        .strip = b.option(bool, "strip", "Without debug information, which takes much less memory"),
             \\        .imports = &.{.{ .name = "lyn", .module = lyn }},
             \\    });
             \\

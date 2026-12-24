@@ -45,7 +45,7 @@ Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection 
 `lynz new` makes an app that `lynz serve` runs and `lynz build` turns into `dist/app`, with no `build.zig` of its own. To write your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.8.0   # use the release tag you want
+zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.9.0   # use the release tag you want
 ```
 
 Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* package name: if it is missing or wrong, `zig build` stops and prints the value to use. For a local checkout, use `.path` instead of `.url` and `.hash`:
@@ -57,7 +57,7 @@ Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* 
     .fingerprint = 0x542b89b0369aa47b, // the value zig prints for .my_app
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.8.0", .hash = "..." },
+        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.9.0", .hash = "..." },
         // or: .lyn = .{ .path = "../lyn-zig" },
     },
     .paths = .{""},
@@ -301,7 +301,7 @@ export LYN_ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password
 ./zig-out/bin/lynz serve examples/site --port 8080
 ```
 
-In production `lynz serve` builds the app `ReleaseSafe` once and runs it, without watching files; `dist/app` from `lynz build` behaves the same. Expected output:
+In production `lynz serve` builds the app `ReleaseSafe` once and runs it, without watching files; `dist/app` from `lynz build` behaves the same, and it does so too when neither `LYN_ENV` nor `APP_ENV` is set. Expected output:
 
 ```text
 Lyn-Zig server listening on http://127.0.0.1:8080 (production: Studio and HMR off)
@@ -498,6 +498,19 @@ Studio and the Admin Console now have the pages and the API of every Lyn port, a
 | **`lyn.uikit.addComponent`, `installBundle` and `exportBundle` are gone.** | Use `lynz ui:add`, `ui:install` and `ui:export`. |
 | **`lynz build --out` takes a full path** as it is. It was put below the project's folder. | Nothing. |
 | **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
+
+### First Steps (December 2026)
+
+| What changed | What you do |
+| --- | --- |
+| **A program of `lynz build` runs in production mode** when neither `LYN_ENV` nor `APP_ENV` is set, there or in `.env`, and so needs an `APP_KEY`. It ran in development mode. | Set `APP_KEY` and `LYN_ENV=production`, or `APP_ENV=development` where you develop. |
+| **Unknown commands and options are refused**, by `lynz` and by the app's own program. They were ignored. | Correct the ones that a script gives. |
+| **A folder without an app is refused**: no `lyn.json` in it or above, no `ui/` and no `.lynz` file. In a folder inside an app, a command is about that app. | Nothing. |
+| **A page that needs a user sends signed-out visitors to `/login`**, when the app has such a page and the directive names no other with `redirect=`. It answered `401`. Server functions and endpoints still do. | A test that expects `401` from such a page expects `302` now. |
+| **`lynz new` makes an app with accounts** (`/register`, `/login`, `/dashboard`). | `--minimal` makes one without. |
+| **`make:crud` says who may open the page.** `--public` opens it to everybody. | Nothing: pages that are there stay as they are. |
+| **New migrations are named `2026_12_24_231527_create_notes.sql`.** The older names, `20261224_231527_...` and `001_...`, go on working and run before the new ones. | Nothing. |
+| **A page without a title of its own, in an app without a name**, has the name of the app's folder. It was "Lyn-Zig App". | Set `"name"` in `lyn.json`. |
 
 ---
 

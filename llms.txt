@@ -1,6 +1,6 @@
-# Lyn Zig (.lynz · v0.8.0)
+# Lyn Zig (.lynz · v0.9.0)
 
-> Version: v0.8.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.9.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Systems-grade speed meets full-stack JSX ergonomics. Lyn-Zig is a zero-dependency full-stack Zig 0.17+ framework for interactive web apps: components are typed Zig functions returning `lyn.Node` with JSX in `.lynz` files. Static components ship 0 bytes of JS; the compiler translates the Zig of interactive islands to minimal JavaScript on top of an embedded runtime (`@embedFile`); Zig server functions called from event handlers become typed RPC endpoints at `POST /_lyn/rpc` automatically. `lynz serve` turns a project into one Zig program (`.lyn-cache/app/`: one generated `.zig` per `.lynz`, built with `zig build` against the lyn-zig checkout or `LYN_ZIG_ROOT`) and rebuilds it on save; `lynz build` writes it to `dist/app`. Zero external Zig package dependencies; Node.js is not required.
 
 ## Verification Loop
@@ -92,7 +92,7 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 - **Page**: `lyn.title(text)`, `lyn.meta(name, content)`; `ui/pages/admin/layout.lynz` wraps that folder's pages inside `ui/pages/layout.lynz`; `lyn.serverContext(T, name)` reads a context on the server.
 - **Outside**: `lyn.http.get/postJson/request(a, lyn.running.io.?, url, .{})` (no private addresses unless `.allow_private = true`); `lyn.mail.render/send/queue` (`MAIL_DRIVER`=log|smtp|resend|postmark|mailgun); `lyn.cache.remember(T, a, key, ttl, f, .{args})` (`CACHE_STORE`=memory|file|database|redis); `lyn.storage.S3Disk.fromSettings()` with `put/get/exists/delete/temporaryUrl` (`S3_*`).
 - **Database**: `lyn.db.default()`, `join/whereIn/groupBy/pluck/paginate`, `res.as(T, a)`, `ModelRepo` with `relations` and `load(a, &res, &.{"author"})`; migrations are `database/migrations/<time>_<name>.sql` with `-- up` and `-- down`.
-- **Generators**: `lynz make:crud Name title:string note:text? done:bool [--auth] [--virtual]` (a page and its migration; without fields, for a table that is there), `make:model|migration|job|mail`.
+- **Generators**: `lynz make:crud Name title:string note:text? done:bool [--public] [--auth] [--virtual]` (a page and its migration; it needs the permissions `names.view|save|delete`, and sends signed-out visitors to `/login`, unless `--public`; without fields, for a table that is there), `make:page|component|model|migration|job|mail`.
 - **Tests**: `lynz test` runs `tests/*.zig`: `var t = try lyn.testing.start(&@import("app").spec, .{}); defer t.deinit();` then `t.http.get/rpc/upload/actingAs`, `t.db()`, `t.runJobs(&.{"default"})`.
 - **Services**: `lynz serve --split [--replicas N]` runs each `//lyn:service` in its own processes; guards run in the app first, and the function gets the user's id but no cookies or address.
 

@@ -2,6 +2,8 @@
 
 **Systems-grade speed meets full-stack JSX ergonomics.** A zero-dependency full-stack **Zig 0.17+** framework for interactive web apps — no JavaScript framework, no bundler, and **no Node.js required** at runtime.
 
+**[Lyn Zig on lynjsx.com](https://lynjsx.com/zig)** · [Guides](https://lynjsx.com/zig/docs) · [Live demos](https://lynjsx.com/zig/demo)
+
 Write reactive UI components as typed Zig functions with JSX-style markup (`.lynz`, or [`.lzig`](docs/project-structure.md#file-extensions)), zero `async`/`await` (server RPCs auto-await), realtime `lyn.live()` database subscriptions (SQLite write hooks, ETag `304`, native SSE `?stream=1`), durable background job queues with live progress tracking, multipart uploads & pure-Zig AWS SigV4 S3/R2 storage, Mailer (`.lynz` HTML emails, SMTP with TLS, Resend/Postmark/Mailgun), 5-field Cron Scheduler, OAuth 2.0 PKCE S256, a microservices mesh (`Mesh`, `ServiceAuth`), native SQLite3 + multi-dialect Query Builder / Migrator / ORM, a built-in LSP 3.17 server (`lynz lsp`), HTTP & headless Chrome CDP E2E testing (`AppTester` & `BrowserSession`), an Application Admin Console (`/_lyn/admin`) with RFC-4180 CSV Import & Granular RBAC Permission Objects, and **Lyn Studio (`/_lyn/studio`)** — compiled into a **single native Zig binary** with the browser runtime embedded via `@embedFile`. `lynz serve` turns your project into that program (one generated `.zig` file per `.lynz` file, built with `zig build`) and rebuilds it as you edit; `lynz build` writes it to `dist/app`.
 
 - **LynJSX Ecosystem Umbrella**: https://lynjsx.com (Lyn PHP, Lyn Ruby, Lyn Go, Lyn Perl, Lyn Python, Lyn Java, **Lyn Zig**)
@@ -46,27 +48,32 @@ That's the whole model:
 
 ## Quickstart
 
+You need Zig 0.17.1 or newer and the development files of SQLite. On Ubuntu or Debian: `sudo apt install git xz-utils libsqlite3-dev`, and Zig 0.17.1 from [ziglang.org/download](https://ziglang.org/download/): the system's own packages have none, or an older one. On a Mac: `brew install zig`.
+
 ```bash
-# Build the lynz CLI binary and run the full test suite
-zig build && zig build test
+git clone https://github.com/lynjsx/lyn-zig
+cd lyn-zig
+export PATH="$PWD/bin:$PATH"   # for this terminal; without it, call ./bin/lynz
 
-# Scaffold a new project (presets: default fullstack, --minimal, --api, --saas)
-./bin/lynz new my-app
+cd ..
+lynz new my-app                # builds lynz first, once
 cd my-app
-
-# Static-check templates & inspect routes/RPCs/permissions
-../bin/lynz check
-../bin/lynz list
-
-# Build the app and run it, with hot reloading + Lyn Studio (/_lyn/studio) + Lyn Admin (/_lyn/admin)
-# (the first build compiles lyn-zig too, so it takes a while)
-../bin/lynz serve --port 8080
-
-# One production program: dist/app
-../bin/lynz build
+lynz migrate
+lynz serve
 ```
 
-Or run any of the showcase apps (push SSE HMR, SPA `<lyn-slot>` layouts, Lyn Studio, and Admin Console; their data lives in memory or is fixed, and resets on restart):
+Then open http://127.0.0.1:8080, and sign up at `/register`. The first build compiles lyn-zig too, so it takes a while. Lyn Studio is at `/_lyn/studio` and Lyn Admin at `/_lyn/admin`.
+
+`lynz new` has other starters: `--minimal` (pages only), `--api` (no pages) and `--saas` (projects and settings, too). And later:
+
+```bash
+lynz make:crud Tea --fields=name:string,price:float   # a page over a table, and its migration
+lynz check                                            # mistakes in markup, browser code and routes
+lynz list                                             # pages, server functions and permissions
+lynz build                                            # one program for the server: dist/app
+```
+
+Or run any of the showcase apps, from the folder of lyn-zig (push SSE HMR, SPA `<lyn-slot>` layouts, Lyn Studio, and Admin Console; their data lives in memory or is fixed, and resets on restart):
 
 ```bash
 ./bin/lynz serve examples/site --port 8080       # Kumo Tea & Craft storefront
@@ -119,7 +126,7 @@ The standard Lyn showcase apps (matching `lyn-php`, `lyn-python`, `lyn-go`, `lyn
 
 ## Security & Production Mode
 
-- `lynz serve` runs your app in development mode by default. Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_KEY` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode (a `ReleaseSafe` build, as `lynz build` makes): Studio, HMR and debug output are off, and the Admin Console needs `LYN_ADMIN_PASSWORD_HASH`, users, or a rule of your own ([who can open it](docs/admin.md#step-3-who-can-open-it)).
+- `lynz serve` runs your app in development mode by default, and the program that `lynz build` makes in production mode, unless `LYN_ENV` or `APP_ENV` says something else (the `.env` of a new app says `APP_ENV=development`). Set `LYN_ENV=production` (or `APP_ENV`) plus an `APP_KEY` of at least 32 random bytes (`openssl rand -hex 32`) to run in production mode (a `ReleaseSafe` build, as `lynz build` makes): Studio, HMR and debug output are off, and the Admin Console needs `LYN_ADMIN_PASSWORD_HASH`, users, or a rule of your own ([who can open it](docs/admin.md#step-3-who-can-open-it)).
 - `lynz new` writes a random `APP_KEY` and a `.gitignore` that keeps `.env` out of Git.
 - Studio, HMR and the admin dev login answer only you, at this computer, not visitors of a tunnel or proxy ([what Lyn can't detect](docs/studio.md#tunnels-and-proxies-in-front-of-lynz-serve)); guards, broadcast channels and admin abilities fail closed; bodies over the limit get `413`.
 - Upgrading an existing app? Read [Upgrading an Existing App (Security Hardening)](docs/standalone.md#upgrading-an-existing-app-security-hardening).

@@ -24,11 +24,14 @@ Lyn-Zig unifies both worlds inside `.lynz` files:
 
 ## Requirements
 
+On Ubuntu or Debian: `sudo apt install git xz-utils libsqlite3-dev`, and Zig 0.17.1 from [ziglang.org/download](https://ziglang.org/download/): the system's own packages have none, or an older one. On a Mac: `brew install zig`.
+
 | Requirement | Version / Notes |
 | --- | --- |
 | Zig Compiler | **Zig 0.17.1+** (uses Zig 0.17 `std.Io`, unmanaged `std.ArrayList`, and `std.process.Init`). Check with `zig version`. |
-| System SQLite3 | `libsqlite3` (preinstalled on macOS and standard Linux). Pass `-Dsqlite=false` for pure-Zig freestanding builds without C linking. |
+| System SQLite3 | The library and what programs need to use it. macOS has both; on Ubuntu or Debian: `sudo apt install libsqlite3-dev`. Pass `-Dsqlite=false` for pure-Zig freestanding builds without C linking. |
 | The lyn-zig checkout | `lynz serve` and `lynz build` compile your project against the lyn-zig sources, so keep the clone. They find it from the `lynz` you run (`zig-out/bin/lynz` of the checkout), or from `LYN_ZIG_ROOT`. `ZIG` picks the `zig` they run (default: `zig` on your `PATH`). |
+| Memory | `lynz serve` needs about 1 GB to build an app. `lynz build` needs about 3 GB; where there is less, it builds a second time without debug information (a panic then names no lines), which takes about 1.5 GB. |
 | Node.js / npm | **Not required** to build, test, develop, or deploy Lyn-Zig apps. |
 
 Check your Zig version before starting:
@@ -52,47 +55,58 @@ Clone the repository and compile the `lynz` CLI binary along with all unit and e
 ```bash
 git clone https://github.com/lynjsx/lyn-zig.git
 cd lyn-zig
-zig build && zig build test
-./bin/lynz version
+export PATH="$PWD/bin:$PATH"
+lynz version
 ```
+
+The `export` counts for this terminal. To keep the command, put that line, with the whole path, into `~/.zshrc` or `~/.bashrc`, or make a link in a folder that is on your `PATH`: `ln -s "$PWD/bin/lynz" /usr/local/bin/lynz`. Without either, call `./bin/lynz`. `zig build test` runs the framework's own tests, if you want to.
 
 Expected output:
 
 ```text
-lynz v0.8.0 (Zig 0.17.1)
+lynz v0.9.0 (Zig 0.17.1)
 ```
 
 What just happened?
 
 - `zig build` compiled `src/main.zig` and the `lyn` module (`src/root.zig`), embedded `runtime/dist/*` via `@embedFile`, linked system `sqlite3`, and placed the executable at `zig-out/bin/lynz`.
 - `zig build test` ran every unit test in `src/` and the integration tests in `tests/` under `std.testing.allocator`, verifying **zero memory leaks** across the compiler, HTTP server, SQLite engine, RBAC, Admin Console, Studio, and HMR watcher. It also compiles the apps of `examples/` the way `lynz` builds them, and runs a test app's pages and browser code in Node (skipped without `node`).
-- `./bin/lynz` is a small wrapper script that builds `zig-out/bin/lynz` if missing and forwards all arguments to it.
+- `bin/lynz` is a small script that builds `zig-out/bin/lynz` if it is missing and passes everything on to it. It says so when Zig or the files of SQLite are missing.
 
 ---
 
 ## Step 2: Scaffold Your First Project
 
-`lynz new` supports four project presets:
+Go out of the framework's folder first, so that the app isn't in its repository. `lynz new` has four starters:
 
 ```bash
-# Default full-stack starter (pages, API, Admin, Studio, SQLite)
-./bin/lynz new my-app
+cd ..
 
-# Other presets:
-# ./bin/lynz new my-site --minimal
-# ./bin/lynz new my-api --api
-# ./bin/lynz new my-saas --saas
+# Pages, signing up and in, an API, Admin, Studio, SQLite
+lynz new my-app
+
+# The others:
+# lynz new my-site --minimal     pages only
+# lynz new my-api --api          an API, no pages
+# lynz new my-saas --saas        the default, with projects and settings
 ```
 
 Expected terminal output:
 
 ```text
-Scaffolded Lyn-Zig (fullstack) project in ./my-app
-Run:
+Created My App (fullstack) in my-app:
+  + lyn.json
+  + .env
+  ...
+
+Next:
   cd my-app
-  lynz check
+  lynz migrate
   lynz serve
+Then open http://127.0.0.1:8080, and Studio at http://127.0.0.1:8080/_lyn/studio
 ```
+
+When `lynz` isn't on your `PATH`, the steps have its whole path, so they can be copied as they are.
 
 Inspect the generated directory tree:
 
@@ -104,7 +118,7 @@ my-app/
 ├── app/
 │   └── boot.zig              # Runs when the app starts: users, jobs, middlewares
 ├── database/
-│   └── migrations/           # SQL files that make the tables (the database is database/app.sqlite)
+│   └── migrations/           # SQL files that make the tables, here users (the database is database/app.sqlite)
 ├── public/
 │   └── app.css               # Static CSS served at /app.css (hot-reloaded without losing UI state)
 ├── tests/
@@ -113,11 +127,15 @@ my-app/
     ├── api/
     │   └── health.lynz       # GET /api/health endpoint + //lyn:admin stats panel
     ├── components/
-    │   └── counter.lynz      # A component with a button
+    │   ├── counter.lynz      # A component with a button
+    │   └── sign_out.lynz     # The button to sign out
     └── pages/
+        ├── dashboard.lynz    # For who is signed in
         ├── index.lynz        # Home page mapped to GET /
         ├── layout.lynz       # Around every page
-        └── not_found.lynz    # The page for 404
+        ├── login.lynz        # Signing in
+        ├── not_found.lynz    # The page for 404
+        └── register.lynz     # Signing up
 ```
 
 [Project Structure and `lyn.json`](project-structure.md) describes each folder and setting.
@@ -126,38 +144,30 @@ my-app/
 
 ## Step 3: Start the Live Development Server
 
-Move into `my-app`, run the static checker, list discovered routes, and start the dev server:
+Move into `my-app`, make the tables, and start the dev server. `check` and `list` look at the code without building it:
 
 ```bash
 cd my-app
-../bin/lynz check
-../bin/lynz list
-../bin/lynz serve --port 8080
+lynz migrate
+lynz check
+lynz list
+lynz serve
 ```
 
 Expected output from `lynz check`:
 
 ```text
 OK: 0 diagnostics found.
+(Zig's own errors, like a name that nothing has, show when the app is built: lynz serve, lynz build)
 ```
 
-Expected output from `lynz list`:
+`lynz list` names the pages, the endpoints, and the server functions that a browser may call.
 
-```text
-Lyn-Zig Project (.): 2 source file(s)
-
-Routes:
-  GET    /api/health                  [endpoint] healthStats (./ui/api/health.lynz)
-  GET    /                            [page] Index (./ui/pages/index.lynz)
-
-Server RPCs & Permissions:
-  RPC        greetServer (./ui/pages/index.lynz)
-```
-
-Expected output from `lynz serve --port 8080`:
+Expected output from `lynz serve`:
 
 ```text
 [lynz] building . (the first build compiles lyn-zig too: it takes a while)
+[lynz] built in 14.2 s
 Lyn-Zig dev server listening on http://127.0.0.1:8080 (HMR: push (SSE /_lyn/hmr))
   App:    http://127.0.0.1:8080/
   Studio: http://127.0.0.1:8080/_lyn/studio
@@ -168,7 +178,7 @@ What `lynz serve` does: it checks the project, writes it as a Zig program into `
 
 Open those three URLs in your browser:
 
-- **Your App (`http://127.0.0.1:8080/`)**: Click **Increment** (runs instantly in the browser) and **Ping Server RPC** (calls `greetServer` on the Zig server over `POST /_lyn/rpc`).
+- **Your App (`http://127.0.0.1:8080/`)**: Click **Clicked 0 times** (runs instantly in the browser) and **Ping Server RPC** (calls `greetServer` on the Zig server over `POST /_lyn/rpc`). Make an account at `/register`: `/dashboard` is for who is signed in.
 - **Lyn Studio (`http://127.0.0.1:8080/_lyn/studio`)**: Developer dashboard showing masked `.env` variables, discovered routes, RPCs, SQLite tables, live channels, and every profiled HTTP request.
 - **Lyn Admin (`http://127.0.0.1:8080/_lyn/admin`)**: Application Admin Console displaying the `Service Health` KPI card discovered from `//lyn:admin` in `ui/api/health.lynz`.
 
