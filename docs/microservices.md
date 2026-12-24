@@ -254,5 +254,5 @@ Make sure the `//lyn:service <name>` comment sits directly above a `pub fn` with
 ## Next Steps
 
 - [Lyn-Zig for Large Teams](teams.md) — organize domain ownership around `//lyn:service` boundaries.
-- [Lyn Studio & Dev Error Page](studio.md) — view every discovered service in Studio's Services tab.
+- [Lyn Studio & Dev Error Page](studio.md) — see every service of the app in the Routes & RPC tab.
 - [Standalone Native Zig Binaries](standalone.md) — deploy the same `ReleaseSafe` binary as both gateway and workers.

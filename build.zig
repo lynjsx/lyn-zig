@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "enable_sqlite", enable_sqlite);
-    build_options.addOption([]const u8, "version", "0.7.2");
+    build_options.addOption([]const u8, "version", "0.8.0");
 
     const assets_mod = b.createModule(.{
         .root_source_file = b.path("runtime/assets.zig"),
@@ -57,7 +57,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the lynz CLI");
     run_step.dependOn(&run_cmd.step);
 
-    const test_filters = b.option([]const []const u8, "test-filter", "Only the unit tests whose name has this text") orelse &.{};
+    const test_filters = b.option([]const []const u8, "test-filter", "Only the tests of src/, and of `zig build lynz` and `zig build apps`, whose name has this text") orelse &.{};
     const mod_tests = b.addTest(.{
         .root_module = lyn_mod,
         .filters = test_filters,
@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
 
     // `.lynz` projects as `lynz` turns them into apps: the examples must compile, and tests/lynz/app is rendered and
-    // run (in Node) by tests/lynz_test.zig
+    // run (in Node) by tests/lynz_test.zig, which also has tests/pages_test.zig: Studio over what tests/lynz/shop answers
     const examples_step = b.step("examples", "Compile the apps of examples/* as lynz builds them");
     for ([_][]const u8{ "site", "taskboard", "roster", "coop", "kanban" }) |name| {
         const app_main = lynzApp(b, exe, b.fmt("examples/{s}", .{name}));
@@ -155,6 +155,7 @@ pub fn build(b: *std.Build) void {
         examples_step.dependOn(&app_exe.step);
     }
     const lynz_tests = b.addTest(.{
+        .filters = test_filters,
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/lynz_test.zig"),
             .target = target,
@@ -167,6 +168,20 @@ pub fn build(b: *std.Build) void {
                     .target = target,
                     .optimize = optimize,
                     .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+                }) },
+                .{ .name = "shop_app", .module = b.createModule(.{
+                    .root_source_file = lynzApp(b, exe, "tests/lynz/shop"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "lyn", .module = lyn_mod },
+                        .{ .name = "bootstrap", .module = b.createModule(.{
+                            .root_source_file = b.path("tests/lynz/shop/app/boot.zig"),
+                            .target = target,
+                            .optimize = optimize,
+                            .imports = &.{.{ .name = "lyn", .module = lyn_mod }},
+                        }) },
+                    },
                 }) },
             },
         }),
@@ -188,7 +203,26 @@ pub fn build(b: *std.Build) void {
     run_outbound.addFileArg(b.path("tests/outbound/fakes.mjs"));
     outbound_step.dependOn(&run_outbound.step);
 
+    // `lynz` as its users have it: it makes, builds and serves projects
+    const apps_options = b.addOptions();
+    apps_options.addOptionPath("lynz", exe.getEmittedBin());
+    const apps_tests = b.addTest(.{ .filters = test_filters, .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/apps_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = enable_sqlite,
+        .imports = &.{
+            .{ .name = "lyn", .module = lyn_mod },
+            .{ .name = "options", .module = apps_options.createModule() },
+        },
+    }) });
+    if (enable_sqlite) apps_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    const run_apps_tests = b.addRunArtifact(apps_tests);
+    // (what they start uses the sources of lyn-zig, which the step doesn't know of)
+    run_apps_tests.has_side_effects = true;
+
     const test_step = b.step("test", "Run all Lyn-Zig unit and integration tests");
+    test_step.dependOn(&run_apps_tests.step);
     test_step.dependOn(examples_step);
     test_step.dependOn(&run_lynz_tests.step);
     test_step.dependOn(&run_mod_tests.step);
@@ -198,11 +232,18 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_runtime_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(outbound_step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "tools", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/coverage.zig"),
+        .target = b.graph.host,
+    }) })).step);
 
     const unit_step = b.step("unit", "Run only the unit tests of src/ (-Dtest-filter=... for some of them)");
     unit_step.dependOn(&run_mod_tests.step);
-    const lynz_step = b.step("lynz", "Run only the tests of a .lynz project, tests/lynz/app (its browser part needs node)");
+    const lynz_step = b.step("lynz", "Run only the tests of two .lynz projects, tests/lynz (their browser part needs node)");
     lynz_step.dependOn(&run_lynz_tests.step);
+
+    const apps_step = b.step("apps", "Run only the tests that make, build and serve projects with lynz");
+    apps_step.dependOn(&run_apps_tests.step);
 
     const fuzz_step = b.step("fuzz", "Run only the parser fuzz test");
     fuzz_step.dependOn(&run_fuzz_tests.step);
@@ -212,9 +253,10 @@ pub fn build(b: *std.Build) void {
 
     // `zig build coverage`: the tests once more, each under kcov (Linux, macOS), which notes the lines of src/ they
     // reach; the merged report goes to zig-out/coverage/merged (index.html, coverage.json), and fewer lines than
-    // -Dcoverage-min percent is an error (the default: what CI reached for v0.7.0, 85.66%, rounded down). Zig compiles
-    // only what is used, so a function nothing calls isn't counted.
-    const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 85)") orelse "85";
+    // -Dcoverage-min percent is an error (the default: just under what CI reaches). Zig compiles only what is used, so a
+    // function nothing calls isn't counted. The step names the lines that no test reached, and with
+    // -Dcoverage-since=<commit> those among the lines changed since then once more, with their share.
+    const coverage_min = b.option([]const u8, "coverage-min", "The least line coverage of src/ that `zig build coverage` accepts, in percent (default 93.5)") orelse "93.5";
     const coverage_step = b.step("coverage", "Run the tests under kcov and check the line coverage of src/ (needs kcov)");
     const merge = b.addSystemCommand(&.{ "kcov", "--merge", "zig-out/coverage/merged" });
     merge.has_side_effects = true;
@@ -251,6 +293,11 @@ pub fn build(b: *std.Build) void {
     }) }));
     cov_check.addArg("zig-out/coverage/merged/kcov-merged/coverage.json");
     cov_check.addArg(coverage_min);
+    if (b.option([]const u8, "coverage-since", "With `zig build coverage`: say how many of the lines changed since this commit are reached")) |since| {
+        const diff = b.addSystemCommand(&.{ "git", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", since, "--", "src" });
+        diff.has_side_effects = true;
+        cov_check.addFileArg(diff.captureStdOut(.{}));
+    }
     cov_check.has_side_effects = true;
     cov_check.step.dependOn(&merge.step);
     coverage_step.dependOn(&cov_check.step);

@@ -124,7 +124,7 @@ test "full-stack E2E: SSR RBAC + RPC + SQLite + LiveHub + Admin + Studio + Profi
     _ = try (try live_res.assertOk()).assertSee("\"tasks\":");
 
     // Admin panel invokes SQL-backed KPI stats
-    var adm_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"task_stats\",\"params\":{}}", &.{
+    var adm_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"registered:task_stats\",\"args\":{}}", &.{
         .{ .name = "X-Lyn-Admin", .value = "1" },
     });
     defer adm_res.deinit();
@@ -197,7 +197,7 @@ test "all 4 standard demo apps RPCs, CSV import, Admin panels, and RBAC work end
     var ctx_import = lyn.demo.EndpointDispatchCtx{ .demo = &demo, .symbol = "importTasksCsv" };
     var ctx_tasks = lyn.demo.EndpointDispatchCtx{ .demo = &demo, .symbol = "listAdminTasks" };
     var ctx_loans = lyn.demo.EndpointDispatchCtx{ .demo = &demo, .symbol = "listCoopLoans" };
-    try adm.register(.{ .id = "importTasksCsv", .group = "Tasks", .panel_type = .import_csv, .title = "Import CSV", .handler = lyn.demo.handleDemoAdminPanel, .ctx = &ctx_import });
+    try adm.register(.{ .id = "importTasksCsv", .group = "Tasks", .panel_type = .import_csv, .params = &.{.{ .name = "csv" }}, .title = "Import CSV", .handler = lyn.demo.handleDemoAdminPanel, .ctx = &ctx_import });
     try adm.register(.{ .id = "listAdminTasks", .group = "Tasks", .panel_type = .table, .title = "Tasks", .handler = lyn.demo.handleDemoAdminPanel, .ctx = &ctx_tasks });
     try adm.register(.{ .id = "listCoopLoans", .group = "Loans", .panel_type = .table, .title = "Loans", .handler = lyn.demo.handleDemoAdminPanel, .ctx = &ctx_loans });
     app.mountAdmin("/_lyn/admin", lyn.admin.AdminPanel.handleHttp, &adm);
@@ -206,13 +206,13 @@ test "all 4 standard demo apps RPCs, CSV import, Admin panels, and RBAC work end
     defer t.deinit();
 
     // TaskBoard CSV import via Admin Console
-    var imp = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"importTasksCsv\",\"params\":{\"csv\":\"title,priority,col\\nAudit RBAC,high,todo\\n\"}}", &.{
+    var imp = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"registered:importTasksCsv\",\"args\":{\"csv\":\"title,priority,col\\nAudit RBAC,high,todo\\n\"}}", &.{
         .{ .name = "X-Lyn-Admin", .value = "1" },
     });
     defer imp.deinit();
     _ = try (try imp.assertOk()).assertSee("\"imported\":1");
 
-    var tasks_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"listAdminTasks\",\"params\":{}}", &.{
+    var tasks_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"registered:listAdminTasks\",\"args\":{}}", &.{
         .{ .name = "X-Lyn-Admin", .value = "1" },
     });
     defer tasks_res.deinit();
@@ -227,7 +227,7 @@ test "all 4 standard demo apps RPCs, CSV import, Admin panels, and RBAC work end
     defer approve.deinit();
     _ = try (try approve.assertRpcOk()).assertSee("Approved loan #1");
 
-    var loans_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"listCoopLoans\",\"params\":{}}", &.{
+    var loans_res = try t.request("POST", "/_lyn/admin/api/invoke", "{\"id\":\"registered:listCoopLoans\",\"args\":{}}", &.{
         .{ .name = "X-Lyn-Admin", .value = "1" },
     });
     defer loans_res.deinit();
@@ -247,7 +247,7 @@ test "multi-threaded concurrent requests with Profiler and RateLimiter do not ra
         fn run(a: *lyn.App) void {
             var i: usize = 0;
             while (i < 50) : (i += 1) {
-                var req = lyn.Request.init(std.testing.allocator, "GET", "/_lyn/lyn.js") catch unreachable;
+                var req = lyn.Request.init(std.testing.allocator, "GET", "/nothing") catch unreachable;
                 defer req.deinit();
                 var res = a.handle(&req) catch unreachable;
                 res.deinit();
@@ -259,5 +259,5 @@ test "multi-threaded concurrent requests with Profiler and RateLimiter do not ra
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{&app});
     for (threads) |t| t.join();
 
-    try std.testing.expectEqual(@as(usize, 200), profiler.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 80), profiler.counts().requests);
 }

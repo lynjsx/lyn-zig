@@ -21,6 +21,9 @@ pub const DiscoveredPermission = struct {
     description: ?[]const u8 = null,
     source_file: []const u8 = "",
     source_kind: []const u8 = "jsx", // "jsx", "directive", "call"
+    /// Of an element: its name
+    tag: []const u8 = "",
+    line: usize = 1,
 };
 
 pub const FunctionMeta = struct {
@@ -97,7 +100,7 @@ pub const CompiledFile = struct {
     fn recordPermission(self: *CompiledFile, perm: DiscoveredPermission) !void {
         if (perm.key.len == 0) return;
         for (self.permissions.items) |existing| {
-            if (std.mem.eql(u8, existing.key, perm.key)) return;
+            if (std.mem.eql(u8, existing.key, perm.key) and existing.line == perm.line and std.mem.eql(u8, existing.source_kind, perm.source_kind) and std.mem.eql(u8, existing.tag, perm.tag)) return;
         }
         try self.permissions.append(self.allocator, perm);
     }
@@ -235,6 +238,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
                     .description = pd.description,
                     .source_file = path,
                     .source_kind = "directive",
+                    .line = fmeta.line,
                 });
             }
 
@@ -288,7 +292,8 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
 
         if (source[i] == '<' and jsx.looksLikeJsxStart(source, i)) {
             var parser = jsx.JsxParser.init(allocator, source, i, path);
-            const elem = parser.parseElement() catch {
+            const elem = parser.parseElement() catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
                 try result.diagnostics.append(allocator, .{
                     .file = path,
                     .line = parser.last_error_loc.line,
@@ -297,6 +302,7 @@ pub fn compileSource(allocator: std.mem.Allocator, source: []const u8, path: []c
                     .code = "LYNZ001",
                     .message = parser.last_error_msg orelse "Invalid JSX syntax",
                 });
+                if (err == error.TooDeep) break; // (each element inside has too many in it as well)
                 i += 1;
                 continue;
             };
@@ -395,6 +401,7 @@ fn analyzeFunctionBody(
                     .key = perm_key,
                     .source_file = path,
                     .source_kind = "call",
+                    .line = jsx.JsxParser.locAt(full_source, body_offset + i).line,
                 });
                 try result.recordHelper("isAllowed");
             }
@@ -502,6 +509,8 @@ fn inspectJsxTree(
                         .key = attr.value.string_lit,
                         .source_file = result.source_path,
                         .source_kind = "jsx",
+                        .tag = elem.tag,
+                        .line = attr.loc.line,
                     });
                     try result.recordHelper("isAllowed");
                 }

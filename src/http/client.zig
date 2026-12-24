@@ -318,3 +318,31 @@ test "a call to this machine is refused, and headers can't smuggle others" {
     try std.testing.expectError(error.InvalidHeader, get(a, io, "http://127.0.0.1:9/", .{ .headers = &.{.{ .name = "X", .value = "1\r\nY: 2" }} }));
     try std.testing.expectError(error.InvalidHeader, get(a, io, "http://127.0.0.1:9/", .{ .headers = &.{.{ .name = "Host", .value = "x" }} }));
 }
+
+test "this machine is this machine, however its address is written" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    // The host ends at the first of / ? #, and nothing stands before it
+    for ([_][2][]const u8{ .{ "http://localhost?x", "localhost" }, .{ "http://localhost#x", "localhost" }, .{ "http://localhost?@public.example/", "localhost" }, .{ "http://localhost#@public.example/", "localhost" }, .{ "http://LocalHost:80/", "LocalHost" }, .{ "http://localhost./", "localhost." }, .{ "http://[::ffff:127.0.0.1]/", "::ffff:127.0.0.1" }, .{ "http://fda.example/", "fda.example" } }) |c| {
+        try std.testing.expectEqualStrings(c[1], (try Url.parse(arena.allocator(), c[0])).host);
+    }
+    for ([_][]const u8{
+        "http://localhost?x",       "http://localhost#x",           "http://a@b@localhost/",   "http://localhost./",        "http://[::ffff:127.0.0.1]/",   "http://public.example@localhost/",
+        "http://localhost:80",      "http://127.0.0.1?x",           "http://127.0.0.1#x",      "http://[::1]",              "http://[::1]?x",               "http://[::127.0.0.1]/",
+        "http://[::ffff:7f00:1]/",  "http://[::ffff:10.0.0.1]:80/", "http://[127.0.0.1]/",     "http://0.0.0.0/",           "http://[::]/",                 "http://192.168.0.1#@public.example",
+        "http://169.254.169.254?x", "http://[fd00::1]/",            "http://[fe80::1%25lo0]/", "http://localhost%2epublic", "http://[::1].public.example/", "https://localhost?x",
+    }) |url| {
+        errdefer std.debug.print("{s}\n", .{url});
+        if (get(a, io, url, .{ .timeout_ms = 5000 })) |res| {
+            var r = res;
+            r.deinit();
+            return error.Reached;
+        } else |err| switch (err) {
+            // Refused by what it is, or no address at all. (A connection that fails would have been tried.)
+            error.PrivateAddress, error.InvalidUrl, error.InvalidHost, error.UnknownHostName => {},
+            else => return err,
+        }
+    }
+}

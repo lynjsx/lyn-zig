@@ -21,7 +21,7 @@ A cron expression has **five space-separated fields**:
 │ ┌─────────── hour (0–23)
 │ │ ┌───────── day of month (1–31)
 │ │ │ ┌─────── month (1–12)
-│ │ │ │ ┌───── day of week (0 = Sunday .. 6 = Saturday)
+│ │ │ │ ┌───── day of week (0 = Sunday .. 6 = Saturday; 7 is Sunday too)
 │ │ │ │ │
 * * * * *
 ```
@@ -35,7 +35,10 @@ Supported field syntax in `src/schedule/schedule.zig`:
 | Step `*/N` | `*/15 * * * *` | Runs every 15 minutes (`0, 15, 30, 45`). |
 | Range `A-B` | `0 9 * * 1-5` | Runs at 09:00 Monday through Friday. |
 | Stepped range `A-B/N` | `0 8-18/2 * * 1-5` | Runs at 08:00, 10:00, 12:00, 14:00, 16:00, 18:00 on weekdays. |
+| From `A` to the end `A/N` | `5/15 * * * *` | Runs at `:05`, `:20`, `:35` and `:50`. |
 | Comma list `A,B,C` | `0,30 * * * *` | Runs at `:00` and `:30` of every hour. |
+
+With both a day of the month and a weekday, either is enough, as in cron: `0 0 1 * 1` runs on the first of the month and on every Monday. When one of them begins with `*`, both must hold.
 
 ---
 
@@ -44,7 +47,7 @@ Supported field syntax in `src/schedule/schedule.zig`:
 Name the tasks in the setup file. Times are UTC.
 
 ```zig
-// app/setup.zig
+// app/boot.zig
 const std = @import("std");
 const lyn = @import("lyn");
 
@@ -67,13 +70,17 @@ fn digest(_: ?*anyopaque) !void {
 ```bash
 lynz schedule:list             # the tasks and their rules
 lynz schedule:work             # runs them every minute, until Ctrl-C
-lynz schedule:run              # once: what is due this minute (for a system crontab)
+lynz schedule:run              # once: what is due this minute (for a system crontab); ends with 1 when a task fails
 lynz schedule:run digest       # one task, now
 ```
 
 With a `DB_PATH`, a task runs once for each minute it is due, however many processes run the schedule. `noOverlap()` is a lock in the database: a run is skipped while the one before it is still going, also on another process.
 
 `lynz serve --work` runs the schedule inside the server; `./dist/app schedule:work` does it without `lynz`.
+
+A task whose expression can't be read (`"0 25 * * *"`) is named when the app starts and never runs by itself; the others do. In development, **Activity → Schedules** in [Lyn Studio](studio.md#live-events-scheduled-tasks-and-mail) shows when each task runs next and how its last run went, and runs one when you ask.
+
+Without a database, `noOverlap()` holds in one process only. The jobs that a task queues are in the memory of that process then: `lynz schedule:run` runs those that are due before it ends, and a job with a delay is lost with it.
 
 ---
 
@@ -145,7 +152,9 @@ Use one or the other. If both run, a task still runs once a minute, as long as t
 | Symbol | Signature / Fields | Purpose |
 | --- | --- | --- |
 | `DateTimeParts` | `{ minute: u8, hour: u8, day: u8, month: u8, weekday: u8 }` | Breakdown of a UTC timestamp (`weekday`: `0` = Sun .. `6` = Sat). |
+| `CronExpression.valid()` | `bool` | Whether it is an expression: 5 fields, with numbers, ranges and steps that fit. |
 | `CronExpression.isDue(dt)` | `bool` | Evaluates a 5-field cron string against `DateTimeParts`. Returns `false` on malformed expressions (more/fewer than 5 fields, step `0`, or invalid ranges). |
+| `CronExpression.next(after)` | `?i64` | The start of the next minute after `after` (Unix epoch seconds) in which it is due; `null` when there is none within eight years. |
 | `CronExpression.fromEpochSec(epoch_sec)` | `DateTimeParts` | Converts Unix epoch seconds (`i64`) into UTC `DateTimeParts`. |
 
 ### `ScheduledTask` Fluent Helpers
@@ -159,6 +168,7 @@ Use one or the other. If both run, a task still runs once a minute, as long as t
 | `dailyAt("03:30")` | `"30 3 * * *"` | Daily at that time, UTC |
 | `weekdays()` | `"0 9 * * 1-5"` | Monday–Friday at `09:00` UTC |
 | `noOverlap()` | sets `without_overlapping = true` | Skips a run while the one before it is still going |
+| `description = "..."` | (a field) | What it is for, in `lynz schedule:list` and in Studio |
 
 ### `Scheduler` Methods
 
@@ -169,7 +179,8 @@ Use one or the other. If both run, a task still runs once a minute, as long as t
 | `Scheduler.attachDb(conn)` | `!void` | Shares the runs and the locks with every process that has this database. |
 | `Scheduler.tick(io, now_sec)` | `!usize` | Starts what is due this minute, once among all processes. |
 | `Scheduler.work(io, stop)` | `!void` | Ticks every minute until `stop` is set. |
-| `Scheduler.runNow(io, name, now_sec)` | `!bool` | Runs one task now; `false` without a task of that name, or while it is locked. |
+| `Scheduler.runNow(io, name, now_sec)` | `!bool` | Starts one task now, due or not; `false` without a task of that name, `error.StillRunning` while `noOverlap()` keeps it. `finish(io)` waits for its end. |
+| `Scheduler.failures` | atomic `usize` | How many runs failed since the start. The log says why. |
 | `Scheduler.runDue(dt)` | `!usize` | Runs every due (and non-overlapping) task here and now, and returns how many executed. |
 
 ---
@@ -204,9 +215,9 @@ const good = lyn.schedule.CronExpression{ .expr = "*/5 * * * *" };
 
 `CronExpression.fromEpochSec` computes UTC (`0 9 * * 1-5` runs at 09:00 UTC). Convert local business hours to UTC before writing your cron expression.
 
-### 3. Holding a pointer returned by `sched.call(...)` across subsequent `sched.call(...)` calls
+### 3. Nothing runs the tasks
 
-`Scheduler.tasks` is an `std.ArrayList(ScheduledTask)`. Appending more tasks may reallocate the backing array and invalidate earlier `*ScheduledTask` pointers. Chain `.hourly().noOverlap()` immediately after each `sched.call(...)` before adding the next task.
+`lynz serve` alone doesn't: start it with `--work`, keep `lynz schedule:work` running, or have cron call `schedule:run` every minute.
 
 ---
 

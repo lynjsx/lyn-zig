@@ -13,6 +13,10 @@ const context_mod = @import("../core/context.zig");
 const security = @import("security.zig");
 const node_mod = @import("../core/node.zig");
 const sync_mod = @import("../core/sync.zig");
+const trace_mod = @import("../core/trace.zig");
+const mask = @import("../core/mask.zig");
+const whence = @import("../core/whence.zig");
+const db_mod = @import("../db/db.zig");
 
 pub const SubHandler = struct {
     prefix: []const u8,
@@ -33,8 +37,15 @@ pub const RequestProfile = struct {
     path: []const u8,
     status: u16,
     duration_us: u64,
+    /// "page", "endpoint", "rpc", "static", "studio"...
     kind: []const u8,
     timestamp_sec: i64,
+    /// Only during the call: `on_request` copies what it keeps.
+    req: *const Request,
+    /// Null when the handler failed: the server answers 500 then
+    res: ?*const Response = null,
+    trace: ?*const trace_mod.Trace = null,
+    err: ?[]const u8 = null,
 };
 
 pub const ProfilerFn = *const fn (ctx: ?*anyopaque, rec: RequestProfile) void;
@@ -78,6 +89,9 @@ pub const App = struct {
     /// Finds out who asks (sets `req.user_id`) before anything else looks at the request.
     authenticate: ?*const fn (ctx: ?*anyopaque, req: *Request) void = null,
     authenticate_ctx: ?*anyopaque = null,
+    /// Development only: the account that the developer acts as (Studio's Account Impersonation), after `authenticate`.
+    act_as: ?*const fn (ctx: ?*anyopaque, req: *Request) void = null,
+    act_as_ctx: ?*anyopaque = null,
 
     on_request: ?ProfilerFn = null,
     on_request_ctx: ?*anyopaque = null,
@@ -153,6 +167,40 @@ pub const App = struct {
         return !self.production and (self.debug or self.hot);
     }
 
+    /// Whether the answer to this visitor may say what went wrong: in development, to the developer at this computer.
+    /// Everybody else gets what production says. For an error page of your own, too.
+    pub fn showsErrorsTo(self: *const App, req: *const Request) bool {
+        return self.showErrorDetails() and security.mayReadErrors(req);
+    }
+
+    /// The answer when a handler returned an error that isn't the visitor's. What it was is always in the log, and in
+    /// development also which statement of the app it came from.
+    pub fn failed(self: *const App, req: *const Request, err: anyerror) !Response {
+        const way = @errorReturnTrace();
+        var arena: std.heap.ArenaAllocator = .init(req.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const at = if (self.showErrorDetails()) whence.note(a, way) else "";
+        if (!@import("builtin").is_test) std.log.err("{s} {s}: {f}{s}", .{ req.method, security.logSafe(a, req.path), db_mod.named(err), at });
+        return self.tell(req, try std.fmt.allocPrint(a, "Internal Server Error: {f}{s}", .{ db_mod.named(err), at }));
+    }
+
+    /// The answer that something went wrong: `said`, without the passwords in it, to the developer at this computer, and to
+    /// everybody else nothing about it.
+    pub fn tell(self: *const App, req: *const Request, said: []const u8) !Response {
+        const a = req.allocator;
+        const wants = req.header("accept") orelse "";
+        const page = std.mem.indexOf(u8, wants, "text/html") != null;
+        if (!self.showsErrorsTo(req))
+            return Response.text(a, 500, if (page and self.showErrorDetails()) "Internal Server Error\n\n" ++ security.where_errors_are else "Internal Server Error");
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const shown = try mask.secrets(arena.allocator(), .ofApp(), said);
+        // (the browser's side of a server function shows the text of `error`)
+        if (req.header("x-lyn-rpc") != null or (!page and std.mem.indexOf(u8, wants, "application/json") != null)) return Response.jsonValue(a, 500, .{ .@"error" = shown });
+        return Response.text(a, 500, shown);
+    }
+
     /// Body limit for a request path (H-06): RPC/JSON calls are small, endpoints/uploads larger.
     pub fn bodyLimitFor(self: *const App, path: []const u8) usize {
         if (std.mem.eql(u8, path, "/_lyn/rpc")) return self.rpc.max_body_bytes;
@@ -185,48 +233,68 @@ pub const App = struct {
         const outer_scope = node_mod.enterScope(nodes.allocator());
         defer node_mod.leaveScope(outer_scope);
 
+        // What the request does, for Studio's Profiler (nobody listens in production)
+        var notes: trace_mod.Trace = .{ .allocator = nodes.allocator() };
+        const outer_trace = trace_mod.current;
+        if (self.on_request != null) trace_mod.current = &notes;
+        defer trace_mod.current = outer_trace;
+
+        const res = self.answer(req, &kind) catch |err| {
+            self.recordProfile(req, null, kind, start_ns, &notes, @errorName(err));
+            return err;
+        };
+        self.recordProfile(req, &res, kind, start_ns, &notes, null);
+        return res;
+    }
+
+    fn answer(self: *App, req: *Request, kind: *[]const u8) !Response {
         if (self.service) |sv| {
+            kind.* = "rpc";
             var res = try sv.handler(sv.ctx, req);
             errdefer res.deinit();
             for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
             try defaultCacheControl(req, &res, "rpc");
-            self.recordProfile(req, res.status, "rpc", start_ns);
             return res;
         }
 
         if (self.authenticate) |f| if (req.user_id == null) f(self.authenticate_ctx, req);
 
-        var res = try self.handleInner(req, start_ns, &kind);
+        if (!self.production) if (self.act_as) |f| f(self.act_as_ctx, req);
+
+        var res = try self.handleInner(req, kind);
         errdefer res.deinit();
         for (req.out_cookies.items) |c| try res.addHeader("Set-Cookie", c);
-        try defaultCacheControl(req, &res, kind);
+        try defaultCacheControl(req, &res, kind.*);
         if (self.security_headers) |*sh| try sh.apply(req, &res);
         return res;
     }
 
-    fn handleInner(self: *App, req: *Request, start_ns: i96, kind: *[]const u8) !Response {
+    fn handleInner(self: *App, req: *Request, kind: *[]const u8) !Response {
         // Admin Console & Studio bypass global CORS middleware (Admin strips CORS & sets DENY)
         if (self.admin) |adm| {
             if (matchesPrefix(req.path, adm.prefix)) {
-                const res = try adm.handler(adm.ctx, req);
-                self.recordProfile(req, res.status, "admin", start_ns);
-                return res;
+                kind.* = "admin";
+                return adm.handler(adm.ctx, req);
             }
         }
         // Studio is development tooling: never served in production (H-01/H-02)
         if (self.studio) |stu| {
             if (matchesPrefix(req.path, stu.prefix) and !self.production) {
                 kind.* = "studio";
-                const res = try stu.handler(stu.ctx, req);
-                self.recordProfile(req, res.status, "studio", start_ns);
-                return res;
+                return stu.handler(stu.ctx, req);
             }
         }
 
         var dispatch_ctx = DispatchCtx{ .app = self, .kind = kind };
-        const res = try self.pipeline.run(req, dispatchCore, &dispatch_ctx);
-        self.recordProfile(req, res.status, kind.*, start_ns);
-        return res;
+        return self.pipeline.run(req, dispatchCore, &dispatch_ctx);
+    }
+
+    /// Answers a request that the app itself makes for the visitor of another one (the Admin Console's call of an
+    /// endpoint): with the app's middlewares, the route's guards and its rate limit.
+    pub fn callRoute(self: *App, req: *Request) !Response {
+        var kind: []const u8 = "endpoint";
+        var ctx = DispatchCtx{ .app = self, .kind = &kind };
+        return self.pipeline.run(req, dispatchCore, &ctx);
     }
 
     /// H-39: a response for one user must not be kept by a shared cache. Without a `Cache-Control` a cache may store
@@ -242,17 +310,21 @@ pub const App = struct {
         try res.setHeader("Cache-Control", value);
     }
 
-    fn recordProfile(self: *App, req: *const Request, status: u16, kind: []const u8, start_ns: i96) void {
+    fn recordProfile(self: *App, req: *const Request, res: ?*const Response, kind: []const u8, start_ns: i96, notes: *const trace_mod.Trace, err: ?[]const u8) void {
         const hook = self.on_request orelse return;
         const end_ns: i96 = if (self.io) |io| std.Io.Clock.awake.now(io).nanoseconds else start_ns;
         const dur_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
         hook(self.on_request_ctx, .{
             .method = req.method,
             .path = req.path,
-            .status = status,
+            .status = if (res) |x| x.status else 500,
             .duration_us = dur_us,
             .kind = kind,
             .timestamp_sec = self.currentEpochSec(),
+            .req = req,
+            .res = res,
+            .trace = notes,
+            .err = err,
         });
     }
 
@@ -318,6 +390,10 @@ pub const App = struct {
 
             const route = matched.route;
             dctx.kind.* = if (route.kind == .page) "page" else "endpoint";
+            if (trace_mod.current) |t| {
+                t.handler = route.name;
+                t.pattern = route.pattern;
+            }
 
             // Copy matched params onto Request
             var pit = matched.params.iterator();
@@ -343,7 +419,10 @@ pub const App = struct {
                 defer req.allocator.free(rl_key);
                 const check = try self.rate_limiter.hit(rl_key, route.rate_limit_max, route.rate_limit_decay, self.currentEpochSec());
                 if (!check.allowed) {
-                    var res = try Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too Many Requests\"}");
+                    var res = if (route.kind == .endpoint or req.isJsonRequest())
+                        try Response.jsonRaw(req.allocator, 429, "{\"error\":\"Too Many Requests\"}")
+                    else
+                        try Response.text(req.allocator, 429, "Too Many Requests");
                     var buf: [32]u8 = undefined;
                     const retry = std.fmt.bufPrint(&buf, "{d}", .{check.retry_after_sec}) catch "60";
                     try res.setHeader("Retry-After", retry);
@@ -441,6 +520,8 @@ pub fn badInput(req: *Request, err: anyerror) anyerror!Response {
         error.InvalidJson => "{\"error\":\"Invalid JSON body\"}",
         error.JsonTooDeep => "{\"error\":\"JSON body nested too deeply\"}",
         error.JsonTooManyKeys => "{\"error\":\"JSON body has too many keys\"}",
+        error.InvalidBoundary => "{\"error\":\"Invalid form: its boundary is longer than 70 characters\"}",
+        error.TooManyParts => return Response.jsonRaw(req.allocator, 413, "{\"error\":\"The form has too many fields or files\"}"),
         else => return err,
     };
     return Response.jsonRaw(req.allocator, 400, message);
@@ -576,6 +657,140 @@ test "App fails closed without a guard, sends default security headers, honours 
     try std.testing.expectEqualStrings("203.0.113.9", req4.remote_ip);
     try std.testing.expect(req4.is_https);
     try std.testing.expect(!req4.isLoopback());
+}
+
+test "what went wrong is told to the developer at this computer, and to nobody else" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    const Case = struct { told: bool, ip: []const u8 = "127.0.0.1", headers: []const [2][]const u8 = &.{} };
+    const at = [2][]const u8{ "Host", "localhost:8080" };
+    const cases = [_]Case{
+        .{ .told = true },
+        .{ .told = true, .ip = "::1", .headers = &.{ at, .{ "Sec-Fetch-Site", "same-origin" }, .{ "Origin", "http://localhost:8080" } } },
+        .{ .told = true, .headers = &.{ at, .{ "X-Forwarded-For", "127.0.0.1" } } },
+        // A link on another site, or a provider's way back: the site can't read the page that opens
+        .{ .told = true, .headers = &.{ at, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        // ...but its script could, where the app allows that (CORS)
+        .{ .told = false, .headers = &.{ at, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "cors" } } },
+        .{ .told = false, .headers = &.{ at, .{ "Origin", "https://other.example" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        .{ .told = false, .ip = "192.0.2.7" },
+        .{ .told = false, .ip = "192.0.2.7", .headers = &.{ at, .{ "X-Forwarded-For", "127.0.0.1" } } },
+        .{ .told = false, .ip = "" },
+        .{ .told = false, .headers = &.{ at, .{ "X-Forwarded-For", "192.0.2.7" } } },
+        .{ .told = false, .headers = &.{ at, .{ "X-Forwarded-For", "192.0.2.7" }, .{ "Sec-Fetch-Site", "cross-site" }, .{ "Sec-Fetch-Mode", "navigate" } } },
+        .{ .told = false, .headers = &.{.{ "Host", "rebound.example" }} },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for ([_][]const u8{ "text/html,application/xhtml+xml,*/*;q=0.8", "application/json", "" }) |wants| {
+            var req = try Request.init(a, "GET", "/print");
+            req.remote_ip = c.ip;
+            for (c.headers) |h| try req.addHeader(h[0], h[1]);
+            if (wants.len > 0) try req.addHeader("Accept", wants);
+            const plain = "Internal Server Error";
+            const elsewhere = if (std.mem.startsWith(u8, wants, "text/html")) plain ++ "\n\n" ++ security.where_errors_are else plain;
+            for ([_]struct { debug: bool, hot: bool, production: bool, says: []const u8 }{
+                .{ .debug = true, .hot = false, .production = false, .says = if (c.told) plain ++ ": NoPaper" else elsewhere },
+                .{ .debug = false, .hot = true, .production = false, .says = if (c.told) plain ++ ": NoPaper" else elsewhere },
+                .{ .debug = false, .hot = false, .production = false, .says = plain },
+                .{ .debug = true, .hot = true, .production = true, .says = plain },
+            }) |s| {
+                app.debug = s.debug;
+                app.hot = s.hot;
+                app.production = s.production;
+                const res = try app.failed(&req, error.NoPaper);
+                try std.testing.expectEqual(@as(u16, 500), res.status);
+                const json = std.mem.eql(u8, wants, "application/json") and std.mem.endsWith(u8, s.says, "NoPaper");
+                try std.testing.expectEqualStrings(if (json) "{\"error\":\"Internal Server Error: NoPaper\"}" else s.says, res.body);
+            }
+        }
+    }
+    // The visitor whom a trusted proxy names isn't the one who connected
+    app.debug = true;
+    app.production = false;
+    app.trusted_proxies = &.{"192.0.2.1"};
+    try app.routes.addPage("/", "Index", homePage, null);
+    var req = try Request.init(a, "GET", "/");
+    req.remote_ip = "192.0.2.1";
+    try req.addHeader("X-Forwarded-For", "127.0.0.1");
+    _ = try app.handle(&req);
+    try std.testing.expectEqualStrings("127.0.0.1", req.remote_ip);
+    try std.testing.expect(!app.showsErrorsTo(&req));
+}
+
+test "an error tells the developer the statement that it came from, and never a password" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const F = struct {
+        var line: u32 = 0;
+
+        fn page(_: ?*anyopaque, _: *Request) anyerror!Response {
+            line = @src().line + 1;
+            return error.NoPaper;
+        }
+    };
+    const before = whence.use(.{ .root = try std.Io.Dir.cwd().realPathFileAlloc(std.testing.io, "src", a), .cache = ".lyn-cache", .sources = &.{} });
+    defer _ = whence.use(before);
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    app.debug = true;
+    try app.routes.add(.{ .method = "GET", .pattern = "/print", .kind = .endpoint, .name = "print", .handler = F.page });
+    for ([_]struct { ip: []const u8 = "127.0.0.1", rpc: bool = false, production: bool = false, told: bool }{
+        .{ .told = true },
+        .{ .told = true, .rpc = true },
+        .{ .told = false, .ip = "192.0.2.7" },
+        .{ .told = false, .ip = "192.0.2.7", .rpc = true },
+        .{ .told = false, .production = true },
+    }) |c| {
+        app.production = c.production;
+        var req = try Request.init(a, "GET", "/print");
+        req.remote_ip = c.ip;
+        if (c.rpc) try req.addHeader("X-Lyn-Rpc", "1");
+        const res = app.handle(&req) catch |err| try app.failed(&req, err);
+        try std.testing.expectEqual(@as(u16, 500), res.status);
+        if (!c.told) {
+            try std.testing.expectEqualStrings("Internal Server Error", res.body);
+            continue;
+        }
+        const said = try std.fmt.allocPrint(a, "Internal Server Error: NoPaper (http/app.zig:{d})", .{F.line});
+        if (@import("builtin").mode != .debug and std.mem.indexOf(u8, res.body, "app.zig") == null) continue; // (built without the way of an error)
+        try std.testing.expectEqualStrings(if (c.rpc) try std.fmt.allocPrint(a, "{{\"error\":\"{s}\"}}", .{said}) else said, res.body);
+    }
+    app.production = false;
+    var req = try Request.init(a, "GET", "/print");
+    req.remote_ip = "127.0.0.1";
+    const res = try app.tell(&req, "no answer from redis://ada:hunter2@cache.example");
+    try std.testing.expectEqualStrings("no answer from redis://" ++ mask.text ++ "@cache.example", res.body);
+}
+
+test "too often: a page says so in words, an endpoint in JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/page", .kind = .page, .name = "Page", .handler = homePage, .rate_limit_max = 1, .rate_limit_decay = 60 });
+    try app.routes.add(.{ .method = "GET", .pattern = "/data", .kind = .endpoint, .name = "data", .handler = homePage, .rate_limit_max = 1, .rate_limit_decay = 60 });
+    const json = "{\"error\":\"Too Many Requests\"}";
+    for ([_]struct { []const u8, []const u8, u16, []const u8 }{
+        .{ "/page", "text/html", 200, "<h1>" },
+        .{ "/page", "text/html", 429, "Too Many Requests" },
+        .{ "/page", "application/json", 429, json },
+        .{ "/data", "text/html", 200, "<h1>" },
+        .{ "/data", "text/html", 429, json },
+    }) |c| {
+        var req = try Request.init(a, "GET", c[0]);
+        try req.addHeader("Accept", c[1]);
+        const res = try app.handle(&req);
+        try std.testing.expectEqual(c[2], res.status);
+        try std.testing.expect(std.mem.startsWith(u8, res.body, c[3]));
+        try std.testing.expectEqual(c[2] == 429, res.getHeader("Retry-After") != null);
+        if (c[2] == 429) try std.testing.expectEqual(c[3].len == json.len, std.mem.startsWith(u8, res.getHeader("Content-Type").?, "application/json"));
+    }
 }
 
 test "static paths refuse dotfiles and traversal (H-10)" {
@@ -751,12 +966,38 @@ test "a body that isn't JSON is a 400 with {\"error\"} on every path, never a 50
             try std.testing.expect(std.mem.startsWith(u8, res.body, "{\"error\":\""));
         }
     }
+    // A form that can't be read as one, too
+    try app.routes.addEndpoint("POST", "/api/form", "form", formParts, null);
+    for ([_]struct { []const u8, []const u8, u16 }{
+        .{ "x", "--x\r\n\r\n--x--", 200 },
+        .{ "x", std.mem.sliceAsBytes(&many_parts), 413 },
+        .{ &@as([71]u8, @splat('b')), "", 400 },
+    }) |c| {
+        var req = try Request.init(a, "POST", "/api/form");
+        defer req.deinit();
+        const kind = try std.fmt.allocPrint(a, "multipart/form-data; boundary={s}", .{c[0]});
+        defer a.free(kind);
+        try req.addHeader("Content-Type", kind);
+        req.body = c[1];
+        var res = try app.handle(&req);
+        defer res.deinit();
+        try std.testing.expectEqual(c[2], res.status);
+        if (c[2] != 200) try std.testing.expect(std.mem.startsWith(u8, res.body, "{\"error\":\""));
+    }
     var ok = try Request.init(a, "POST", "/api/echo");
     defer ok.deinit();
     ok.body = "{\"n\":2.5,\"s\":\"\\u00e9\"}";
     var res = try app.handle(&ok);
     defer res.deinit();
     try std.testing.expectEqualStrings("{\"n\":2.5,\"s\":\"\u{e9}\"}", res.body);
+}
+
+const many_parts: [20_000][9]u8 = @splat("--x\r\n\r\n\r\n".*);
+
+fn formParts(_: ?*anyopaque, req: *Request) anyerror!Response {
+    var form = try req.parseMultipart(req.allocator);
+    defer form.deinit();
+    return Response.text(req.allocator, 200, "read");
 }
 
 fn tooOften(_: ?*anyopaque, _: *Request) anyerror!Response {

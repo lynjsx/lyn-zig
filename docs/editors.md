@@ -23,12 +23,12 @@ An **LSP server** is a background program your code editor launches over `stdin`
 
 | LSP Method | What You Get in Your Editor |
 | --- | --- |
-| `initialize` | Advertises `lynz-lsp` v0.7.2 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
+| `initialize` | Advertises `lynz-lsp` v0.8.0 with full-document sync (`textDocumentSync: 1`), hover, completion triggers (`.`, `:`, `<`, `@`), and document symbols. |
 | `textDocument/didOpen` & `didChange` -> `publishDiagnostics` | Runs the `.lynz` compiler live on every edit, reporting `LYNZ001`, `LYNZ002`, `LYNZ003`, `LYNZ004`, `LYNZ010`, and `LYNZ011` at exact zero-indexed `line:character` positions. The rest of `LYNZ012`/`LYNZ013`, and `LYNZ014`, need the whole project: run `lynz check`. |
 | Zig's own errors (open, change, save) | For a page, `lynz lsp` also asks Zig. The Zig the page becomes (translated as `lynz serve` does it, with the project's other files as your editor has them, saved or not) goes to `zig ast-check`: syntax errors such as `x = a +;`, names declared nowhere (`use of undeclared identifier`) and unused locals appear at the page's line, in Zig's words, a moment after you type. On open and save, when nothing else is wrong, a background `zig build check` of the project's app adds type errors (a few seconds; needs the lyn-zig checkout `lynz` was built from). It needs `zig` on the `PATH`, or `ZIG` set to it; without one, the editor shows Lyn's errors only and `lynz lsp` says so once on stderr. |
 | `textDocument/didClose` | Clears the file's diagnostics. |
-| `textDocument/hover` | Markdown reference for `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.liveChannel()`, `lyn.liveJob()`, `lyn.call()`, `lyn.fetch()`, and directives (`//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`). |
-| `textDocument/completion` | Autocompletes `lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `//lyn:route`, `//lyn:admin`, `//lyn:permission`, `//lyn:service`, and `isAllowed`. |
+| `textDocument/hover` | Markdown reference for `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.liveChannel()`, `lyn.liveJob()`, `lyn.call()`, `lyn.fetch()`, and directives (`//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:field`, `//lyn:service`, `//lyn:ratelimit`). |
+| `textDocument/completion` | Autocompletes `lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`, `//lyn:route`, `//lyn:admin`, `//lyn:field`, `//lyn:permission`, `//lyn:service`, and `isAllowed`. |
 | `textDocument/documentSymbol` | Populates your editor's Outline / Symbol Picker (`Cmd+Shift+O` / `Ctrl+Shift+O`) with every Component (`kind: 5`) and Server Function/Endpoint (`kind: 12`) in the file. |
 | `shutdown` / `exit` | Cleanly shuts down the stdio event loop and frees all document buffers. |
 
@@ -72,10 +72,11 @@ zig build -Doptimize=ReleaseSafe
 First, teach Neovim to recognize `.lynz` files as filetype `lynz`, then attach `lynz lsp` automatically in your `init.lua`:
 
 ```lua
--- 1. Register the .lynz filetype
+-- 1. Register the filetype of .lynz and .lzig
 vim.filetype.add({
   extension = {
     lynz = "lynz",
+    lzig = "lynz",
   },
 })
 
@@ -104,7 +105,7 @@ Add `lynz` and its language server block to `~/.config/helix/languages.toml`:
 [[language]]
 name = "lynz"
 scope = "source.lynz"
-file-types = ["lynz"]
+file-types = ["lynz", "lzig"]
 comment-token = "//"
 indent = { tab-width = 4, unit = "    " }
 language-servers = ["lynz-lsp"]
@@ -133,7 +134,7 @@ Configure the `lynz-lsp` binary path in Zed's `settings.json`:
     }
   },
   "file_types": {
-    "Zig": ["zig", "lynz"]
+    "Zig": ["zig", "lynz", "lzig"]
   }
 }
 ```
@@ -175,7 +176,7 @@ You should see a `Content-Length: ...` response containing `"name":"lynz-lsp"`.
 
 ### 3. Neovim highlights `.lynz` as plain text
 
-Make sure `vim.filetype.add({ extension = { lynz = "lynz" } })` runs before opening `.lynz` buffers, or link `lynz` to Zig syntax (`vim.treesitter.language.register("zig", "lynz")`) if you use Tree-sitter.
+Make sure `vim.filetype.add({ extension = { lynz = "lynz", lzig = "lynz" } })` runs before opening `.lynz` buffers, or link `lynz` to Zig syntax (`vim.treesitter.language.register("zig", "lynz")`) if you use Tree-sitter.
 
 ---
 

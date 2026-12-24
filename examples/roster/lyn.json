@@ -1,7 +1,10 @@
 {
-  "sources": { "ui": "roster" },
-  "cache": ".lyn-cache",
+  "name": "ShiftGrid",
+  "sources": { "ui": "" },
   "pages": "ui/pages",
+  "components": "ui/components",
   "public": "public",
-  "navigation": "spa"
+  "cache": ".lyn-cache",
+  "navigation": "spa",
+  "port": 8080
 }

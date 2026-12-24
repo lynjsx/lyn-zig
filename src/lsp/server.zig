@@ -16,7 +16,7 @@ const sync = @import("../core/sync.zig");
 
 /// The general hover text.
 const hover_general =
-    \\{"contents":{"kind":"markdown","value":"**Lyn-Zig (`.lynz`)**\n\nReactive primitives: `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.liveChannel()`, `lyn.liveJob()`, `lyn.call()`, `lyn.fetch()`.\nDirectives: `//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:service`, `//lyn:ratelimit`."}}
+    \\{"contents":{"kind":"markdown","value":"**Lyn-Zig (`.lynz`)**\n\nReactive primitives: `lyn.state()`, `lyn.context()`, `lyn.live()`, `lyn.liveChannel()`, `lyn.liveJob()`, `lyn.call()`, `lyn.fetch()`.\nDirectives: `//lyn:route`, `//lyn:auth`, `//lyn:permission`, `//lyn:admin`, `//lyn:field`, `//lyn:service`, `//lyn:ratelimit`, `//lyn:middleware`."}}
 ;
 
 /// The byte offset of an LSP position (0-based line, and a character counted in UTF-16 code units) in text, or null.
@@ -186,7 +186,7 @@ pub const LspServer = struct {
 
         if (std.mem.eql(u8, method, "initialize")) {
             return try self.buildResponse(allocator, id_val,
-                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.7.2"}}
+                \\{"capabilities":{"textDocumentSync":1,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".",":","<","@"]},"documentSymbolProvider":true},"serverInfo":{"name":"lynz-lsp","version":"0.8.0"}}
             );
         }
 
@@ -246,7 +246,7 @@ pub const LspServer = struct {
 
         if (std.mem.eql(u8, method, "textDocument/completion")) {
             return try self.buildResponse(allocator, id_val,
-                \\{"isIncomplete":false,"items":[{"label":"lyn.state","kind":3,"detail":"Reactive component state"},{"label":"lyn.context","kind":3,"detail":"Cross-island shared context"},{"label":"lyn.live","kind":3,"detail":"Realtime DB/channel subscription"},{"label":"lyn.liveChannel","kind":3,"detail":"Realtime channel value"},{"label":"lyn.liveJob","kind":3,"detail":"Progress of a queued job"},{"label":"lyn.call","kind":3,"detail":"Server function call with loading, err and data"},{"label":"lyn.fetch","kind":3,"detail":"HTTP request with loading, err, progress and data"},{"label":"lyn.navigate","kind":3,"detail":"Go to a page, in an event handler"},{"label":"lyn.title","kind":3,"detail":"Title of the page"},{"label":"lyn.meta","kind":3,"detail":"Meta tag of the page"},{"label":"//lyn:route","kind":14,"detail":"Route directive (page or endpoint)"},{"label":"//lyn:admin","kind":14,"detail":"Expose panel in /_lyn/admin"},{"label":"//lyn:permission","kind":14,"detail":"Declare Granular RBAC Permission Object"},{"label":"//lyn:service","kind":14,"detail":"Assign RPC to microservice split group"},{"label":"isAllowed","kind":3,"detail":"Check RBAC permission in SSR & browser"}]}
+                \\{"isIncomplete":false,"items":[{"label":"lyn.state","kind":3,"detail":"Reactive component state"},{"label":"lyn.context","kind":3,"detail":"Cross-island shared context"},{"label":"lyn.live","kind":3,"detail":"Realtime DB/channel subscription"},{"label":"lyn.liveChannel","kind":3,"detail":"Realtime channel value"},{"label":"lyn.liveJob","kind":3,"detail":"Progress of a queued job"},{"label":"lyn.call","kind":3,"detail":"Server function call with loading, err and data"},{"label":"lyn.fetch","kind":3,"detail":"HTTP request with loading, err, progress and data"},{"label":"lyn.navigate","kind":3,"detail":"Go to a page, in an event handler"},{"label":"lyn.title","kind":3,"detail":"Title of the page"},{"label":"lyn.meta","kind":3,"detail":"Meta tag of the page"},{"label":"//lyn:route","kind":14,"detail":"Route directive (page or endpoint)"},{"label":"//lyn:admin","kind":14,"detail":"Expose panel in /_lyn/admin"},{"label":"//lyn:field","kind":14,"detail":"A field of the panel's form in /_lyn/admin"},{"label":"//lyn:permission","kind":14,"detail":"Declare Granular RBAC Permission Object"},{"label":"//lyn:service","kind":14,"detail":"Assign RPC to microservice split group"},{"label":"isAllowed","kind":3,"detail":"Check RBAC permission in SSR & browser"}]}
             );
         }
 
@@ -261,6 +261,7 @@ pub const LspServer = struct {
             var jw: std.json.Stringify = .{ .writer = &w.writer };
             try jw.beginArray();
             for (compiled.functions.items) |f| {
+                if (f.name.len == 0) continue; // `pub fn` and no more yet: an editor refuses the whole outline for it
                 const ln = if (f.line > 0) f.line - 1 else 0;
                 try jw.beginObject();
                 try jw.objectField("name");
@@ -538,6 +539,16 @@ test "LSP 3.17 initialize, real-time diagnostics, completion, and documentSymbol
     const sym_reply = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app/ui/Index.lynz\"}}}")).?;
     defer allocator.free(sym_reply);
     try std.testing.expect(std.mem.indexOf(u8, sym_reply, "\"Index\"") != null);
+
+    // Half-written: `pub fn` without a name yet
+    const half =
+        \\{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///app/ui/Half.lynz","text":"pub fn save() !i64 { return 1; }\n\npub fn "}}}
+    ;
+    if (try lsp.handleMessage(allocator, half)) |r| allocator.free(r);
+    const half_reply = (try lsp.handleMessage(allocator, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///app/ui/Half.lynz\"}}}")).?;
+    defer allocator.free(half_reply);
+    try std.testing.expect(std.mem.indexOf(u8, half_reply, "\"save\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, half_reply, "\"name\":\"\"") == null);
 }
 
 test "LSP: lyn.call is offered, compiles without a diagnostic, and has a hover" {
@@ -761,9 +772,20 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     const io = std.testing.io;
     try fx.tmp.dir.createDirPath(io, "ui/components");
     const badge = "const lyn = @import(\"lyn\");\npub fn Badge(label: []const u8) lyn.Node {\n    return (<span>{label}</span>);\n}\n";
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ui/components/Badge.lynz", .data = badge });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ui/components/Badge.lzig", .data = badge });
     const uses = try std.mem.replaceOwned(u8, a, HostFixture.clean, "<p>{total(2)}</p>", "<Badge label=\"a\" /><Pill label=\"b\" /><Fresh />");
     defer a.free(uses);
+
+    // What only looks like a source, on the disk and in the editor: nobody reads it
+    const junk = "const lyn = @import(\"lyn\");\npub fn Junk() lyn.Node {\n    return (<b>x</i>);\n}\n";
+    try fx.tmp.dir.createDirPath(io, "ui/folder.lynz");
+    for ([_][]const u8{ "ui/components/Junk.lzig.txt", "ui/Junk.zig.orig", "ui/README.md" }) |file| try fx.tmp.dir.writeFile(io, .{ .sub_path = file, .data = junk });
+    for ([_][]const u8{ "ui/notes.md", "ui/components/Junk.lynz~", "uix/Junk.lynz", "ui.lynz", "lib/ui/Junk.lzig" }) |file| {
+        const uri = try std.fmt.allocPrint(a, "file://{s}/{s}", .{ fx.root, file });
+        defer a.free(uri);
+        var d = try send(&fx.lsp, "textDocument/didOpen", uri, junk);
+        d.deinit();
+    }
 
     // Pill is in no file yet: a mistake Lyn finds in the project (and so Zig isn't asked)
     var before = try fx.open(uses);
@@ -774,10 +796,10 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(before)[0]), "<Pill>") != null);
     try std.testing.expectEqual(@as(i64, 10), startOf(diagsOf(before)[0]).line);
 
-    // Badge.lynz gets Pill in the editor, and a new file, not saved, has Fresh
-    const badge_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lynz", .{fx.root});
+    // Badge.lzig gets Pill in the editor, and a new file, not saved, has Fresh
+    const badge_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lzig", .{fx.root});
     defer a.free(badge_uri);
-    const fresh_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Fresh.lynz", .{fx.root});
+    const fresh_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Fresh.lzig", .{fx.root});
     defer a.free(fresh_uri);
     var b1 = try send(&fx.lsp, "textDocument/didOpen", badge_uri, badge ++ "pub fn Pill(label: []const u8) lyn.Node {\n    return (<b>{label}</b>);\n}\n");
     defer b1.deinit();
@@ -787,6 +809,20 @@ test "LSP asks Zig: the other files of the project as the editor has them, also 
     var after = try fx.open(uses);
     defer after.deinit();
     try std.testing.expectEqual(@as(usize, 0), diagsOf(after).len);
+
+    // A second Badge, which only the editor has: both files say so
+    const twin_uri = try std.fmt.allocPrint(a, "file://{s}/ui/components/Badge.lynz", .{fx.root});
+    defer a.free(twin_uri);
+    var twin = try send(&fx.lsp, "textDocument/didOpen", twin_uri, badge);
+    defer twin.deinit();
+    var other = try send(&fx.lsp, "textDocument/didOpen", badge_uri, badge);
+    defer other.deinit();
+    for ([_]std.json.Parsed(std.json.Value){ twin, other }) |d| {
+        try std.testing.expectEqual(@as(usize, 1), diagsOf(d).len);
+        for ([_][]const u8{ "Badge.lynz", "Badge.lzig" }) |file| try std.testing.expect(std.mem.indexOf(u8, messageOf(diagsOf(d)[0]), file) != null);
+    }
+    var c0 = try send(&fx.lsp, "textDocument/didClose", twin_uri, null);
+    defer c0.deinit();
 
     // Closed without saving: what is on disk counts again
     var c1 = try send(&fx.lsp, "textDocument/didClose", badge_uri, null);

@@ -186,25 +186,12 @@ pub fn manageTasks(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !void
 
 Connect the app's `LiveHub` to your SQLite connection once, in the project's setup ([Projects](projects.md#the-apps-setup-bootstrap)). Whenever any `QueryBuilder` inserts, updates, or deletes a row in a watched table, `LiveHub` bumps the table and row version automatically:
 
-```json
-{
-  "sources": "ui",
-  "bootstrap": "app/setup.zig"
-}
-```
-
 ```zig
-// app/setup.zig
+// app/boot.zig
 const lyn = @import("lyn");
 
-/// The app's database: .lynz files reach it with @import("bootstrap").db
-pub var db: *lyn.db.Connection = undefined;
-
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
-    db = try s.allocator.create(lyn.db.Connection);
-    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
-    try s.live.watch("orders");
-    s.live.bindDb(db);
+    try s.live.watch("orders"); // the app's database ("database" in lyn.json) is connected already
 }
 ```
 
@@ -213,10 +200,9 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
 ```zig
 // ui/pages/orders.lynz
 const lyn = @import("lyn");
-const app = @import("bootstrap");
 
 pub fn listOrders() ![]const u8 {
-    _ = app.db; // query the orders table here
+    _ = try lyn.db.default(); // query the orders table here
     return "[]";
 }
 
@@ -367,7 +353,7 @@ pub fn authDemo(allocator: std.mem.Allocator, io: std.Io, now_sec: i64) !void {
     defer allocator.free(hash);
     if (!lyn.auth.verifyPassword("correct-horse-battery", hash)) return error.InvalidCredentials;
 
-    // At least 32 bytes, or error.WeakSecret. In real code: try env.require("APP_SECRET").
+    // At least 32 bytes, or error.WeakSecret. In real code: try env.require("APP_KEY").
     const secret = try lyn.auth.randomSecretHex(io);
     var mgr = try lyn.auth.AuthManager.init(allocator, &secret);
     defer mgr.deinit();
@@ -418,11 +404,8 @@ pub fn BillingPage() lyn.Node {
 `lynz serve` has already defined `invoices.refund` from the directive. Store roles and grant them in the project's setup (`s.permissions` is the app's registry):
 
 ```zig
-// app/setup.zig ("bootstrap" in lyn.json)
+// app/boot.zig ("bootstrap" in lyn.json)
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
-    db = try s.allocator.create(lyn.db.Connection);
-    db.* = try lyn.db.Connection.openSqlite(s.allocator, "app.db", true);
-    try s.permissions.attachDb(db);
     try s.permissions.createRole("finance", "Finance Lead", "Billing operations");
     try s.permissions.setRolePermissions("finance", &.{"invoices.*"});
     try s.permissions.assignRoleToUser("user-7", "finance");
@@ -479,7 +462,7 @@ const tooltip_z = lyn.ZIndex.value(.tooltip, 0); // 800
 | Static `ShippingBanner` | Yes | No (0 bytes) | No |
 | `lyn.state` + `onClick` | Initial SSR value | Yes | Only when calling a non-component `pub fn` |
 | `validator`, `db`, `storage`, `queue`, `mail`, `auth` | Yes | Never shipped | Invoked via RPC or `//lyn:route` endpoint |
-| `permission="..."` & `isAllowed` | SSR omission via `renderWithPermissions` | Reactive checks via `<meta name="lyn-permissions">` | Enforced via `rpc.setGuard` |
+| `permission="..."`, and `isAllowed` in handlers | SSR omission via `renderWithPermissions` | `isAllowed` reads `<meta name="lyn-permissions">` | Enforced via `rpc.setGuard` |
 
 ### What Reaches the Browser (Security)
 

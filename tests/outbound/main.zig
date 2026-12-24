@@ -136,6 +136,20 @@ pub fn main(init: std.process.Init) !void {
         try t.expectEqual(@as(i64, 5), try c.increment("n", 2, 60));
         try c.forget("k");
         try t.expect(try c.get(a, "k") == null);
+        // Forgetting everything is forgetting what is under this prefix, which is no pattern
+        for ([_][]const u8{ "a*p:", "a?p:", "[at]*", "app:" }) |prefix| {
+            var other = r;
+            other.prefix = prefix;
+            var o: lyn.cache.Cache = .{ .allocator = a, .store = .{ .redis = other } };
+            try c.put("k", "mine", 60);
+            try o.put("k", "other", 60);
+            try o.flush();
+            try t.expect(try o.get(a, "k") == null);
+            try t.expectEqual(std.mem.eql(u8, prefix, r.prefix), try c.get(a, "k") == null);
+        }
+        var shared = r;
+        shared.prefix = "";
+        try t.expectError(error.SharedCache, shared.flush(a));
         var bad = r;
         bad.password = "nope";
         try t.expectError(error.RedisError, bad.get(a, "k"));

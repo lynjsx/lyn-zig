@@ -175,6 +175,8 @@ pub fn Counter() lyn.Node {
 
 Notice `@max(0, count - step)`: event handlers are Zig, which the compiler translates to JavaScript (`__pe.zig.max(0, (__s.count - __s.step))`). `lyn.parseInt` is the browser helper for `std.fmt.parseInt(i64, s, 10) catch 0`: an empty or partly numeric input (`""`, `"12abc"`) gives `0`, never `NaN`. What browser code can use is listed in [Zig in the Browser](zig-in-the-browser.md); anything else is a `LYNZ012` error at its line, so a page never gets JavaScript that fails.
 
+What a visitor typed or chose in an `<input>` or `<textarea>` before the page's JavaScript ran stays when it starts; the next re-render of that markup shows the state again, so give the field a handler that stores what it holds. A `<select>` shows the state from the start: the server marks the option that `<select value={...}>` names, and writes the `value` of a `<textarea>` as its text.
+
 ---
 
 ## Conditions: `if`
@@ -484,6 +486,8 @@ Security is built into `src/core/node.zig` and `runtime/lyn.js` identically:
 <BillingPanel permission="billing.view" />
 ```
 
+In an event handler, `isAllowed("key")` (or `is_allowed`) asks in the browser; in markup and in the component's body, which run on the server, it is an error (`LYNZ013`): use `permission=` there.
+
 The compiler auto-discovers every `permission="..."` key, `isAllowed("key")` / `is_allowed("key")` call, and `//lyn:permission` directive so they appear immediately in `/_lyn/admin#rbac`. During SSR, `lyn.node.renderWithPermissions` omits unauthorized elements completely and **never emits** `permission="..."` into the HTML DOM. On a component tag the key is checked too: without it the component is not rendered at all. `lyn.node.render` knows no permissions, so it leaves gated content out; use `renderWithPermissions`.
 
 A tag name from data that isn't a plain name renders nothing, and neither does an element whose `permission` is not a string.
@@ -518,14 +522,14 @@ Every diagnostic emitted by `src/compiler/jsx_parser.zig`, `src/compiler/compile
 
 | Code | Severity | Exact Cause | How to Fix |
 | --- | --- | --- | --- |
-| `LYNZ001` | Error | JSX syntax error: unclosed tag, mismatched closing tag (`<div></span>`), invalid attribute, or unterminated string/`{...}` expression. | Match opening and closing tag names, close quotes/braces, and wrap multi-line JSX in `( ... )`. |
+| `LYNZ001` | Error | JSX syntax error: unclosed tag, mismatched closing tag (`<div></span>`), invalid attribute, or unterminated string/`{...}` expression; or markup nested more than 200 deep. | Match opening and closing tag names, close quotes/braces, and wrap multi-line JSX in `( ... )`. |
 | `LYNZ002` | Error | Element with `html={...}` also contains child elements or text. | Remove all children inside the element: `<div html={trusted}></div>`. |
 | `LYNZ003` | Error | Reactive declaration (`lyn.state`, `lyn.context`, `lyn.live`, `lyn.liveChannel`) nested inside `if`, `for`, `while`, or an inner `{ ... }` block. | Move the declaration to the top level of the component function body. |
 | `LYNZ004` | Error | Empty `permission=""` attribute on a JSX tag. | Provide a non-empty permission key such as `permission="tasks.view"` or remove the attribute. |
 | `LYNZ010` | Error | Two routes with the same `METHOD + path` (a `//lyn:route` or a file's route), or a page file with several `pub` components and no `//lyn:route`, so the page isn't clear. | Remove or rename one of the conflicting routes (`lynz list` shows both files); give the page `//lyn:route`, or move the other components to `ui/components/` or make them not `pub`. |
 | `LYNZ011` | Error | A `//lyn:` directive that would not do what it says: misspelled, not directly above a `pub fn`, given twice, with options it doesn't have, a second enforced `//lyn:permission`, or a guard on a component that has no route. | Follow the message. `lynz serve` refuses to start in production while one is left, because a guard would be missing. |
 | `LYNZ012` | Error | Browser code (an event handler, or markup that changes with state) uses Zig the browser can't run: `std.fs`, a function that is neither a server function nor a browser helper, a type as a value, wrapping arithmetic, and so on. | Use what [Zig in the Browser](zig-in-the-browser.md) lists, or move the work into a server function and call it from the handler. |
-| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.live` without a channel, a `lyn.call` of something that isn't a server function, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
+| `LYNZ013` | Error | Hooks, markup or components put together in a way the compiler doesn't support: `lyn.live` without a channel, a `lyn.call` of something that isn't a server function, a server function called in markup or a lambda, a non-`pub` server function called from the browser, two files with the same server function, `Card.lynz` beside [`Card.lzig`](project-structure.md#file-extensions), an island returning a fragment, a prop that depends on state, a component tag or `{children}` in markup the browser renders. | Follow the message: it says what to write instead. |
 | `LYNZ014` | Error | A local or a `return` that depends on state, computed in a way the browser can't follow: by a server function or a pointer, in a loop that returns, with `return error.X`, or after a return that depends on state. Or a condition in a local that may keep a value from some visitors, in a way the server can't follow. Reported only if browser code needs it. | Follow the message, or see [Conditions](#conditions-if). |
 
 ---

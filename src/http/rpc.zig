@@ -59,6 +59,8 @@ pub const RpcEntry = struct {
     admin_only: bool = false,
     description: []const u8 = "",
     params_sig: []const u8 = "",
+    /// The names of what a call's `args` are, in their order (Studio's Profiler hides a `password` by it)
+    param_names: ?[]const []const u8 = null,
 };
 
 pub const ServerRegistry = struct {
@@ -205,10 +207,8 @@ pub const ServerRegistry = struct {
             return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid 'fn' field\"}");
         }
         const fn_name = fn_val.string;
-        const args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
-        if (args_val != .array) {
-            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");
-        }
+        if (@import("../core/trace.zig").current) |t| t.handler = if (t.handler.len == 0) try t.allocator.dupe(u8, fn_name) else "(several)";
+        var args_val: std.json.Value = call.object.get("args") orelse .{ .array = std.json.Array.init(req.allocator) };
 
         const entry = self.entries.get(fn_name) orelse {
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown server function\"}");
@@ -217,7 +217,34 @@ pub const ServerRegistry = struct {
             return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown server function\"}");
         }
 
+        // By name, as the forms of the Admin Console send them
+        var ordered: ?std.json.Array = null;
+        defer if (ordered) |*l| l.deinit();
+        if (args_val == .object) if (entry.param_names) |names| {
+            ordered = (try inOrder(req.allocator, args_val.object, names)) orelse
+                return Response.jsonRaw(req.allocator, 400, "{\"error\":\"The function has no parameter of that name\"}");
+            args_val = .{ .array = ordered.? };
+        };
+        if (args_val != .array) {
+            return Response.jsonRaw(req.allocator, 400, "{\"error\":\"'args' must be an array\"}");
+        }
+
         return self.invokeEntry(entry, req, args_val, now_sec);
+    }
+
+    /// Named arguments in the order of the function's parameters, null for what isn't there. No list when there is one
+    /// that the function doesn't have.
+    pub fn inOrder(allocator: std.mem.Allocator, args: std.json.ObjectMap, names: []const []const u8) !?std.json.Array {
+        var known: usize = 0;
+        var list = std.json.Array.init(allocator);
+        errdefer list.deinit();
+        for (names) |n| {
+            known += @intFromBool(args.contains(n));
+            try list.append(args.get(n) orelse .null);
+        }
+        if (known == args.count()) return list;
+        list.deinit();
+        return null;
     }
 
     pub fn invokeByName(
@@ -242,7 +269,8 @@ pub const ServerRegistry = struct {
         return false;
     }
 
-    fn invokeEntry(
+    /// Calls a function after its guards, its rate limit and its middlewares.
+    pub fn invokeEntry(
         self: *ServerRegistry,
         entry: RpcEntry,
         req: *Request,
@@ -305,9 +333,9 @@ pub const ServerRegistry = struct {
     /// Runs the function in this process, without its guards: for a call whose caller has passed them (a service's
     /// call from the app's main process).
     pub fn runHere(entry: RpcEntry, req: *Request, args_val: std.json.Value) !Response {
-        const result = entry.handler(entry.ctx, req.allocator, req, args_val) catch |err| return switch (err) {
-            error.TooManyAttempts => Response.tooManyAttempts(req.allocator),
-            else => err,
+        const result = entry.handler(entry.ctx, req.allocator, req, args_val) catch |err| switch (err) {
+            error.TooManyAttempts => return Response.tooManyAttempts(req.allocator),
+            else => return err,
         };
         switch (result) {
             .ok_json => |val_json| {
@@ -344,6 +372,25 @@ pub const ServerRegistry = struct {
 
 /// The deepest JSON `encodeValue` writes: std.json.Stringify's own limit, past which it panics.
 pub const max_json_output_depth: usize = 256;
+
+/// Whether `text` is JSON that can be read and sent on: nested no deeper than `deepest`, and without a number that becomes
+/// infinite on the way.
+pub fn isSendable(allocator: std.mem.Allocator, text: []const u8, deepest: usize) error{OutOfMemory}!bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var tokens: std.json.Scanner = .initCompleteInput(arena.allocator(), text);
+    var depth: usize = 0;
+    while (true) switch (tokens.nextAlloc(arena.allocator(), .alloc_if_needed) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false) {
+        .end_of_document => return true,
+        .object_begin, .array_begin => {
+            depth += 1;
+            if (depth > deepest) return false;
+        },
+        .object_end, .array_end => depth -= 1,
+        inline .number, .allocated_number => |n| if (!std.math.isFinite(std.fmt.parseFloat(f64, n) catch return false)) return false,
+        else => {},
+    };
+}
 
 pub const EncodeError = error{ OutOfMemory, WriteFailed, JsonTooDeep };
 
@@ -617,6 +664,37 @@ test "rpc dispatch, csrf check, rate limit, and structured error" {
 
 fn secretRpc(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!RpcResult {
     return .{ .ok_json = try allocator.dupe(u8, "\"secret\"") };
+}
+
+test "arguments by name, as the Admin Console sends them" {
+    const t = std.testing;
+    const F = struct {
+        fn echo(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, args: std.json.Value) anyerror!RpcResult {
+            return .{ .ok_json = try std.json.Stringify.valueAlloc(allocator, args, .{}) };
+        }
+    };
+    var reg = ServerRegistry.init(t.allocator);
+    defer reg.deinit();
+    try reg.register(.{ .name = "save", .handler = F.echo, .param_names = &.{ "title", "price", "note" } });
+    try reg.register(.{ .name = "raw", .handler = F.echo });
+    const cases = [_]struct { []const u8, u16, []const u8 }{
+        .{ "{\"fn\":\"save\",\"args\":{\"price\":9007199254740993,\"title\":\"\u{1f375}\"}}", 200, "[\"\u{1f375}\",9007199254740993,null]" },
+        .{ "{\"fn\":\"save\",\"args\":{}}", 200, "[null,null,null]" },
+        .{ "{\"fn\":\"save\",\"args\":{\"title\":\"a\",\"owner\":1}}", 400, "no parameter of that name" },
+        .{ "{\"fn\":\"raw\",\"args\":{\"title\":\"a\"}}", 400, "must be an array" },
+        .{ "{\"fn\":\"save\",\"args\":\"a\"}", 400, "must be an array" },
+    };
+    for (cases) |c| {
+        var req = try Request.init(t.allocator, "POST", "/_lyn/rpc");
+        defer req.deinit();
+        try req.addHeader("X-Lyn-Rpc", "1");
+        req.body = c[0];
+        var res = try reg.handleHttp(&req, &.{}, 100);
+        defer res.deinit();
+        errdefer std.debug.print("{s}: {d} {s}\n", .{ c[0], res.status, res.body });
+        try t.expectEqual(c[1], res.status);
+        try t.expect(std.mem.indexOf(u8, res.body, c[2]) != null);
+    }
 }
 
 test "rpc fails closed without a guard and needs a Bearer token to skip CSRF (H-07, H-13)" {

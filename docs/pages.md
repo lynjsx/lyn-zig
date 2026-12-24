@@ -18,7 +18,7 @@ When a visitor types `https://yourapp.com/products/uji-matcha` into their browse
 
 1. **First visit (SSR)**: Your native Zig server renders the full HTML5 document, including `ui/pages/layout.lynz` wrapping `ui/pages/products/[slug].lynz`. Search engines, curl, and browsers get finished HTML immediately.
 2. **Subsequent clicks (SPA)**: When `navigation` is `"spa"` in `lyn.json` (and `pg.spa = true`), `/_lyn/nav.js` intercepts internal `<a href="...">` clicks, fetches the next page in the background, and swaps only the `<lyn-slot>` markup in place — keeping your header, styles, and scroll smoothness intact without a white flash.
-3. **Opt-out per link or globally**: Add `data-reload` to any link (like `<a href="/_lyn/studio" data-reload>`) or set `"navigation": "ssr"` in `lyn.json` to use standard full-page browser loads.
+3. **Opt-out per link or globally**: Add `data-reload` to any link (like `<a href="/_lyn/studio" data-reload>`) or set `"navigation": "mpa"` in `lyn.json` to use standard full-page browser loads.
 
 ---
 

@@ -1,4 +1,4 @@
 {
-  "sources": "ui",
+  "sources": { "ui": "" },
   "navigation": "spa"
 }

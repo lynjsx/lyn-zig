@@ -45,7 +45,7 @@ Notice how `HttpServer` (`src/http/server.zig`) manages memory: each connection 
 `lynz new` makes an app that `lynz serve` runs and `lynz build` turns into `dist/app`, with no `build.zig` of its own. To write your own binary (or add Lyn to an existing Zig project), add Lyn as a package dependency. `zig fetch` writes the entry (URL and hash) into your `build.zig.zon`:
 
 ```bash
-zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.7.2   # use the release tag you want
+zig fetch --save=lyn git+https://github.com/lynjsx/lyn-zig#v0.8.0   # use the release tag you want
 ```
 
 Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* package name: if it is missing or wrong, `zig build` stops and prints the value to use. For a local checkout, use `.path` instead of `.url` and `.hash`:
@@ -57,7 +57,7 @@ Your `build.zig.zon` then looks like this. The `.fingerprint` belongs to *your* 
     .fingerprint = 0x542b89b0369aa47b, // the value zig prints for .my_app
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
-        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.7.2", .hash = "..." },
+        .lyn = .{ .url = "git+https://github.com/lynjsx/lyn-zig#v0.8.0", .hash = "..." },
         // or: .lyn = .{ .path = "../lyn-zig" },
     },
     .paths = .{""},
@@ -150,18 +150,19 @@ pub fn main(init: std.process.Init) !void {
     try env.loadFile(io, ".env");
 
     // Production is explicit: LYN_ENV or APP_ENV set to "production" (or "prod"), read from the
-    // process environment first, then from .env. Anything else (or nothing) means development.
+    // process environment first, then from .env. Without either, or with `local`, `development` or `test`, it is
+    // development; any other name counts as production.
     const mode = lyn.cli.ServeMode.resolve(init.environ_map, &env);
-    // In production, refuse to start without an APP_SECRET of at least 32 bytes
+    // In production, refuse to start without an APP_KEY of at least 32 bytes
     mode.check() catch {
-        std.log.err("APP_SECRET must be at least 32 random bytes (try `openssl rand -hex 32`)", .{});
+        std.log.err("APP_KEY must be at least 32 random bytes (try `openssl rand -hex 32`)", .{});
         std.process.exit(1);
     };
     const is_prod = mode.production;
     const host = env.getOr("APP_HOST", "0.0.0.0");
     const port: u16 = @intCast(env.getInt("APP_PORT", 8080));
     const db_path = env.getOr("DB_PATH", "app.db");
-    const app_secret = try env.require("APP_SECRET");
+    const app_secret = try env.require("APP_KEY");
 
     // 2. Open SQLite3 in WAL mode
     var conn = try lyn.db.Connection.openSqlite(gpa, db_path, true);
@@ -172,7 +173,7 @@ pub fn main(init: std.process.Init) !void {
     defer perms.deinit();
     try perms.attachDb(&conn);
 
-    // Returns error.WeakSecret if APP_SECRET is shorter than 32 bytes
+    // Returns error.WeakSecret if APP_KEY is shorter than 32 bytes
     var auth_mgr = try lyn.auth.AuthManager.init(gpa, app_secret);
     defer auth_mgr.deinit();
     auth_mgr.attachPermissions(&perms);
@@ -199,7 +200,7 @@ pub fn main(init: std.process.Init) !void {
     var adm = lyn.admin.AdminPanel.init(gpa, .{
         .title = env.getOr("APP_NAME", "Lyn-Zig Admin"),
         .production = is_prod,
-        .admin_password_hash = env.get("ADMIN_PASSWORD_HASH"),
+        .admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH"),
         .studio_url = null, // Never link Studio in production
     });
     defer adm.deinit();
@@ -230,7 +231,7 @@ What the server already does for you, before your handlers run:
 - Requests that two servers could read differently are refused and the connection is closed: both `Content-Length` and `Transfer-Encoding`, repeated or odd lengths, spaces before the `:` of a header (`400`), headers that are too large (`431`).
 - A connection that does not finish its headers in 30 seconds (`header_timeout_ms`), or its body or response in 30 seconds plus 1 second per 1,000 bytes (`transfer_timeout_ms`), is closed, so slow clients can't use up the 512 connections. At most 32 streaming connections (`max_streams`) are open at once.
 - JSON bodies may nest 128 levels and have 10,000 keys.
-- When a handler returns an error, the error name is written to the server log. The browser only sees `Internal Server Error` unless you are in development (`app.debug` or `app.hot`, and not `app.production`).
+- When a handler returns an error, the error's name is written to the server log, with what SQLite said when it is the database's. The browser only sees `Internal Server Error`. In development (`app.debug` or `app.hot`, and not `app.production`) you see the name too, in a browser at `localhost` on the computer that runs the server. Visitors from elsewhere, those of a tunnel or proxy included, don't: they see what production shows, and one sentence about where the developer finds the rest.
 
 ---
 
@@ -289,12 +290,14 @@ Studio, `/_lyn/hmr` and the admin dev login are local development tools: in deve
 
 ## Step 4: Production Mode for `lynz serve` (`LYN_ENV=production`)
 
-`lynz serve` runs in **development mode** unless you say otherwise. To switch it to **production mode**, set `LYN_ENV` (or `APP_ENV`) to `production` (or `prod`), either in the process environment or in the project's `.env` file. A value in the process environment wins over `.env`.
+`lynz serve` runs in **development mode** unless you say otherwise. To switch it to **production mode**, set `LYN_ENV` (or `APP_ENV`) to `production` (or `prod`), either in the process environment or in the project's `.env` file. A value in the process environment wins over `.env`. `local`, `development`, `dev`, `test` and `testing` are development, and so is nothing at all. Any other name (`staging`, or a typing error) counts as production, and the start says so. When both names are set, one that means production is enough.
+
+An `.env` that is there and can't be read (no right to it, a folder, more than 1 MB, UTF-16) ends the start: it may be what says `production`. A line of it that isn't UTF-8 text makes the app run as in production, and the start names the line.
 
 ```bash
 export LYN_ENV=production
-export APP_SECRET="$(openssl rand -hex 32)"          # in real deployments: from your secret manager
-export ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" below
+export APP_KEY="$(openssl rand -hex 32)"          # in real deployments: from your secret manager
+export LYN_ADMIN_PASSWORD_HASH='pbkdf2_sha256$600000$...'  # see "Admin password" below
 ./zig-out/bin/lynz serve examples/site --port 8080
 ```
 
@@ -310,15 +313,15 @@ What changes in production mode:
 
 | | Development (default) | Production (`LYN_ENV=production`) |
 | --- | --- | --- |
-| `APP_SECRET` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_SECRET must be set to at least 32 random bytes in production` and exits with status `1`. |
+| `APP_KEY` | Optional | **Required**, at least 32 bytes. Without it the server prints `APP_KEY must be set to at least 32 random bytes in production` and exits with status `1`. |
 | Lyn Studio (`/_lyn/studio`) | On (local requests only) | Off, even if mounted |
 | HMR (`/_lyn/hmr`) | On (local requests only) | Off |
-| `500` responses | Include the Zig error name | Plain `Internal Server Error` (the error name goes to the log) |
+| `500` responses | Include the Zig error name, for local requests only | Plain `Internal Server Error` (the error name goes to the log) |
 | `//lyn:auth`, `//lyn:permission` | Local requests pass | Need a login to Lyn Admin, `401` otherwise |
 | `LYNZ011` (a guard that would not run) | Printed | The server does not start |
-| Lyn Admin (`/_lyn/admin`) | Dev quick-login for local requests | `403` until `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` is set; cookie gets `Secure` |
+| Lyn Admin (`/_lyn/admin`) | You, at this computer; with users, a click on an administrator's account | `403` that says why, until something says [who may come in](admin.md#step-3-who-can-open-it); cookie gets `Secure` |
 
-**Admin password.** Prefer `ADMIN_PASSWORD_HASH` over a plain `ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
+**Admin password.** `LYN_ADMIN_USER` or `LYN_ADMIN_EMAIL` is the user name that goes with it (`admin` without them). Prefer `LYN_ADMIN_PASSWORD_HASH` over a plain `LYN_ADMIN_PASSWORD`. Make the hash once with `lyn.auth.hashPasswordDefault` (600,000 PBKDF2-SHA256 rounds), for example from a tiny Zig test, and print it:
 
 ```zig
 test "print an admin password hash" {
@@ -328,22 +331,22 @@ test "print an admin password hash" {
 }
 ```
 
-**Scaffolded projects.** `lynz new` writes a fresh random 64-hex-character `APP_SECRET` into `.env` and adds a `.gitignore` that keeps `.env` out of Git. An older project whose `.env` still says `APP_SECRET=change-me-in-production` refuses to start in production, as intended: replace it with `openssl rand -hex 32`.
+**Scaffolded projects.** `lynz new` writes a fresh random 64-hex-character `APP_KEY` into `.env` and adds a `.gitignore` that keeps `.env` out of Git. An older project whose `.env` still says `APP_KEY=change-me-in-production` refuses to start in production, as intended: replace it with `openssl rand -hex 32`.
 
-**Binding to other machines.** If you run the dev server with `--host 0.0.0.0`, it prints a warning: Studio, HMR and the admin dev login still only answer requests from the machine itself.
+**Binding to other machines.** If you run the dev server with `--host 0.0.0.0`, it prints a warning: Studio, HMR and the Admin Console without a password still only answer requests from the machine itself. A port that another program uses is told before anything is built.
 
 ---
 
 ## Production Security Checklist
 
 1. `LYN_ENV=production` (or `app.production = true` in your own binary), so Studio, HMR and error details are off.
-2. `APP_SECRET` is at least 32 random bytes (`openssl rand -hex 32`) stored outside Git. Every other signing key (`INTERNAL_SERVICE_KEY`, `LocalDisk.signing_secret`) is also at least 32 bytes.
-3. `AdminPanel` runs with `.production = true`, `adm.io` set, a PBKDF2 `ADMIN_PASSWORD_HASH` (or `guard`/`ability`), and `.allowed_hosts` configured.
+2. `APP_KEY` is at least 32 random bytes (`openssl rand -hex 32`) stored outside Git. Every other signing key (`INTERNAL_SERVICE_KEY`, `LocalDisk.signing_secret`) is also at least 32 bytes.
+3. `AdminPanel` runs with `.production = true`, `adm.io` set, a PBKDF2 `LYN_ADMIN_PASSWORD_HASH` (or `guard`/`ability`), `.secret` set to the `APP_KEY`, and `.allowed_hosts` configured.
 4. `app.trusted_proxies` lists your reverse proxy, and `app.security_headers = .{ .hsts_max_age = 31536000 }` is set behind HTTPS. Cookies you set yourself use `.secure = true`.
 5. Every `//lyn:auth <ability>` and `//lyn:permission` has a guard registered with `app.rpc.setGuard(...)`, or those routes and RPCs are denied (see [Auth & Middleware](auth-and-middleware.md)).
 6. `ContextRegistry.strict_mode = true` if you export shared context values.
 7. Built with `-Doptimize=ReleaseSafe`.
-8. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing).
+8. Back up your SQLite WAL database cleanly (using SQLite `.backup` or `VACUUM INTO`, never raw `cp` while writing). To restore one, stop the server and remove the old `-wal` and `-shm` files beside the database before you put the backup there.
 9. Read the repository's `SECURITY.md` to learn how to report a vulnerability privately.
 
 ---
@@ -355,7 +358,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | What changed | What you do |
 | --- | --- |
 | **Secrets must be at least 32 bytes.** `AuthManager.init`, `Mesh.init`, `ServiceAuth.issue`/`verify`, and `LocalDisk.temporaryUrl`/`verifyTemporaryUrl` return `error.WeakSecret` for shorter keys. `LocalDisk.signing_secret` has no default any more. | Generate keys with `openssl rand -hex 32` (in tests: `lyn.auth.randomSecretHex(io)`). Pass `.signing_secret` to every `LocalDisk`. ([Uploads & Storage](uploads-and-storage.md)) |
-| **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_SECRET`, or `lynz serve` exits with status `1`. Set `ADMIN_PASSWORD` or `ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
+| **Production mode is explicit.** | Set `LYN_ENV=production` (or `APP_ENV`) and a strong `APP_KEY`, or `lynz serve` exits with status `1`. Set `LYN_ADMIN_PASSWORD` or `LYN_ADMIN_PASSWORD_HASH` or Admin answers `403`. (Step 4 above) |
 | **Dev tools only answer local, unproxied requests.** Studio, `/_lyn/hmr` and the admin dev login check the socket peer, the `Host` header, the headers in which tunnels and proxies name the visitor, and `Origin`/`Sec-Fetch-Site`. | Open them as `localhost`, `127.0.0.1` or `[::1]`, not through a LAN IP, a tunnel or a custom hostname. ([Studio](studio.md)) |
 | **Guards fail closed.** An RPC, route or admin item with `//lyn:auth <ability>` or `//lyn:permission` and no guard is denied (`401` without a user, `403` otherwise). | Register a guard with `app.rpc.setGuard(...)`; for admin items, `adm.attachAuth(...)`. ([Auth & Middleware](auth-and-middleware.md)) |
 | **`AdminPanel.io` must be set** for logins, or login fails with `error.AdminPanelIoRequired`. Admin sessions expire after 8 hours and logout ends them on the server. | `adm.io = io;` (`lynz serve` does this). ([Admin](admin.md)) |
@@ -384,7 +387,7 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **New error `LYNZ011`** for directives that would not run. | Run `lynz check` and follow the messages. |
 | **Named middlewares run.** `RouteEntry.middlewares` was ignored before. | Register each with `app.defineMiddleware(name, handler, ctx)`, or requests fail with `error.UnknownMiddleware`. |
 | **`permission="..."` on a component tag is checked**, and `lyn.node.render` leaves gated content out. `lyn.Node` has a new variant `.gated`. | Use `renderWithPermissions`; add the variant to your own `switch`. |
-| **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability` and `login_attempts_per_minute`. |
+| **Admin: access control needs `admin.rbac`** for users let in by `.guard` or `.ability`, and they can only hand out what they hold. The role `admin` can't be deleted; unknown roles are refused. Logins: same-origin, 60 per minute for everyone together. | Give your admins the permission, or change `AdminOptions.rbac_ability`. |
 | **Strict HTTP.** Ambiguous framing gets `400`, `Expect` values other than `100-continue` `417`, more than 100 headers or more than 16 KiB of headers `431`; slow connections are closed. | Raise the timeouts in `ListenOptions` for very slow uploads. |
 | **Paths.** `req.path` has no slash at the end, and `//admin` no longer reaches `/admin`. | Use `req.target` for the original. |
 | **Responses for one user** get `Cache-Control: private, no-cache`. CORS answers name the caller's origin and send `Vary: Origin`. | Set your own `Cache-Control` if a CDN may keep the page. |
@@ -448,6 +451,54 @@ The security-hardening release tightened many defaults. Most apps only need the 
 | **`make:model`, `make:crud`, `make:job` and `make:mail` write to `app/` and `ui/pages/`**, not `src/`. Migrations are named by time. | Nothing. |
 | **`lyn.live.TransportKind` is gone.** It had no effect. | Remove `hub.transport = ...`. |
 
+### Studio, Admin Console and Project Layout (December 2026)
+
+Studio and the Admin Console now have the pages and the API of every Lyn port, and `lynz new` writes [the layout of every port](project-structure.md). Existing projects keep working; a line at the start names what has a new name. [Upgrading an existing project](project-structure.md#upgrading-an-existing-project) says how to move.
+
+| What changed | What you do |
+| --- | --- |
+| **Names.** `APP_SECRET` is `APP_KEY`, `ADMIN_PASSWORD(_HASH)` is `LYN_ADMIN_PASSWORD(_HASH)`, `migrations/` is `database/migrations/`, the navigation `"ssr"` is `"mpa"`. | Nothing: both work. Code of yours that reads `APP_SECRET` keeps the name that your `.env` has. |
+| **`lyn.json` counts.** `pages`, which was read but not used, now names the pages folder; `name`, `components`, `database`, `migrations` and `port` are new. A wrong value is named, and `lynz check` and `build` fail. `name` is the title of pages without one. | Correct a `"pages"` that named another folder than the one with your pages. |
+| **Signing in to the Admin Console asks for a user name too**: `LYN_ADMIN_USER`, `LYN_ADMIN_EMAIL` or `admin`. `POST /_lyn/admin/api/login` needs the header `X-Lyn-Admin: 1` and takes `{"email", "password"}`; `POST /_lyn/admin/login` is gone. | Update scripts that sign in. |
+| **Users of the app can sign in to the Console** by their own password, when their role is an administrator's and no password, guard, ability or `authenticate` is set. | Set `s.admin.opts.ability`, or `LYN_ADMIN_PASSWORD_HASH`, if that isn't what you want. |
+| **In production, any way in counts**, and without one the Console says what is missing. `/_lyn/admin/api/schema` and the like answer in the shape of every port: ids of panels are `endpoint:GET:/path`, `rpc:name`, `admin_rpc:name` and `registered:id`; `invoke` takes `args` and answers `result`. `/api/csv-preview` is gone: the page reads the file itself. | Update scripts that call the API. |
+| **In development, the Console and Studio check the `Host` header** with a password too. | Open them at `localhost`, or name yours in `LYN_ADMIN_HOSTS` and `LYN_STUDIO_HOSTS`. |
+| **`lyn.admin.AdminItem` has no `kind`, `method`, `path` and `discovery` any more**, `AdminOptions` no `login_attempts_per_minute`; new are `admin_user`, `authenticate`, `auto_discover`, `hosts` and `secret`. | Remove them from hand-written registrations. Set `.secret`, or sessions end with the process. |
+| **Functions that look like an administrator's are panels** (`/api/admin/...`, `admin...`), and the type of a panel without `type=` follows the rules of every port. | Write `type=`, `//lyn:admin hidden=true`, or `s.admin.opts.auto_discover = false`. |
+| **`make:crud` makes a page only** (with its migration), as Studio's generator does, and each of its functions needs a permission. It no longer writes `app/models/`. | `lynz make:model` makes the model. Give the permissions to a role in Access Control. |
+| **`ui:export` writes `lyn-ui/v1`**, the bundle format of every port. | Nothing: older bundles can be installed. |
+| **`lynz serve` ends when its port is taken**, before it builds. | Use `--port` or `"port"`. |
+| **An app that starts without its database gets it back.** When the file can't be opened, `s.db` is the connection all the same: what needs it is an error until the file is back, and works then without a restart. Before, `s.db` was `null` and the app went on without a database, with its jobs and sessions in memory. | A setup that uses `s.db` when it isn't `null` ends the app now when the file is away: ask `s.db.?.isOpen()` if it should start without it. |
+| **A scheduled task with an expression that can't be read** is a warning, and the other tasks run. The app didn't start before. `7` is Sunday too. | Look at the start's output, or at Studio's Schedules. |
+| **Prefilled text boxes and selects.** The server writes the `value` of a `<textarea>` as its text and marks the option that `<select value={...}>` names. What a visitor typed before the page's JavaScript ran stays in markup that the browser re-renders. | Nothing. |
+| **`Response.redirectExternal` refuses every control character**, not only CR, LF and NUL. | Nothing, for an address without them. |
+| **A `Location` header is ASCII**: `/café` goes out as `/caf%C3%A9`. | A test that compares the header expects the encoded address. |
+| **A value in quotes in a directive** may have `\"` and `\\` in it, for a quote and a backslash. They were shown as written before. | Nothing, unless a title counted on the backslash. |
+| **`Queue.countsOf` and `Queue.runAgain`** are `stats` and `retryFailed` with the database's error, where those answer `0`. | Use them where `0` and "can't tell" differ. |
+| **What went wrong is shown at this computer only.** In development, the error's name on a failed page, in the answer of a server function or an endpoint and in the Admin Console, and the page with the errors of a build that failed, are for local requests, as Studio is. Everybody else gets what production answers. Passwords in it are hidden. What is told now includes what the database said and the statement (`ui/pages/orders.lynz:14`); a server function answers it as JSON, where it was text. | Open the app at `localhost`, or read the terminal. An error page of your own asks `app.showsErrorsTo(req)`. |
+| **The rule `url`** wants a host and refuses spaces and line breaks, where `http://` at the start was enough. The rule `int` refuses `1_000`. | Trim what is pasted before you validate it. |
+| **A page over its `//lyn:ratelimit`** answers `429` in words. It was JSON before. Endpoints and requests that ask for JSON get JSON as before. | Nothing. |
+| **A second file extension.** Source files may end in `.lzig` as well as `.lynz`, and [mean the same](project-structure.md#file-extensions). | Nothing. A `.lzig` file that lay in the source folder without being read is part of the app now. |
+| **An unknown name in `LYN_ENV` or `APP_ENV` is production**, where it was development: `staging`, `live`, `prodution`. So is `APP_ENV=production` beside a `LYN_ENV` that says something else. A warning names it. | Where you develop, write `local`, `development` or `test`, or nothing. |
+| **`.env` is read as other tools read it.** `APP_ENV="production" # live`, a comment after a tab and a byte order mark at the start gave a wrong value, so the app could start in development. One that is there and can't be read ends the start; `Env.loadFile` returns `error.EnvUnreadable`. A line that isn't UTF-8 text makes the app run as in production. | A value with ` #` in it needs quotes, as before. |
+| **`DB_PATH` may be `sqlite:database/app.sqlite`**, as other tools write it. Another database's address (`postgres://...`) ends the start; the app went on without a database before. | Open another database in the setup, with `s.useDb`. |
+| **Roles, groups and permissions that another process changes** count at the next check, at most about two seconds later. A process read them once, when it started. What the setup gives in code stays. | Nothing. |
+| **A database file that is replaced while the app runs** (`mv new.sqlite database/app.sqlite`) is opened at the next use. The app went on with the file that was gone, and what it wrote was lost. While the file is away, each use is an error. | Nothing. |
+| **After SQLite has ended a transaction by itself**, each statement up to `commit` or `rollback` is `error.TransactionEnded`. They were kept one by one before. | Nothing, if you roll back on an error. |
+| **A day of the month and a weekday in one schedule**: either is enough, as in cron. `0 0 1 * 1` is the first and every Monday; it was a first that is a Monday. `5/15` is from 5 to the end; it was minute 5 only. Numbers are digits only. | Look at schedules that name both days. For a first that is a Monday, let the task look at the date. |
+| **A job that is done is written down when the database takes it again**, however long that takes, as long as the worker lives. It ran twice when the database refused once. A worker that stops tries for up to 30 seconds more (`Queue.keep_result_sec`). | If you call `Queue.workNext` yourself: `error.ResultNotKept` says that the job ran and its end isn't written yet. Go on calling it. |
+| **Of a job that failed, a page reads "The job failed"**, in development too. The reason is in Studio, in `lynz queue:failed` and in the log. | Code that compares the text (`Failed`, `Dead-lettered after max retries`) should look at `.status`. |
+| **`lynz schedule:run` ends with 1 when a task failed**, and `lynz queue:work --stop-when-empty` when the database couldn't be asked. `--threads` refuses what isn't a number. | A crontab or a deploy script sees the failure now. |
+| **While the app's accounts can't be read, nobody comes in to the Admin Console** by them, the developer at this computer included: a `403` page, and `503` from its API. `LYN_ADMIN_PASSWORD`, `guard` and `authenticate` go on. | Nothing. |
+| **`lyn.auth.logout` is an error when the session couldn't be ended**, and the visitor stays signed in. It said nothing before. `AuthManager.endSession` is `destroySession` with that error. | Nothing, if you call it with `try`. |
+| **`LYNZ011` finds more**: guards that only look like one (`//lyn-auth admin`, `// @lyn:auth`), a `type=`, `order=` or `danger=` of `//lyn:admin` with a wrong value, a method that doesn't exist, `//lyn:ratelimit` without numbers and `//lyn:service` without a name. | Run `lynz check` and follow the messages. |
+| **`make:crud` for a table that is there** leaves out columns that hold secrets (`password_hash`, `remember_token`, `api_key`) or rights (`role`, `is_admin`, `permissions`), and a field that is empty stays `NULL`. A comment in the page names what is left out. Name columns to have them on the page: `lynz make:crud users name email role`. | Make pages of Studio's or `make:crud`'s again (`--force`) if they show a table with such columns. |
+| **Pages of `make:crud` keep whole numbers and ids as texts** (`"id":"7"`). A browser rounds those past 9007199254740991, and the page changed another row. A text that nobody touched keeps its spaces, and a row that the database leaves out isn't told as saved or deleted. | Pages that are there go on as they are. Make them again (`--force`) if a table has such numbers. |
+| **`<meta name="lyn-permissions">` is only on pages whose browser code asks**: with `isAllowed`, or a `permission` in markup that the browser renders again. It was on every page of an app with permissions. | Nothing, unless a script of your own reads it. |
+| **`lyn.uikit.addComponent`, `installBundle` and `exportBundle` are gone.** | Use `lynz ui:add`, `ui:install` and `ui:export`. |
+| **`lynz build --out` takes a full path** as it is. It was put below the project's folder. | Nothing. |
+| **On Linux, `lynz queue:work my-app`** and the other commands of an app run it in the folder that they are given. They ran it where they were typed, without its `.env` and its database. | Nothing. `cd my-app` and `lynz queue:work` works as before. |
+
 ---
 
 ## Common Mistakes & Troubleshooting
@@ -456,13 +507,13 @@ The security-hardening release tightened many defaults. Most apps only need the 
 
 Inside Docker or cloud VMs, binding to `127.0.0.1` only accepts traffic from inside the container. Set `APP_HOST=0.0.0.0` (when exposing a container port) or keep `127.0.0.1` when Caddy/Nginx runs on the same host.
 
-### 2. Shipping `AdminPanel` in production without `ADMIN_PASSWORD_HASH`
+### 2. Shipping `AdminPanel` in production without `LYN_ADMIN_PASSWORD_HASH`
 
 `AdminPanel` intentionally fails closed with HTTP `403`. Generate a PBKDF2 hash with `lyn.auth.hashPasswordDefault` (see Step 4) and inject it via environment variable.
 
-### 3. The server exits at startup with `APP_SECRET must be set to at least 32 random bytes`
+### 3. The server exits at startup with `APP_KEY must be set to at least 32 random bytes`
 
-You are in production mode (`LYN_ENV` or `APP_ENV` is `production`) and `APP_SECRET` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
+You are in production mode (`LYN_ENV` or `APP_ENV` is `production`, or a name that Lyn doesn't know) and `APP_KEY` is missing or shorter than 32 bytes, for example the old `change-me-in-production` placeholder. Set it to the output of `openssl rand -hex 32`. In your own binary, a short secret shows up as `error.WeakSecret` from `AuthManager.init`.
 
 ### 4. Studio or `/_lyn/hmr` answers `403` on a remote dev box
 
@@ -478,7 +529,7 @@ Dev tools only answer requests from the same machine, with a loopback `Host` (`l
 
 1. Build both `zig build -Doptimize=ReleaseSafe` and `zig build -Doptimize=ReleaseSmall -Dsqlite=false` and compare the binary sizes with `ls -lh zig-out/bin/lynz`.
 2. Start the release binary with `./zig-out/bin/lynz serve examples/site --no-hot --port 8080` and open the page's source: it links `/_lyn/lyn.js?v=...`. Verify that `curl -I` of that address returns `Cache-Control: public, max-age=31536000, immutable`, and without `?v=...` `no-cache` (plus the default `X-Content-Type-Options: nosniff` and `Cross-Origin-Opener-Policy: same-origin` headers).
-3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_SECRET` and watch it refuse to start. Then add `APP_SECRET="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
+3. Run `LYN_ENV=production ./zig-out/bin/lynz serve examples/site --port 8080` without `APP_KEY` and watch it refuse to start. Then add `APP_KEY="$(openssl rand -hex 32)"` and confirm `curl -i http://127.0.0.1:8080/_lyn/studio` no longer reaches Studio.
 
 ## Next Steps
 

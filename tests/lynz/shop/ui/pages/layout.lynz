@@ -1,0 +1,6 @@
+const lyn = @import("lyn");
+
+pub fn Layout(children: lyn.Node) lyn.Node {
+    var cart = lyn.context("cart", 0);
+    return (<main><span>{cart}</span>{children}</main>);
+}

@@ -35,12 +35,13 @@ my-org-app/
 │   ├── CODEOWNERS
 │   └── workflows/ci.yml
 ├── lyn.json
-├── migrations/
+├── database/
+│   └── migrations/
 ├── public/
-├── src/
+├── app/
 │   ├── billing/               # Billing domain Zig logic & tests
 │   ├── inventory/             # Inventory domain Zig logic & tests
-│   └── setup.zig              # The app's setup ("bootstrap" in lyn.json): imports the domains, db, guard
+│   └── boot.zig               # The app's setup ("bootstrap" in lyn.json): imports the domains, db, guard
 └── ui/
     ├── components/            # Shared Design System & UI Kit (.lynz)
     ├── pages/

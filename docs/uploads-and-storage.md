@@ -116,7 +116,7 @@ const disk = lyn.storage.LocalDisk{
     .root_dir = "storage/uploads",
     .base_url = "/storage",
     // At least 32 bytes (`openssl rand -hex 32`); missing -> error.MissingRequiredEnvVar
-    .signing_secret = try env.require("APP_SECRET"),
+    .signing_secret = try env.require("APP_KEY"),
 };
 
 try disk.put(io, "reports/q4.pdf", pdf_bytes);
@@ -218,7 +218,7 @@ pub fn s3Example(allocator: std.mem.Allocator) !void {
 An endpoint parameter of type `lyn.UploadedFile` receives the file of the form field with that name (or the only file); a request without one gets `400`. Make the disk in the app's setup, with the `std.Io` it receives ([Projects](projects.md#the-apps-setup-bootstrap)), together with the disk:
 
 ```zig
-// app/setup.zig ("bootstrap": "app/setup.zig" in lyn.json)
+// app/boot.zig ("bootstrap": "app/boot.zig" in lyn.json)
 const std = @import("std");
 const lyn = @import("lyn");
 
@@ -230,7 +230,7 @@ pub fn setup(s: *lyn.lynz.serve.Setup) !void {
     uploads = .{
         .allocator = s.allocator,
         .root_dir = "storage/uploads",
-        .signing_secret = try s.env.require("APP_SECRET"),
+        .signing_secret = try s.env.require("APP_KEY"),
     };
 }
 ```
@@ -343,7 +343,7 @@ A multipart body with more than 100 files or 1000 fields makes `req.parseMultipa
 
 ### 3b. `error.WeakSecret` from `disk.temporaryUrl`
 
-`LocalDisk.signing_secret` is missing, empty or shorter than 32 bytes. Set it from `APP_SECRET` (`try env.require("APP_SECRET")`), which must hold at least 32 random bytes.
+`LocalDisk.signing_secret` is missing, empty or shorter than 32 bytes. Set it from `APP_KEY` (`try env.require("APP_KEY")`), which must hold at least 32 random bytes.
 
 ### 4. `error.MissingS3Endpoint`, `error.MissingS3Bucket` or `error.MissingS3Key`
 

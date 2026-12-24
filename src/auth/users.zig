@@ -49,34 +49,58 @@ pub fn attempt(req: *Request, login_text: []const u8, password: []const u8) !boo
     if (!(try o.mgr.login_limiter.hit(by_ip, tries_address, 60, now)).allowed) return error.TooManyAttempts;
     if (!(try o.mgr.login_limiter.hit(by_both, tries_account, 60, now)).allowed) return error.TooManyAttempts;
 
-    var q = o.conn.table(o.table.table);
+    const uid = try passwordOwner(o.mgr, req.allocator, name, password) orelse return false;
+    defer req.allocator.free(uid);
+    try login(req, uid);
+    return true;
+}
+
+/// The id of the user with this login and password, if there is one who may sign in. Counts no attempts: `attempt` and
+/// the Admin Console do.
+pub fn passwordOwner(mgr: *auth_mod.AuthManager, allocator: std.mem.Allocator, name: []const u8, password: []const u8) !?[]u8 {
+    const table = mgr.users orelse return error.NoUsers;
+    const conn = mgr.db orelse return error.NoDatabase;
+    if (name.len == 0 or name.len > 320 or password.len == 0 or password.len > 1024) return null;
+    var q = conn.table(table.table);
     defer q.deinit();
-    _ = try q.where(o.table.login, .{ .text = name });
-    var res = q.limit(2).get(req.allocator) catch |err| switch (err) {
-        error.InvalidText => return false,
+    _ = try q.where(table.login, .{ .text = name });
+    var res = q.limit(2).get(allocator) catch |err| switch (@as(anyerror, err)) {
+        error.InvalidText => return null,
         else => return err,
     };
     defer res.deinit();
     // Two accounts with one login: nobody can say whose password this is
     const row = if (res.rows.items.len == 1) &res.rows.items[0] else null;
-    const stored = if (row) |r| r.getText(o.table.password) orelse "" else "";
+    const stored = if (row) |r| r.getText(table.password) orelse "" else "";
     if (row == null or !std.mem.startsWith(u8, stored, "pbkdf2_")) {
         auth_mod.verifyDummy(password); // takes as long as a wrong password
-        return false;
+        return null;
     }
-    if (!auth_mod.verifyPassword(password, stored)) return false;
-    if (!isActive(o.table, row.?)) return false;
-    const uid = try (row.?.get(o.table.id) orelse return error.UserHasNoId).toOwnedString(req.allocator);
-    defer req.allocator.free(uid);
-    if (auth_mod.needsRehash(stored)) if (hash(req.allocator, password)) |fresh| {
-        defer req.allocator.free(fresh);
-        var up = o.conn.table(o.table.table);
+    if (!auth_mod.verifyPassword(password, stored)) return null;
+    if (!isActive(table, row.?)) return null;
+    const uid = try (row.?.get(table.id) orelse return error.UserHasNoId).toOwnedString(allocator);
+    errdefer allocator.free(uid);
+    if (auth_mod.needsRehash(stored)) if (hash(allocator, password)) |fresh| {
+        defer allocator.free(fresh);
+        var up = conn.table(table.table);
         defer up.deinit();
-        _ = try up.where(o.table.id, row.?.get(o.table.id).?);
-        _ = up.update(&.{o.table.password}, &.{.{ .text = fresh }}) catch {};
+        _ = try up.where(table.id, row.?.get(table.id).?);
+        _ = up.update(&.{table.password}, &.{.{ .text = fresh }}) catch {};
     } else |_| {};
-    try login(req, uid);
-    return true;
+    return uid;
+}
+
+/// What the user's password is stored as now, to notice when it changes. Null when there is no such user (any more).
+pub fn storedPassword(mgr: *auth_mod.AuthManager, allocator: std.mem.Allocator, user_id: []const u8) !?[]u8 {
+    const table = mgr.users orelse return null;
+    const conn = mgr.db orelse return null;
+    var q = conn.table(table.table);
+    defer q.deinit();
+    _ = try q.where(table.id, .{ .text = user_id });
+    var res = try q.limit(1).get(allocator);
+    defer res.deinit();
+    if (res.rows.items.len == 0 or !isActive(table, &res.rows.items[0])) return null;
+    return try allocator.dupe(u8, res.rows.items[0].getText(table.password) orelse "");
 }
 
 fn isActive(t: UserTable, row: *const db_mod.Row) bool {
@@ -102,10 +126,11 @@ pub fn login(req: *Request, user_id: []const u8) !void {
     req.user_id = try keep(req, user_id);
 }
 
-/// Ends the session on the server and removes the cookie.
+/// Ends the session on the server and removes the cookie. An error when the database couldn't end it: the person is still
+/// signed in then, and the cookie stays, so that they can try again.
 pub fn logout(req: *Request) !void {
     const mgr = running.auth() orelse return error.NoUsers;
-    if (req.cookie(session_cookie)) |c| _ = mgr.destroySession(c);
+    if (req.cookie(session_cookie)) |c| _ = try mgr.endSession(c);
     try req.setCookie(session_cookie, "", .{ .max_age = 0, .secure = running.production or req.is_https });
     req.user_id = null;
 }
@@ -191,7 +216,7 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     const a = arena_state.allocator();
     var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
     defer conn.deinit();
-    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, password TEXT, active INTEGER DEFAULT 1)");
+    try conn.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, name TEXT, password TEXT, active DEFAULT 1)"); // (without a type, so that it keeps a text)
     const key = "super-secret-signing-key-0123456789abcdef";
     var mgr = try auth_mod.AuthManager.init(allocator, key);
     defer mgr.deinit();
@@ -210,6 +235,11 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     try std.testing.expect(!try attempt(&req, "ada@x.test", "wrong"));
     try std.testing.expect(!try attempt(&req, "nobody@x.test", "pass word 1"));
     try std.testing.expectEqual(@as(usize, 0), req.out_cookies.items.len);
+    // What is no login or password isn't looked for, also when there is a row with it (hashing a long one takes long)
+    const long: [1025]u8 = @splat('p');
+    _ = try conn.execute("INSERT INTO users (id, email, password) VALUES (8, '', ?), (9, ?, ?), (10, 'long@x.test', ?)", &.{ .{ .text = weak }, .{ .text = long[0..321] }, .{ .text = weak }, .{ .text = try auth_mod.hashPassword(a, std.testing.io, &long, 1000) } });
+    for ([_][2][]const u8{ .{ "", "pass word 1" }, .{ long[0..321], "pass word 1" }, .{ "long@x.test", &long }, .{ "ada@x.test", "" } }) |x| try std.testing.expectEqual(null, try passwordOwner(&mgr, a, x[0], x[1]));
+    try conn.exec("DELETE FROM users WHERE id > 7");
     try std.testing.expect(try attempt(&req, " ada@x.test ", "pass word 1"));
     try std.testing.expectEqualStrings("7", id(&req).?);
     const set = req.out_cookies.items[0];
@@ -248,12 +278,28 @@ test "sign in, who am I, sign out; sessions survive a restart; disabled users an
     try mgr.revokeToken(token);
     try std.testing.expect((try whoIs(&other, a, bearer, "x=1")) == null);
 
-    try conn.exec("UPDATE users SET active = 0");
+    try std.testing.expectEqualStrings(rows.rows.items[0].getText("password").?, (try storedPassword(&mgr, a, "7")).?);
+    try std.testing.expectEqual(null, try storedPassword(&mgr, a, "8"));
+    try std.testing.expectEqualStrings("7", (try passwordOwner(&mgr, a, "ada@x.test", "pass word 1")).?);
+    for ([_][]const u8{ "0", "NULL", "'0'", "''", "0.0" }) |off| {
+        errdefer std.debug.print("active = {s}\n", .{off});
+        try conn.exec(try std.fmt.allocPrint(a, "UPDATE users SET active = {s}", .{off}));
+        try std.testing.expectEqual(null, try storedPassword(&mgr, a, "7"));
+        try std.testing.expectEqual(null, try passwordOwner(&mgr, a, "ada@x.test", "pass word 1"));
+    }
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);
     try conn.exec("UPDATE users SET active = 1");
     try std.testing.expect((try whoIs(&other, a, "", cookie)) != null);
     var out = try Request.init(a, "POST", "/");
     try out.addHeader("Cookie", cookie);
+    out.user_id = "7";
+    // When the database can't end the session, nobody is told that they are signed out
+    try conn.exec("CREATE TRIGGER refuses BEFORE DELETE ON \"_lyn_sessions\" BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    try std.testing.expectError(error.SqlStepFailed, logout(&out));
+    try std.testing.expectEqual(@as(usize, 0), out.out_cookies.items.len);
+    try std.testing.expectEqualStrings("7", id(&out).?);
+    try std.testing.expect((try whoIs(&other, a, "", cookie)) != null);
+    try conn.exec("DROP TRIGGER refuses");
     try logout(&out);
     try std.testing.expect(std.mem.indexOf(u8, out.out_cookies.items[0], "Max-Age=0") != null);
     try std.testing.expect((try whoIs(&other, a, "", cookie)) == null);

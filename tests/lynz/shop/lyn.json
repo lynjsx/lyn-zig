@@ -1,0 +1,7 @@
+{
+  "name": "Shop",
+  "sources": { "ui": "" },
+  "bootstrap": "app/boot.zig",
+  "database": "database/app.sqlite",
+  "migrations": "database/migrations"
+}

@@ -77,8 +77,9 @@ pub const ContextRegistry = struct {
 
     /// What `name` is for this request, for server code: JSON, or null when nothing defines it.
     pub fn valueFor(self: *const ContextRegistry, allocator: std.mem.Allocator, req: *Request, name: []const u8) !?[]const u8 {
-        if (self.defs.get(name)) |d| if (d.load) |f| return try f(allocator, req);
-        return self.get(name);
+        const v = if (self.defs.get(name)) |d| (if (d.load) |f| try f(allocator, req) else self.get(name)) else self.get(name);
+        if (@import("trace.zig").current) |t| if (v) |json| t.addContext(name, json);
+        return v;
     }
 
     /// `valueFor`, when its policy lets it go to the browser; `error.ContextIsPrivate` when it doesn't.

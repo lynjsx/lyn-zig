@@ -14,9 +14,9 @@ Lyn-Zig's built-in **Durable Job Queue (`src/queue/queue.zig`)** moves slow task
 
 ### Plain-English Mental Model: Why Leases & Backoff Matter
 
-- **Worker Lease**: A worker holds a job under a 5-minute lease, which it renews while the handler runs, so a long job stays its own. If the worker dies, the lease runs out and another worker takes the job: a job may run twice, so make its work safe to repeat.
+- **Worker Lease**: A worker holds a job under a 5-minute lease, which it renews while the handler runs, so a long job stays its own. If the worker dies, the lease runs out and another worker takes the job: a job may run twice, so make its work safe to repeat. When the database refuses to write down how a job ended (it is busy, or its disk is full), the worker remembers it and tries again before each job, for as long as it lives: this job doesn't run again, and other jobs go on. A worker that stops tries for up to 30 seconds more (`Queue.keep_result_sec`), then the log names the job, which can run again.
 - **Exponential Backoff**: If a third-party email API is temporarily down, retrying 10 times in 1 millisecond just hammers a broken server. Instead, `Queue` waits `2^1 = 2s`, `2^2 = 4s`, `2^3 = 8s`, ... (capped at `2^10 = 1024s`) between attempts.
-- **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`.
+- **Dead-Letter Queue**: Once `job.attempts == job.max_attempts`, the job moves to `.failed` with `last_error` preserved so you can inspect the bug, deploy a fix, and re-queue it with `retryFailed`. A page that follows the job reads only "The job failed": the reason is in Studio, in `lynz queue:failed` and in the log.
 - **Jobs Wait for `COMMIT`**: If you `dispatch` while a database transaction is open on the attached connection (`conn.begin(...)` or a raw `BEGIN`), the job row is written in that transaction and the job is **held**: no worker runs it until the transaction commits, and it disappears if the transaction rolls back. So a "send receipt" job never runs for an order that was never saved.
 
 ---
@@ -40,7 +40,7 @@ pub fn run(job: *lyn.queue.JobContext, args: Args) !void {
 ```
 
 ```zig
-// app/setup.zig
+// app/boot.zig
 const lyn = @import("lyn");
 pub const invoices = @import("jobs/invoices.zig");
 
@@ -175,8 +175,8 @@ const st = q.stats(now_sec);
 _ = .{ reminder_id, st.delayed };
 
 // After fixing a bug that caused a job to exhaust max_attempts:
-const requeued_one = q.retryFailed(42, now_sec); // retry specific job #42
-const requeued_all = q.retryFailed(null, now_sec); // retry ALL failed jobs
+const requeued_one = try q.runAgain(42, now_sec); // retry specific job #42
+const requeued_all = try q.runAgain(null, now_sec); // retry ALL failed jobs
 _ = .{ requeued_one, requeued_all };
 ```
 
@@ -188,14 +188,14 @@ These commands build the app and run it on its own database, so they see its rea
 
 ```bash
 lynz queue:work --queue default,mail --threads 2   # Ctrl-C: the jobs at work end first
-lynz queue:work --stop-when-empty                  # for a cron job or CI
+lynz queue:work --stop-when-empty                  # for a cron job or CI; ends with 1 when the database can't be used
 lynz queue:status
 lynz queue:failed                                  # number, name, tries and last error
 lynz queue:retry 42                                # or --all
 lynz queue:forget 42                               # or --all
 ```
 
-On a server without `lynz`, `./dist/app` takes the same commands. The Queue tab of **Lyn Studio** shows the jobs, and runs, retries and forgets them.
+On a server without `lynz`, `./dist/app` takes the same commands. The Database tab of [Lyn Studio](studio.md) shows the jobs, and runs, retries and forgets them.
 
 ---
 
@@ -222,15 +222,15 @@ On a server without `lynz`, `./dist/app` takes the same commands. The Queue tab 
 | `Queue.register(name, fn_ptr, ctx)` | `!void` | Maps a job name to a `JobHandlerFn`. |
 | `Queue.setProgressListener(fn_ptr, ctx)` | `void` | Registers a callback fired on every `reportProgress` / `jctx.progress` update. |
 | `Queue.dispatch(name, payload_json, opts, now_sec)` | `!u64` | Enqueues (or deduplicates) a job and returns its `job_id`. Writes the `_lyn_jobs` row first; inside an open transaction the job is held until `COMMIT` and dropped on `ROLLBACK`. |
-| `Queue.workNext(queue_name, now_sec)` | `!bool` | Claims highest-priority ready or lease-expired job, executes it, handles backoff/dead-letter, returns `true` if a job ran. |
+| `Queue.workNext(queue_name, now_sec)` | `!bool` | Claims highest-priority ready or lease-expired job, executes it, handles backoff/dead-letter, returns `true` if a job ran. `error.ResultNotKept` when the job ran and the database didn't take how it ended: the queue tries that again at the next call. |
 | `Queue.reportProgress(job_id, pct, msg, status, result_json)` | `!void` | Updates clamped `0..100` progress entry and invokes progress listener. |
 | `Queue.jobProgress(job_id)` | `?JobProgress` | Reads latest progress snapshot (`percent`, `message`, `status`, `result_json`). The `message` slice can be freed by a later progress update from another thread: use it on the worker's thread only. |
 | `Queue.jobProgressAlloc(allocator, job_id)` | `!?JobProgress` | The same, with copies of the strings that you own. Use this one in request handlers. |
-| `Queue.retryFailed(job_id: ?u64, now_sec)` | `usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. |
+| `Queue.runAgain(job_id: ?u64, now_sec)` | `!usize` | Resets failed job(s) back to `.pending` with `attempts = 0`. `retryFailed` is the same without an error: `0` also when the database can't be reached. |
 | `Queue.forgetFailed(job_id: ?u64)` | `!usize` | Deletes failed job(s). |
-| `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. |
+| `Queue.runWorker(io, opts)` | `!usize` | Works until it is told to stop (or, with `.stop_when_empty`, until nothing is ready), renewing leases. With `.stop_when_empty` an error when the database couldn't be asked, or didn't take how a job ended. |
 | `Queue.keep_completed` | `usize = 1000` | How many completed jobs (and their progress) are kept. Failed jobs stay until you retry or forget them. |
-| `Queue.stats(now_sec)` | `QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed`. |
+| `Queue.countsOf(queue: ?[]const u8, now_sec)` | `!QueueStats` | Counts `pending`, `delayed`, `running`, `completed`, and `failed` of one queue, or of all with `null`. `stats(now_sec)` counts all without an error: zeros also when the database can't be reached. |
 | `JobContext.progress(pct, msg, result_json)` | `!void` | Convenience helper inside a `JobHandlerFn` to report progress. |
 
 ---

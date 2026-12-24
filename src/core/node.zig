@@ -7,12 +7,18 @@ pub const PermissionContext = struct {
     ctx: ?*anyopaque = null,
     check_fn: ?PermissionCheckFn = null,
     /// Inside `<select value=...>`: the value whose `<option>` is shown selected
-    select_value: ?[]const u8 = null,
+    select: ?*Select = null,
 
     pub fn isAllowed(self: PermissionContext, key: []const u8) bool {
         if (self.check_fn) |f| return f(self.ctx, key);
         return false;
     }
+};
+
+/// A `<select value=...>` while its options are written: the first one of that value is the selected one.
+pub const Select = struct {
+    value: []const u8,
+    found: bool = false,
 };
 
 pub const StyleEntry = struct {
@@ -520,30 +526,34 @@ fn renderInto(
             // Tells the browser runtime (inHtml) that island markers in here are not Lyn's
             if (has_html) try out.appendSlice(allocator, " data-pe-html");
 
-            // <select value={v}>: HTML has no value attribute on a select, the option of that value is selected
+            // value={v} on <select> and <textarea>: HTML has no such attribute there. The option of that value is
+            // selected, and the text of a <textarea> is its value (as Lyn\Runtime\Html and runtime/blocks.js have it)
             var inner = perms;
-            const is_select = std.mem.eql(u8, elem.tag, "select");
-            if (!is_select and !std.mem.eql(u8, elem.tag, "option") and !std.mem.eql(u8, elem.tag, "optgroup")) inner.select_value = null;
-            var value_buf: [32]u8 = undefined;
-            if (is_select) for (elem.attrs) |attr| if (std.mem.eql(u8, attr.name, "value")) {
-                inner.select_value = switch (attr.value) {
-                    .string => |v| v,
-                    .int => |v| std.fmt.bufPrint(&value_buf, "{d}", .{v}) catch null,
-                    else => null,
-                };
-            };
-            if (std.mem.eql(u8, elem.tag, "option")) if (perms.select_value) |want| {
-                var already = false;
-                var matches_value = false;
-                for (elem.attrs) |attr| {
-                    if (std.mem.eql(u8, attr.name, "selected")) already = true;
-                    if (std.mem.eql(u8, attr.name, "value") and attr.value == .string and std.mem.eql(u8, attr.value.string, want)) matches_value = true;
+            const is_select = std.ascii.eqlIgnoreCase(elem.tag, "select");
+            const is_textarea = std.ascii.eqlIgnoreCase(elem.tag, "textarea");
+            const is_option = std.ascii.eqlIgnoreCase(elem.tag, "option");
+            if (!is_option and !std.ascii.eqlIgnoreCase(elem.tag, "optgroup")) inner.select = null;
+            const own_value: ?[]u8 = if (is_select or is_textarea or is_option) try valueOf(allocator, elem.attrs) else null;
+            defer if (own_value) |v| allocator.free(v);
+            var select: Select = .{ .value = own_value orelse "" };
+            if (is_select and own_value != null) inner.select = &select;
+            var option_html: std.ArrayList(u8) = .empty;
+            defer option_html.deinit(allocator);
+            if (is_option) if (perms.select) |chosen| {
+                if (trusted_html) |raw| {
+                    try option_html.appendSlice(allocator, raw);
+                } else for (elem.children) |child| try renderInto(allocator, &option_html, child, inner, depth + 1);
+                const says = if (own_value) |v| try allocator.dupe(u8, v) else try plainText(allocator, option_html.items);
+                defer allocator.free(says);
+                if (!chosen.found and std.mem.eql(u8, says, chosen.value)) {
+                    chosen.found = true;
+                    try out.appendSlice(allocator, " selected");
                 }
-                if (matches_value and !already) try out.appendSlice(allocator, " selected");
             };
 
             for (elem.attrs) |attr| {
-                if (is_select and std.mem.eql(u8, attr.name, "value")) continue;
+                if ((is_select or is_textarea) and std.mem.eql(u8, attr.name, "value")) continue;
+                if (is_option and perms.select != null and std.mem.eql(u8, attr.name, "selected")) continue;
                 // Skip compiler/framework-only attributes and event handlers on SSR
                 if (std.mem.eql(u8, attr.name, "permission") or
                     std.mem.eql(u8, attr.name, "html") or
@@ -652,7 +662,14 @@ fn renderInto(
             if (isVoidElement(elem.tag)) return;
 
             const raw_kind = rawTextKind(elem.tag, elem.attrs);
-            if (trusted_html) |raw| {
+            if (is_textarea and own_value != null) {
+                const shown = own_value.?;
+                // Browsers leave out a line break right after <textarea>
+                if (shown.len > 0 and (shown[0] == '\n' or shown[0] == '\r')) try out.append(allocator, '\n');
+                try escapeHtml(allocator, out, shown);
+            } else if (is_option and perms.select != null) {
+                try out.appendSlice(allocator, option_html.items);
+            } else if (trusted_html) |raw| {
                 try out.appendSlice(allocator, raw);
             } else if (raw_kind != .none) {
                 try renderRawChildren(allocator, out, raw_kind, elem.children, perms, depth + 1);
@@ -667,6 +684,60 @@ fn renderInto(
             try out.append(allocator, '>');
         },
     }
+}
+
+/// What `value={v}` among `attrs` shows, as the browser's runtime writes it: true is `1`, null and false are nothing.
+/// null: there is no `value`.
+fn valueOf(allocator: std.mem.Allocator, attrs: []const Attr) std.mem.Allocator.Error!?[]u8 {
+    var value: ?AttrValue = null;
+    for (attrs) |attr| if (std.mem.eql(u8, attr.name, "value")) {
+        value = attr.value;
+    };
+    return switch (value orelse return null) {
+        .string => |v| try allocator.dupe(u8, v),
+        .boolean => |v| try allocator.dupe(u8, if (v) "1" else ""),
+        .int => |v| try std.fmt.allocPrint(allocator, "{d}", .{v}),
+        .float => |v| try std.fmt.allocPrint(allocator, "{d}", .{v}),
+        .null_val, .token_list, .style_map => try allocator.dupe(u8, ""),
+    };
+}
+
+/// The text of `html` as a browser has it in `option.text`: without tags and comments, one space for each run of
+/// whitespace, none at the ends.
+fn plainText(allocator: std.mem.Allocator, html: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var space = false;
+    var i: usize = 0;
+    while (i < html.len) {
+        const rest = html[i..];
+        if (std.mem.startsWith(u8, rest, "<!--")) {
+            i = if (std.mem.indexOf(u8, rest, "-->")) |end| i + end + 3 else html.len;
+            continue;
+        }
+        if (rest[0] == '<') {
+            i = if (std.mem.indexOfScalar(u8, rest, '>')) |end| i + end + 1 else html.len;
+            continue;
+        }
+        if (std.mem.indexOfScalar(u8, " \t\n\r\x0c", rest[0]) != null) {
+            space = true;
+            i += 1;
+            continue;
+        }
+        if (space and out.items.len > 0) try out.append(allocator, ' ');
+        space = false;
+        // What escapeHtml() writes
+        for ([_]struct { []const u8, u8 }{ .{ "&amp;", '&' }, .{ "&lt;", '<' }, .{ "&gt;", '>' }, .{ "&quot;", '"' }, .{ "&#39;", '\'' } }) |entity| {
+            if (!std.mem.startsWith(u8, rest, entity[0])) continue;
+            try out.append(allocator, entity[1]);
+            i += entity[0].len;
+            break;
+        } else {
+            try out.append(allocator, rest[0]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn mockAllowTasks(_: ?*anyopaque, key: []const u8) bool {
@@ -809,6 +880,87 @@ test "<select value=...> renders its option of that value selected" {
     }.f;
     const html = try render(a, el("select", &.{Attr.str("value", "medium")}, &.{ opt("high"), opt("medium"), opt("low") }));
     try std.testing.expectEqualStrings("<select><option value=\"high\">high</option><option selected value=\"medium\">medium</option><option value=\"low\">low</option></select>", html);
+}
+
+test "<select value=...> with values of any type, options without a value, groups, and one of two alike" {
+    const a = std.testing.allocator;
+    const said = struct {
+        /// An option without a value attribute, as compiled markup writes `<option> {label} </option>`
+        fn f(v: []const u8) Node {
+            return el("option", &.{}, &.{ text(" \n"), rawHtml("<!--pe:t:0-->"), text(v), rawHtml("<!---->"), text("\t") });
+        }
+    }.f;
+    const cases = [_]struct { Node, []const u8 }{
+        .{ el("select", &.{Attr.int("value", 2)}, &.{ el("option", &.{Attr.int("value", 1)}, &.{}), el("option", &.{Attr.int("value", 2)}, &.{}) }), "<select><option value=\"1\"></option><option selected value=\"2\"></option></select>" },
+        .{ el("select", &.{Attr.float("value", 0.5)}, &.{el("option", &.{Attr.str("value", "0.5")}, &.{})}), "<select><option selected value=\"0.5\"></option></select>" },
+        .{ el("select", &.{Attr.boolean("value", true)}, &.{ el("option", &.{Attr.str("value", "")}, &.{}), el("option", &.{Attr.str("value", "1")}, &.{}) }), "<select><option value=\"\"></option><option selected value=\"1\"></option></select>" },
+        // Nothing chosen: the option that says so
+        .{ el("select", &.{.{ .name = "value", .value = .null_val }}, &.{ el("option", &.{Attr.str("value", "a")}, &.{}), el("option", &.{Attr.str("value", "")}, &.{text("Choose")}) }), "<select><option value=\"a\"></option><option selected value=\"\">Choose</option></select>" },
+        .{ el("SELECT", &.{Attr.boolean("value", false)}, &.{el("OPTION", &.{Attr.str("value", "")}, &.{})}), "<SELECT><OPTION selected value=\"\"></OPTION></SELECT>" },
+        // By its text, in a group; the author's `selected` doesn't count beside a value
+        .{ el("select", &.{Attr.str("value", "R & D <new>")}, &.{
+            el("option", &.{Attr.boolean("selected", true)}, &.{text("Sales")}),
+            el("optgroup", &.{Attr.str("label", "x")}, &.{fragment(&.{said("R &  D\n<new>")})}),
+        }), "<select><option>Sales</option><optgroup label=\"x\"><option selected> \n<!--pe:t:0-->R &amp;  D\n&lt;new&gt;<!---->\t</option></optgroup></select>" },
+        // The first of two alike, as the browser chooses
+        .{ el("select", &.{Attr.str("value", "x")}, &.{ el("option", &.{Attr.str("value", "x")}, &.{}), el("option", &.{}, &.{el("b", &.{}, &.{text("x")})}) }), "<select><option selected value=\"x\"></option><option><b>x</b></option></select>" },
+        // None has it, or the select says nothing: as they are
+        .{ el("select", &.{Attr.str("value", "gone")}, &.{ el("option", &.{Attr.boolean("selected", true)}, &.{text("a")}), el("option", &.{Attr.str("html", "go<i>ne</i>!")}, &.{}) }), "<select><option>a</option><option data-pe-html>go<i>ne</i>!</option></select>" },
+        .{ el("select", &.{}, &.{el("option", &.{ Attr.boolean("selected", true), Attr.str("value", "a") }, &.{text("a")})}), "<select><option selected value=\"a\">a</option></select>" },
+        // An option elsewhere isn't this select's
+        .{ el("select", &.{Attr.str("value", "a")}, &.{el("div", &.{}, &.{el("option", &.{Attr.str("value", "a")}, &.{})})}), "<select><div><option value=\"a\"></option></div></select>" },
+        .{ el("datalist", &.{}, &.{el("option", &.{Attr.str("value", "a")}, &.{})}), "<datalist><option value=\"a\"></option></datalist>" },
+    };
+    for (cases) |c| {
+        const html = try render(a, c[0]);
+        defer a.free(html);
+        try std.testing.expectEqualStrings(c[1], html);
+    }
+}
+
+test "<textarea value=...> is its text: escaped, of any type, and a first line break stays" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { []const Attr, []const u8 }{
+        .{ &.{ Attr.str("id", "t"), Attr.str("value", "a </textarea><script>alert(1)</script> & \"b\"") }, "<textarea id=\"t\">a &lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;b&quot;</textarea>" },
+        .{ &.{Attr.str("value", "\nfirst\n")}, "<textarea>\n\nfirst\n</textarea>" },
+        .{ &.{Attr.str("value", "\r\nfirst")}, "<textarea>\n\r\nfirst</textarea>" },
+        .{ &.{Attr.str("value", " \nfirst")}, "<textarea> \nfirst</textarea>" },
+        .{ &.{Attr.str("value", "")}, "<textarea></textarea>" },
+        .{ &.{Attr.boolean("value", true)}, "<textarea>1</textarea>" },
+        .{ &.{Attr.boolean("value", false)}, "<textarea></textarea>" },
+        .{ &.{.{ .name = "value", .value = .null_val }}, "<textarea></textarea>" },
+        .{ &.{ Attr.int("value", -5), Attr.int("rows", 4) }, "<textarea rows=\"4\">-5</textarea>" },
+        .{ &.{Attr.float("value", 1.5)}, "<textarea>1.5</textarea>" },
+        // The value is what it shows, also beside html={...}
+        .{ &.{ Attr.str("html", "<b>x</b>"), Attr.str("value", "v") }, "<textarea data-pe-html>v</textarea>" },
+    };
+    for (cases) |c| {
+        const html = try render(a, el("textarea", c[0], &.{text("children don't count")}));
+        defer a.free(html);
+        try std.testing.expectEqualStrings(c[1], html);
+    }
+    const plain = try render(a, el("textarea", &.{}, &.{text("a < b")}));
+    defer a.free(plain);
+    try std.testing.expectEqualStrings("<textarea>a &lt; b</textarea>", plain);
+    const upper = try render(a, el("TEXTAREA", &.{Attr.str("value", "\nx")}, &.{}));
+    defer a.free(upper);
+    try std.testing.expectEqualStrings("<TEXTAREA>\n\nx</TEXTAREA>", upper);
+}
+
+test "form controls: nothing is lost when memory runs out" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const node: Node = .{ .element = .{ .tag = "select", .attrs = &.{Attr.str("value", "b c")}, .children = &.{
+                .{ .element = .{ .tag = "option", .attrs = &.{Attr.int("value", 1)}, .children = &.{.{ .text = "a" }} } },
+                .{ .element = .{ .tag = "option", .children = &.{ .{ .text = "b" }, .{ .raw_html = " <i>c</i>" } } } },
+                .{ .element = .{ .tag = "textarea", .attrs = &.{Attr.str("value", "\n&")} } },
+            } } };
+            const html = try render(a, node);
+            defer a.free(html);
+            try std.testing.expectEqualStrings("<select><option value=\"1\">a</option><option selected>b <i>c</i></option><textarea>\n\n&amp;</textarea></select>", html);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 test "a tree nested deeper than max_render_depth fails that render, never the process (DC-17)" {

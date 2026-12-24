@@ -62,6 +62,8 @@ pub const HttpServer = struct {
     active_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// The port actually bound (useful with `port = 0`); 0 until listening.
     bound_port: std.atomic.Value(u16) = std.atomic.Value(u16).init(0),
+    /// Connections over the limit that are being told so
+    refused_connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     active_streams: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     conns_mu: Mutex = .{},
     conns: ?*Conn = null,
@@ -107,6 +109,14 @@ pub const HttpServer = struct {
             // Bounded number of connection threads (H-06): each may hold a request body in memory.
             if (self.active_connections.fetchAdd(1, .acq_rel) >= self.opts.max_connections) {
                 _ = self.active_connections.fetchSub(1, .acq_rel);
+                // Some of them in a thread that hears the client out, so that it gets the answer (`linger`)
+                if (self.refused_connections.fetchAdd(1, .acq_rel) < max_refused) {
+                    if (std.Thread.spawn(.{}, refuseConnection, .{ self, stream })) |t| {
+                        t.detach();
+                        continue;
+                    } else |_| {}
+                }
+                _ = self.refused_connections.fetchSub(1, .acq_rel);
                 refuseBusy(self.io, stream);
                 continue;
             }
@@ -124,6 +134,21 @@ pub const HttpServer = struct {
     fn handleConnection(self: *HttpServer, stream: std.Io.net.Stream) void {
         defer _ = self.active_connections.fetchSub(1, .acq_rel);
         self.serveStream(stream);
+    }
+
+    const max_refused = 32;
+
+    fn refuseConnection(self: *HttpServer, stream: std.Io.net.Stream) void {
+        defer _ = self.refused_connections.fetchSub(1, .acq_rel);
+        defer stream.close(self.io);
+        var conn: Conn = .{ .server = self, .stream = stream };
+        self.addConn(&conn);
+        defer self.removeConn(&conn);
+        var read_buf: [4 * 1024]u8 = undefined;
+        var write_buf: [256]u8 = undefined;
+        var reader = stream.reader(self.io, &read_buf);
+        var writer = stream.writer(self.io, &write_buf);
+        self.refuse(&conn, &reader.interface, &writer.interface, "503 Service Unavailable");
     }
 
     fn refuseBusy(io: std.Io, stream: std.Io.net.Stream) void {
@@ -174,7 +199,7 @@ pub const HttpServer = struct {
     /// a response being written gets two seconds.
     fn drainConnections(self: *HttpServer) void {
         var waited: usize = 0;
-        while (self.active_connections.load(.acquire) > 0 and waited < 500) : (waited += 1) {
+        while (self.active_connections.load(.acquire) + self.refused_connections.load(.acquire) > 0 and waited < 500) : (waited += 1) {
             if (waited == 0 or waited == 200) {
                 self.conns_mu.lock();
                 defer self.conns_mu.unlock();
@@ -303,15 +328,7 @@ pub const HttpServer = struct {
             var res = if (too_large)
                 (Response.jsonRaw(arena, 413, "{\"error\":\"Payload Too Large\"}") catch break)
             else
-                self.app.handle(&req) catch |err| blk: {
-                    // Error names only in development (H-02); production gets a generic body and the error is logged.
-                    if (!@import("builtin").is_test) std.log.err("{s} {s}: {s}", .{ req.method, security.logSafe(arena, req.path), @errorName(err) });
-                    const msg = if (self.app.showErrorDetails())
-                        std.fmt.allocPrint(arena, "Internal Server Error: {s}", .{@errorName(err)}) catch "Internal Server Error"
-                    else
-                        "Internal Server Error";
-                    break :blk Response.text(arena, 500, msg) catch break;
-                };
+                self.app.handle(&req) catch |err| (self.app.failed(&req, err) catch break);
             defer res.deinit();
 
             var extra_headers: std.ArrayList(std.http.Header) = .empty;
@@ -347,11 +364,11 @@ pub const HttpServer = struct {
     }
 
     /// Closing a socket with unread input resets it, and the client may lose the response that says why. So what
-    /// the client is still sending is read for a moment (2 s, 256 KB) first.
+    /// the client is still sending is read for a moment (2 s, 64 MB) first.
     fn linger(self: *HttpServer, conn: *Conn, r: *std.Io.Reader) void {
         conn.startPhase(@min(2000, self.opts.transfer_timeout_ms));
         shutdownSocket(self.io, conn.stream, .send);
-        _ = r.discardShort(256 * 1024) catch {};
+        _ = r.discardShort(64 * 1024 * 1024) catch {};
     }
 };
 
@@ -463,11 +480,21 @@ test "bodies over the limit get 413 before they are read; connections are capped
     const big = try testRoundTrip(io, port, "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10000000\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, big, "HTTP/1.1 413"));
 
-    // With the connection cap reached, a new connection gets 503 straight away. Nothing is sent first: the
-    // server closes without reading, and unread request bytes would turn the close into a reset.
+    // A client that sends all of a big body before it reads gets the answer too
+    const body = try allocator.alloc(u8, 12 * 1024 * 1024);
+    defer allocator.free(body);
+    @memset(body, 'x');
+    const head = "POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 12582912\r\n\r\n";
+    @memcpy(body[0..head.len], head);
+    try std.testing.expect(std.mem.startsWith(u8, try testRoundTrip(io, port, body, &buf), "HTTP/1.1 413"));
+
+    // With the connection cap reached, a new connection gets 503 straight away
     srv.opts.max_connections = 0;
-    const busy = try testRoundTrip(io, port, "", &buf);
-    try std.testing.expect(std.mem.startsWith(u8, busy, "HTTP/1.1 503"));
+    for ([_][]const u8{ "", body }) |sent| {
+        const busy = try testRoundTrip(io, port, sent, &buf);
+        try std.testing.expect(std.mem.startsWith(u8, busy, "HTTP/1.1 503"));
+    }
+    try std.testing.expect(srv.refused_connections.load(.acquire) <= 2);
 
     srv.stop();
     // Wake the accept loop so it sees the stop flag
@@ -475,11 +502,12 @@ test "bodies over the limit get 413 before they are read; connections are capped
     t.join();
 }
 
-const TestServer = struct {
+/// For tests: an app that answers at a port of its own, in a thread of its own.
+pub const TestServer = struct {
     srv: HttpServer,
     thread: std.Thread,
 
-    fn start(self: *TestServer, app: *App, opts: ListenOptions) !u16 {
+    pub fn start(self: *TestServer, app: *App, opts: ListenOptions) !u16 {
         self.srv = HttpServer.init(std.testing.allocator, std.testing.io, app, opts);
         self.thread = try std.Thread.spawn(.{}, run, .{&self.srv});
         var waited: usize = 0;
@@ -493,7 +521,7 @@ const TestServer = struct {
         s.listenAndServe() catch {};
     }
 
-    fn stop(self: *TestServer) void {
+    pub fn stop(self: *TestServer) void {
         self.srv.stop();
         var buf: [64]u8 = undefined;
         _ = testRoundTrip(std.testing.io, self.srv.bound_port.load(.acquire), "", &buf) catch {};
@@ -542,6 +570,56 @@ test "malformed requests are refused and never stop the server (H-37)" {
     try std.testing.expect(std.mem.endsWith(u8, two, "GET / [hi]"));
     const expect = try testRoundTrip(io, port, "GET / HTTP/1.1\r\n" ++ h ++ "Expect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi", &buf);
     try std.testing.expect(std.mem.startsWith(u8, expect, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200"));
+}
+
+fn goNext(_: ?*anyopaque, req: *Request) anyerror!Response {
+    const next = req.query("next") orelse "/";
+    if (std.mem.eql(u8, next, "/title")) {
+        var res = try Response.text(req.allocator, 200, "ok");
+        try res.setHeader("X-Title", "\u{10a}Set-Cookie: a=1\u{12f}");
+        return res;
+    }
+    return Response.redirect(req.allocator, if (@import("security.zig").isLocalRedirect(next)) next else "/home", 303);
+}
+
+test "an address to go on to stays on one line and on this site, whatever its letters are" {
+    const io = std.testing.io;
+    var app = App.init(std.testing.allocator);
+    defer app.deinit();
+    try app.routes.add(.{ .method = "GET", .pattern = "/go", .kind = .endpoint, .name = "go", .handler = goNext });
+    try app.routes.add(.{ .method = "GET", .pattern = "/mine", .kind = .page, .name = "mine", .handler = echoPage, .auth_required = true, .auth_redirect = "/p\u{159}ihl\u{e1}sit" });
+    var ts: TestServer = undefined;
+    const port = try ts.start(&app, .{ .port = 0 });
+    defer ts.stop();
+
+    var buf: [4096]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "/go?next=/%C4%AF/other.example", "/%C4%AF/other.example" },
+        .{ "/go?next=/%C4%8D%C4%8ASet-Cookie:%20a=1", "/%C4%8D%C4%8ASet-Cookie: a=1" },
+        .{ "/go?next=%C4%8D%C4%8A", "/home" },
+        .{ "/go?next=%C4%AF%C4%AFother.example", "/home" },
+        .{ "/go?next=/%0D%0ASet-Cookie:%20a=1", "/home" },
+        .{ "/go?next=/%2Fother.example", "/home" },
+        .{ "/mine", "/p%C5%99ihl%C3%A1sit" },
+    }) |c| {
+        var line: [200]u8 = undefined;
+        const got = try testRoundTrip(io, port, try std.fmt.bufPrint(&line, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{c[0]}), &buf);
+        const head = got[0..std.mem.indexOf(u8, got, "\r\n\r\n").?];
+        try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 30"));
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        var found: usize = 0;
+        while (lines.next()) |l| {
+            try std.testing.expect(!std.ascii.startsWithIgnoreCase(l, "Set-Cookie: a=1"));
+            for (l) |b| try std.testing.expect(b >= 0x20 and b < 0x7f);
+            if (!std.ascii.startsWithIgnoreCase(l, "location: ")) continue;
+            found += 1;
+            try std.testing.expectEqualStrings(c[1], l["location: ".len..]);
+        }
+        try std.testing.expectEqual(@as(usize, 1), found);
+    }
+    // Any other header has its text in UTF-8, whole: no character of it is cut to one byte
+    const titled = try testRoundTrip(io, port, "GET /go?next=/title HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, titled, "X-Title: \u{10a}Set-Cookie: a=1\u{12f}\r\n") != null);
 }
 
 test "stalled connections are closed and free their slot (H-37)" {
@@ -615,6 +693,72 @@ test "a connection without a known address is not served: it could pass for the 
         try std.testing.expectEqual(reset, peerAddress(stream) == null);
         srv.serveStream(stream);
         try std.testing.expectEqual(@as(usize, 1), asked);
+    }
+}
+
+test "what went wrong in the app or in a service of it is told to the developer, not to a tunnel's visitor" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const rpc = @import("rpc.zig");
+    const Split = @import("../service/split.zig").Split;
+    const running = @import("../core/running.zig");
+    running.io = io;
+    defer running.io = null;
+    const F = struct {
+        fn breaks(_: ?*anyopaque, _: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc.RpcResult {
+            return error.NoPaper;
+        }
+        fn says(_: ?*anyopaque, _: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror!rpc.RpcResult {
+            return .{ .err = .{ .status = 500, .message = "Out of paper" } };
+        }
+        fn app(service: ?[]const u8) !App {
+            var out = App.init(a);
+            errdefer out.deinit();
+            out.debug = true;
+            out.io = io;
+            try out.rpc.register(.{ .name = "breaks", .handler = breaks, .service_name = service });
+            try out.rpc.register(.{ .name = "says", .handler = says, .service_name = service });
+            return out;
+        }
+    };
+    const key = "mesh-secret-0123456789abcdef0123456789";
+    var alone = try F.app(null);
+    defer alone.deinit();
+    var billing = try F.app("billing");
+    defer billing.deinit();
+    var of_billing = try Split.init(a, &billing, key);
+    defer of_billing.deinit();
+    try of_billing.attach("billing", null);
+    var service: TestServer = undefined;
+    const service_port = try service.start(&billing, .{ .port = 0 });
+    defer service.stop();
+    var main = try F.app("billing");
+    defer main.deinit();
+    var of_main = try Split.init(a, &main, key);
+    defer of_main.deinit();
+    var spec: [64]u8 = undefined;
+    try of_main.attach(null, try std.fmt.bufPrint(&spec, "billing=http://127.0.0.1:{d}", .{service_port}));
+
+    for ([_]*App{ &alone, &main }) |app| {
+        var ts: TestServer = undefined;
+        const port = try ts.start(app, .{ .port = 0 });
+        defer ts.stop();
+        for ([_]struct { []const u8, []const u8, []const u8 }{
+            .{ "breaks", "", "{\"error\":\"Internal Server Error: NoPaper\"}" },
+            .{ "breaks", "X-Forwarded-For: 192.0.2.7\r\n", "Internal Server Error" },
+            // What the app says itself is for everybody
+            .{ "says", "", "{\"error\":\"Out of paper\"}" },
+            .{ "says", "X-Forwarded-For: 192.0.2.7\r\n", "{\"error\":\"Out of paper\"}" },
+        }) |c| {
+            var ask: [512]u8 = undefined;
+            var body: [64]u8 = undefined;
+            const call = try std.fmt.bufPrint(&body, "{{\"fn\":\"{s}\",\"args\":[]}}", .{c[0]});
+            var buf: [4096]u8 = undefined;
+            const got = try testRoundTrip(io, port, try std.fmt.bufPrint(&ask, "POST /_lyn/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Lyn-Rpc: 1\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c[1], call.len, call }), &buf);
+            try std.testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500"));
+            const end = std.mem.indexOf(u8, got, "\r\n\r\n").?;
+            try std.testing.expectEqualStrings(c[2], got[end + 4 ..]);
+        }
     }
 }
 

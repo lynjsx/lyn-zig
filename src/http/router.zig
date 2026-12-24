@@ -3,6 +3,7 @@
 const std = @import("std");
 const Request = @import("request.zig").Request;
 const Response = @import("response.zig").Response;
+const source_file = @import("../compiler/source_file.zig");
 
 pub const RouteKind = enum {
     page,
@@ -27,6 +28,8 @@ pub const RouteEntry = struct {
     rate_limit_decay: u32 = 60,
     service_name: ?[]const u8 = null,
     middlewares: []const []const u8 = &.{},
+    /// Of a page: the layouts around it, the outermost first (for Studio)
+    layouts: []const []const u8 = &.{},
 };
 
 pub const MatchResult = struct {
@@ -119,12 +122,7 @@ pub const RouteTable = struct {
     ///   "products/show.lynz" -> "/products/show"
     ///   "products/[slug].lynz" -> "/products/{slug}"
     pub fn filePathToRoute(allocator: std.mem.Allocator, rel_path: []const u8) ![]u8 {
-        var clean = rel_path;
-        if (std.mem.endsWith(u8, clean, ".lynz")) {
-            clean = clean[0 .. clean.len - 5];
-        } else if (std.mem.endsWith(u8, clean, ".lyn")) {
-            clean = clean[0 .. clean.len - 4];
-        }
+        const clean = source_file.stem(rel_path) orelse rel_path;
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
@@ -224,7 +222,7 @@ test "router static/dynamic matching and filePathToRoute" {
     defer allocator.free(r1);
     try std.testing.expectEqualStrings("/", r1);
 
-    const r2 = try RouteTable.filePathToRoute(allocator, "Products/[slug].lynz");
+    const r2 = try RouteTable.filePathToRoute(allocator, "Products/[slug].lzig");
     defer allocator.free(r2);
     try std.testing.expectEqualStrings("/products/{slug}", r2);
 }

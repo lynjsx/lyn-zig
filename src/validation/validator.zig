@@ -114,11 +114,11 @@ pub fn validate(
             if (std.mem.eql(u8, rname, "string")) {
                 // always string in FieldSpec
             } else if (std.mem.eql(u8, rname, "int") or std.mem.eql(u8, rname, "integer")) {
-                _ = std.fmt.parseInt(i64, val, 10) catch {
+                if (!isInteger(val)) {
                     try addErr(&outcome, rs.field, "{s} must be an integer", .{rs.field});
                     field_ok = false;
                     break;
-                };
+                }
             } else if (std.mem.eql(u8, rname, "numeric")) {
                 if (parseDecimal(val) == null) {
                     try addErr(&outcome, rs.field, "{s} must be numeric", .{rs.field});
@@ -141,7 +141,7 @@ pub fn validate(
                     break;
                 }
             } else if (std.mem.eql(u8, rname, "url")) {
-                if (!(std.mem.startsWith(u8, val, "http://") or std.mem.startsWith(u8, val, "https://"))) {
+                if (!isHttpUrl(val)) {
                     try addErr(&outcome, rs.field, "{s} must be a valid http(s) URL", .{rs.field});
                     field_ok = false;
                     break;
@@ -295,6 +295,25 @@ fn addErr(outcome: *ValidationOutcome, field: []const u8, comptime fmt: []const 
     try outcome.errors.append(outcome.allocator, .{ .field = field, .message = msg });
 }
 
+/// A whole number that an `i64` holds, in digits only (Zig's own parser takes `1_000` too).
+fn isInteger(s: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, s, '_') != null) return false;
+    _ = std.fmt.parseInt(i64, s, 10) catch return false;
+    return true;
+}
+
+/// `http://` or `https://` with a host, and no space or control character: a line break that was pasted with an address
+/// isn't part of it.
+fn isHttpUrl(s: []const u8) bool {
+    const rest = for ([_][]const u8{ "http://", "https://" }) |scheme| {
+        if (std.mem.startsWith(u8, s, scheme)) break s[scheme.len..];
+    } else return false;
+    for (rest) |c| if (c <= ' ' or c == 0x7f) return false;
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/\\?#") orelse rest.len];
+    const host = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+    return host.len > 0 and host[0] != ':';
+}
+
 /// One address as people type it: `local@domain`, nothing that could be another header line or a second address.
 ///  - local part: 1 to 64 bytes, no control characters (NUL, CR, LF, tab...), spaces or `"(),:;<>[\]`, and no `@`;
 ///  - domain: dot-separated labels of letters, digits, `-` (not first or last) or UTF-8 (international names), each 1
@@ -437,5 +456,113 @@ test "email refuses control characters and odd shapes, date refuses days that do
     }
     for ([_][]const u8{ "2000-02-29", "2024-02-29", "2023-12-31", "1900-01-01" }) |good| {
         try std.testing.expect(isValidIsoDate(good));
+    }
+}
+
+test "no rule takes a value with a line break before or after it" {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "email", "a@b.example" },
+        .{ "url", "https://b.example/x" },
+        .{ "alpha", "abc" },
+        .{ "alpha_num", "a1" },
+        .{ "uuid", "0f8fad5b-d9cb-469f-a165-70867728950e" },
+        .{ "int", "12" },
+        .{ "integer", "-12" },
+        .{ "numeric", "1.5" },
+        .{ "bool", "true" },
+        .{ "boolean", "0" },
+        .{ "date", "2026-12-23" },
+        .{ "in:a,b", "b" },
+    }) |case| {
+        for ([_][2][]const u8{ .{ "", "" }, .{ "", "\n" }, .{ "", "\r\n" }, .{ "\n", "" }, .{ "", " " }, .{ "", "\x00" } }) |around| {
+            const value = try std.mem.concat(a, u8, &.{ around[0], case[1], around[1] });
+            defer a.free(value);
+            errdefer std.debug.print("{s}: {f}\n", .{ case[0], std.json.fmt(value, .{}) });
+            var got = try validate(a, &.{.{ .name = "x", .value = value }}, &.{.{ .field = "x", .rules = case[0] }});
+            defer got.deinit();
+            try std.testing.expectEqual(value.len == case[1].len, got.ok());
+            // What isn't valid isn't handed on
+            try std.testing.expectEqual(got.ok(), got.validated.contains("x"));
+        }
+    }
+}
+
+test "url wants a host, and int wants digits" {
+    for ([_][]const u8{ "https://b.example", "http://localhost:8080/a?b=c#d", "https://ada:pw@b.example/", "http://[::1]/", "https://b\u{fc}cher.example/\u{fc}", "http://b.example?x" }) |good| try std.testing.expect(isHttpUrl(good));
+    for ([_][]const u8{ "", "http://", "https:///x", "https://?x", "https://#x", "https://:80/", "https://ada@", "https://ada@:80", "https://\\\\b.example", "https:/b.example", "//b.example", "javascript:alert(1)//http://b.example", "https://b.example/a b", "https://b.example/\tx", "https://b.example\x7f" }) |bad| {
+        errdefer std.debug.print("{s}\n", .{bad});
+        try std.testing.expect(!isHttpUrl(bad));
+    }
+    for ([_][]const u8{ "0", "-1", "+5", "9223372036854775807", "-9223372036854775808" }) |good| try std.testing.expect(isInteger(good));
+    for ([_][]const u8{ "", "-", "1_000", "1.0", "1e3", "0x10", "9223372036854775808", "\u{661}" }) |bad| try std.testing.expect(!isInteger(bad));
+}
+
+test "each rule: what it takes, and what it says about the rest" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, ?[]const u8, []const u8 }{
+        .{ "required", "x", "" },
+        .{ "required", null, "f is required" },
+        .{ "required", " \t\r\n", "f is required" },
+        .{ "nullable|int", null, "" },
+        .{ "nullable|int", "", "" },
+        .{ "nullable|int", "x", "f must be an integer" },
+        .{ "int", null, "" }, // (only `required` asks for one)
+        .{ "string| | min:2 ", "ab", "" },
+        .{ "string|min:3", "ab", "f must be at least 3 characters" },
+        .{ "max:2", "abc", "f must not exceed 2 characters" },
+        .{ "between:2,3", "abcd", "f must be between 2,3" },
+        .{ "between:2,3", "ab", "" },
+        .{ "int|min:18", "17", "f must be at least 18" },
+        .{ "int|min:18|max:18", "18", "" },
+        .{ "int|max:18", "19", "f must not exceed 18" },
+        .{ "integer|between:-1,1", "2", "f must be between -1,1" },
+        .{ "integer|between:-1,1", "-1", "" },
+        .{ "numeric", "1.5", "" },
+        .{ "numeric", "abc", "f must be numeric" },
+        .{ "min:1|numeric", "abc", "f must be numeric" },
+        .{ "max:1|numeric", "abc", "f must be numeric" },
+        .{ "between:1,2|numeric", "abc", "f must be numeric" },
+        .{ "bool", "TRUE", "" },
+        .{ "boolean", "yes", "f must be a boolean" },
+        .{ "email", "ada@b.example", "" },
+        .{ "email", "ada", "f must be a valid email address" },
+        .{ "url", "http://b.example", "" },
+        .{ "url", "b.example", "f must be a valid http(s) URL" },
+        .{ "alpha", "ab", "" },
+        .{ "alpha", "a1", "f may only contain letters" },
+        .{ "alpha_num", "a1", "" },
+        .{ "alpha_num", "a-1", "f may only contain letters and digits" },
+        .{ "uuid", "0F8FAD5B-d9cb-469f-a165-70867728950e", "" },
+        .{ "uuid", "0f8fad5b-d9cb-469f-a165-7086772895", "f must be a valid UUID" },
+        .{ "uuid", "0f8fad5b_d9cb-469f-a165-70867728950e", "f must be a valid UUID" },
+        .{ "uuid", "0f8fad5g-d9cb-469f-a165-70867728950e", "f must be a valid UUID" },
+        .{ "date", "2024-02-29", "" },
+        .{ "date", "2025-02-29", "f must be a valid YYYY-MM-DD date" },
+        .{ "in:draft, live", "live", "" },
+        .{ "in:draft, live", "Live", "f must be one of: draft, live" },
+        .{ "not_in:admin, root", "ada", "" },
+        .{ "not_in:admin, root", "root", "f contains a disallowed value" },
+        .{ "confirmed", "same", "" },
+        .{ "confirmed", "other", "f confirmation does not match" },
+        .{ "starts_with:NL", "NL123", "" },
+        .{ "starts_with:NL", "BE123", "f must start with NL" },
+        .{ "ends_with:.pdf", "a.pdf", "" },
+        .{ "ends_with:.pdf", "a.pdf.exe", "f must end with .pdf" },
+        // The first rule that isn't met speaks, and only that one
+        .{ "required|min:9|email", "x", "f must be at least 9 characters" },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] orelse "null" });
+        var got = try validate(a, &.{ .{ .name = "f", .value = case[1] }, .{ .name = "f_confirmation", .value = "same" }, .{ .name = "other", .value = "x" } }, &.{.{ .field = "f", .rules = case[0] }});
+        defer got.deinit();
+        try std.testing.expectEqualStrings(case[2], if (got.ok()) "" else got.errors.items[0].message);
+        try std.testing.expect(got.errors.items.len < 2);
+        // Only what was asked for and is right is handed on
+        try std.testing.expectEqual(got.ok() and case[1] != null, got.validated.contains("f"));
+        try std.testing.expect(!got.validated.contains("other"));
+    }
+    // A rule that can't be read never passes
+    for ([_][]const u8{ "min:x", "max:", "between:1", "between:a,2", "between:1,b", "emial" }) |rule| {
+        try std.testing.expectError(error.UnknownValidationRule, validate(a, &.{.{ .name = "f", .value = "abc" }}, &.{.{ .field = "f", .rules = rule }}));
     }
 }

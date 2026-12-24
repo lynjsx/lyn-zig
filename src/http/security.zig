@@ -16,13 +16,25 @@ pub fn requireSecret(secret: []const u8) SecretError!void {
     if (secret.len < min_secret_len) return error.WeakSecret;
 }
 
-/// `LYN_ENV` / `APP_ENV` value means production ("production" or "prod", case-insensitive).
-pub fn isProductionValue(value: ?[]const u8) bool {
-    const v = std.mem.trim(u8, value orelse return false, " \t\r\n");
-    return std.ascii.eqlIgnoreCase(v, "production") or std.ascii.eqlIgnoreCase(v, "prod");
+fn isOneOf(value: []const u8, names: []const []const u8) bool {
+    const v = std.mem.trim(u8, value, " \t\r\n");
+    for (names) |n| if (std.ascii.eqlIgnoreCase(v, n)) return true;
+    return false;
 }
 
-/// Production is explicit (H-02): `LYN_ENV` or `APP_ENV` set to production in the process environment.
+/// Whether a value of `LYN_ENV` or `APP_ENV` means production: `production` and `prod`, and every name that isn't one of
+/// `development`, `dev`, `local`, `test` and `testing` (`staging`, or a misspelled `prodution`), in any case of the
+/// letters. Nothing, or an empty value, doesn't.
+pub fn isProductionValue(value: ?[]const u8) bool {
+    return !isOneOf(value orelse return false, &.{ "", "development", "dev", "local", "test", "testing" });
+}
+
+/// Whether a value counts as production only because nobody knows the name.
+pub fn isUnknownStage(value: ?[]const u8) bool {
+    return isProductionValue(value) and !isOneOf(value.?, &.{ "production", "prod" });
+}
+
+/// Whether `LYN_ENV` or `APP_ENV` in the process environment means production (H-02).
 pub fn isProductionEnv(environ: ?*const std.process.Environ.Map) bool {
     const m = environ orelse return false;
     return isProductionValue(m.get("LYN_ENV")) or isProductionValue(m.get("APP_ENV"));
@@ -76,6 +88,39 @@ fn nameOf(text: []const u8) ?[]const u8 {
     return name;
 }
 
+/// Under which names, besides this computer's own, Studio or the Admin Console may be opened (`LYN_STUDIO_HOSTS`,
+/// `LYN_ADMIN_HOSTS`: names with commas between them). An address can't be rebound to another computer, a name can.
+pub const Names = struct {
+    any_address: bool = false,
+    allowed: ?[]const u8 = null,
+    /// The same, as the app's code lists them
+    also: []const []const u8 = &.{},
+
+    pub fn accept(self: Names, host: []const u8) bool {
+        if (isLoopbackHost(host)) return true;
+        const name = nameOf(host) orelse return false;
+        if (self.any_address) if (std.Io.net.IpAddress.parse(name, 0)) |_| return true else |_| {};
+        return self.lists(host);
+    }
+
+    pub fn lists(self: Names, host: []const u8) bool {
+        const name = nameOf(host) orelse return false;
+        var it = std.mem.splitScalar(u8, self.allowed orelse "", ',');
+        while (it.next()) |one| if (is(one, name)) return true;
+        for (self.also) |one| if (is(one, name)) return true;
+        return false;
+    }
+
+    fn is(one: []const u8, name: []const u8) bool {
+        const n = nameOf(one) orelse return false;
+        return n.len > 0 and std.ascii.eqlIgnoreCase(n, name);
+    }
+
+    pub fn any(self: Names) bool {
+        return self.also.len > 0 or std.mem.trim(u8, self.allowed orelse "", " ,\t").len > 0;
+    }
+};
+
 /// Why a request was refused by `devRequestRefusal`.
 pub const DevRefusal = enum { not_loopback_peer, proxied, foreign_host, cross_site };
 
@@ -89,55 +134,144 @@ pub const DevRefusal = enum { not_loopback_peer, proxied, foreign_host, cross_si
 /// What passes on no address can't be told from a browser here: raw TCP (`ssh -R`, `ngrok tcp`, a port forwarded in a
 /// router), and a proxy that isn't set to send X-Forwarded-For, such as nginx with only `proxy_pass`.
 pub fn devRequestRefusal(req: *const Request) ?DevRefusal {
+    return devRequestRefusalAs(req, .{});
+}
+
+/// The same, for pages that may be opened under more names than localhost.
+pub fn devRequestRefusalAs(req: *const Request, names: Names) ?DevRefusal {
     if (!isLoopbackAddress(req.peer_ip orelse req.remote_ip)) return .not_loopback_peer;
-    if (elsewhereHeader(req) != null) return .proxied;
+    if (elsewhereHeaderAs(req, names) != null) return .proxied;
     // A browser always sends Host, so DNS rebinding is caught here; a request with no Host at all can only come
     // from a non-browser client that already runs on this machine (the loopback peer check above).
-    if (req.header("host")) |host| {
-        if (!isLoopbackHost(host)) return .foreign_host;
-    }
-    if (req.header("sec-fetch-site")) |sfs| {
-        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, sfs, " "), "cross-site")) return .cross_site;
-    }
-    if (req.header("origin")) |origin| {
-        if (!std.mem.eql(u8, origin, "null")) {
-            const scheme_end = std.mem.indexOf(u8, origin, "://") orelse return .cross_site;
-            if (!isLoopbackHost(origin[scheme_end + 3 ..])) return .cross_site;
-        } else return .cross_site;
+    if (!isHostAccepted(req, names)) return .foreign_host;
+    if (isCrossSite(req)) return .cross_site;
+    for (req.headers.items) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "origin")) continue;
+        if (!names.accept(hostOfOrigin(h.value) orelse return .cross_site)) return .cross_site;
     }
     return null;
+}
+
+/// Every Host header is a name that these are.
+pub fn isHostAccepted(req: *const Request, names: Names) bool {
+    for (req.headers.items) |h| if (std.ascii.eqlIgnoreCase(h.name, "host") and !names.accept(h.value)) return false;
+    return true;
+}
+
+/// The browser says that another site made the request, or a word that no browser says.
+pub fn isCrossSite(req: *const Request) bool {
+    for (req.headers.items) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site")) continue;
+        const v = std.mem.trim(u8, h.value, " \t");
+        for ([_][]const u8{ "same-origin", "same-site", "none" }) |ok| {
+            if (std.ascii.eqlIgnoreCase(v, ok)) break;
+        } else return true;
+    }
+    return false;
+}
+
+/// The request comes from the page itself: `Sec-Fetch-Site`, when it is sent, says so, and so does `Origin`.
+pub fn isOwnPage(req: *const Request) bool {
+    for (req.headers.items) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site")) continue;
+        const v = std.mem.trim(u8, h.value, " \t");
+        if (!std.ascii.eqlIgnoreCase(v, "same-origin") and !std.ascii.eqlIgnoreCase(v, "none")) return false;
+    }
+    return isOwnOrigin(req);
+}
+
+/// `Origin`, when it is sent and says something, has the host and port of `Host`: another program of this computer has
+/// a page at another port.
+pub fn isOwnOrigin(req: *const Request) bool {
+    for (req.headers.items) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "origin") or std.mem.eql(u8, h.value, "null")) continue;
+        const from = hostOfOrigin(h.value) orelse return false;
+        const default: []const u8 = if (std.ascii.startsWithIgnoreCase(h.value, "https:")) "443" else "80";
+        const host = req.header("host") orelse return false;
+        if (!std.ascii.eqlIgnoreCase(nameOf(from) orelse return false, nameOf(host) orelse return false)) return false;
+        if (!std.mem.eql(u8, portOf(from) orelse default, portOf(host) orelse default)) return false;
+    }
+    return true;
+}
+
+fn hostOfOrigin(origin: []const u8) ?[]const u8 {
+    const end = std.mem.indexOf(u8, origin, "://") orelse return null;
+    return origin[end + 3 ..];
+}
+
+fn portOf(host: []const u8) ?[]const u8 {
+    const h = std.mem.trim(u8, host, " \t");
+    const name = hostWithoutPort(h);
+    if (name.len == h.len or name.len + 1 == h.len) return null;
+    return h[name.len + 1 ..];
 }
 
 pub fn isDevRequestAllowed(req: *const Request) bool {
     return devRequestRefusal(req) == null;
 }
 
+/// Whether a development server may tell this visitor what went wrong (an error's name and message, paths, source lines):
+/// only the developer, at this computer. A link on another site, or a sign-in that comes back from its provider, opens in
+/// the developer's own browser as well, and that site can't read the page.
+pub fn mayReadErrors(req: *const Request) bool {
+    const why = devRequestRefusal(req) orelse return true;
+    return why == .cross_site and req.header("origin") == null and std.ascii.eqlIgnoreCase(req.header("sec-fetch-mode") orelse "", "navigate");
+}
+
+/// What everybody else is told, on a page of a development server.
+pub const where_errors_are = "The developer finds what went wrong in the terminal of this server, or here at localhost in a browser on the same computer.";
+
 /// The 403 for a request that `devRequestRefusal` refuses: `{"error": what}`, and which header told, if one did.
 pub fn devRefusalResponse(req: *const Request, what: []const u8) !Response {
-    const name = elsewhereHeader(req) orelse return Response.jsonValue(req.allocator, 403, .{ .@"error" = what });
-    const text = try std.fmt.allocPrint(req.allocator, "{s}. This request came through a proxy or tunnel (its header {s} names something else than this computer): open it at localhost, on the port that lynz serve shows", .{ what, name[0..@min(name.len, 64)] });
+    return devRefusalResponseAs(req, .{}, what);
+}
+
+pub fn devRefusalResponseAs(req: *const Request, names: Names, what: []const u8) !Response {
+    const text = try devRefusalText(req.allocator, req, names, what);
     defer req.allocator.free(text);
     return Response.jsonValue(req.allocator, 403, .{ .@"error" = text });
+}
+
+/// `what`, and which header told that the visitor is elsewhere, if one did.
+pub fn devRefusalText(allocator: std.mem.Allocator, req: *const Request, names: Names, what: []const u8) ![]u8 {
+    const name = elsewhereHeaderAs(req, names) orelse return allocator.dupe(u8, what);
+    return std.fmt.allocPrint(allocator, "{s}. This request came through a proxy or tunnel (its header {s} names something else than this computer): open it at localhost, on the port that lynz serve shows", .{ what, name[0..@min(name.len, 64)] });
 }
 
 /// The name of the first header that says the request was made for somebody elsewhere, or null. Every address in the
 /// headers that tunnels and proxies send has to be this computer's, and one that can't be read is not. Each header of a
 /// name counts, not only the first. Headers never make a visitor local, only less so.
 pub fn elsewhereHeader(req: *const Request) ?[]const u8 {
+    return elsewhereHeaderAs(req, .{});
+}
+
+fn elsewhereHeaderAs(req: *const Request, names: Names) ?[]const u8 {
     for (req.headers.items) |h| {
         const value = std.mem.trim(u8, h.value, " \t");
         if (value.len == 0) continue;
         const local = if (nameEndsWith(h.name, "forwarded") and h.name.len == "forwarded".len)
-            isLocalForwarded(value)
-        else if (nameEndsWith(h.name, "forwarded-host"))
+            isLocalForwarded(req, names, value)
+        else if (nameEndsWith(h.name, "forwarded-host")) blk: {
             // A tunnel that asks for localhost says here which name the visitor used
-            allLocal(value, isLoopbackHost)
-        else for (address_headers) |end| {
+            var parts = std.mem.splitScalar(u8, value, ',');
+            while (parts.next()) |part| {
+                const p = unquoted(part);
+                if (p.len > 0 and !isNameOf(req, names, p)) break :blk false;
+            }
+            break :blk true;
+        } else for (address_headers) |end| {
             if (nameEndsWith(h.name, end)) break allLocal(value, isLocalHop);
         } else true;
         if (!local) return h.name;
     }
     return null;
+}
+
+/// A name of this computer, or the same one that `Host` has and that may be used.
+fn isNameOf(req: *const Request, names: Names, name: []const u8) bool {
+    if (isLoopbackHost(name)) return true;
+    const host = req.header("host") orelse return false;
+    return names.accept(host) and std.ascii.eqlIgnoreCase(nameOf(name) orelse return false, nameOf(host) orelse return false);
 }
 
 /// How the names of the headers end that hold the visitor's address: X-Forwarded-For, X-Original-Forwarded-For, X-Real-IP,
@@ -174,18 +308,31 @@ fn isLocalHop(hop: []const u8) bool {
     return isThisComputer(nameOf(hop) orelse return false);
 }
 
-/// Forwarded (RFC 7239): each proxy on the way says for whom, and it is this computer. Separators in quotes count too, so
-/// that a quote which the visitor left open can't hide what the proxy wrote after it.
-fn isLocalForwarded(value: []const u8) bool {
+/// One `name=value` of Forwarded, the value without its quotes. Null when there is anything else: nobody can say then
+/// what a proxy wrote, and what the visitor.
+fn forwardedPair(text: []const u8) ?struct { name: []const u8, value: []const u8 } {
+    const eq = std.mem.indexOfScalar(u8, text, '=') orelse return null;
+    const name = std.mem.trim(u8, text[0..eq], " \t");
+    const value = unquoted(text[eq + 1 ..]);
+    if (!isToken(name) or std.mem.indexOfAny(u8, value, "\" \t\\") != null) return null;
+    return .{ .name = name, .value = value };
+}
+
+/// Forwarded (RFC 7239): each proxy on the way says for whom, and it is this computer; and so is the `host` that the
+/// visitor asked for, when it is said. Separators in quotes count too, so that a quote which the visitor left open can't
+/// hide what the proxy wrote after it; and a header that isn't made of names and values says nothing good.
+fn isLocalForwarded(req: *const Request, names: Names, value: []const u8) bool {
     var elements = std.mem.splitScalar(u8, value, ',');
     while (elements.next()) |element| {
         if (std.mem.trim(u8, element, " \t").len == 0) continue;
         var said = false;
         var pairs = std.mem.splitScalar(u8, element, ';');
         while (pairs.next()) |pair| {
-            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, pair[0..eq], " \t"), "for")) continue;
-            if (!isLocalHop(unquoted(pair[eq + 1 ..]))) return false;
+            if (std.mem.trim(u8, pair, " \t").len == 0) continue;
+            const p = forwardedPair(pair) orelse return false;
+            if (std.ascii.eqlIgnoreCase(p.name, "host") and !isNameOf(req, names, p.value)) return false;
+            if (!std.ascii.eqlIgnoreCase(p.name, "for")) continue;
+            if (!isLocalHop(p.value)) return false;
             said = true;
         }
         if (!said) return false;
@@ -342,8 +489,16 @@ test "security helpers: production, hosts, redirects, script JSON, secrets, prox
     const a = std.testing.allocator;
     try std.testing.expect(isProductionValue("Production"));
     try std.testing.expect(isProductionValue("prod"));
-    try std.testing.expect(!isProductionValue("local"));
-    try std.testing.expect(!isProductionValue(null));
+    for ([_]?[]const u8{ null, "", "  ", "development", "dev", " Local ", "TEST", "testing\r" }) |v| {
+        try std.testing.expect(!isProductionValue(v));
+        try std.testing.expect(!isUnknownStage(v));
+    }
+    // A name that nobody knows is production, and is told
+    for ([_][]const u8{ "staging", "prodution", "live", "develop", "production# live" }) |v| {
+        try std.testing.expect(isProductionValue(v));
+        try std.testing.expect(isUnknownStage(v));
+    }
+    try std.testing.expect(!isUnknownStage(" PROD "));
 
     try std.testing.expect(isLoopbackHost("localhost:8080"));
     try std.testing.expect(isLoopbackHost("[::1]:8080"));
@@ -356,6 +511,13 @@ test "security helpers: production, hosts, redirects, script JSON, secrets, prox
     try std.testing.expect(!isLocalRedirect("/\\evil.example"));
     try std.testing.expect(!isLocalRedirect("https://evil.example"));
     try std.testing.expect(!isLocalRedirect("/a\r\nSet-Cookie: x=1"));
+    // (a browser leaves tabs and lines out of an address, so each of these would be //evil.example)
+    for ([_][]const u8{ "/\t/evil.example", "/\n/evil.example", "/\r/evil.example", "/\x00/evil.example", "/\t\\evil.example", "\t//evil.example", "/\\/evil.example", "\\\\evil.example", "" }) |away| {
+        std.testing.expect(!isLocalRedirect(away)) catch |err| {
+            std.debug.print("{f} counts as an address of this app\n", .{std.ascii.hexEscape(away, .lower)});
+            return err;
+        };
+    }
 
     const sj = try scriptJsonAlloc(a, "{\"u\":\"</script><b>&\u{2028}\"}");
     defer a.free(sj);
@@ -461,6 +623,15 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         &.{.{ "Forwarded", "for=\"127.0.0.1:, for=\"203.0.113.9:4711\"" }},
         &.{.{ "Forwarded", "for=127.0.0.1;by=\", for=203.0.113.9" }},
         &.{.{ "Forwarded", "for=\"127.0.0.1" }},
+        // More than names and values: what the proxy wrote can't be told from what the visitor did
+        &.{.{ "Forwarded", "for=127.0.0.1;proto=https for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;by=\"x\" for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;by=\"\\\"; for=203.0.113.9\"" }},
+        &.{.{ "Forwarded", "for=127.0.0.1; by 203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;203.0.113.9" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;b\"y=x" }},
+        &.{.{ "Forwarded", "for=127.0.0.1;ext=\"a, for=203.0.113.9" }},
+        &.{.{ "Forwarded", "for=\"\"" }},
         // It doesn't say for whom
         &.{.{ "Forwarded", "proto=https;host=localhost" }},
         &.{.{ "Forwarded", "for=127.0.0.1, proto=https;by=10.0.0.1" }},
@@ -468,6 +639,8 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         // Only the name that the visitor used
         &.{.{ "X-Forwarded-Host", "abc.example-tunnel.dev" }},
         &.{ .{ "X-Forwarded-For", "127.0.0.1" }, .{ "X-Forwarded-Host", "localhost, abc.example-tunnel.dev" } },
+        &.{ .{ "Host", "localhost" }, .{ "Forwarded", "for=127.0.0.1;host=abc.example-tunnel.dev" } },
+        &.{ .{ "Host", "abc.example-tunnel.dev" }, .{ "X-Forwarded-Host", "abc.example-tunnel.dev" } },
     }) |headers| {
         try T.expect(.proxied, "127.0.0.1", headers);
     }
@@ -479,12 +652,15 @@ test "a visitor is local only when every header of a tunnel or proxy says so (H-
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "127.0.0.1" }, .{ "X-Forwarded-Host", "localhost:8080" }, .{ "X-Forwarded-Proto", "http" } },
         &.{ .{ "Host", "app.localhost" }, .{ "Forwarded", "for = \"[::1]:4711\" ; proto=http , For=127.0.0.1;by=\"10.0.0.1\"," }, .{ "X-Real-IP", "::1" } },
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "::1, , \"127.0.0.1:9000\"" }, .{ "Via", "1.1 local" } },
+        &.{ .{ "Host", "localhost" }, .{ "Forwarded", ";for=127.0.0.1; ;proto=https;secret=_a.b-c;host=\"localhost:8080\";" } },
         &.{ .{ "Host", "localhost" }, .{ "X-Forwarded-For", "" }, .{ "X-Real-IP", " " }, .{ "X-Forwarded-For-Note", "203.0.113.9" } },
     }) |headers| {
         try T.expect(null, "127.0.0.1", headers);
         try T.expect(null, "::ffff:127.0.0.1", headers);
         for ([_][]const u8{ "192.168.1.20", "2001:db8::7", "", "unknown" }) |peer| try T.expect(.not_loopback_peer, peer, headers);
     }
+    // Each Host header counts, whatever the server makes of two
+    try T.expect(.foreign_host, "127.0.0.1", &.{ .{ "Host", "localhost" }, .{ "Host", "evil.example" } });
     for ([_][]const u8{ "evil.example", "127.evil.example", "local\x00host", "\xff", "" }) |host| try T.expect(.foreign_host, "127.0.0.1", &.{.{ "Host", host }});
     for ([_]T.H{ .{ "Sec-Fetch-Site", "cross-site" }, .{ "Origin", "null" }, .{ "Origin", "\xff" }, .{ "Origin", "https://localhost.evil.example" } }) |h| try T.expect(.cross_site, "127.0.0.1", &.{h});
 

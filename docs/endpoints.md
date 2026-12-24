@@ -215,8 +215,8 @@ try app.routes.add(.{
 | `Response.text(allocator, status, slice)` | `text/plain; charset=utf-8` | Copies plain text body. |
 | `Response.jsonRaw(allocator, status, raw_json)` | `application/json; charset=utf-8` | Sends a pre-formatted JSON string. |
 | `Response.jsonValue(allocator, status, value)` | `application/json; charset=utf-8` | Serializes any Zig struct, tuple, slice, map, `std.json.Value` or primitive with `lyn.rpc.encodeValue`: always valid JSON. NaN and ±inf become `null`, bytes that aren't UTF-8 become U+FFFD, numbers keep `std.json`'s shortest round-trip form. Nesting deeper than 256 returns `error.JsonTooDeep`. |
-| `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects to a path **on your own site** (`/dashboard?tab=2`). Anything else (`https://…`, `//evil.example`, `/\evil.example`) returns `error.UnsafeRedirect`, so a `?next=` value from a URL can't send users to another site. |
-| `Response.redirectExternal(allocator, location, status)` | `302` (if `0`) + `Location` | Deliberate off-site redirect (OAuth provider, payment page). Still refuses CR/LF. Never feed it user input. |
+| `Response.redirect(allocator, location, status)` | `302` (if `0`) + `Location` | Redirects to a path **on your own site** (`/dashboard?tab=2`). Anything else (`https://…`, `//evil.example`, `/\evil.example`) returns `error.UnsafeRedirect`, so a `?next=` value from a URL can't send users to another site. A letter outside ASCII is written percent-encoded, in every `Location`: `/café` goes out as `/caf%C3%A9`. |
+| `Response.redirectExternal(allocator, location, status)` | `302` (if `0`) + `Location` | Deliberate off-site redirect (OAuth provider, payment page). Still refuses control characters (`error.InvalidHeaderValue`). Never feed it user input. |
 | `Response.noContent(allocator)` | `204 No Content` | Empty body response (great for `DELETE` or `OPTIONS`). |
 | `Response.notModified(allocator, etag)` | `304 Not Modified` | Sets `ETag` header with empty body. |
 | `Response.sse(allocator, payload)` | `text/event-stream; charset=utf-8` | Sets `Cache-Control: no-cache` and `Connection: keep-alive`. |
@@ -248,7 +248,7 @@ Whenever an endpoint matches a non-safe HTTP method (`POST`, `PUT`, `PATCH`, `DE
 ### What Reaches the Browser (Security)
 
 - Only the `lyn.Response` status, headers, and body you return leave the server.
-- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production (`app.production = true`, or `app.debug` and `app.hot` both off) returns a generic `"Internal Server Error"` text body instead of leaking internal Zig error names. The error name is written to the server log instead.
+- Because `HttpServer` (`src/http/server.zig`) wraps each request in a per-request `ArenaAllocator` and catches handler errors, production (`app.production = true`, or `app.debug` and `app.hot` both off) returns a generic `"Internal Server Error"` text body instead of leaking internal Zig error names. So does a development server for a visitor who isn't at its computer. The error name is written to the server log in every case.
 - Every response also carries the default security headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`) unless your handler set its own.
 
 ---

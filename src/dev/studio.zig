@@ -1,1033 +1,1027 @@
-//! Lyn Studio (`/_lyn/studio`), Live Request & SQL Profiler, Dev Error Page, and HMR SSE Hub.
-//! Visual & API parity with Lyn PHP's Studio dashboard, embedded natively via `@embedFile("studio.html")`.
-//! Strictly development-only (loopback + `X-Lyn-Studio: 1` on mutating API calls + `Admin ↗` link).
+//! Lyn Studio (`/_lyn/studio`): the page that every port of Lyn shares, and the API it asks. lyn-php's
+//! `docs/studio-api.md` says what each action gets and gives.
+//!
+//! It is only there in development, for requests of this computer (`security.devRequestRefusal`). What changes something
+//! needs a POST with `X-Lyn-Studio: 1` from Studio's own page. What fetches code from elsewhere needs the header too: an
+//! `<img>` of any page can send a GET. So does what the app sent to people: events and mails. A demo runs that code, in a
+//! frame of Studio alone (`demo.zig`).
+//!
+//! What it only shows it leaves as it is: no table is made for it. Every message goes through `core/mask.zig`.
 const std = @import("std");
-const builtin = @import("builtin");
 const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
 const App = @import("../http/app.zig").App;
-const RequestProfile = @import("../http/app.zig").RequestProfile;
-const middleware = @import("../http/middleware.zig");
+const RouteEntry = @import("../http/router.zig").RouteEntry;
+const fields_mod = @import("../http/fields.zig");
 const security = @import("../http/security.zig");
 const env_mod = @import("../config/env.zig");
 const db_mod = @import("../db/db.zig");
+const inspect = @import("../db/inspect.zig");
 const queue_mod = @import("../queue/queue.zig");
+const cache_mod = @import("../cache/cache.zig");
 const live_mod = @import("../live/live.zig");
-const hmr_mod = @import("hmr.zig");
-const sync_mod = @import("../core/sync.zig");
-const project_mod = @import("../compiler/project.zig");
-const uikit_mod = @import("../ui/uikit.zig");
-const build_options = @import("lyn_build_options");
-
-pub const HmrHub = hmr_mod.HmrHub;
-
+const schedule_mod = @import("../schedule/schedule.zig");
+const auth_mod = @import("../auth/auth.zig");
+const sync = @import("../core/sync.zig");
+const trace = @import("../core/trace.zig");
+const files = @import("../core/files.zig");
+const mask = @import("../core/mask.zig");
+const texts = @import("../core/texts.zig");
+const rpc = @import("../http/rpc.zig");
+const project = @import("../compiler/project.zig");
+const codegen = @import("../compiler/codegen.zig");
+const directives = @import("../compiler/directives.zig");
 const graph_mod = @import("../compiler/graph.zig");
+const split_mod = @import("../service/split.zig");
+const uikit = @import("../ui/uikit.zig");
+const crud = @import("../ui/crud.zig");
+const remote_mod = @import("../ui/remote.zig");
+const pages = @import("pages.zig");
+const people_mod = @import("people.zig");
+const demo = @import("demo.zig");
+const activity_mod = @import("activity.zig");
+const tasks_mod = @import("tasks.zig");
 
-const STUDIO_HTML = studioPage();
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Fields = fields_mod.Fields;
+const Refusal = fields_mod.Refusal;
 
-/// studio.html with the component graph view (studio-graph.js, the same file in every Lyn port) before `</body>`.
-fn studioPage() []const u8 {
-    @setEvalBranchQuota(1_000_000);
-    const html = @embedFile("studio.html");
-    const end = std.mem.lastIndexOf(u8, html, "</body>") orelse html.len;
-    return html[0..end] ++ "<script>\n" ++ @embedFile("studio-graph.js") ++ "</script>\n" ++ html[end..];
-}
+pub const HmrHub = @import("hmr.zig").HmrHub;
+pub const Profiler = @import("profiler.zig").Profiler;
 
-pub const Profiler = struct {
-    allocator: std.mem.Allocator,
-    mu: sync_mod.Mutex = .{},
-    requests: std.ArrayList(RequestProfile) = .empty,
-    next_id: u64 = 1,
+const prefix = "/_lyn/studio";
+const no_db = "Database is not connected";
 
-    pub fn init(allocator: std.mem.Allocator) Profiler {
-        return .{ .allocator = allocator };
-    }
+/// Of the Live Hub page: events, and how much of a payload; channels, and among how many events those are looked for; how
+/// much can be sent.
+const most_events = 50;
+const most_shown = 8 * 1024;
+const most_channels = 200;
+const most_looked_at = 1000;
+const most_sent = 64 * 1024;
 
-    pub fn deinit(self: *Profiler) void {
-        for (self.requests.items) |r| {
-            self.allocator.free(r.method);
-            self.allocator.free(r.path);
-        }
-        self.requests.deinit(self.allocator);
-    }
-
-    pub fn clear(self: *Profiler) void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        for (self.requests.items) |r| {
-            self.allocator.free(r.method);
-            self.allocator.free(r.path);
-        }
-        self.requests.clearRetainingCapacity();
-    }
-
-    pub fn recordHook(raw_ctx: ?*anyopaque, rec: RequestProfile) void {
-        const self: *Profiler = @ptrCast(@alignCast(raw_ctx.?));
-        self.mu.lock();
-        defer self.mu.unlock();
-        if (self.requests.items.len >= 200) {
-            const old = self.requests.orderedRemove(0);
-            self.allocator.free(old.method);
-            self.allocator.free(old.path);
-        }
-        const m = self.allocator.dupe(u8, rec.method) catch return;
-        const p = self.allocator.dupe(u8, rec.path) catch {
-            self.allocator.free(m);
-            return;
-        };
-        var copy = rec;
-        copy.method = m;
-        copy.path = p;
-        self.requests.append(self.allocator, copy) catch {
-            self.allocator.free(m);
-            self.allocator.free(p);
-        };
-    }
+/// What changes something: a POST of Studio's page
+const changes = [_][]const u8{
+    "impersonation/start", "impersonation/stop", "env/reveal",   "db/query",    "migrations/run", "migrations/rollback", "queue/work",
+    "queue/retry",         "queue/forget",       "cache/forget", "cache/flush", "profiler/clear", "ui/remote/install",   "ui/add",
+    "ui/crud",             "ui/export",          "ui/install",   "live/send",   "schedules/run",  "mail/clear",
 };
 
 pub const Studio = struct {
-    allocator: std.mem.Allocator,
-    mu: sync_mod.Mutex = .{},
+    allocator: Allocator,
     app: *App,
     profiler: *Profiler,
     env: ?*const env_mod.Env = null,
     db: ?*db_mod.Connection = null,
-    db_mu: ?*sync_mod.Mutex = null,
     queue: ?*queue_mod.Queue = null,
+    cache: ?*cache_mod.Cache = null,
     live: ?*live_mod.LiveHub = null,
+    scheduler: ?*schedule_mod.Scheduler = null,
+    /// Run now of the scheduled tasks
+    tasks: tasks_mod.Runs,
+    /// Where the last mails and runs are kept (`lynz serve` sets it)
+    activity: ?*const activity_mod.Store = null,
+    split: ?*const split_mod.Split = null,
+    people: people_mod.People = .{},
+    /// Signs the cookie of who acts as an account
+    secret: []const u8 = "",
+    /// Under which names it may be opened (`LYN_STUDIO_HOSTS`)
+    names: security.Names = .{ .any_address = true },
+    /// The project as the app was built from it
+    scan: ?*const project.ProjectScan = null,
     project_dir: []const u8 = ".",
     io: ?std.Io = null,
-    files_count: usize = 0,
-    components_count: usize = 0,
-    interactive_count: usize = 0,
-    services: []const []const u8 = &.{},
-    impersonated_email: ?[]u8 = null,
-    enabled: bool = true,
+    remote: remote_mod.Remote,
+    /// The `lynz` that serves the app, which makes the demos
+    lynz: ?[]const u8 = null,
+    environ: ?*const std.process.Environ.Map = null,
+    /// One change of the project's files or tables at a time, so that a second click finds what the first one did
+    changing: sync.Mutex = .{},
 
-    pub fn init(allocator: std.mem.Allocator, app: *App, profiler: *Profiler) Studio {
-        return .{ .allocator = allocator, .app = app, .profiler = profiler };
+    pub fn init(allocator: Allocator, app: *App, profiler: *Profiler) Studio {
+        return .{ .allocator = allocator, .app = app, .profiler = profiler, .remote = .init(allocator), .tasks = .{ .allocator = allocator } };
     }
 
+    /// Before the scheduler's: a task that somebody started here may still run.
     pub fn deinit(self: *Studio) void {
-        if (self.impersonated_email) |e| self.allocator.free(e);
-        self.impersonated_email = null;
+        self.tasks.deinit();
+        self.remote.deinit();
     }
 
-    pub fn handleHttp(raw_ctx: ?*anyopaque, req: *Request) anyerror!Response {
-        const self: *Studio = @ptrCast(@alignCast(raw_ctx.?));
-        // Development only, and only for local requests: loopback peer, loopback Host (no DNS rebinding), no header
-        // that names a visitor elsewhere, not cross-site (H-01). `App` never routes here in production.
-        if (!self.enabled or self.app.production or !security.isDevRequestAllowed(req)) {
-            return security.devRefusalResponse(req, "Lyn Studio is restricted to localhost in development mode");
-        }
+    fn settings(self: *const Studio) mask.Settings {
+        return .{ .env = self.env, .environ = self.environ };
+    }
 
-        const sub = if (req.path.len >= 12) req.path[12..] else "";
+    pub fn handleHttp(raw: ?*anyopaque, req: *Request) anyerror!Response {
+        const self: *Studio = @ptrCast(@alignCast(raw.?));
+        var arena = std.heap.ArenaAllocator.init(req.allocator);
+        defer arena.deinit();
+        var res = try self.respond(req, arena.allocator());
+        errdefer res.deinit();
+        if (res.getHeader("Cache-Control") == null) try res.setHeader("Cache-Control", "no-store");
+        return res;
+    }
+
+    fn respond(self: *Studio, req: *Request, a: Allocator) anyerror!Response {
+        // Development only, and only for local requests (H-01, H-02). `App` never comes here in production.
+        if (self.app.production or security.devRequestRefusalAs(req, self.names) != null) {
+            return security.devRefusalResponseAs(req, self.names, "Lyn Studio is restricted to localhost in development mode");
+        }
+        if (!security.isOwnOrigin(req)) return problem(req, 403, "Cross-origin requests to Lyn Studio are not allowed");
+        // Somebody looks at Studio: mails and runs are kept for the next 24 hours
+        if (self.activity) |store| store.renew();
+
+        const sub = if (std.mem.startsWith(u8, req.path, prefix)) req.path[prefix.len..] else "";
         if (sub.len == 0 or std.mem.eql(u8, sub, "/")) {
-            var res = try Response.html(req.allocator, 200, STUDIO_HTML);
-            try res.setHeader("X-Content-Type-Options", "nosniff");
-            try res.setHeader("X-Frame-Options", "DENY");
-            try res.setHeader("Referrer-Policy", "no-referrer");
-            try res.setHeader("Cache-Control", "no-store");
+            var res = try Response.html(req.allocator, 200, try pages.studioPage(a));
+            errdefer res.deinit();
+            for ([_][2][]const u8{ .{ "X-Content-Type-Options", "nosniff" }, .{ "X-Frame-Options", "DENY" }, .{ "Referrer-Policy", "no-referrer" } }) |h| try res.setHeader(h[0], h[1]);
             return res;
         }
+        if (!std.mem.startsWith(u8, sub, "/api/")) return problem(req, 404, "Not Found");
+        const action = sub["/api/".len..];
+        const is_demo = std.mem.eql(u8, action, "ui/remote/demo");
 
-        if (std.mem.startsWith(u8, sub, "/api/")) {
-            const action = sub[5..];
-            if (!req.isSafeMethod()) {
-                const has_hdr = if (req.header("x-lyn-studio")) |v| std.mem.eql(u8, v, "1") else false;
-                if (!has_hdr or !middleware.verifySameOrigin(req, &.{})) {
-                    return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Missing X-Lyn-Studio header or invalid origin\"}");
-                }
-            }
-            // Whatever changes something takes a POST, and so the check above
-            for ([_][]const u8{
-                "impersonation/start", "impersonation/stop", "db/query",     "migrations/run", "migrations/rollback",
-                "queue/work",          "queue/retry",        "queue/forget", "profiler/clear", "ui/add",
-                "env/reveal",
-            }) |change| {
-                if (std.mem.eql(u8, action, change) and !std.ascii.eqlIgnoreCase(req.method, "POST")) {
-                    return Response.jsonRaw(req.allocator, 405, "{\"error\":\"Method Not Allowed\"}");
-                }
-            }
-            if (std.mem.eql(u8, action, "overview")) return self.apiOverview(req);
-            if (std.mem.eql(u8, action, "routes")) return self.apiRoutes(req);
-            if (std.mem.eql(u8, action, "graph")) return self.apiGraph(req);
-            if (std.mem.eql(u8, action, "services")) return self.apiServices(req);
-            if (std.mem.eql(u8, action, "middlewares")) return self.apiMiddlewares(req);
-            if (std.mem.eql(u8, action, "impersonation")) return self.apiImpersonation(req);
-            if (std.mem.eql(u8, action, "impersonation/start")) return self.apiImpersonateStart(req);
-            if (std.mem.eql(u8, action, "impersonation/stop")) return self.apiImpersonateStop(req);
-            if (std.mem.eql(u8, action, "db/tables")) return self.apiDbTables(req);
-            if (std.mem.eql(u8, action, "db/rows")) return self.apiDbRows(req);
-            if (std.mem.eql(u8, action, "db/query")) return self.apiDbQuery(req);
-            // A secret's full value: a POST from Studio's own page only, so no other site can read it
-            if (std.mem.eql(u8, action, "env/reveal")) return self.apiEnvReveal(req);
-            if (std.mem.eql(u8, action, "migrations")) return self.apiMigrations(req);
-            if (std.mem.eql(u8, action, "migrations/run")) return self.apiMigrate(req, true);
-            if (std.mem.eql(u8, action, "migrations/rollback")) return self.apiMigrate(req, false);
-            if (std.mem.eql(u8, action, "queue")) return self.apiQueue(req);
-            if (std.mem.eql(u8, action, "queue/work")) return self.apiQueueChange(req, .work);
-            if (std.mem.eql(u8, action, "queue/retry")) return self.apiQueueChange(req, .retry);
-            if (std.mem.eql(u8, action, "queue/forget")) return self.apiQueueChange(req, .forget);
-            if (std.mem.eql(u8, action, "live")) return self.apiLive(req);
-            if (std.mem.eql(u8, action, "profiler")) return self.apiProfiler(req);
-            if (std.mem.eql(u8, action, "profiler/clear")) {
-                self.profiler.clear();
-                return Response.jsonRaw(req.allocator, 200, "{\"ok\":true}");
-            }
-            if (std.mem.eql(u8, action, "ui/catalog")) return self.apiUiCatalog(req);
-            if (std.mem.eql(u8, action, "ui/add")) return self.apiUiAdd(req);
-            if (std.mem.eql(u8, action, "ui/remote")) return Response.jsonRaw(req.allocator, 200, "{\"items\":[],\"repo\":\"lynjsx/zig-components\",\"branch\":\"main\",\"note\":\"Use built-in UI Kit or lynz ui:install\"}");
-            if (std.mem.eql(u8, action, "diagnostics")) return self.apiDiagnostics(req);
-        }
-
-        return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Studio endpoint not found\"}");
-    }
-
-    fn lockDb(self: *const Studio) void {
-        if (self.db_mu) |m| m.lock();
-    }
-
-    fn unlockDb(self: *const Studio) void {
-        if (self.db_mu) |m| m.unlock();
-    }
-
-    fn apiOverview(self: *const Studio, req: *Request) !Response {
-        var pages_cnt: usize = 0;
-        var endpoints_cnt: usize = 0;
-        for (self.app.routes.routes.items) |r| {
-            if (r.kind == .page) pages_cnt += 1 else endpoints_cnt += 1;
-        }
-
-        var tables_count: usize = 0;
-        var db_connected = false;
-        if (self.db) |conn| {
-            self.lockDb();
-            defer self.unlockDb();
-            db_connected = conn.handle != null;
-            if (db_connected) {
-                if (conn.listTables(req.allocator)) |tbls| {
-                    tables_count = tbls.len;
-                    for (tbls) |t| req.allocator.free(t);
-                    req.allocator.free(tbls);
-                } else |_| {}
-            }
-        }
-
-        self.profiler.mu.lock();
-        const recent_reqs = self.profiler.requests.items.len;
-        var recent_errs: usize = 0;
-        for (self.profiler.requests.items) |r| {
-            if (r.status >= 500) recent_errs += 1;
-        }
-        self.profiler.mu.unlock();
-
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("framework");
-        try jw.write("lyn-zig");
-        try jw.objectField("version");
-        try jw.write(build_options.version);
-        try jw.objectField("phpVersion");
-        try jw.write("Zig " ++ builtin.zig_version_string);
-        try jw.objectField("root");
-        try jw.write(self.project_dir);
-        try jw.objectField("navigation");
-        try jw.write(if (self.app.spa) "spa" else "mpa");
-        try jw.objectField("filesCount");
-        try jw.write(self.files_count);
-        try jw.objectField("componentsCount");
-        const comp_total = if (self.components_count > 0) self.components_count else pages_cnt;
-        try jw.write(comp_total);
-        try jw.objectField("interactiveComponentsCount");
-        try jw.write(self.interactive_count);
-        try jw.objectField("staticComponentsCount");
-        try jw.write(if (comp_total >= self.interactive_count) comp_total - self.interactive_count else 0);
-        try jw.objectField("pagesCount");
-        try jw.write(pages_cnt);
-        try jw.objectField("endpointsCount");
-        try jw.write(endpoints_cnt);
-        try jw.objectField("serverFunctionsCount");
-        try jw.write(self.app.rpc.entries.count());
-        try jw.objectField("routesCount");
-        try jw.write(self.app.routes.routes.items.len);
-        try jw.objectField("rpcCount");
-        try jw.write(self.app.rpc.entries.count());
-        try jw.objectField("dbConnected");
-        try jw.write(db_connected);
-        try jw.objectField("dbDriver");
-        if (db_connected) try jw.write("sqlite") else try jw.write(null);
-        try jw.objectField("tablesCount");
-        try jw.write(tables_count);
-        try jw.objectField("recentRequests");
-        try jw.write(recent_reqs);
-        try jw.objectField("recentErrors");
-        try jw.write(recent_errs);
-        try jw.objectField("refreshMs");
-        try jw.write(0.4);
-        try jw.objectField("lastCompile");
-        try jw.write(.{
-            .durationMs = 0.8,
-            .compiledFiles = self.files_count,
-            .totalFiles = self.files_count,
-            .time = "live",
-        });
-        try jw.objectField("env");
-        try jw.beginArray();
-        if (self.env) |e| {
-            var it = e.vars.iterator();
-            while (it.next()) |kv| {
-                const shown = try env_mod.Env.partlyMaskedValue(req.allocator, kv.key_ptr.*, kv.value_ptr.*);
-                defer req.allocator.free(shown.value);
-                try jw.write(.{ .key = kv.key_ptr.*, .value = shown.value, .masked = shown.masked });
-            }
-        }
-        try jw.endArray();
-        try jw.endObject();
-
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiRoutes(self: *const Studio, req: *Request) !Response {
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-
-        // Pages
-        try jw.objectField("pages");
-        try jw.beginArray();
-        for (self.app.routes.routes.items) |r| {
-            if (r.kind != .page) continue;
-            try jw.beginObject();
-            try jw.objectField("method");
-            try jw.write(r.method);
-            try jw.objectField("path");
-            try jw.write(r.pattern);
-            try jw.objectField("component");
-            try jw.write(r.name);
-            try jw.objectField("layouts");
-            try jw.write(&[_][]const u8{"Layout"});
-            try jw.objectField("attributes");
-            try jw.beginArray();
-            if (r.permission_key) |pk| {
-                const attr = try std.fmt.allocPrint(req.allocator, "//lyn:permission {s}", .{pk});
-                defer req.allocator.free(attr);
-                try jw.write(attr);
-            }
-            try jw.endArray();
-            try jw.endObject();
-        }
-        try jw.endArray();
-
-        // Endpoints
-        try jw.objectField("endpoints");
-        try jw.beginArray();
-        for (self.app.routes.routes.items) |r| {
-            if (r.kind != .endpoint) continue;
-            try jw.beginObject();
-            try jw.objectField("method");
-            try jw.write(r.method);
-            try jw.objectField("path");
-            try jw.write(r.pattern);
-            try jw.objectField("function");
-            try jw.write(r.name);
-            try jw.objectField("params");
-            try jw.write(&[_][]const u8{});
-            try jw.objectField("attributes");
-            try jw.beginArray();
-            if (r.auth_required) try jw.write("//lyn:auth");
-            if (r.permission_key) |pk| {
-                const attr = try std.fmt.allocPrint(req.allocator, "//lyn:permission {s}", .{pk});
-                defer req.allocator.free(attr);
-                try jw.write(attr);
-            }
-            try jw.endArray();
-            try jw.endObject();
-        }
-        try jw.endArray();
-
-        // Server Functions (RPCs)
-        try jw.objectField("serverFunctions");
-        try jw.beginArray();
-        for (self.app.rpc.entries.values()) |e| {
-            try jw.beginObject();
-            try jw.objectField("function");
-            try jw.write(e.name);
-            try jw.objectField("path");
-            try jw.write("ui/pages/");
-            try jw.objectField("line");
-            try jw.write(1);
-            try jw.objectField("callers");
-            try jw.write(&[_][]const u8{});
-            try jw.objectField("params");
-            try jw.write(&[_][]const u8{});
-            try jw.objectField("attributes");
-            try jw.beginArray();
-            if (e.auth_required) try jw.write("//lyn:auth");
-            if (e.service_name) |sn| {
-                const sa = try std.fmt.allocPrint(req.allocator, "//lyn:service {s}", .{sn});
-                defer req.allocator.free(sa);
-                try jw.write(sa);
-            }
-            try jw.endArray();
-            try jw.endObject();
-        }
-        try jw.endArray();
-
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiServices(self: *const Studio, req: *Request) !Response {
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("self");
-        try jw.write("app");
-        try jw.objectField("services");
-        try jw.beginArray();
-        for (self.services) |svc| {
-            const url = try std.fmt.allocPrint(req.allocator, "local (lynz split:plan --service={s})", .{svc});
-            defer req.allocator.free(url);
-            try jw.write(.{
-                .name = svc,
-                .url = url,
-                .prefixes = &[_][]const u8{svc},
-                .timeoutSeconds = 10,
-                .retries = 2,
-                .signed = true,
-            });
-        }
-        try jw.endArray();
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiMiddlewares(self: *const Studio, req: *Request) !Response {
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("global");
-        try jw.beginArray();
-        for (self.app.pipeline.entries.items) |m| try jw.write(m.name);
-        try jw.endArray();
-
-        try jw.objectField("builtin");
-        try jw.beginArray();
-        const builtins = [_]struct { name: []const u8, usage: []const u8, description: []const u8 }{
-            .{ .name = "lyn.middleware.SecurityHeaders", .usage = "app.use(\"SecurityHeaders\", ...)", .description = "Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy, Permissions-Policy, and HSTS" },
-            .{ .name = "lyn.middleware.Cors", .usage = "app.use(\"Cors\", ...)", .description = "Configurable CORS headers & OPTIONS preflight" },
-            .{ .name = "//lyn:auth", .usage = "//lyn:auth [ability] [redirect=/login]", .description = "Requires signed-in user & optional authorization gate (302 on pages, 401/403 on API/RPC)" },
-            .{ .name = "//lyn:permission", .usage = "//lyn:permission tasks.delete", .description = "Granular RBAC Permission Object check enforced across SSR, RPC, and Admin" },
-            .{ .name = "//lyn:ratelimit", .usage = "//lyn:ratelimit 60 60", .description = "Per-IP rate limiter with HTTP 429 & Retry-After" },
-            .{ .name = "//lyn:middleware", .usage = "//lyn:middleware AuditLog", .description = "Attaches custom middleware(s) to any page, endpoint, or server function" },
+        var refusal: Refusal = .{ .a = a };
+        const kit: uikit.Kit = .{ .a = a, .io = self.io orelse std.Io.Threaded.global_single_threaded.io(), .dir = self.project_dir, .refusal = &refusal };
+        const call: Call = .{ .s = self, .a = a, .req = req, .refusal = &refusal, .kit = kit };
+        var res = call.answer(action) catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
+            const status, const said = if (err == error.Refused) .{ refusal.status, refusal.message } else .{ 500, db_mod.explain(err) };
+            const message = try call.shown(said);
+            break :blk if (is_demo) try Response.text(req.allocator, status, message) else try problem(req, status, message);
         };
-        for (builtins) |b| try jw.write(b);
-        try jw.endArray();
-
-        try jw.objectField("routes");
-        try jw.beginArray();
-        for (self.app.routes.routes.items) |r| {
-            try jw.beginObject();
-            try jw.objectField("kind");
-            try jw.write(@tagName(r.kind));
-            try jw.objectField("method");
-            try jw.write(r.method);
-            try jw.objectField("target");
-            try jw.write(r.pattern);
-            try jw.objectField("symbol");
-            try jw.write(r.name);
-            try jw.objectField("middlewares");
-            try jw.beginArray();
-            if (r.auth_required) try jw.write("//lyn:auth");
-            if (r.permission_key) |pk| {
-                const s = try std.fmt.allocPrint(req.allocator, "//lyn:permission {s}", .{pk});
-                defer req.allocator.free(s);
-                try jw.write(s);
-            }
-            try jw.endArray();
-            try jw.objectField("protected");
-            try jw.write(r.auth_required or r.permission_key != null);
-            try jw.endObject();
-        }
-        try jw.endArray();
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiImpersonation(self: *Studio, req: *Request) !Response {
-        self.mu.lock();
-        defer self.mu.unlock();
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("currentUser");
-        if (self.impersonated_email) |em| {
-            try jw.write(.{ .id = 1, .name = em, .email = em, .role = "admin" });
-        } else {
-            try jw.write(null);
-        }
-        try jw.objectField("isImpersonating");
-        try jw.write(self.impersonated_email != null);
-        try jw.objectField("impersonatorId");
-        if (self.impersonated_email != null) try jw.write("dev-studio") else try jw.write(null);
-        try jw.objectField("accounts");
-        try jw.write(&[_]struct { id: i64, name: []const u8, email: []const u8, role: []const u8 }{
-            .{ .id = 1, .name = "Dev Admin", .email = "dev-admin@localhost", .role = "admin" },
-            .{ .id = 2, .name = "Maria Santos", .email = "maria@bayanicoop.ph", .role = "committee" },
-            .{ .id = 3, .name = "Dr. Elena Vance", .email = "elena@shiftgrid.med", .role = "manager" },
-        });
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiImpersonateStart(self: *Studio, req: *Request) !Response {
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        var email: []const u8 = "dev-admin@localhost";
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("email")) |ev| {
-                if (ev == .string and ev.string.len > 0) email = ev.string;
-            } else if (parsed.value.object.get("id")) |iv| {
-                if (iv == .integer) {
-                    email = switch (iv.integer) {
-                        2 => "maria@bayanicoop.ph",
-                        3 => "elena@shiftgrid.med",
-                        else => "dev-admin@localhost",
-                    };
-                }
-            }
-        }
-        const copy = try self.allocator.dupe(u8, email);
-        self.mu.lock();
-        if (self.impersonated_email) |old| self.allocator.free(old);
-        self.impersonated_email = copy;
-        self.mu.unlock();
-        return self.apiImpersonation(req);
-    }
-
-    fn apiImpersonateStop(self: *Studio, req: *Request) !Response {
-        self.mu.lock();
-        if (self.impersonated_email) |old| self.allocator.free(old);
-        self.impersonated_email = null;
-        self.mu.unlock();
-        return self.apiImpersonation(req);
-    }
-
-    fn apiDbTables(self: *const Studio, req: *Request) !Response {
-        const conn = self.db orelse return Response.jsonRaw(req.allocator, 200, "{\"connected\":false,\"driver\":null,\"tables\":[]}");
-        self.lockDb();
-        defer self.unlockDb();
-        if (conn.handle == null) return Response.jsonRaw(req.allocator, 200, "{\"connected\":false,\"driver\":null,\"tables\":[]}");
-
-        const tables = try conn.listTables(req.allocator);
-        defer {
-            for (tables) |t| req.allocator.free(t);
-            req.allocator.free(tables);
-        }
-
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("connected");
-        try jw.write(true);
-        try jw.objectField("driver");
-        try jw.write("sqlite");
-        try jw.objectField("tables");
-        try jw.beginArray();
-        for (tables) |tname| {
-            var count_val: i64 = 0;
-            const csql = try std.fmt.allocPrint(req.allocator, "SELECT COUNT(*) AS c FROM \"{s}\"", .{tname});
-            defer req.allocator.free(csql);
-            if (conn.query(req.allocator, csql, &.{})) |cqr_val| {
-                var cqr = cqr_val;
-                defer cqr.deinit();
-                if (cqr.rows.items.len > 0) count_val = cqr.rows.items[0].getInt("c") orelse 0;
-            } else |_| {}
-
-            try jw.beginObject();
-            try jw.objectField("name");
-            try jw.write(tname);
-            try jw.objectField("rows");
-            try jw.write(count_val);
-            try jw.objectField("columns");
-            try jw.beginArray();
-            const psql = try std.fmt.allocPrint(req.allocator, "PRAGMA table_info(\"{s}\")", .{tname});
-            defer req.allocator.free(psql);
-            if (conn.query(req.allocator, psql, &.{})) |pqr_val| {
-                var pqr = pqr_val;
-                defer pqr.deinit();
-                for (pqr.rows.items) |*r| {
-                    try jw.write(.{
-                        .name = r.getText("name") orelse "",
-                        .type = r.getText("type") orelse "TEXT",
-                        .nullable = (r.getInt("notnull") orelse 0) == 0,
-                        .pk = (r.getInt("pk") orelse 0) != 0,
-                    });
-                }
-            } else |_| {}
-            try jw.endArray();
-            try jw.endObject();
-        }
-        try jw.endArray();
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiDbRows(self: *const Studio, req: *Request) !Response {
-        const conn = self.db orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Database is not connected\"}");
-        const table = req.query("table") orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing table parameter\"}");
-        if (!isValidSqlIdent(table)) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid table name\"}");
-
-        self.lockDb();
-        defer self.unlockDb();
-        if (!conn.hasTable(table)) return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown table\"}");
-
-        // Bounded so the offset can't overflow (a huge ?page= used to panic the server)
-        const page: usize = @min(@as(usize, 1_000_000), @max(@as(usize, 1), std.fmt.parseInt(usize, req.query("page") orelse "1", 10) catch 1));
-        const per_page: usize = @min(@as(usize, 100), @max(@as(usize, 1), std.fmt.parseInt(usize, req.query("perPage") orelse "25", 10) catch 25));
-        const offset = (page - 1) * per_page;
-
-        var total: i64 = 0;
-        const csql = try std.fmt.allocPrint(req.allocator, "SELECT COUNT(*) AS c FROM \"{s}\"", .{table});
-        defer req.allocator.free(csql);
-        if (conn.query(req.allocator, csql, &.{})) |cqr_val| {
-            var cqr = cqr_val;
-            defer cqr.deinit();
-            if (cqr.rows.items.len > 0) total = cqr.rows.items[0].getInt("c") orelse 0;
-        } else |_| {}
-
-        const rsql = try std.fmt.allocPrint(req.allocator, "SELECT * FROM \"{s}\" LIMIT {d} OFFSET {d}", .{ table, per_page, offset });
-        defer req.allocator.free(rsql);
-        var qr = try conn.query(req.allocator, rsql, &.{});
-        defer qr.deinit();
-        const rows_json = try qr.toJson(req.allocator);
-        defer req.allocator.free(rows_json);
-
-        var cols_w: std.Io.Writer.Allocating = .init(req.allocator);
-        defer cols_w.deinit();
-        var cjw: std.json.Stringify = .{ .writer = &cols_w.writer };
-        try cjw.beginArray();
-        const psql = try std.fmt.allocPrint(req.allocator, "PRAGMA table_info(\"{s}\")", .{table});
-        defer req.allocator.free(psql);
-        if (conn.query(req.allocator, psql, &.{})) |pqr_val| {
-            var pqr = pqr_val;
-            defer pqr.deinit();
-            for (pqr.rows.items) |*r| {
-                try cjw.write(.{
-                    .name = r.getText("name") orelse "",
-                    .type = r.getText("type") orelse "TEXT",
-                });
-            }
-        } else |_| {}
-        try cjw.endArray();
-        const cols_json = try cols_w.toOwnedSlice();
-        defer req.allocator.free(cols_json);
-
-        const last_page: usize = @max(@as(usize, 1), @as(usize, @intCast(@divTrunc(total + @as(i64, @intCast(per_page)) - 1, @as(i64, @intCast(per_page))))));
-        const body = try std.fmt.allocPrint(
-            req.allocator,
-            "{{\"items\":{s},\"data\":{s},\"rows\":{s},\"total\":{d},\"page\":{d},\"perPage\":{d},\"lastPage\":{d},\"columns\":{s}}}",
-            .{ rows_json, rows_json, rows_json, total, page, per_page, last_page, cols_json },
-        );
-        return jsonOwnedResponse(req.allocator, 200, body);
-    }
-
-    /// The full value of a variable loaded from `.env` (not the process environment).
-    fn apiEnvReveal(self: *const Studio, req: *Request) !Response {
-        const unknown = "{\"error\":\"Unknown .env variable\"}";
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        if (parsed.value != .object) return Response.jsonRaw(req.allocator, 404, unknown);
-        const key_val = parsed.value.object.get("key") orelse return Response.jsonRaw(req.allocator, 404, unknown);
-        if (key_val != .string or key_val.string.len == 0) return Response.jsonRaw(req.allocator, 404, unknown);
-        const e = self.env orelse return Response.jsonRaw(req.allocator, 404, unknown);
-        const value = e.get(key_val.string) orelse return Response.jsonRaw(req.allocator, 404, unknown);
-        const body = try std.json.Stringify.valueAlloc(req.allocator, .{ .key = key_val.string, .value = value }, .{});
-        return jsonOwnedResponse(req.allocator, 200, body);
-    }
-
-    fn apiDbQuery(self: *const Studio, req: *Request) !Response {
-        const conn = self.db orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"No database connected\"}");
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        if (parsed.value != .object) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid payload\"}");
-        const sql_val = parsed.value.object.get("sql") orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL query is required\"}");
-        if (sql_val != .string) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL query must be a string\"}");
-        const sql = std.mem.trim(u8, sql_val.string, " \t\r\n");
-        if (sql.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL query is required\"}");
-        const allow_write = if (parsed.value.object.get("allowWrite")) |aw| (aw == .bool and aw.bool) else false;
-
-        const is_read_only = isReadOnlySql(sql);
-        if (!is_read_only and !allow_write) {
-            return Response.jsonRaw(req.allocator, 403, "{\"error\":\"Write queries require enabling 'Allow write queries'\"}");
-        }
-
-        self.lockDb();
-        defer self.unlockDb();
-        if (is_read_only) {
-            var qr = conn.query(req.allocator, sql, &.{}) catch {
-                return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL query failed\"}");
-            };
-            defer qr.deinit();
-            const rows_json = try qr.toJson(req.allocator);
-            defer req.allocator.free(rows_json);
-            const body = try std.fmt.allocPrint(req.allocator, "{{\"type\":\"select\",\"rows\":{s},\"count\":{d},\"durationMs\":0.3}}", .{ rows_json, qr.rows.items.len });
-            return jsonOwnedResponse(req.allocator, 200, body);
-        } else {
-            const affected = conn.execute(sql, &.{}) catch {
-                return Response.jsonRaw(req.allocator, 400, "{\"error\":\"SQL statement failed\"}");
-            };
-            const body = try std.fmt.allocPrint(req.allocator, "{{\"type\":\"statement\",\"affected\":{d},\"durationMs\":0.4}}", .{affected});
-            return jsonOwnedResponse(req.allocator, 200, body);
-        }
-    }
-
-    fn migrator(self: *const Studio, a: std.mem.Allocator, conn: *db_mod.Connection) !db_mod.Migrator {
-        var m = db_mod.Migrator.init(a, conn);
-        if (self.io) |io| try m.addDir(io, try std.fs.path.join(a, &.{ self.project_dir, "migrations" }));
-        return m;
-    }
-
-    fn apiMigrations(self: *const Studio, req: *Request) !Response {
-        const Row = struct { migration: []const u8, status: []const u8, batch: ?i64 };
-        const conn = self.db orelse return Response.jsonValue(req.allocator, 200, .{ .connected = false, .directory = "migrations", .migrations = &[_]Row{} });
-        var arena = std.heap.ArenaAllocator.init(req.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        self.lockDb();
-        defer self.unlockDb();
-        var m = try self.migrator(a, conn);
-        const states = try m.status();
-        const rows = try a.alloc(Row, states.len);
-        for (rows, states) |*r, st| r.* = .{ .migration = st.name, .status = if (st.batch != null) "ran" else "pending", .batch = st.batch };
-        return Response.jsonValue(req.allocator, 200, .{ .connected = true, .directory = "migrations", .migrations = rows });
-    }
-
-    fn apiMigrate(self: *const Studio, req: *Request, up: bool) !Response {
-        const conn = self.db orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"No database connected\"}");
-        var arena = std.heap.ArenaAllocator.init(req.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        self.lockDb();
-        defer self.unlockDb();
-        var m = try self.migrator(a, conn);
-        const n = (if (up) m.migrate() else m.rollback(1)) catch |err| {
-            const why = try std.fmt.allocPrint(a, "{s}: {s} {s}", .{ m.failed orelse "migrations", @errorName(err), conn.lastError() });
-            return Response.jsonValue(req.allocator, 400, .{ .@"error" = why });
-        };
-        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .count = n });
-    }
-
-    fn queueStats(self: *const Studio) struct { pending: usize, delayed: usize, reserved: usize, failed: usize, queues: struct {} } {
-        const st = if (self.queue) |q| q.stats(self.app.currentEpochSec()) else queue_mod.QueueStats{};
-        return .{ .pending = st.pending, .delayed = st.delayed, .reserved = st.running, .failed = st.failed, .queues = .{} };
-    }
-
-    fn apiQueue(self: *const Studio, req: *Request) !Response {
-        var arena = std.heap.ArenaAllocator.init(req.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const JobRow = struct { id: u64, queue: []const u8, name: []const u8, priority: i32, attempts: u32, maxAttempts: u32, availableAt: i64, reservedAt: ?i64, payload: std.json.Value, lastError: []const u8 };
-        const FailedRow = struct { id: u64, queue: []const u8, name: []const u8, exception_class: []const u8 = "", error_message: []const u8, payload: []const u8 };
-        const ProgressRow = struct { jobId: u64, queue: []const u8, name: []const u8, status: []const u8, progress: u8, message: []const u8, updatedAt: ?i64 = null };
-        var jobs: std.ArrayList(JobRow) = .empty;
-        var failed: std.ArrayList(FailedRow) = .empty;
-        var progress: std.ArrayList(ProgressRow) = .empty;
-        if (self.queue) |q| for (try q.recentJobs(a, 200)) |j| {
-            switch (j.status) {
-                .pending, .running => try jobs.append(a, .{
-                    .id = j.id,
-                    .queue = j.queue,
-                    .name = j.name,
-                    .priority = j.priority,
-                    .attempts = j.attempts,
-                    .maxAttempts = j.max_attempts,
-                    .availableAt = j.available_at,
-                    .reservedAt = if (j.status == .running) j.available_at else null,
-                    .payload = std.json.parseFromSliceLeaky(std.json.Value, a, j.payload_json, .{}) catch .null,
-                    .lastError = j.last_error,
-                }),
-                .failed => try failed.append(a, .{ .id = j.id, .queue = j.queue, .name = j.name, .error_message = j.last_error, .payload = j.payload_json }),
-                .completed => {},
-            }
-            if (j.message.len > 0 and (j.percent > 0 or j.status == .running)) try progress.append(a, .{ .jobId = j.id, .queue = j.queue, .name = j.name, .status = @tagName(j.status), .progress = j.percent, .message = j.message });
-        };
-        return Response.jsonValue(req.allocator, 200, .{
-            .connected = self.db != null,
-            .initialized = self.queue != null,
-            .stats = self.queueStats(),
-            .jobs = jobs.items,
-            .failed = failed.items,
-            .progress = progress.items,
-        });
-    }
-
-    /// The buttons of the queue tab. `work` runs the jobs that are ready here and now, at most 50.
-    fn apiQueueChange(self: *const Studio, req: *Request, what: enum { work, retry, forget }) !Response {
-        const q = self.queue orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"The app has no queue\"}");
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        var id: ?u64 = null;
-        var all = false;
-        if (parsed.value == .object) {
-            if (parsed.value.object.get("id")) |v| if (v == .integer and v.integer > 0) {
-                id = @intCast(v.integer);
-            };
-            if (parsed.value.object.get("all")) |v| all = v == .bool and v.bool;
-        }
-        if (what != .work and id == null and !all) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Which job?\"}");
-        const now = self.app.currentEpochSec();
-        switch (what) {
-            .work => {
-                var arena = std.heap.ArenaAllocator.init(req.allocator);
-                defer arena.deinit();
-                var n: usize = 0;
-                for (try q.recentJobs(arena.allocator(), 200)) |j| {
-                    while (j.status == .pending and n < 50 and try q.workNext(j.queue, now)) n += 1;
-                }
-                return Response.jsonValue(req.allocator, 200, .{ .ok = true, .processed = n, .stats = self.queueStats() });
-            },
-            .retry => return Response.jsonValue(req.allocator, 200, .{ .ok = true, .retried = q.retryFailed(id, now), .stats = self.queueStats() }),
-            .forget => return Response.jsonValue(req.allocator, 200, .{ .ok = true, .removed = try q.forgetFailed(id), .stats = self.queueStats() }),
-        }
-    }
-
-    fn apiLive(self: *const Studio, req: *Request) !Response {
-        const lv = self.live orelse return Response.jsonRaw(req.allocator, 200, "{\"channels\":[]}");
-        lv.mu.lock();
-        defer lv.mu.unlock();
-        return Response.jsonValue(req.allocator, 200, .{ .channels = lv.versions.keys() });
-    }
-
-    fn apiProfiler(self: *const Studio, req: *Request) !Response {
-        self.profiler.mu.lock();
-        defer self.profiler.mu.unlock();
-
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("entries");
-        try jw.beginArray();
-        // Reverse order (newest first) as in Lyn PHP Profiler
-        var idx: usize = self.profiler.requests.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            const r = self.profiler.requests.items[idx];
-            var id_buf: [24]u8 = undefined;
-            const id_str = std.fmt.bufPrint(&id_buf, "req-{d}", .{idx + 1}) catch "req-1";
-            const dur_ms = @as(f64, @floatFromInt(r.duration_us)) / 1000.0;
-
-            try jw.beginObject();
-            try jw.objectField("id");
-            try jw.write(id_str);
-            try jw.objectField("time");
-            try jw.write("live");
-            try jw.objectField("method");
-            try jw.write(r.method);
-            try jw.objectField("uri");
-            try jw.write(r.path);
-            try jw.objectField("path");
-            try jw.write(r.path);
-            try jw.objectField("ip");
-            try jw.write("127.0.0.1");
-            try jw.objectField("status");
-            try jw.write(r.status);
-            try jw.objectField("durationMs");
-            try jw.write(dur_ms);
-            try jw.objectField("memoryMb");
-            try jw.write(2.4);
-            try jw.objectField("route");
-            try jw.write(.{ .kind = r.kind, .pattern = r.path, .handler = r.kind });
-            try jw.objectField("params");
-            try jw.write(.{ .query = .{}, .route = .{}, .body = null, .rpc = null });
-            try jw.objectField("headers");
-            try jw.write(.{});
-            try jw.objectField("context");
-            try jw.write(.{ .user = null, .isImpersonating = false, .values = .{} });
-            try jw.objectField("response");
-            try jw.write(.{ .status = r.status, .size = 0, .headers = .{}, .preview = null });
-            try jw.objectField("queryCount");
-            try jw.write(0);
-            try jw.objectField("totalSqlMs");
-            try jw.write(0);
-            try jw.objectField("queries");
-            try jw.write(&[_]u8{});
-            try jw.objectField("error");
-            try jw.write(null);
-            try jw.endObject();
-        }
-        try jw.endArray();
-        try jw.objectField("requests");
-        try jw.write(self.profiler.requests.items);
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiUiCatalog(self: *const Studio, req: *Request) !Response {
-        var out: std.Io.Writer.Allocating = .init(req.allocator);
-        defer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-        try jw.beginObject();
-        try jw.objectField("catalog");
-        try jw.beginArray();
-        for (uikit_mod.BUILTINS) |b| {
-            try jw.write(.{
-                .name = b.name,
-                .version = "0.7.2",
-                .category = "Data & Layout",
-                .description = b.summary,
-                .tags = &[_][]const u8{ "lynz", "zero-dep" },
-                .installed = false,
-            });
-        }
-        try jw.endArray();
-        try jw.objectField("componentsDir");
-        try jw.write("ui/components");
-        try jw.objectField("componentsNamespace");
-        try jw.write("app");
-        try jw.objectField("tables");
-        try jw.beginArray();
-        if (self.db) |conn| {
-            self.lockDb();
-            defer self.unlockDb();
-            if (conn.listTables(req.allocator)) |tbls| {
-                for (tbls) |t| {
-                    try jw.write(t);
-                    req.allocator.free(t);
-                }
-                req.allocator.free(tbls);
-            } else |_| {}
-        }
-        try jw.endArray();
-        try jw.objectField("files");
-        try jw.write(&[_][]const u8{});
-        try jw.endObject();
-        return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-    }
-
-    fn apiUiAdd(self: *const Studio, req: *Request) !Response {
-        const io = self.io orelse return Response.jsonRaw(req.allocator, 400, "{\"error\":\"No filesystem IO bound\"}");
-        var parsed = req.parseJsonBody(req.allocator) catch return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Invalid JSON\"}");
-        defer parsed.deinit();
-        const name = if (parsed.value == .object) (if (parsed.value.object.get("name")) |v| (if (v == .string) v.string else "") else "") else "";
-        if (name.len == 0) return Response.jsonRaw(req.allocator, 400, "{\"error\":\"Missing component name\"}");
-        const force = if (parsed.value.object.get("force")) |v| v == .bool and v.bool else false;
-        const dest = uikit_mod.addComponent(req.allocator, io, self.project_dir, name, force) catch |err| {
-            if (err == error.FileAlreadyExists) return Response.jsonRaw(req.allocator, 409, "{\"error\":\"The component is already installed\"}");
-            return Response.jsonRaw(req.allocator, 404, "{\"error\":\"Unknown UI Kit component\"}");
-        };
-        defer req.allocator.free(dest);
-        return Response.jsonValue(req.allocator, 200, .{ .ok = true, .installed = dest });
-    }
-
-    /// The component graph (see src/compiler/graph.zig), from the project's sources as they are now.
-    fn apiGraph(self: *const Studio, req: *Request) !Response {
-        const io = self.io orelse return Response.jsonRaw(req.allocator, 200, "{\"components\":[],\"contexts\":[],\"problems\":[]}");
-        var arena: std.heap.ArenaAllocator = .init(req.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var scan = project_mod.ProjectScan.scan(req.allocator, io, self.project_dir) catch |err| {
-            return Response.jsonValue(req.allocator, 500, .{ .@"error" = try std.fmt.allocPrint(a, "The project could not be read: {s}", .{@errorName(err)}) });
-        };
-        defer scan.deinit();
-        var boot: ?graph_mod.Bootstrap = null;
-        if (scan.config.bootstrap) |b| {
-            const path = try std.fs.path.join(a, &.{ self.project_dir, b });
-            if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 * 1024 * 1024))) |src| {
-                boot = .{ .file = b, .source = src };
-            } else |_| {}
-        }
-        const g = try graph_mod.build(a, &scan, boot);
-        return jsonOwnedResponse(req.allocator, 200, try std.json.Stringify.valueAlloc(req.allocator, g, .{}));
-    }
-
-    fn apiDiagnostics(self: *const Studio, req: *Request) !Response {
-        if (self.io) |io| {
-            var scan = project_mod.ProjectScan.scan(req.allocator, io, self.project_dir) catch {
-                return Response.jsonValue(req.allocator, 200, .{ .files = self.files_count, .problems = &[_]u8{} });
-            };
-            defer scan.deinit();
-            var out: std.Io.Writer.Allocating = .init(req.allocator);
-            defer out.deinit();
-            var jw: std.json.Stringify = .{ .writer = &out.writer };
-            try jw.beginObject();
-            try jw.objectField("files");
-            try jw.write(scan.files.items.len);
-            try jw.objectField("problems");
-            try jw.beginArray();
-            for (scan.diagnostics.items) |d| {
-                try jw.write(.{
-                    .message = d.message,
-                    .file = d.file,
-                    .line = d.line,
-                    .column = d.col,
-                });
-            }
-            try jw.endArray();
-            try jw.endObject();
-            return jsonOwnedResponse(req.allocator, 200, try out.toOwnedSlice());
-        }
-        return Response.jsonValue(req.allocator, 200, .{ .files = self.files_count, .problems = &[_]u8{} });
+        errdefer res.deinit();
+        if (is_demo) for (demo.headers) |h| try res.setHeader(h[0], h[1]);
+        return res;
     }
 };
 
-fn jsonOwnedResponse(allocator: std.mem.Allocator, status: u16, body: []u8) !Response {
-    var res = Response.init(allocator, status);
-    errdefer {
-        allocator.free(body);
-        res.deinit();
-    }
-    try res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setBodyOwned(body);
-    return res;
+/// `App.act_as`: the request is from the account that the developer acts as, if there still is one.
+pub fn actAs(raw: ?*anyopaque, req: *Request) void {
+    const self: *const Studio = @ptrCast(@alignCast(raw.?));
+    if (req.cookie(people_mod.cookie_name) == null) return;
+    var arena = std.heap.ArenaAllocator.init(req.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = people_mod.actingAs(a, self.secret, req, self.app.currentEpochSec()) orelse return;
+    // (nor when it can't be looked up)
+    if ((self.people.known(a) catch return) and (self.people.find(a, id) catch return) == null) return;
+    const kept = req.allocator.dupe(u8, id) catch return;
+    if (req.acting_id) |old| req.allocator.free(old);
+    req.acting_id = kept;
+    req.impersonated_by = req.user_id;
+    req.user_id = kept;
+    req.acting_as = true;
 }
 
-fn isValidSqlIdent(s: []const u8) bool {
-    if (s.len == 0 or s.len > 128) return false;
-    for (s) |c| {
-        if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    }
-    return true;
+/// `Profiler.who`
+pub fn whoIs(raw: ?*anyopaque, a: Allocator, id: []const u8) ?Value {
+    const people: *const people_mod.People = @ptrCast(@alignCast(raw.?));
+    return people_mod.toJson(a, (people.find(a, id) catch return null) orelse return null) catch null;
 }
 
-/// SQL that Studio runs without "Allow write queries". Only the first statement of a text is ever run, and a SELECT
-/// can't write in SQLite, but a PRAGMA can, and it takes effect even behind EXPLAIN.
-fn isReadOnlySql(sql: []const u8) bool {
-    if (startsWithIgnoreCase(sql, "SELECT")) return true;
-    if (startsWithIgnoreCase(sql, "EXPLAIN")) return std.ascii.findIgnoreCase(sql, "PRAGMA") == null;
-    if (!startsWithIgnoreCase(sql, "PRAGMA")) return false;
-    // `PRAGMA name` or `PRAGMA name(table)`, and nothing else: no `=`, comment, quote or schema name
-    const rest = std.mem.trim(u8, sql["PRAGMA".len..], " \t\r\n;");
-    const open = std.mem.indexOfScalar(u8, rest, '(') orelse rest.len;
-    const name = std.mem.trimEnd(u8, rest[0..open], " ");
-    for ([_][]const u8{ "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo", "foreign_key_list", "foreign_key_check", "integrity_check", "quick_check" }) |p| {
-        if (!std.ascii.eqlIgnoreCase(name, p)) continue;
-        if (open == rest.len) return true;
-        const arg = rest[open + 1 ..];
-        if (arg.len < 2 or arg[arg.len - 1] != ')') return false;
-        for (arg[0 .. arg.len - 1]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-        return true;
+fn problem(req: *const Request, status: u16, message: []const u8) !Response {
+    return Response.jsonValue(req.allocator, status, .{ .@"error" = message });
+}
+
+/// One request of the API. What it takes from `a` is gone afterwards.
+const Call = struct {
+    s: *Studio,
+    a: Allocator,
+    req: *Request,
+    refusal: *Refusal,
+    kit: uikit.Kit,
+
+    fn no(self: Call, status: u16, comptime fmt: []const u8, args: anytype) Refusal.Error {
+        return self.refusal.no(status, fmt, args);
     }
-    // These set a value when they get one in parentheses
-    if (open != rest.len) return false;
-    for ([_][]const u8{ "database_list", "collation_list", "compile_options", "function_list", "module_list", "pragma_list", "user_version", "schema_version", "application_id", "page_count", "page_size", "freelist_count", "encoding", "journal_mode", "foreign_keys", "data_version", "auto_vacuum", "cache_size", "synchronous", "busy_timeout" }) |p| {
-        if (std.ascii.eqlIgnoreCase(name, p)) return true;
+
+    fn ok(self: Call, value: anytype) !Response {
+        return Response.jsonValue(self.req.allocator, 200, value);
+    }
+
+    /// A message as Studio shows it: without secrets, and not longer than somebody reads.
+    fn shown(self: Call, said: []const u8) ![]const u8 {
+        return mask.message(self.a, self.s.settings(), said);
+    }
+
+    fn shownIf(self: Call, said: ?[]const u8) !?[]const u8 {
+        return try self.shown(said orelse return null);
+    }
+
+    /// The same of a job, whole: what it says may be long, and is looked at for its end.
+    fn ofJob(self: Call, said: []const u8) !?[]const u8 {
+        return if (said.len > 0) try mask.secrets(self.a, self.s.settings(), said) else null;
+    }
+
+    fn answer(self: Call, action: []const u8) anyerror!Response {
+        for (changes) |c| if (std.mem.eql(u8, action, c)) {
+            if (!std.mem.eql(u8, self.req.method, "POST")) {
+                var res = try problem(self.req, 405, "Method Not Allowed");
+                errdefer res.deinit();
+                try res.setHeader("Allow", "POST");
+                return res;
+            }
+            try self.isStudios();
+            return self.change(action, try Fields.of(self.req, self.refusal));
+        };
+        const reads = .{
+            .{ "overview", overview },           .{ "routes", routes },           .{ "graph", graph },
+            .{ "services", services },           .{ "middlewares", middlewares }, .{ "impersonation", impersonation },
+            .{ "db/tables", dbTables },          .{ "db/rows", dbRows },          .{ "migrations", migrations },
+            .{ "queue", jobs },                  .{ "cache", cached },            .{ "profiler", profiled },
+            .{ "ui/catalog", uiCatalog },        .{ "ui/remote", uiRemote },      .{ "ui/remote/preview", uiRemotePreview },
+            .{ "ui/remote/demo", uiRemoteDemo }, .{ "diagnostics", diagnostics }, .{ "live", live },
+            .{ "schedules", schedules },         .{ "mail", mails },              .{ "mail/message", mail },
+        };
+        inline for (reads) |r| if (std.mem.eql(u8, action, r[0])) return r[1](self);
+        return self.no(404, "Unknown studio endpoint", .{});
+    }
+
+    /// A call of Studio's own page: another site can't send the header without asking first, which Studio never allows.
+    fn isStudios(self: Call) !void {
+        if (!std.mem.eql(u8, self.req.header("x-lyn-studio") orelse "", "1")) return self.no(403, "Missing X-Lyn-Studio header", .{});
+        if (!security.isOwnPage(self.req)) return self.no(403, "Cross-site requests to Lyn Studio are not allowed", .{});
+    }
+
+    fn change(self: Call, action: []const u8, body: Fields) anyerror!Response {
+        const is = struct {
+            fn f(x: []const u8, y: []const u8) bool {
+                return std.mem.eql(u8, x, y);
+            }
+        }.f;
+        const one = std.mem.startsWith(u8, action, "ui/") or std.mem.startsWith(u8, action, "migrations/");
+        if (one) self.s.changing.lock();
+        defer if (one) self.s.changing.unlock();
+
+        if (is(action, "impersonation/start")) return self.impersonate(body);
+        if (is(action, "impersonation/stop")) return self.stopImpersonating();
+        // A secret's full value: a POST from Studio's own page only, so no other site can read it
+        if (is(action, "env/reveal")) {
+            const key = try body.raw("key");
+            const value = (if (self.s.env) |e| e.get(key) else null) orelse return self.no(404, "Unknown .env variable", .{});
+            return self.ok(.{ .key = key, .value = value });
+        }
+        if (is(action, "db/query")) return self.dbQuery(body);
+        if (is(action, "migrations/run")) return self.migrate(true, body);
+        if (is(action, "migrations/rollback")) return self.migrate(false, body);
+        if (std.mem.startsWith(u8, action, "queue/")) return self.queueDo(action["queue/".len..], body);
+        if (is(action, "cache/forget")) {
+            const key = try body.raw("key");
+            if (key.len == 0) return self.no(422, "Missing key", .{});
+            try (self.s.cache orelse return self.no(404, "The app has no cache", .{})).forget(key);
+            return self.ok(.{ .ok = true });
+        }
+        if (is(action, "cache/flush")) {
+            (self.s.cache orelse return self.no(404, "The app has no cache", .{})).flush() catch |err| {
+                if (err == error.SharedCache) return self.no(409, "Redis may hold keys of other apps too: set CACHE_PREFIX in .env, and only this app's are cleared", .{});
+                return err;
+            };
+            return self.ok(.{ .ok = true });
+        }
+        if (is(action, "profiler/clear")) {
+            self.s.profiler.clear();
+            return self.ok(.{ .ok = true });
+        }
+        if (is(action, "live/send")) return self.sendEvent(body);
+        if (is(action, "schedules/run")) return self.runTask(body);
+        if (is(action, "mail/clear")) {
+            if (self.s.activity) |store| store.clearMails();
+            return self.ok(.{ .ok = true });
+        }
+        if (is(action, "ui/remote/install")) return self.uiRemoteInstall(body);
+        if (is(action, "ui/add")) {
+            const name = try body.text("name");
+            const force = try body.flag("force");
+            if (name.len == 0) return self.no(400, "Component name is required", .{});
+            return self.installed(try self.kit.add(name, force));
+        }
+        if (is(action, "ui/crud")) return self.uiCrud(body);
+        if (is(action, "ui/export")) return self.uiExport(body);
+        const bundle = try body.text("bundle");
+        const force = try body.flag("force");
+        if (bundle.len == 0) return self.no(400, "Paste a .lyn-ui.json bundle to install", .{});
+        return self.installed(try self.kit.installText(bundle, force));
+    }
+
+    // --- Overview, routes, middlewares ----------------------------------------------------------------------------------
+
+    fn overview(self: Call) anyerror!Response {
+        const s = self.s;
+        const start = trace.microseconds();
+        const scan = try project.ProjectScan.scan(self.a, self.kit.io, s.project_dir);
+        const refresh = msSince(start);
+        var components: usize = 0;
+        var interactive: usize = 0;
+        for (scan.files.items) |f| for (f.functions.items) |x| if (x.is_component) {
+            components += 1;
+            interactive += @intFromBool(x.is_interactive);
+        };
+        var page_count: usize = 0;
+        for (s.app.routes.routes.items) |r| page_count += @intFromBool(r.kind == .page);
+        const EnvRow = struct { key: []const u8, value: []const u8, masked: bool };
+        var env: std.ArrayList(EnvRow) = .empty;
+        if (s.env) |e| for (e.vars.keys(), e.vars.values()) |key, value| {
+            const masked = try env_mod.Env.partlyMaskedValue(self.a, key, value);
+            try env.append(self.a, .{ .key = key, .value = masked.value, .masked = masked.masked });
+        };
+        const seen = s.profiler.counts();
+        const root = std.Io.Dir.cwd().realPathFileAlloc(self.kit.io, s.project_dir, self.a) catch s.project_dir;
+        const last = files.read(self.a, self.kit.io, try self.kit.path(try std.fmt.allocPrint(self.a, "{s}/{s}", .{ scan.config.cache_dir, compile_file })), 4096) catch "";
+        const compiled: Value = if (std.json.parseFromSliceLeaky(LastCompile, self.a, last, .{})) |_| try std.json.parseFromSliceLeaky(Value, self.a, last, .{}) else |_| .null;
+        // Studio asks for this first, and shows nothing without it: also when the database is away
+        const tables: ?usize = if (s.db) |c| (if (inspect.names(self.a, c)) |all| all.len else |err| if (err == error.OutOfMemory) return err else null) else null;
+        return self.ok(.{
+            .root = root,
+            .navigation = scan.config.navigation,
+            .filesCount = scan.files.items.len,
+            .componentsCount = components,
+            .interactiveComponentsCount = interactive,
+            .staticComponentsCount = components - interactive,
+            .pagesCount = page_count,
+            .endpointsCount = s.app.routes.routes.items.len - page_count,
+            .serverFunctionsCount = s.app.rpc.entries.count(),
+            .dbConnected = tables != null,
+            .dbDriver = @as(?[]const u8, if (s.db != null) "sqlite" else null),
+            .tablesCount = tables orelse 0,
+            .recentRequests = seen.requests,
+            .recentErrors = seen.errors,
+            .lastCompile = compiled,
+            .refreshMs = refresh,
+            .env = env.items,
+            .framework = pages.Framework{ .fileExt = try std.fmt.allocPrint(self.a, ".{s}", .{scan.config.extension}) },
+            .features = pages.studio_features,
+            .text = pages.StudioText{},
+        });
+    }
+
+    /// What the sources say of a function, by its name (and file, when that is known). Null for one that code registered.
+    fn sourceOf(self: Call, name: []const u8, file: ?[]const u8) ?struct { file: usize, index: usize } {
+        const scan = self.s.scan orelse return null;
+        for (scan.files.items, 0..) |f, i| {
+            if (file) |want| if (!std.mem.eql(u8, want, f.source_path)) continue;
+            for (f.functions.items, 0..) |x, j| if (std.mem.eql(u8, x.name, name) and (file != null or (!x.is_component and x.is_pub))) return .{ .file = i, .index = j };
+        }
+        return null;
+    }
+
+    const Param = struct { name: []const u8, type: []const u8, optional: bool };
+
+    /// Those that a caller gives: the framework has the allocator and the request.
+    fn paramsOf(self: Call, raw: []const u8) ![]const Param {
+        var out: std.ArrayList(Param) = .empty;
+        for (try codegen.parseParams(self.a, raw)) |p| {
+            const t = std.mem.trim(u8, p.type_src, " \t\r\n");
+            if (std.mem.endsWith(u8, t, "Allocator") or std.mem.endsWith(u8, t, "Request")) continue;
+            try out.append(self.a, .{ .name = p.name, .type = t, .optional = std.mem.startsWith(u8, t, "?") });
+        }
+        return out.items;
+    }
+
+    /// The components whose code has this word in it.
+    fn callersOf(self: Call, name: []const u8) ![]const []const u8 {
+        const scan = self.s.scan.?;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (scan.files.items, 0..) |f, i| for (f.functions.items, 0..) |x, j| {
+            if (!x.is_component) continue;
+            const until = if (j + 1 < f.functions.items.len) f.functions.items[j + 1].line else std.math.maxInt(usize);
+            if (hasWord(linesOf(scan.sources_owned.items[i], x.line, until), name)) try out.append(self.a, x.name);
+        };
+        return out.items;
+    }
+
+    fn routes(self: Call) anyerror!Response {
+        const PageRow = struct { method: []const u8, path: []const u8, component: []const u8, layouts: []const []const u8, attributes: []const []const u8 };
+        const EndpointRow = struct { method: []const u8, path: []const u8, function: []const u8, params: []const Param, attributes: []const []const u8 };
+        const FnRow = struct { function: []const u8, path: []const u8, line: usize, callers: []const []const u8, params: []const Param, signature: []const u8, attributes: []const []const u8 };
+        var page_rows: std.ArrayList(PageRow) = .empty;
+        var endpoints: std.ArrayList(EndpointRow) = .empty;
+        var functions: std.ArrayList(FnRow) = .empty;
+        for (self.s.app.routes.routes.items) |*r| {
+            const attributes = try self.attributesOf(r);
+            if (r.kind == .page) {
+                try page_rows.append(self.a, .{ .method = "GET", .path = r.pattern, .component = r.name, .layouts = r.layouts, .attributes = attributes });
+                continue;
+            }
+            const at = self.sourceOf(r.name, r.source_file);
+            const raw = if (at) |x| self.s.scan.?.files.items[x.file].functions.items[x.index].params_raw else "";
+            try endpoints.append(self.a, .{ .method = r.method, .path = r.pattern, .function = r.name, .params = try self.paramsOf(raw), .attributes = attributes });
+        }
+        for (self.s.app.rpc.entries.values()) |*e| {
+            const attributes = try self.attributesOf(e);
+            const at = self.sourceOf(e.name, null) orelse {
+                // One of the app's code: only its name is known
+                try functions.append(self.a, .{ .function = e.name, .path = "", .line = 0, .callers = &.{}, .params = &.{}, .signature = try std.fmt.allocPrint(self.a, "{s}({s})", .{ e.name, e.params_sig }), .attributes = attributes });
+                continue;
+            };
+            const file = &self.s.scan.?.files.items[at.file];
+            const x = &file.functions.items[at.index];
+            const params = try self.paramsOf(x.params_raw);
+            var signature: std.ArrayList(u8) = .empty;
+            try signature.print(self.a, "{s}(", .{e.name});
+            for (params, 0..) |p, i| try signature.print(self.a, "{s}{s}: {s}", .{ if (i > 0) ", " else "", p.name, p.type });
+            try signature.print(self.a, ") {s}", .{std.mem.trim(u8, x.return_type, " ")});
+            try functions.append(self.a, .{ .function = e.name, .path = file.source_path, .line = x.line, .callers = try self.callersOf(e.name), .params = params, .signature = signature.items, .attributes = attributes });
+        }
+        return self.ok(.{ .pages = page_rows.items, .endpoints = endpoints.items, .serverFunctions = functions.items });
+    }
+
+    fn attributesOf(self: Call, e: anytype) ![]const []const u8 {
+        return directives.written(self.a, e);
+    }
+
+    fn graph(self: Call) anyerror!Response {
+        const scan = try project.ProjectScan.scan(self.a, self.kit.io, self.s.project_dir);
+        var boot: ?graph_mod.Bootstrap = null;
+        if (scan.config.bootstrap) |b| {
+            if (files.read(self.a, self.kit.io, try self.kit.path(b), 4 * 1024 * 1024)) |source| boot = .{ .file = b, .source = source } else |_| {}
+        }
+        return self.ok(try graph_mod.build(self.a, &scan, boot));
+    }
+
+    /// The functions with `//lyn:service` that run in processes of their own.
+    fn services(self: Call) anyerror!Response {
+        const Row = struct { name: []const u8, url: []const u8, urls: []const []const u8, replicas: usize, prefixes: []const []const u8, timeoutSeconds: u32, retries: usize, signed: bool };
+        var rows: std.ArrayList(Row) = .empty;
+        var me: []const u8 = "app";
+        if (self.s.split) |sp| {
+            me = sp.mesh.self_service orelse "app";
+            for (sp.mesh.services.keys(), sp.mesh.services.values()) |name, *ep| {
+                var urls: std.ArrayList([]const u8) = .empty;
+                for (ep.urls.items) |u| try urls.append(self.a, try std.fmt.allocPrint(self.a, "{s}/_lyn/rpc", .{std.mem.trimEnd(u8, u, "/")}));
+                if (urls.items.len == 0) continue;
+                var own: std.ArrayList([]const u8) = .empty;
+                for (self.s.app.rpc.entries.values()) |*e| if (std.mem.eql(u8, e.service_name orelse "", name)) try own.append(self.a, e.name);
+                // (another copy gets the call when one doesn't answer)
+                try rows.append(self.a, .{ .name = name, .url = urls.items[0], .urls = urls.items, .replicas = urls.items.len, .prefixes = own.items, .timeoutSeconds = sp.timeout_ms / 1000, .retries = urls.items.len - 1, .signed = true });
+            }
+        }
+        return self.ok(.{ .self = me, .services = rows.items });
+    }
+
+    fn middlewares(self: Call) anyerror!Response {
+        const app = self.s.app;
+        const Row = struct { kind: []const u8, method: []const u8, target: []const u8, symbol: []const u8, middlewares: []const []const u8, protected: bool };
+        var global: std.ArrayList([]const u8) = .empty;
+        if (app.security_headers != null) try global.append(self.a, "SecurityHeaders");
+        for (app.pipeline.entries.items) |m| try global.append(self.a, m.name);
+        var rows: std.ArrayList(Row) = .empty;
+        for (app.routes.routes.items) |*r| try rows.append(self.a, .{ .kind = @tagName(r.kind), .method = r.method, .target = r.pattern, .symbol = r.name, .middlewares = try self.attributesOf(r), .protected = r.auth_required or r.permission_key != null });
+        for (app.rpc.entries.values()) |*e| try rows.append(self.a, .{ .kind = "rpc", .method = "RPC", .target = try std.fmt.allocPrint(self.a, "{s}()", .{e.name}), .symbol = e.name, .middlewares = try self.attributesOf(e), .protected = e.auth_required or e.permission_key != null });
+        return self.ok(.{ .global = global.items, .builtin = pages.builtin_middlewares, .routes = rows.items });
+    }
+
+    // --- Acting as an account --------------------------------------------------------------------------------------------
+
+    const Identity = struct { currentUser: Value, isImpersonating: bool, impersonatorId: ?[]const u8 };
+
+    fn person(self: Call, id: ?[]const u8) !Value {
+        const p = try self.s.people.find(self.a, id orelse return .null) orelse people_mod.Account{ .id = id.? };
+        return people_mod.toJson(self.a, p);
+    }
+
+    /// Who the request would be from if the developer acted as nobody.
+    fn ownId(self: Call) ?[]const u8 {
+        return if (self.req.acting_as) self.req.impersonated_by else self.req.user_id;
+    }
+
+    fn identity(self: Call) !Identity {
+        const acting = self.req.acting_as;
+        return .{ .currentUser = try self.person(self.req.user_id), .isImpersonating = acting, .impersonatorId = if (acting) self.ownId() else null };
+    }
+
+    fn impersonation(self: Call) anyerror!Response {
+        var accounts: std.ArrayList(Value) = .empty;
+        for (try self.s.people.accounts(self.a, 50)) |p| try accounts.append(self.a, try people_mod.toJson(self.a, p));
+        const now = try self.identity();
+        return self.ok(.{ .currentUser = now.currentUser, .isImpersonating = now.isImpersonating, .impersonatorId = now.impersonatorId, .accounts = accounts.items });
+    }
+
+    fn impersonate(self: Call, body: Fields) anyerror!Response {
+        const id = try body.id("id") orelse "";
+        const email = try body.text("email");
+        if (id.len == 0 and email.len == 0) return self.no(400, "Specify an account id or email to impersonate", .{});
+        if (self.s.secret.len == 0) return self.no(409, "This app has no key to sign with, so Studio can't act as an account of it", .{});
+        const found = try if (id.len > 0) self.s.people.find(self.a, id) else self.s.people.findByEmail(self.a, email);
+        // (an app that doesn't list its accounts knows what the id is)
+        const free = id.len > 0 and id.len <= 200 and !try self.s.people.known(self.a) and for (id) |c| {
+            if (std.ascii.isControl(c)) break false;
+        } else true;
+        const target = if (found) |p| p.id else if (free) id else return self.no(404, "There is no account \"{s}\"", .{if (id.len > 0) id else email});
+        const cookie = try people_mod.cookieFor(self.a, self.s.secret, target, self.s.app.currentEpochSec());
+        try self.req.setCookie(people_mod.cookie_name, cookie, .{ .max_age = people_mod.cookie_max_age, .secure = self.req.is_https, .same_site = "Strict" });
+        return self.ok(.{ .ok = true, .currentUser = try self.person(target), .isImpersonating = true, .impersonatorId = self.ownId() });
+    }
+
+    /// Ends acting as an account. Whoever does not act as one is signed out, as the button says.
+    fn stopImpersonating(self: Call) anyerror!Response {
+        const own = if (self.req.acting_as) self.ownId() else null;
+        if (!self.req.acting_as and self.req.user_id != null) auth_mod.logout(self.req) catch |err| if (err != error.NoUsers) return err;
+        if (self.req.cookie(people_mod.cookie_name) != null) try self.req.setCookie(people_mod.cookie_name, "", .{ .max_age = 0, .secure = self.req.is_https, .same_site = "Strict" });
+        return self.ok(.{ .ok = true, .currentUser = try self.person(own), .isImpersonating = false, .impersonatorId = @as(?[]const u8, null) });
+    }
+
+    // --- Database ---------------------------------------------------------------------------------------------------------
+
+    fn needDb(self: Call) !*db_mod.Connection {
+        return self.s.db orelse self.no(400, no_db, .{});
+    }
+
+    /// The app has one database, which is called `default`.
+    fn isDefault(self: Call, name: []const u8) !void {
+        if (name.len == 0 or std.mem.eql(u8, name, "default")) return;
+        return self.no(404, "No connection is called \"{s}\"", .{try texts.short(self.a, name, 100)});
+    }
+
+    /// A parameter of the address, exactly as it was sent. A list (`?id[]=...`) isn't "none".
+    fn asked(self: Call, name: []const u8) ![]const u8 {
+        for (self.req.query_pairs.items) |pair| {
+            if (pair[0].len > name.len and pair[0][name.len] == '[' and std.mem.startsWith(u8, pair[0], name)) return self.no(422, "\"{s}\" must be text", .{name});
+        }
+        return self.req.query(name) orelse "";
+    }
+
+    fn dbTables(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
+        const conn = self.s.db orelse return self.ok(.{ .connected = false, .tables = &[_]Value{} });
+        var tables: std.ArrayList(Value) = .empty;
+        for (try inspect.names(self.a, conn)) |name| {
+            const t = try inspect.table(self.a, conn, name);
+            var row: std.json.ObjectMap = .empty;
+            try row.put(self.a, "name", .{ .string = t.name });
+            try row.put(self.a, "rows", if (t.rows) |n| .{ .integer = n } else .null);
+            if (t.@"error") |why| try row.put(self.a, "error", .{ .string = try self.shown(why) });
+            try row.put(self.a, "columns", try self.valueOf(t.columns));
+            try tables.append(self.a, .{ .object = row });
+        }
+        return self.ok(.{ .connected = true, .driver = "sqlite", .tables = tables.items });
+    }
+
+    fn valueOf(self: Call, v: anytype) !Value {
+        return std.json.parseFromSliceLeaky(Value, self.a, try rpc.encodeValue(self.a, v), .{});
+    }
+
+    fn dbRows(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
+        const conn = try self.needDb();
+        const name = self.req.query("table") orelse "";
+        for (try inspect.names(self.a, conn)) |n| {
+            if (std.mem.eql(u8, n, name)) break;
+        } else return self.no(404, "Unknown table", .{});
+        const page = try self.numberParam("page", 1, 1_000_000_000);
+        const per = try self.numberParam("perPage", 25, 100);
+        const t = try inspect.table(self.a, conn, name);
+        if (t.@"error") |why| return self.no(500, "{s}", .{why});
+        const total: usize = @intCast(t.rows orelse 0);
+        const rows = switch (try inspect.page(self.a, conn, &t, (page - 1) * per, per)) {
+            .ok => |x| x.rows orelse &.{},
+            .refused, .failed, .broken => |why| return self.no(500, "{s}", .{why}),
+        };
+        const last = @max(1, (total + per - 1) / per);
+        return self.ok(.{ .items = rows, .total = total, .page = page, .perPage = per, .lastPage = last, .hasMore = page < last, .columns = t.columns });
+    }
+
+    /// (`0` and what isn't a number are the first page, as in lyn-php.)
+    fn numberParam(self: Call, name: []const u8, default: usize, most: usize) !usize {
+        const given = self.req.query(name) orelse return default;
+        return std.math.clamp(std.fmt.parseInt(usize, given, 10) catch 1, 1, most);
+    }
+
+    fn dbQuery(self: Call, body: Fields) anyerror!Response {
+        try self.isDefault(try body.raw("connection"));
+        const conn = try self.needDb();
+        const sql = try body.text("sql");
+        const writes = try body.flag("allowWrite");
+        if (sql.len == 0) return self.no(400, "SQL query is required", .{});
+        const done = switch (try inspect.run(self.a, conn, sql, .{ .read_only = !writes })) {
+            .ok => |x| x,
+            .refused => |why| return self.no(403, "Not run, because {s}. To run it anyway, enable \"Allow write queries\"", .{why}),
+            .failed => |why| return self.no(422, "{s}", .{why}),
+            .broken => |why| return self.no(500, "{s}", .{why}),
+        };
+        const ms = hundredths(@as(f64, @floatFromInt(done.duration_us)) / 1000);
+        if (done.rows) |rows| return self.ok(.{ .type = "select", .rows = rows, .count = rows.len, .durationMs = ms });
+        return self.ok(.{ .type = "statement", .affected = done.affected, .durationMs = ms });
+    }
+
+    const MigrationRow = struct { migration: []const u8, status: []const u8, batch: ?i64, ran_at: ?[]const u8 };
+
+    fn migrator(self: Call, conn: *db_mod.Connection) !struct { m: db_mod.Migrator, dir: []const u8 } {
+        const cfg = try self.kit.config();
+        const dir = try self.kit.path(cfg.migrations_dir);
+        var m = db_mod.Migrator.init(self.a, conn);
+        try m.addDir(self.kit.io, dir);
+        return .{ .m = m, .dir = dir };
+    }
+
+    fn states(self: Call, m: *db_mod.Migrator) ![]const MigrationRow {
+        var out: std.ArrayList(MigrationRow) = .empty;
+        for (try m.status()) |st| try out.append(self.a, .{ .migration = st.name, .status = if (st.batch != null) "ran" else "pending", .batch = st.batch, .ran_at = st.applied_at });
+        return out.items;
+    }
+
+    fn migrations(self: Call) anyerror!Response {
+        try self.isDefault(try self.asked("connection"));
+        const conn = self.s.db orelse return self.ok(.{ .connected = false, .migrations = &[_]Value{} });
+        var it = try self.migrator(conn);
+        return self.ok(.{ .connected = true, .directory = it.dir, .migrations = try self.states(&it.m) });
+    }
+
+    fn migrate(self: Call, up: bool, body: Fields) anyerror!Response {
+        try self.isDefault(try body.raw("connection"));
+        const conn = try self.needDb();
+        var it = try self.migrator(conn);
+        _ = (if (up) it.m.migrate() else it.m.rollback(1)) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const why = switch (err) {
+                error.MigrationMissing => "its file isn't there any more",
+                error.MigrationNotReversible => "it has no \"-- down\" part",
+                else => try self.a.dupe(u8, db_mod.explain(err)),
+            };
+            const which = it.m.failed orelse return self.no(500, "The migrations could not be run: {s}", .{why});
+            return self.no(500, "The migration {s} failed: {s}", .{ which, why });
+        };
+        const done = it.m.done.items;
+        const now = try self.states(&it.m);
+        if (up) return self.ok(.{ .ok = true, .applied = done, .migrations = now });
+        return self.ok(.{ .ok = true, .rolledBack = done, .migrations = now });
+    }
+
+    // --- Queue and cache ----------------------------------------------------------------------------------------------------
+
+    fn stats(self: Call) !Value {
+        const q = self.s.queue.?;
+        const n = try q.countsOf(null, self.s.app.currentEpochSec());
+        var o: std.json.ObjectMap = .empty;
+        for ([_][]const u8{ "pending", "delayed", "reserved", "failed" }, [_]usize{ n.pending, n.delayed, n.running, n.failed }) |k, v| try o.put(self.a, k, .{ .integer = @intCast(v) });
+        var by: std.json.ObjectMap = .empty;
+        for (try q.queueCounts(self.a)) |c| try by.put(self.a, c.name, .{ .integer = @intCast(c.jobs) });
+        try o.put(self.a, "queues", .{ .object = by });
+        return .{ .object = o };
+    }
+
+    /// The JSON of a job, or its text when it is none that can be sent on. (100: it stands inside of the answer.)
+    fn parsed(self: Call, text: ?[]const u8) !Value {
+        const t = text orelse return .null;
+        if (!try rpc.isSendable(self.a, t, 100)) return .{ .string = t };
+        return inspect.exact(self.a, std.json.parseFromSliceLeaky(Value, self.a, t, .{}) catch return .{ .string = t });
+    }
+
+    fn jobs(self: Call) anyerror!Response {
+        const none = &[_]Value{};
+        const q = self.s.queue orelse return self.ok(.{ .connected = self.s.db != null, .initialized = false, .stats = @as(Value, .null), .jobs = none, .failed = none, .progress = none });
+        const Job = struct { id: u64, queue: []const u8, name: []const u8, payload: Value, attempts: u32, maxAttempts: u32, priority: i32, availableAt: i64, reservedAt: ?i64, reservedBy: ?[]const u8, uniqueKey: ?[]const u8, lastError: ?[]const u8, createdAt: i64 };
+        const Failed = struct { id: u64, queue: []const u8, name: []const u8, payload: []const u8, attempts: u32, exception_class: []const u8, error_message: []const u8, trace: ?[]const u8 = null, failed_at: i64 };
+        const Progress = struct { jobId: u64, queue: []const u8, name: []const u8, status: []const u8, progress: u8, message: []const u8, result: Value, @"error": ?[]const u8, updatedAt: i64 };
+        var waiting: std.ArrayList(Job) = .empty;
+        var failed: std.ArrayList(Failed) = .empty;
+        var progress: std.ArrayList(Progress) = .empty;
+        for (try q.listJobs(self.a, .waiting, 50)) |j| try waiting.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = try self.parsed(j.payload_json), .attempts = j.attempts, .maxAttempts = j.max_attempts, .priority = j.priority, .availableAt = j.available_at, .reservedAt = j.reserved_at, .reservedBy = j.reserved_by, .uniqueKey = j.unique_key, .lastError = try self.ofJob(j.last_error), .createdAt = j.created_at });
+        for (try q.listJobs(self.a, .failed, 50)) |j| try failed.append(self.a, .{ .id = j.id, .queue = j.queue, .name = j.name, .payload = j.payload_json, .attempts = j.attempts, .exception_class = "error", .error_message = try self.ofJob(j.last_error) orelse "", .failed_at = j.updated_at });
+        for (try q.listJobs(self.a, .progress, 25)) |j| try progress.append(self.a, .{ .jobId = j.id, .queue = j.queue, .name = j.name, .status = @tagName(j.status), .progress = j.percent, .message = try self.ofJob(j.message) orelse "", .result = try self.parsed(j.result_json), .@"error" = try self.ofJob(j.last_error), .updatedAt = j.updated_at });
+        return self.ok(.{ .connected = true, .initialized = true, .stats = try self.stats(), .jobs = waiting.items, .failed = failed.items, .progress = progress.items });
+    }
+
+    fn queueDo(self: Call, what: []const u8, body: Fields) anyerror!Response {
+        const q = self.s.queue orelse return self.no(400, no_db, .{});
+        const now = self.s.app.currentEpochSec();
+        if (std.mem.eql(u8, what, "work")) {
+            const most = try body.number("maxJobs", 25, 1, 100);
+            const wanted = try body.text("queue");
+            var names: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.tokenizeAny(u8, wanted, ", ");
+            while (it.next()) |n| try names.append(self.a, n);
+            if (names.items.len == 0) for (try q.queueCounts(self.a)) |c| try names.append(self.a, c.name);
+            var done: i64 = 0;
+            for (names.items) |n| while (done < most and try q.workNext(n, now)) {
+                done += 1;
+            };
+            return self.ok(.{ .ok = true, .processed = done, .stats = try self.stats() });
+        }
+        const id = try body.id("id");
+        const all = try body.flag("all");
+        if (!all and id == null) return self.no(400, "Specify a failed job id or all=true", .{});
+        const row: ?u64 = if (all) null else if (fields_mod.rowId(id.?)) |n| @intCast(n) else return self.no(404, "There is no failed job {s}", .{id.?});
+        const retry = std.mem.eql(u8, what, "retry");
+        const n = if (retry) try q.runAgain(row, now) else try q.forgetFailed(row);
+        if (row != null and n == 0) return self.no(404, "There is no failed job {s}", .{id.?});
+        if (!retry) return self.ok(.{ .ok = true, .removed = n, .stats = try self.stats() });
+        if (all) return self.ok(.{ .ok = true, .retried = n, .stats = try self.stats() });
+        return self.ok(.{ .ok = true, .retried = n, .jobId = body.sent("id"), .stats = try self.stats() });
+    }
+
+    /// The keys of the cache, not the values: those may be what one visitor saw.
+    fn cached(self: Call) anyerror!Response {
+        const Row = struct { key: []const u8, bytes: usize, expiresAt: ?i64 };
+        var rows: std.ArrayList(Row) = .empty;
+        var why: ?[]const u8 = null;
+        var listed = true;
+        if (self.s.cache) |c| if (c.items(self.a, 200)) |items| {
+            listed = items != null;
+            if (items) |all| for (all) |i| try rows.append(self.a, .{ .key = i.key, .bytes = i.bytes, .expiresAt = i.expires_at });
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+            why = if (err == error.NoDatabase) "CACHE_STORE is database, and the app has none" else try self.shown(db_mod.explain(err));
+        };
+        return self.ok(.{ .store = if (self.s.cache) |c| c.storeName() else "None", .listed = listed, .entries = rows.items, .now = self.s.app.currentEpochSec(), .@"error" = why });
+    }
+
+    fn profiled(self: Call) anyerror!Response {
+        return Response.jsonRaw(self.req.allocator, 200, try self.s.profiler.toJson(self.a));
+    }
+
+    // --- Activity -----------------------------------------------------------------------------------------------------------
+
+    /// The channels that pages can follow, and the last event of each. What the app sends is for people, so only Studio's
+    /// page gets it.
+    fn live(self: Call) anyerror!Response {
+        try self.isStudios();
+        const Channel = struct { name: []const u8, pattern: bool, subscribers: ?usize = null };
+        const Event = struct { id: u64, channel: []const u8, event: ?[]const u8 = null, payload: []const u8, createdAt: ?i64 };
+        var channels: std.ArrayList(Channel) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var events: std.ArrayList(Event) = .empty;
+        var why: ?[]const u8 = null;
+        const hub = self.s.live;
+        const shared = if (hub) |h| h.shared != null else false;
+        if (hub) |h| {
+            for (h.rules.items) |rule| if (!(try seen.getOrPut(self.a, rule.pattern)).found_existing) {
+                try channels.append(self.a, .{ .name = rule.pattern, .pattern = live_mod.isPattern(rule.pattern) });
+            };
+            if (self.recent(h)) |all| {
+                for (all[0]) |e| try events.append(self.a, .{ .id = e.seq, .channel = e.channel, .payload = e.payload, .createdAt = e.at });
+                for (all[1]) |e| if (!(try seen.getOrPut(self.a, e.channel)).found_existing) try channels.append(self.a, .{ .name = e.channel, .pattern = false });
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+                why = try self.shown(db_mod.explain(err));
+            }
+        }
+        return self.ok(.{
+            .transport = @as([]const u8, if (shared) "database" else "memory"),
+            .scope = @as([]const u8, if (shared) "shared" else "process"),
+            .history = "latest",
+            .payloads = true,
+            .@"error" = why,
+            .channels = channels.items[0..@min(channels.items.len, most_channels)],
+            .events = @as(?[]const Event, if (why == null) events.items else null),
+        });
+    }
+
+    /// The events to show, and those with the names of the channels.
+    fn recent(self: Call, hub: *live_mod.LiveHub) ![2][]const live_mod.LiveHub.Kept {
+        const first = try hub.newest(self.a, most_events, most_shown);
+        return .{ first, if (first.len < most_events) first else try hub.newest(self.a, most_looked_at, 0) };
+    }
+
+    /// Sends an event as the app does: `hub.notify`.
+    fn sendEvent(self: Call, body: Fields) anyerror!Response {
+        const channel = try body.text("channel");
+        const text = try body.raw("payload");
+        if (channel.len == 0) return self.no(400, "A channel is required", .{});
+        if (live_mod.isPattern(channel)) return self.no(422, "\"{s}\" stands for many channels: write the name of one", .{try texts.short(self.a, channel, 100)});
+        if (std.mem.indexOfScalar(u8, channel, 0) != null) return self.no(422, "A channel's name has no NUL in it", .{});
+        if (text.len > most_sent) return self.no(422, "\"payload\" is longer than 64 KiB", .{});
+        const payload = if (std.mem.trim(u8, text, " \t\r\n").len == 0) "null" else text;
+        if (!try live_mod.isPayload(self.a, payload)) return self.no(422, "\"payload\" isn't valid JSON", .{});
+        const hub = self.s.live orelse return self.no(409, "This app has no live channels", .{});
+        try hub.notify(channel, payload);
+        return self.ok(.{ .ok = true, .registered = hub.isRegistered(channel) });
+    }
+
+    /// Where a task is among the app's, and its name: another task that takes its place isn't found by it.
+    fn taskId(self: Call, i: usize, t: *const schedule_mod.ScheduledTask) ![]const u8 {
+        return std.fmt.allocPrint(self.a, "{d}:{s}", .{ i, try texts.utf8(self.a, t.name) });
+    }
+
+    fn schedules(self: Call) anyerror!Response {
+        const Row = struct { id: []const u8, name: []const u8, description: ?[]const u8, expression: []const u8, timezone: []const u8 = "UTC", problem: ?[]const u8, nextRun: ?i64, running: bool, lastRun: ?activity_mod.Last };
+        var rows: std.ArrayList(Row) = .empty;
+        const store = self.s.activity;
+        if (self.s.scheduler) |s| {
+            const known: std.StringArrayHashMapUnmanaged(activity_mod.Known) = if (store) |x| try x.runs(self.a) else .empty;
+            const now = self.s.app.currentEpochSec();
+            for (s.tasks.items, try s.keys(self.a), 0..) |t, *key, i| {
+                const cron: schedule_mod.CronExpression = .{ .expr = t.cron };
+                const of = known.get(key) orelse activity_mod.Known{};
+                const here = try s.stateOf(self.a, t);
+                var last = of.last orelse here.last;
+                if (last) |*x| x.@"error" = try self.shownIf(x.@"error");
+                try rows.append(self.a, .{
+                    .id = try self.taskId(i, t),
+                    .name = t.name,
+                    .description = if (t.description.len > 0) t.description else null,
+                    .expression = t.cron,
+                    .problem = if (cron.valid()) null else try self.shown(try std.fmt.allocPrint(self.a, "\"{s}\" is no cron expression (minute hour day month weekday)", .{t.cron})),
+                    .nextRun = cron.next(now),
+                    .running = of.running or here.running or self.s.tasks.isGoing(t),
+                    .lastRun = last,
+                });
+            }
+        }
+        return self.ok(.{ .scope = @as([]const u8, if (store != null) "shared" else "process"), .tasks = rows.items });
+    }
+
+    /// Runs one task now, as the scheduler's command would.
+    fn runTask(self: Call, body: Fields) anyerror!Response {
+        const id = try body.id("id") orelse return self.no(400, "An id is required", .{});
+        const s = self.s.scheduler orelse return self.no(404, "No task has this id", .{});
+        const t = for (s.tasks.items, 0..) |t, i| {
+            if (std.mem.eql(u8, try self.taskId(i, t), id)) break t;
+        } else return self.no(404, "No task has this id", .{});
+        var answer_ = try self.s.tasks.now(self.a, self.kit.io, s, t);
+        answer_.@"error" = try self.shownIf(answer_.@"error");
+        return self.ok(answer_);
+    }
+
+    fn mails(self: Call) anyerror!Response {
+        try self.isStudios();
+        const store = self.s.activity orelse return self.ok(.{ .scope = "process", .messages = &[_]activity_mod.Summary{} });
+        return self.ok(.{ .scope = "shared", .messages = try store.mails(self.a) });
+    }
+
+    fn mail(self: Call) anyerror!Response {
+        try self.isStudios();
+        const id = try self.asked("id");
+        if (id.len == 0) return self.no(400, "An id is required", .{});
+        const m = (if (self.s.activity) |store| try store.mail(self.a, id) else null) orelse return self.no(404, "This mail is no longer kept", .{});
+        var out: std.json.ObjectMap = .empty;
+        try out.put(self.a, "id", .{ .string = id });
+        const all = try self.valueOf(m);
+        for (all.object.keys(), all.object.values()) |k, v| try out.put(self.a, k, v);
+        return self.ok(Value{ .object = out });
+    }
+
+    // --- UI kit -------------------------------------------------------------------------------------------------------------
+
+    fn installed(self: Call, path: []const u8) !Response {
+        return self.ok(.{ .ok = true, .path = path, .namespace = "" });
+    }
+
+    /// The project's source files, by their paths in the project.
+    fn sources(self: Call, cfg: *const project.ProjectConfig) ![]const []const u8 {
+        const scan = try project.ProjectScan.scan(self.a, self.kit.io, self.s.project_dir);
+        var out: std.ArrayList([]const u8) = .empty;
+        for (scan.rels.items) |rel| try out.append(self.a, if (std.mem.eql(u8, cfg.sources_dir, ".")) rel else try std.fmt.allocPrint(self.a, "{s}/{s}", .{ cfg.sources_dir, rel }));
+        return out.items;
+    }
+
+    fn uiCatalog(self: Call) anyerror!Response {
+        const cfg = try self.kit.config();
+        const Row = struct { name: []const u8, version: []const u8, category: []const u8, description: []const u8, tags: []const []const u8, installed: bool };
+        var rows: std.ArrayList(Row) = .empty;
+        for (uikit.BUILTINS) |b| try rows.append(self.a, .{ .name = b.name, .version = b.version, .category = b.category, .description = b.summary, .tags = b.tags, .installed = try self.kit.isInstalled(&cfg, b.name) });
+        var tables: std.ArrayList([]const u8) = .empty;
+        // (only offered for a page of rows: components can be added while the database is away)
+        const names: []const []const u8 = if (self.s.db) |c| inspect.names(self.a, c) catch |err| (if (err == error.OutOfMemory) return err else &.{}) else &.{};
+        for (names) |n| if (!std.mem.startsWith(u8, n, "_lyn_")) try tables.append(self.a, n);
+        // (a component is found by its name, wherever its file is: there is no namespace)
+        return self.ok(.{ .catalog = rows.items, .componentsDir = cfg.components_dir, .componentsNamespace = "", .tables = tables.items, .files = try self.sources(&cfg) });
+    }
+
+    fn param(self: Call, name: []const u8, default: []const u8) []const u8 {
+        const v = std.mem.trim(u8, self.req.query(name) orelse "", " \t\r\n");
+        return if (v.len > 0) v else default;
+    }
+
+    fn uiRemote(self: Call) anyerror!Response {
+        try self.isStudios();
+        const list = try self.s.remote.list(self.kit, self.param("repo", pages.default_repo), self.param("branch", remote_mod.default_branch), std.mem.eql(u8, self.param("refresh", ""), "1"));
+        const cfg = try self.kit.config();
+        return self.ok(.{ .repo = list.repo, .branch = list.branch, .commit = list.commit, .source = list.source, .empty = list.empty, .cached = list.cached, .categories = list.categories, .tags = list.tags, .items = list.items, .componentsDir = cfg.components_dir, .componentsNamespace = "" });
+    }
+
+    fn uiRemotePreview(self: Call) anyerror!Response {
+        try self.isStudios();
+        const file = self.param("file", "");
+        if (file.len == 0) return self.no(400, "File parameter is required", .{});
+        return self.ok(try self.s.remote.preview(self.kit, file, self.param("repo", pages.default_repo), self.param("branch", remote_mod.default_branch)));
+    }
+
+    fn uiRemoteDemo(self: Call) anyerror!Response {
+        var framed = false;
+        for (self.req.headers.items) |h| if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site")) {
+            framed = std.ascii.eqlIgnoreCase(std.mem.trim(u8, h.value, " \t"), "same-origin");
+            if (!framed) break;
+        };
+        if (!framed) return self.no(403, "Lyn Studio only shows this page inside Studio itself (it needs a browser that sends Sec-Fetch-Site: same-origin).", .{});
+        const file, const example_file = .{ self.param("file", ""), self.param("demo", "") };
+        if (file.len == 0 or example_file.len == 0) return self.no(400, "Both file and demo parameters are required", .{});
+        const repo = self.param("repo", pages.default_repo);
+        // (the branch may move between the two: both are of one commit)
+        const component = try self.s.remote.preview(self.kit, file, repo, self.param("branch", remote_mod.default_branch));
+        const example = try self.s.remote.preview(self.kit, example_file, repo, component.commit);
+        const title = try std.fmt.allocPrint(self.a, "{s} Demo", .{std.fs.path.stem(component.file)});
+        return Response.html(self.req.allocator, 200, try demo.page(self.kit, self.s.lynz, self.s.environ, component.source, example.source, title));
+    }
+
+    fn uiRemoteInstall(self: Call, body: Fields) anyerror!Response {
+        const file = try body.text("file");
+        const force = try body.flag("force");
+        const commit = try body.text("commit");
+        const repo = try body.textOr("repo", pages.default_repo);
+        const branch = try body.textOr("branch", remote_mod.default_branch);
+        if (file.len == 0) return self.no(400, "Component file is required", .{});
+        // Install the commit that was looked at, not whatever the branch is at by now
+        if (commit.len > 0 and !remote_mod.isCommit(commit)) return self.no(422, "\"commit\" must be the 40 or 64 hexadecimal digits of a commit", .{});
+        const done = try self.s.remote.install(self.kit, .{ .file = file, .repo = repo, .branch = branch, .commit = if (commit.len > 0) commit else null, .force = force });
+        return self.ok(.{ .ok = true, .path = done.path, .namespace = "", .commit = done.commit, .sha256 = done.sha256 });
+    }
+
+    fn uiCrud(self: Call, body: Fields) anyerror!Response {
+        const model = try body.text("model");
+        const given = try body.text("fields");
+        const options: crud.Options = .{ .force = try body.flag("force"), .auth = try body.flag("auth"), .virtual_list = try body.flag("virtual"), .conn = self.s.db };
+        if (model.len == 0) return self.no(400, "Model or table name is required", .{});
+        var words: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeAny(u8, given, ", \t\r\n");
+        while (it.next()) |w| try words.append(self.a, w);
+        const made = try crud.generate(self.kit, model, words.items, options);
+        return self.ok(.{ .ok = true, .path = made.page, .component = made.component, .table = made.table, .route = made.route, .mode = if (options.virtual_list) "VirtualList" else "Table" });
+    }
+
+    fn uiExport(self: Call, body: Fields) anyerror!Response {
+        const file = std.mem.trimStart(u8, try body.text("file"), "/\\");
+        const about: uikit.About = .{ .name = try body.text("name"), .version = try body.text("version"), .author = try body.text("author"), .description = try body.text("description") };
+        if (file.len == 0 or std.mem.indexOf(u8, file, "..") != null) return self.no(400, "Valid project .lynz or .lzig file is required", .{});
+        const cfg = try self.kit.config();
+        const known = for (try self.sources(&cfg)) |f| {
+            if (std.mem.eql(u8, f, file)) break true;
+        } else false;
+        if (!known or !security.pathWithinRoot(self.kit.io, self.a, self.s.project_dir, try self.kit.path(file))) return self.no(404, "Only .lynz and .lzig files inside the project's sources can be exported", .{});
+        return self.ok(.{ .ok = true, .bundle = try self.kit.exportOf(file, about) });
+    }
+
+    /// What the compiler says of the project's files as they are now, and which files it looked at.
+    /// A file as every list shows it: in the project's folder, however that one was given.
+    fn inProject(self: Call, path: []const u8) []const u8 {
+        const rest = if (std.mem.startsWith(u8, path, self.s.project_dir)) path[self.s.project_dir.len..] else path;
+        return std.mem.trimStart(u8, rest, "/\\");
+    }
+
+    fn diagnostics(self: Call) anyerror!Response {
+        const Row = struct { message: []const u8, file: []const u8, line: usize, column: usize, severity: []const u8 = "error" };
+        const Checked = struct { file: []const u8, errors: usize = 0, warnings: usize = 0 };
+        const scan = try project.ProjectScan.scan(self.a, self.kit.io, self.s.project_dir);
+        var rows: std.ArrayList(Row) = .empty;
+        for (scan.config.problems.items) |p| try rows.append(self.a, .{ .message = p.message, .file = "lyn.json", .line = 1, .column = 1 });
+        for (scan.diagnostics.items) |d| try rows.append(self.a, .{ .message = d.message, .file = self.inProject(d.file), .line = d.line, .column = d.col, .severity = if (d.severity == .err) "error" else "warning" });
+        var checked: std.StringArrayHashMapUnmanaged(Checked) = .empty;
+        for (scan.files.items) |*f| try checked.put(self.a, self.inProject(f.source_path), .{ .file = self.inProject(f.source_path) });
+        for (rows.items) |r| if (r.file.len > 0) {
+            // (also one that is no component: lyn.json)
+            const of = try checked.getOrPutValue(self.a, r.file, .{ .file = r.file });
+            if (std.mem.eql(u8, r.severity, "error")) of.value_ptr.errors += 1 else of.value_ptr.warnings += 1;
+        };
+        std.mem.sort(Checked, checked.values(), {}, struct {
+            fn before(_: void, x: Checked, y: Checked) bool {
+                if (x.errors != y.errors) return x.errors > y.errors;
+                if (x.warnings != y.warnings) return x.warnings > y.warnings;
+                return std.mem.lessThan(u8, x.file, y.file);
+            }
+        }.before);
+        return self.ok(.{ .files = scan.files.items.len, .checked = checked.values(), .problems = rows.items });
+    }
+};
+
+/// Where `lynz serve` notes how long the last build took, in the cache folder.
+pub const compile_file = "studio-compile.json";
+
+pub const LastCompile = struct { durationMs: f64, compiledFiles: usize, totalFiles: usize, time: []const u8, timestamp: f64 };
+
+fn hundredths(n: f64) f64 {
+    return @round(n * 100) / 100;
+}
+
+fn msSince(start_us: u64) f64 {
+    return hundredths(@as(f64, @floatFromInt(trace.microseconds() -| start_us)) / 1000);
+}
+
+/// Lines `from` (counted from 1) up to the one before `until`.
+fn linesOf(source: []const u8, from: usize, until: usize) []const u8 {
+    var line: usize = 1;
+    var start: usize = source.len;
+    for (source, 0..) |c, i| {
+        if (line == from and start == source.len) start = i;
+        if (line == until) return source[start..i];
+        if (c == '\n') line += 1;
+    }
+    return source[start..];
+}
+
+fn hasWord(text: []const u8, word: []const u8) bool {
+    const inWord = struct {
+        fn f(c: u8) bool {
+            return std.ascii.isAlphanumeric(c) or c == '_';
+        }
+    }.f;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, word)) |at| : (from = at + 1) {
+        const end = at + word.len;
+        if ((at == 0 or !inWord(text[at - 1])) and (end == text.len or !inWord(text[end]))) return true;
     }
     return false;
-}
-
-fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
-    if (haystack.len < prefix.len) return false;
-    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
 }
 
 fn escapeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -1039,13 +1033,13 @@ fn escapeAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 
 /// Renders a developer-friendly `.lynz`-mapped HTML error page in debug/dev mode.
 pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name_raw: []const u8, file_raw: []const u8, line: usize, message_raw: []const u8) ![]u8 {
-    // Error text can contain source snippets or request data: always HTML-escaped
-    const err_name = try escapeAlloc(allocator, err_name_raw);
-    defer allocator.free(err_name);
-    const file = try escapeAlloc(allocator, file_raw);
-    defer allocator.free(file);
-    const message = try escapeAlloc(allocator, message_raw);
-    defer allocator.free(message);
+    // Error text can contain source snippets, request data or a password: always escaped, and never with the password
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const err_name = try escapeAlloc(a, err_name_raw);
+    const file = try escapeAlloc(a, file_raw);
+    const message = try escapeAlloc(a, try mask.secrets(a, .ofApp(), message_raw));
     return std.fmt.allocPrint(
         allocator,
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Lyn-Zig Error: {s}</title>" ++
@@ -1057,365 +1051,7 @@ pub fn renderDevErrorPage(allocator: std.mem.Allocator, err_name_raw: []const u8
     );
 }
 
-test "Lyn Studio loopback guard, masked env overview, profiler, and Lyn PHP parity UI" {
-    const allocator = std.testing.allocator;
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var env = env_mod.Env.init(allocator);
-    defer env.deinit();
-    try env.set("API_SECRET", "topsecret");
-    try env.set("APP_NAME", "SprintFlow");
-
-    var studio = Studio.init(allocator, &app, &prof);
-    defer studio.deinit();
-    studio.env = &env;
-
-    var remote_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer remote_req.deinit();
-    remote_req.remote_ip = "203.0.113.5";
-    var remote_res = try Studio.handleHttp(&studio, &remote_req);
-    defer remote_res.deinit();
-    try std.testing.expectEqual(@as(u16, 403), remote_res.status);
-
-    var local_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer local_req.deinit();
-    local_req.remote_ip = "127.0.0.1";
-    var local_res = try Studio.handleHttp(&studio, &local_req);
-    defer local_res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), local_res.status);
-    try std.testing.expect(std.mem.indexOf(u8, local_res.body, "topsecret") == null);
-    try std.testing.expect(std.mem.indexOf(u8, local_res.body, "SprintFlow") != null);
-    try std.testing.expect(std.mem.indexOf(u8, local_res.body, "\"pagesCount\"") != null);
-
-    var html_req = try Request.init(allocator, "GET", "/_lyn/studio");
-    defer html_req.deinit();
-    html_req.remote_ip = "127.0.0.1";
-    var html_res = try Studio.handleHttp(&studio, &html_req);
-    defer html_res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), html_res.status);
-    try std.testing.expect(std.mem.indexOf(u8, html_res.body, "lyn_studio_theme") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html_res.body, "Routes &amp; RPC") != null);
-
-    // Verify /api/services returns an array (for .length badge) and /api/db/rows returns items[]
-    studio.services = &.{"analytics"};
-    var svc_req = try Request.init(allocator, "GET", "/_lyn/studio/api/services");
-    defer svc_req.deinit();
-    svc_req.remote_ip = "127.0.0.1";
-    var svc_res = try Studio.handleHttp(&studio, &svc_req);
-    defer svc_res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), svc_res.status);
-    try std.testing.expect(std.mem.indexOf(u8, svc_res.body, "\"services\":[{\"name\":\"analytics\"") != null);
-}
-
-test "Studio's .env view hides the middle of a secret; the full value only through a POST from Studio's page" {
-    const allocator = std.testing.allocator;
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var env = env_mod.Env.init(allocator);
-    defer env.deinit();
-    const secret = "sk_live_0123456789abcdef3f9a";
-    try env.set("APP_KEY", secret);
-    try env.set("APP_NAME", "Notes");
-    var stu = Studio.init(allocator, &app, &prof);
-    defer stu.deinit();
-    stu.env = &env;
-
-    var ov_req = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer ov_req.deinit();
-    ov_req.remote_ip = "127.0.0.1";
-    var ov = try Studio.handleHttp(&stu, &ov_req);
-    defer ov.deinit();
-    try std.testing.expectEqual(@as(u16, 200), ov.status);
-    try std.testing.expect(std.mem.indexOf(u8, ov.body, secret) == null);
-    try std.testing.expect(std.mem.indexOf(u8, ov.body, "{\"key\":\"APP_KEY\",\"value\":\"sk_l••••••••3f9a\",\"masked\":true}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ov.body, "{\"key\":\"APP_NAME\",\"value\":\"Notes\",\"masked\":false}") != null);
-
-    const T = struct {
-        fn reveal(st: *Studio, method: []const u8, key: []const u8, header: bool, site: ?[]const u8, want: []const u8) !u16 {
-            var req = try Request.init(std.testing.allocator, method, "/_lyn/studio/api/env/reveal");
-            defer req.deinit();
-            req.remote_ip = "127.0.0.1";
-            try req.addHeader("Host", "localhost:8080");
-            try req.addHeader("Content-Type", "application/json");
-            if (header) try req.addHeader("X-Lyn-Studio", "1");
-            if (site) |v| try req.addHeader("Sec-Fetch-Site", v);
-            const body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{ .key = key }, .{});
-            defer std.testing.allocator.free(body);
-            req.body = body;
-            var res = try Studio.handleHttp(st, &req);
-            defer res.deinit();
-            if (std.mem.indexOf(u8, res.body, want) == null) {
-                std.debug.print("no {s} in {s}\n", .{ want, res.body });
-                return error.TestUnexpectedResult;
-            }
-            return res.status;
-        }
-    };
-    try std.testing.expectEqual(@as(u16, 200), try T.reveal(&stu, "POST", "APP_KEY", true, null, "{\"key\":\"APP_KEY\",\"value\":\"" ++ secret ++ "\"}"));
-    try std.testing.expectEqual(@as(u16, 405), try T.reveal(&stu, "GET", "APP_KEY", true, null, "error"));
-    try std.testing.expectEqual(@as(u16, 403), try T.reveal(&stu, "POST", "APP_KEY", false, null, "error"));
-    try std.testing.expectEqual(@as(u16, 403), try T.reveal(&stu, "POST", "APP_KEY", true, "cross-site", "error"));
-    // Only values loaded from .env, not the process environment
-    try std.testing.expectEqual(@as(u16, 404), try T.reveal(&stu, "POST", "PATH", true, null, "Unknown"));
-    try std.testing.expectEqual(@as(u16, 404), try T.reveal(&stu, "POST", "", true, null, "Unknown"));
-}
-
-test "Studio refuses DNS rebinding, proxied requests and production; dev error page escapes (H-01/H-02)" {
-    const allocator = std.testing.allocator;
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var studio = Studio.init(allocator, &app, &prof);
-    defer studio.deinit();
-
-    var rebind = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer rebind.deinit();
-    rebind.remote_ip = "127.0.0.1";
-    try rebind.addHeader("Host", "evil.example:18731");
-    var r1 = try Studio.handleHttp(&studio, &rebind);
-    defer r1.deinit();
-    try std.testing.expectEqual(@as(u16, 403), r1.status);
-
-    var proxied = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer proxied.deinit();
-    proxied.remote_ip = "127.0.0.1";
-    try proxied.addHeader("Host", "localhost:8080");
-    try proxied.addHeader("X-Forwarded-For", "203.0.113.5");
-    var r2 = try Studio.handleHttp(&studio, &proxied);
-    defer r2.deinit();
-    try std.testing.expectEqual(@as(u16, 403), r2.status);
-
-    var ok = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer ok.deinit();
-    ok.remote_ip = "127.0.0.1";
-    try ok.addHeader("Host", "localhost:8080");
-    var r3 = try Studio.handleHttp(&studio, &ok);
-    defer r3.deinit();
-    try std.testing.expectEqual(@as(u16, 200), r3.status);
-
-    app.production = true;
-    var prod = try Request.init(allocator, "GET", "/_lyn/studio/api/overview");
-    defer prod.deinit();
-    prod.remote_ip = "127.0.0.1";
-    var r4 = try app.handle(&prod);
-    defer r4.deinit();
-    try std.testing.expect(r4.status == 404 or r4.status == 403);
-    app.production = false;
-
-    const page = try renderDevErrorPage(allocator, "ParseError", "ui/<x>.lynz", 3, "<script>alert(1)</script>");
-    defer allocator.free(page);
-    try std.testing.expect(std.mem.indexOf(u8, page, "<script>alert") == null);
-}
-
-test "a trusted proxy's word doesn't make a visitor the developer (H-01)" {
-    const allocator = std.testing.allocator;
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var studio = Studio.init(allocator, &app, &prof);
-    defer studio.deinit();
-    app.mountStudio(Studio.handleHttp, &studio);
-    // Whoever is in the trusted range can write the header
-    for ([_]struct { []const u8, []const u8, []const u8, u16 }{
-        .{ "192.168.", "192.168.1.20", "127.0.0.1", 403 },
-        .{ "127.0.0.1", "127.0.0.1", "203.0.113.9", 403 },
-        .{ "127.0.0.1", "127.0.0.1", "127.0.0.1", 200 },
-    }) |case| {
-        app.trusted_proxies = &.{case[0]};
-        var req = try Request.init(allocator, "GET", "/_lyn/studio");
-        defer req.deinit();
-        req.remote_ip = case[1];
-        try req.addHeader("Host", "localhost:8080");
-        try req.addHeader("X-Forwarded-For", case[2]);
-        var res = try app.handle(&req);
-        defer res.deinit();
-        try std.testing.expectEqual(case[3], res.status);
-    }
-}
-
-test "studio changes things only on POST, and keeps an edited component (H-43)" {
-    const allocator = std.testing.allocator;
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var stu = Studio.init(allocator, &app, &prof);
-    defer stu.deinit();
-    stu.io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    stu.project_dir = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer allocator.free(stu.project_dir);
-
-    const call = struct {
-        fn run(st: *Studio, method: []const u8, path: []const u8, body: []const u8) !u16 {
-            var req = try Request.init(std.testing.allocator, method, path);
-            defer req.deinit();
-            req.remote_ip = "127.0.0.1";
-            try req.addHeader("Host", "localhost:8080");
-            if (body.len > 0) try req.addHeader("X-Lyn-Studio", "1");
-            req.body = body;
-            var res = try Studio.handleHttp(st, &req);
-            defer res.deinit();
-            return res.status;
-        }
-    }.run;
-    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/profiler/clear", ""));
-    try std.testing.expectEqual(@as(u16, 405), try call(&stu, "GET", "/_lyn/studio/api/impersonation/stop", ""));
-    const add = "/_lyn/studio/api/ui/add";
-    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
-    try std.testing.expectEqual(@as(u16, 409), try call(&stu, "POST", add, "{\"name\":\"Modal\"}"));
-    try std.testing.expectEqual(@as(u16, 200), try call(&stu, "POST", add, "{\"name\":\"Modal\",\"force\":true}"));
-}
-
-test "Studio's read-only SQL can't change the database or its settings" {
-    if (comptime !db_mod.sqlite_enabled) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    var conn = try db_mod.Connection.openSqlite(allocator, ":memory:", false);
-    defer conn.deinit();
-    try conn.exec("CREATE TABLE t (n INTEGER)");
-    var app = App.init(allocator);
-    defer app.deinit();
-    var prof = Profiler.init(allocator);
-    defer prof.deinit();
-    var stu = Studio.init(allocator, &app, &prof);
-    defer stu.deinit();
-    stu.db = &conn;
-
-    const Case = struct { []const u8, u16 };
-    for ([_]Case{
-        .{ "SELECT COUNT(*) AS n FROM t; DROP TABLE t", 200 }, // only the first statement runs
-        .{ "EXPLAIN QUERY PLAN SELECT * FROM t", 200 },
-        .{ "EXPLAIN DELETE FROM t", 200 }, // shown, not run
-        .{ "pragma table_info(t);", 200 },
-        .{ "PRAGMA user_version", 200 },
-        .{ "PRAGMA user_version = 7", 403 },
-        .{ "PRAGMA user_version(7)", 403 },
-        .{ "PRAGMA main.user_version = 7", 403 },
-        .{ "PRAGMA/**/foreign_keys=OFF", 403 },
-        .{ "PRAGMA foreign_keys -- \n = OFF", 403 },
-        .{ "EXPLAIN PRAGMA foreign_keys = OFF", 403 },
-        .{ "EXPLAIN /* */ pragma foreign_keys = OFF", 403 },
-        .{ "PRAGMA writable_schema = 1", 403 },
-        .{ "PRAGMA wal_checkpoint", 403 },
-        .{ "WITH x AS (SELECT 1) DELETE FROM t", 403 },
-        .{ "/* SELECT */ DROP TABLE t", 403 },
-        .{ "ATTACH 'x.db' AS x", 403 },
-    }) |case| {
-        var req = try Request.init(allocator, "POST", "/_lyn/studio/api/db/query");
-        defer req.deinit();
-        req.remote_ip = "127.0.0.1";
-        try req.addHeader("Host", "localhost:8080");
-        try req.addHeader("X-Lyn-Studio", "1");
-        const body = try std.json.Stringify.valueAlloc(allocator, .{ .sql = case[0] }, .{});
-        defer allocator.free(body);
-        req.body = body;
-        var res = try Studio.handleHttp(&stu, &req);
-        defer res.deinit();
-        errdefer std.debug.print("{s}\n", .{case[0]});
-        try std.testing.expectEqual(case[1], res.status);
-    }
-    var left = try conn.query(allocator, "SELECT (SELECT foreign_keys FROM pragma_foreign_keys) AS fk, (SELECT user_version FROM pragma_user_version) AS v, COUNT(*) AS n FROM t", &.{});
-    defer left.deinit();
-    try std.testing.expectEqual(@as(?i64, 1), left.rows.items[0].getInt("fk"));
-    try std.testing.expectEqual(@as(?i64, 0), left.rows.items[0].getInt("v"));
-}
-
-test "Studio shows and changes the app's own jobs and migrations" {
-    if (comptime !db_mod.sqlite_enabled) return;
-    const a = std.testing.allocator;
-    var conn = try db_mod.Connection.openSqlite(a, ":memory:", false);
-    defer conn.deinit();
-    var app = @import("../http/app.zig").App.init(a);
-    defer app.deinit();
-    var prof = Profiler.init(a);
-    defer prof.deinit();
-    var q = queue_mod.Queue.init(a);
-    defer q.deinit();
-    try q.attachDb(&conn);
-    const T = struct {
-        fn job(_: *queue_mod.JobContext) !void {
-            return error.Broken;
-        }
-        fn ask(s: *Studio, method: []const u8, path: []const u8, body: []const u8, want: []const u8) !void {
-            var req = try Request.init(std.testing.allocator, method, path);
-            defer req.deinit();
-            req.remote_ip = "127.0.0.1";
-            try req.addHeader("Host", "localhost");
-            try req.addHeader("X-Lyn-Studio", "1");
-            try req.addHeader("Content-Type", "application/json");
-            req.body = body;
-            var res = try Studio.handleHttp(s, &req);
-            defer res.deinit();
-            if (std.mem.indexOf(u8, res.body, want) == null) {
-                std.debug.print("{s}: no {s} in {s}\n", .{ path, want, res.body });
-                return error.TestUnexpectedResult;
-            }
-        }
-    };
-    try q.on("report", T.job);
-    _ = try q.dispatch("report", "{\"week\":51}", .{ .max_attempts = 1 }, 0);
-    var s = Studio.init(a, &app, &prof);
-    defer s.deinit();
-    s.db = &conn;
-    s.queue = &q;
-    s.io = std.testing.io;
-    s.project_dir = "tests/nowhere";
-    try T.ask(&s, "GET", "/_lyn/studio/api/queue", "", "\"payload\":{\"week\":51}");
-    try T.ask(&s, "POST", "/_lyn/studio/api/queue/work", "{}", "\"processed\":1");
-    try T.ask(&s, "GET", "/_lyn/studio/api/queue", "", "\"error_message\":\"Broken\"");
-    try T.ask(&s, "POST", "/_lyn/studio/api/queue/retry", "{}", "Which job?");
-    try T.ask(&s, "POST", "/_lyn/studio/api/queue/retry", "{\"all\":true}", "\"retried\":1");
-    try T.ask(&s, "POST", "/_lyn/studio/api/queue/work", "{}", "\"processed\":1");
-    try T.ask(&s, "POST", "/_lyn/studio/api/queue/forget", "{\"id\":1}", "\"removed\":1");
-    try T.ask(&s, "GET", "/_lyn/studio/api/migrations", "", "\"migrations\":[]");
-}
-
-test "Studio's Components tab: the page carries the graph view, and api/graph draws the project" {
-    const a = std.testing.allocator;
-    var app = App.init(a);
-    defer app.deinit();
-    var prof = Profiler.init(a);
-    defer prof.deinit();
-    var s = Studio.init(a, &app, &prof);
-    defer s.deinit();
-    s.io = std.testing.io;
-    s.project_dir = "examples/site";
-
-    const get = struct {
-        fn run(st: *Studio, path: []const u8) !Response {
-            var req = try Request.init(std.testing.allocator, "GET", path);
-            defer req.deinit();
-            req.remote_ip = "127.0.0.1";
-            try req.addHeader("Host", "localhost");
-            return Studio.handleHttp(st, &req);
-        }
-    }.run;
-
-    var ui = try get(&s, "/_lyn/studio");
-    defer ui.deinit();
-    try std.testing.expectEqual(@as(u16, 200), ui.status);
-    try std.testing.expect(std.mem.indexOf(u8, ui.body, "data-tab=\"graph\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ui.body, "window.LynGraph = { mount, layout };") != null);
-    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, ui.body, "\n"), "</html>"));
-
-    var res = try get(&s, "/_lyn/studio/api/graph");
-    defer res.deinit();
-    try std.testing.expectEqual(@as(u16, 200), res.status);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, res.body, .{});
-    defer parsed.deinit();
-    const comps = parsed.value.object.get("components").?.array.items;
-    var pages: usize = 0;
-    for (comps) |c| {
-        if (std.mem.eql(u8, c.object.get("kind").?.string, "page")) pages += 1;
-    }
-    try std.testing.expect(pages >= 3);
-    try std.testing.expect(parsed.value.object.get("contexts").? == .array);
-    try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("problems").?.array.items.len);
+test {
+    _ = @import("studio_tests.zig");
+    _ = @import("studio_activity_tests.zig");
 }

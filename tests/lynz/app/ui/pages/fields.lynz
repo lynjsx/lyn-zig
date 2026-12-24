@@ -1,0 +1,33 @@
+const lyn = @import("lyn");
+
+const Row = struct { id: i64, name: []const u8 };
+
+// <textarea value> and <select value>: HTML has neither, so the server writes the text and marks the option
+//lyn:route GET /fields
+pub fn Fields() lyn.Node {
+    var n = lyn.state(0);
+    var open = lyn.state(true);
+    var t = lyn.state("saved <text>");
+    var lines = lyn.state("\nsecond");
+    var none = lyn.state(@as(?[]const u8, null));
+    var yes = lyn.state(true);
+    var no = lyn.state(false);
+    var size = lyn.state("m");
+    var rows = lyn.state([_]Row{ .{ .id = 1, .name = "one" }, .{ .id = 2, .name = "two" } });
+    return (
+        <form>
+            <button id="more" onClick={() => n += 1}>{n}</button>
+            <button id="new" onClick={() => {
+                t = "new";
+                size = "l";
+            }}>new</button>
+            <textarea id="plain" value={t}></textarea>
+            <p>{if (open) <b>{n}<textarea id="block" value={t} onInput={(e) => t = e.target.value}></textarea></b> else <i>closed</i>}</p>
+            <p>{if (open) <b>{n}<textarea id="lines" value={lines}></textarea><textarea id="none" value={none}></textarea><textarea id="yes" value={yes}></textarea><textarea id="no" value={no}></textarea></b> else null}</p>
+            <div>{if (open) <section><b>x</b><i>{n}</i>{if (t.len > 0) <u><textarea id="inner" value={t}></textarea><textarea id="child">{t}</textarea><textarea id="both" value={t}>child {n}</textarea></u> else null}</section> else null}</div>
+            <div>{lyn.map(rows, (r) => <p key={r.id}>{r.name}{n}<textarea class="row" value={r.name}></textarea></p>)}</div>
+            <select id="size" value={size}><option>s</option><option>m</option><option value="l">large</option></select>
+            <p>{if (open) <b>{n}<select id="size-block" value={size}><option>s</option><option>m</option><option value="l">large</option></select></b> else null}</p>
+        </form>
+    );
+}

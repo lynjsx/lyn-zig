@@ -33,9 +33,8 @@ APP_ENV=development # "production" turns on production mode (see standalone.md)
 APP_PORT=8080 # inline comments supported when unquoted
 APP_DEBUG=true
 APP_URL="http://127.0.0.1:${APP_PORT:-3000}"
-DB_PATH=app.db
 # At least 32 random bytes: `openssl rand -hex 32` (`lynz new` writes one for you)
-APP_SECRET=b163ec3148d6f8b9847fb5d5b7138d6eb6f3a4ec7d2d0c6569a6081398d839c8
+APP_KEY=b163ec3148d6f8b9847fb5d5b7138d6eb6f3a4ec7d2d0c6569a6081398d839c8
 DB_PASSWORD="super-secret-password"
 ```
 
@@ -53,7 +52,7 @@ pub fn loadSettings(allocator: std.mem.Allocator, io: std.Io) !void {
     const app_name = env.getOr("APP_NAME", "Lyn-Zig App");
     const port = env.getInt("APP_PORT", 8080);
     const debug = env.getBool("APP_DEBUG", false);
-    const secret = try env.require("APP_SECRET"); // returns error.MissingRequiredEnvVar if unset/empty
+    const secret = try env.require("APP_KEY"); // returns error.MissingRequiredEnvVar if unset/empty
 
     // Secret redaction: keys containing SECRET, PASSWORD, PASS, TOKEN, KEY, PRIVATE, CREDENTIAL, DSN, or AUTH
     // automatically mask to "••••••••" in Lyn Studio!
@@ -108,11 +107,11 @@ if (!outcome.ok()) {
 | `required` | Rejects `null`, empty, or whitespace-only values. |
 | `nullable` | Allows missing/empty values and skips remaining rules when empty. |
 | `string` | Validates string field presence. |
-| `int` / `integer` | Parses as base-10 `i64`; switches `min`/`max`/`between` to numeric comparison. |
+| `int` / `integer` | A whole number in digits that an `i64` holds; switches `min`/`max`/`between` to numeric comparison. |
 | `numeric` | Plain finite decimal (`-12`, `3.5`, `1e3`); `nan`, `inf`, hex and `_` are refused. Switches `min`/`max`/`between` to numeric comparison. |
 | `bool` / `boolean` | Accepts `true`, `false`, `1`, `0` (case-insensitive). |
 | `email` | At most 254 bytes, valid UTF-8. Local part 1-64 bytes with no spaces, control characters (NUL, CR, LF, tab), `"(),:;<>@[\]`, or leading, trailing or double dots; then one `@` and a domain of at least two labels, each 1-63 letters, digits or hyphens (not at either end; non-ASCII letters allowed). |
-| `url` | Requires `http://` or `https://` prefix. |
+| `url` | `http://` or `https://` with a host, and no space or line break. |
 | `alpha` / `alpha_num` | ASCII letters only, or ASCII letters and digits only. |
 | `uuid` | Validates 36-character canonical hex UUID (`8-4-4-4-12`). |
 | `date` | ISO `YYYY-MM-DD` that exists on the calendar: `year >= 1900`, month `1..12`, and a day that month has (`2025-02-30` and `2025-02-29` are refused, `2024-02-29` passes). |
@@ -127,7 +126,7 @@ if (!outcome.ok()) {
 
 ## Users in a `lynz` Project
 
-Say in the setup which table has the users. From then on `//lyn:auth`, `//lyn:permission`, `permission="..."` and `isAllowed(...)` are about the signed-in user.
+Say in the setup which table has the users. From then on `//lyn:auth`, `//lyn:permission`, `permission="..."` and `isAllowed(...)` in browser code are about the signed-in user. In development, Studio lets you [act as one of them](studio.md#acting-as-another-account).
 
 ```zig
 pub fn setup(s: *lyn.lynz.serve.Setup) !void {
@@ -275,7 +274,7 @@ pub fn authWalkthrough(
     //   lyn.auth.verifyDummy(password); return error.BadPassword;
 
     // 2. Initialize AuthManager and connect Granular RBAC Permissions.
-    //    The secret must be at least 32 bytes (error.WeakSecret otherwise): use APP_SECRET.
+    //    The secret must be at least 32 bytes (error.WeakSecret otherwise): use APP_KEY.
     var mgr = try lyn.auth.AuthManager.init(allocator, "app-secret-at-least-32-bytes-long");
     defer mgr.deinit();
     mgr.attachPermissions(perms);
@@ -463,11 +462,11 @@ Attach any combination of security directives directly above a `pub fn` (both `/
 | `//lyn:auth` | `//lyn:auth admin redirect=/login` | Requires signed-in user (and optional ability). Redirects pages (`302`) or returns `401`/`403` JSON on APIs and RPCs. `redirect=` must be a local path such as `/login`. |
 | `//lyn:permission` | `//lyn:permission tasks.delete label="Delete Tasks" group="Tasks"` | The page, endpoint or server function needs this permission (one per function; `a\|b` means either). With `enforce=false` it only lists the key in the Admin Console. |
 | `//lyn:ratelimit` | `//lyn:ratelimit 10 60 key=login` | Limits calls to `max` requests per `decay` seconds per IP, returning HTTP `429` + `Retry-After`. |
-| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Runs named middlewares around a page, endpoint or server function. Register each with `app.defineMiddleware("AuditLog", handler, ctx)`; a name nobody registered fails the request. |
+| `//lyn:middleware` | `//lyn:middleware AuditLog,Cors` | Runs named middlewares around a page, endpoint or server function. Register each with `app.defineMiddleware("AuditLog", handler, ctx)`; a name nobody registered fails the request, and the app's start names it. |
 
 In your own binary the directives become fields of `RouteEntry` and `RpcEntry` (`auth_required`, `auth_ability`, `permission_key`, `rate_limit_max`, `middlewares`). `lynz serve` sets them itself.
 
-**A guard that could not run is a compile error (`LYNZ011`)**: a misspelled directive (`//lyn:auht`), a blank line between it and the function, a second `//lyn:auth`, an option or constant it can't read (`//lyn:ratelimit LOGIN_LIMIT 60`), or a guard on a layout, a `NotFound` page or a component that isn't a page. For those, put the guard on the page, or `permission="key"` on the element.
+**A guard that could not run is a compile error (`LYNZ011`)**: a misspelled directive (`//lyn:auht`), a line that only looks like one (`//lyn-auth admin`, `// @lyn:auth`), a blank line between it and the function, a second `//lyn:auth`, an option or constant it can't read (`//lyn:ratelimit LOGIN_LIMIT 60`), or a guard on a layout, a `NotFound` page or a component that isn't a page. For those, put the guard on the page, or `permission="key"` on the element.
 
 ### Guards Fail Closed: Register One with `app.rpc.setGuard`
 
@@ -509,7 +508,7 @@ Browser RPCs send `X-Lyn-Rpc: 1` and pass the same-origin check. A non-browser c
 | Security Layer | Runs On | Notes |
 | --- | --- | --- |
 | `Env`, `Validator`, `AuthManager`, `OAuthProvider`, `Pipeline`, `RateLimiter` | Native Zig Server ONLY | All secrets, hashes, HMAC signing keys, and rate buckets live strictly in server RAM. |
-| `isAllowed("perm")` / `permission="..."` | Both SSR and Browser | Browser receives only the user's granted permission names (`<meta name="lyn-permissions">`) for UI visibility; server enforces authorization independently on every RPC and endpoint. |
+| `permission="..."` / `isAllowed("perm")` | On the server / in browser event handlers | The browser receives only the user's granted permission names (`<meta name="lyn-permissions">`) for UI visibility; server enforces authorization independently on every RPC and endpoint. |
 
 ### What Reaches the Browser (Security)
 
@@ -526,9 +525,9 @@ Browser RPCs send `X-Lyn-Rpc: 1` and pass the same-origin check. A non-browser c
 
 Always keep `.env` in `.gitignore` and commit a `.env.example` with placeholder values instead.
 
-### 2. Using a weak or hardcoded `APP_SECRET` in production
+### 2. Using a weak or hardcoded `APP_KEY` in production
 
-Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_SECRET` so session cookies and API tokens cannot be forged. Shorter secrets are refused: `AuthManager.init` returns `error.WeakSecret`, and `lynz serve` in production mode will not start. In tests, use `lyn.auth.randomSecretHex(io)`.
+Generate at least 32 random bytes (e.g., `openssl rand -hex 32`) for `APP_KEY` so session cookies and API tokens cannot be forged. Shorter secrets are refused: `AuthManager.init` returns `error.WeakSecret`, and `lynz serve` in production mode will not start. In tests, use `lyn.auth.randomSecretHex(io)`.
 
 ### 3. Passing stack-local `Cors` (or other middleware config) that goes out of scope
 

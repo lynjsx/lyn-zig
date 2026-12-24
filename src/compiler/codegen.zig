@@ -10,6 +10,7 @@ const std = @import("std");
 const jsx = @import("jsx_parser.zig");
 const zx = @import("zexpr.zig");
 const flow = @import("flow.zig");
+const source_file = @import("source_file.zig");
 
 pub const Diagnostic = jsx.Diagnostic;
 
@@ -157,7 +158,13 @@ pub fn generate(arena: std.mem.Allocator, sources: []const Source) !Result {
     const files = try arena.alloc(FileInfo, sources.len);
     for (sources, 0..) |s, i| files[i] = .{ .source = s };
     var p: Project = .{ .arena = arena, .files = files };
-    for (files) |*f| try skeleton(arena, f);
+    for (files) |*f| if (try skeleton(arena, f)) |el| {
+        // Nothing goes down into this file: its markup would use up the stack
+        try p.diags.append(arena, .{ .file = f.source.path, .line = el.line, .col = el.col, .severity = .err, .code = "LYNZ001", .message = jsx.too_deep });
+        f.* = .{ .source = .{ .path = f.source.path, .rel = f.source.rel, .src = "" } };
+    };
+
+    try oneFileEach(&p, sources);
 
     const out = try arena.alloc(GenFile, sources.len);
     for (files, 0..) |*f, i| {
@@ -184,10 +191,27 @@ pub fn exprToJs(arena: std.mem.Allocator, src: []const u8) ![]const u8 {
     return em.out.items;
 }
 
-/// `pages/index.lynz` as the generated file: `pages/index.zig`.
+/// `pages/index.lynz` as the generated file: `pages/index.zig`. (`oneFileEach` sees to it that no other has that name.)
 pub fn zigPathFor(arena: std.mem.Allocator, rel: []const u8) ![]const u8 {
-    const stem = if (std.mem.endsWith(u8, rel, ".lynz")) rel[0 .. rel.len - 5] else rel;
-    return std.fmt.allocPrint(arena, "{s}.zig", .{stem});
+    return std.fmt.allocPrint(arena, "{s}.zig", .{source_file.stem(rel) orelse rel});
+}
+
+/// Card.lynz and Card.lzig would both be Card.zig. So would card.lzig on a disk that takes `c` and `C` for the same.
+fn oneFileEach(p: *Project, sources: []const Source) !void {
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    for (sources, 0..) |s, i| {
+        const stem = source_file.stem(s.rel) orelse continue;
+        const got = try seen.getOrPut(p.arena, try std.ascii.allocLowerString(p.arena, stem));
+        if (!got.found_existing) {
+            got.value_ptr.* = i;
+            continue;
+        }
+        const first = got.value_ptr.*;
+        // (two names that differ in more than their extension are two files where the disk could hold both)
+        if (std.mem.eql(u8, s.rel[stem.len..], sources[first].rel[stem.len..])) continue;
+        // On both, so that an editor shows it in the one that is open
+        for ([_][2]usize{ .{ first, i }, .{ i, first } }) |pair| try p.diagFmt(pair[0], 0, code_structure, "{s} and {s} are the same component's file, with either extension: keep one of them, or give one another name", .{ sources[first].path, s.path });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -250,7 +274,8 @@ fn matchParen(src: []const u8, i: usize) ?usize {
     return null;
 }
 
-fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
+/// `a: i64, b: []const u8` as names and types.
+pub fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
     var list: std.ArrayList(Param) = .empty;
     var depth: usize = 0;
     var start: usize = 0;
@@ -279,7 +304,8 @@ fn parseParams(arena: std.mem.Allocator, raw: []const u8) ![]const Param {
     return list.items;
 }
 
-fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
+/// Finds the file's functions, constants, markup and hooks. Returns where its markup is nested too deeply, if it is.
+fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !?jsx.SourceLoc {
     const src = fi.source.src;
     var i: usize = 0;
     var depth: usize = 0;
@@ -301,9 +327,14 @@ fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
         if (c == '<' and jsx.looksLikeJsxStart(src, i)) {
             var jp = jsx.JsxParser.init(arena, src, i, fi.source.path);
             if (jp.parseElement()) |el| {
+                if (try jsx.tooDeep(arena, src, el)) |deep| return deep;
                 try fi.sites.append(arena, .{ .start = i, .end = el.end_offset, .el = el });
                 i = el.end_offset;
-            } else |_| i += 1; // the compiler reports it (LYNZ001)
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.TooDeep) return jp.last_error_loc;
+                i += 1; // the compiler reports it (LYNZ001)
+            }
             continue;
         }
         if (c == '{') {
@@ -335,6 +366,7 @@ fn skeleton(arena: std.mem.Allocator, fi: *FileInfo) !void {
         }
         i += 1;
     }
+    return null;
 }
 
 fn declAt(arena: std.mem.Allocator, fi: *FileInfo, start: usize, open_fn: *?usize) !?usize {
@@ -528,6 +560,21 @@ fn relImport(arena: std.mem.Allocator, from_rel: []const u8, to_rel: []const u8)
 // ---------------------------------------------------------------------------------------------------------------------
 // Files
 
+/// Around the place in the source of what comes after it, in what is made from markup. No Zig has this character, though a
+/// source that isn't right may.
+const place_mark = 1;
+
+/// The place that `text` begins with, between two marks, and how long that is.
+fn placeAt(text: []const u8, site: Site) ?struct { usize, usize } {
+    const end = std.mem.indexOfScalarPos(u8, text, 1, place_mark) orelse return null;
+    const pos = std.fmt.parseInt(usize, text[1..end], 10) catch return null;
+    return if (pos >= site.start and pos <= site.end) .{ pos, end + 1 } else null;
+}
+
+fn orderOf(pos: usize, line_end: usize) std.math.Order {
+    return std.math.order(pos, line_end);
+}
+
 const Edit = struct { start: usize, end: usize, text: []const u8, data_of: ?usize = null };
 
 const FileGen = struct {
@@ -571,13 +618,13 @@ const FileGen = struct {
             try self.replaceSite(site, out.items, null);
         }
 
-        // @import("x.lynz") → the generated file
+        // @import("x.lynz") → the generated file (with either extension)
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, self.src, from, "@import(\"")) |at| {
             from = at + 9;
             const close = std.mem.indexOfScalarPos(u8, self.src, from, '"') orelse break;
-            if (std.mem.endsWith(u8, self.src[from..close], ".lynz")) {
-                try self.edits.append(a, .{ .start = close - 5, .end = close, .text = ".zig" });
+            if (source_file.stem(self.src[from..close])) |stem| {
+                try self.edits.append(a, .{ .start = from + stem.len, .end = close, .text = ".zig" });
             }
         }
 
@@ -609,10 +656,33 @@ const FileGen = struct {
     fn replaceSite(self: *FileGen, site: Site, text: []const u8, data_of: ?usize) !void {
         const a = self.arena();
         var t: std.ArrayList(u8) = .empty;
-        try t.appendSlice(a, text);
-        // As many lines as the markup had, so what follows stays on its line
-        const lines = std.mem.count(u8, self.src[site.start..site.end], "\n");
-        try t.appendNTimes(a, '\n', lines);
+        // Each piece on the line where the markup has it (`CompGen.onLine`), and as many lines in all as the markup has, so
+        // that what follows stays on its own
+        var breaks: std.ArrayList(usize) = .empty; // (where the lines of the markup end)
+        for (self.src[site.start..site.end], site.start..) |c, i| if (c == '\n') try breaks.append(a, i);
+        var line: usize = 0;
+        var want: usize = 0;
+        var rest = text;
+        while (true) {
+            const next = std.mem.indexOfScalar(u8, rest, place_mark) orelse rest.len;
+            const piece = rest[0..next];
+            // (what was written for a line before this one, or is there twice, would push the others down)
+            const later = line + std.mem.count(u8, piece, "\n") > breaks.items.len;
+            const shown = if (line > want or later) try oneLine(a, piece) else piece;
+            line += std.mem.count(u8, shown, "\n");
+            try t.appendSlice(a, shown);
+            if (next == rest.len) break;
+            const pos, const long = placeAt(rest[next..], site) orelse {
+                // The source's own, which Zig refuses with its place
+                try t.append(a, place_mark);
+                rest = rest[next + 1 ..];
+                continue;
+            };
+            rest = rest[next + long ..];
+            want = std.sort.lowerBound(usize, breaks.items, pos, orderOf);
+            while (line < want) : (line += 1) try t.append(a, '\n');
+        }
+        try t.appendNTimes(a, '\n', breaks.items.len -| line);
         try self.edits.append(a, .{ .start = site.start, .end = site.end, .text = t.items, .data_of = data_of });
     }
 
@@ -3169,6 +3239,18 @@ const CompGen = struct {
 
     // --- markup on the server
 
+    /// What is written next belongs on the line of the source that has `pos`: Zig's errors, and those of a running app,
+    /// name it.
+    fn onLine(self: *CompGen, out: *std.ArrayList(u8), pos: usize) !void {
+        try out.print(self.alloc(), "\x01{d}\x01", .{pos});
+    }
+
+    /// Code of the source as it is, on its own line.
+    fn wAsIs(self: *CompGen, out: *std.ArrayList(u8), start: usize, end: usize) !void {
+        try self.onLine(out, start);
+        try self.w(out, self.source()[start..end]);
+    }
+
     fn w(self: *CompGen, out: *std.ArrayList(u8), s: []const u8) !void {
         try out.appendSlice(self.alloc(), s);
     }
@@ -3225,6 +3307,7 @@ const CompGen = struct {
                         if (el_id == null) el_id = self.nextEl();
                         try self.addAttrBinding(el_id.?, at.name, x);
                     }
+                    try self.onLine(&attrs, start);
                     try self.w(&attrs, "lyn.lynz.attr(");
                     try self.zigStr(&attrs, at.name);
                     try self.w(&attrs, ", (");
@@ -3237,6 +3320,7 @@ const CompGen = struct {
             if (attrs.items.len > 0) try self.w(&attrs, ", ");
             try attrs.print(a, "lyn.Attr.str(\"data-pe-e\", \"{d}\")", .{id});
         }
+        try self.onLine(out, el.start_loc.offset);
         try self.w(out, "lyn.node.el(");
         try self.zigStr(out, el.tag);
         try self.w(out, ", &.{");
@@ -3334,7 +3418,21 @@ const CompGen = struct {
         }
     }
 
-    fn zigExprChild(self: *CompGen, out: *std.ArrayList(u8), x: []const u8, mode: Mode) Err!void {
+    /// `x` without a comment at its end, which would hide what is written behind it.
+    fn withoutLastComment(self: *CompGen, x: []const u8) []const u8 {
+        const start = self.offsetOf(x);
+        var lex = zx.Lexer{ .src = self.source(), .pos = start, .limit = start + x.len };
+        var end: usize = 0;
+        while (true) {
+            const t = lex.next();
+            if (t.tag == .eof) break;
+            end = t.end - start;
+        }
+        return if (end > 0 and std.mem.startsWith(u8, std.mem.trimStart(u8, x[end..], " \t\r\n"), "//")) x[0..end] else x;
+    }
+
+    fn zigExprChild(self: *CompGen, out: *std.ArrayList(u8), given: []const u8, mode: Mode) Err!void {
+        const x = self.withoutLastComment(given);
         const start = self.offsetOf(x);
         const end = start + x.len;
         try self.checkServerCode(start, end);
@@ -3349,6 +3447,7 @@ const CompGen = struct {
             if (mode == .island and (try self.readsState(start, end) or zx.hasHandlerAttr(self.source(), start, end))) {
                 const n = self.nextSlot();
                 try self.addBlock(n, e);
+                try self.onLine(out, start);
                 try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
                 try self.zigMarkup(out, e, .block_server);
                 try self.w(out, ")");
@@ -3362,17 +3461,20 @@ const CompGen = struct {
             if (self.body.isMarkup(e)) {
                 // A local that holds markup
                 try self.addBlock(n, e);
+                try self.onLine(out, start);
                 try out.print(self.alloc(), "lyn.lynz.block({d}, ", .{n});
                 try self.zigMarkup(out, e, .block_server);
                 try self.w(out, ")");
                 return;
             }
             try self.addText(n, e);
+            try self.onLine(out, start);
             try out.print(self.alloc(), "lyn.lynz.textSlot({d}, (", .{n});
             try self.w(out, x);
             try self.w(out, "))");
             return;
         }
+        try self.onLine(out, start);
         try self.w(out, "lyn.lynz.child((");
         try self.w(out, x);
         try self.w(out, "))");
@@ -3385,8 +3487,9 @@ const CompGen = struct {
             .paren => |inner| return self.zigMarkup(out, inner, mode),
             .null_lit => return self.w(out, "lyn.node.empty()"),
             .if_expr => |f| {
+                try self.onLine(out, e.start);
                 try self.w(out, "(if (");
-                try self.w(out, src[f.cond.start..f.cond.end]);
+                try self.wAsIs(out, f.cond.start, f.cond.end);
                 try self.w(out, ")");
                 if (f.capture) |cap| try out.print(self.alloc(), " |{s}|", .{if (containsWord(src[f.then.start..f.then.end], cap)) cap else "_"});
                 try self.w(out, " ");
@@ -3405,7 +3508,7 @@ const CompGen = struct {
                 const body_src = src[body.start..body.end];
                 const item = if (containsWord(body_src, lam.params[0])) lam.params[0] else "_";
                 try out.print(self.alloc(), "(__lynz_b{d}: {{ var __lynz_l{d}: lyn.lynz.List = .{{}}; for (", .{ n, n });
-                try self.w(out, src[c.args[0].start..c.args[0].end]);
+                try self.wAsIs(out, c.args[0].start, c.args[0].end);
                 if (lam.params.len == 2) {
                     const idx = if (containsWord(body_src, lam.params[1])) lam.params[1] else "_";
                     try out.print(self.alloc(), ", 0..) |{s}, {s}| {{ __lynz_l{d}.add(", .{ item, idx, n });
@@ -3421,13 +3524,13 @@ const CompGen = struct {
         if (e.kind == .switch_expr and containsJsx(e)) {
             const sw = e.kind.switch_expr;
             try self.w(out, "(switch (");
-            try self.w(out, src[sw.subject.start..sw.subject.end]);
+            try self.wAsIs(out, sw.subject.start, sw.subject.end);
             try self.w(out, ") { ");
             for (sw.prongs) |p| {
                 if (p.patterns.len == 0) try self.w(out, "else");
                 for (p.patterns, 0..) |pat, i| {
                     if (i > 0) try self.w(out, ", ");
-                    try self.w(out, src[pat.from.start..if (pat.to) |to| to.end else pat.from.end]);
+                    try self.wAsIs(out, pat.from.start, if (pat.to) |to| to.end else pat.from.end);
                 }
                 try self.w(out, " => ");
                 if (p.capture) |cap| try out.print(self.alloc(), "|{s}| ", .{cap});
@@ -3437,6 +3540,7 @@ const CompGen = struct {
             return self.w(out, "})");
         }
         if (containsJsx(e)) return self.fail(e.start, code_structure, "markup in code can be in lyn.map(items, (item) => <li>...</li>), in if (cond) <p>...</p> else <p>...</p>, or on its own");
+        try self.onLine(out, e.start);
         try self.w(out, "lyn.lynz.child((");
         try self.w(out, src[e.start..e.end]);
         try self.w(out, "))");
@@ -3474,6 +3578,7 @@ const CompGen = struct {
         if (has_children and decl.param("children") == null) return self.failFmt(pos, code_structure, "<{s}> has content but no children: lyn.Node parameter to put it in", .{el.tag});
 
         var call: std.ArrayList(u8) = .empty;
+        try self.onLine(&call, pos);
         try call.print(a, "{s}(", .{callee});
         for (decl.params, 0..) |prm, i| {
             if (i > 0) try self.w(&call, ", ");
@@ -3497,6 +3602,7 @@ const CompGen = struct {
                 .string_lit => |s| try self.zigStr(&call, try decodeEntities(a, s)),
                 .bool_true => try self.w(&call, "true"),
                 .expr => |x| {
+                    try self.onLine(&call, self.offsetOf(x));
                     try self.w(&call, "(");
                     try self.w(&call, x);
                     try self.w(&call, ")");
@@ -4098,6 +4204,125 @@ test "the getting-started page becomes Zig and an island: state, a text, an inpu
     try std.testing.expectEqual(@as(usize, 7), n);
 }
 
+test "every piece of markup is on its own line in the Zig that is made from it, and so is what comes after" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // `at_N` stands on line N
+    const still =
+        \\const lyn = @import("lyn");
+        \\pub fn Card(b: []const u8, a: []const u8, children: lyn.Node) lyn.Node { return (<b title={a}>{b}{children}</b>); }
+        \\pub fn Index() lyn.Node {
+        \\    const head = (<i>
+        \\        {at_5}
+        \\    </i>);
+        \\    const x = at_7;
+        \\    return (
+        \\        <main
+        \\            class={at_10}
+        \\            title={join(
+        \\                at_12,
+        \\                at_13,
+        \\            )}
+        \\        >
+        \\            text
+        \\            <p>{join(at_17,
+        \\                at_18,
+        \\            )}</p>
+        \\            {if (at_20)
+        \\                <b>{at_21}</b>
+        \\            else
+        \\                <b>{at_23}</b>}
+        \\            <ul>{lyn.map(at_24, (item) => <li
+        \\                class={at_25}>{item}
+        \\            </li>)}</ul>
+        \\            {switch (at_27) {
+        \\                .one => <b>{at_28}</b>,
+        \\                else => at_29,
+        \\            }}
+        \\            <Card
+        \\                a={at_32}
+        \\                b={join(
+        \\                    at_34,
+        \\                )}>
+        \\                {at_36}
+        \\            </Card>
+        \\        </main>
+        \\    );
+        \\}
+        \\const last = at_41;
+        \\
+    ;
+    const live = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, still, "    const x = at_7;", "    var n = lyn.state(at_7);"), "            text\n", "            <button onClick={() => n += 1}>{n}</button>\n");
+    for ([_][]const u8{ still, live }) |src| {
+        const r = try genOne(a, src);
+        for (r.diagnostics) |d| std.debug.print("{d}: {s}\n", .{ d.line, d.message });
+        try std.testing.expectEqual(@as(usize, 0), r.diagnostics.len);
+        const code = r.files[0].code;
+        errdefer std.debug.print("{s}\n", .{code});
+        try std.testing.expect(std.mem.indexOfScalar(u8, code, place_mark) == null);
+        var seen: usize = 0;
+        var lines = std.mem.splitScalar(u8, code, '\n');
+        var n: usize = 0;
+        while (lines.next()) |line| {
+            n += 1;
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, line, from, "at_")) |i| {
+                from = i + 3;
+                var end = from;
+                while (end < line.len and std.ascii.isDigit(line[end])) end += 1;
+                const want = std.fmt.parseInt(usize, line[from..end], 10) catch continue;
+                errdefer std.debug.print("at_{d} is on line {d}\n", .{ want, n });
+                // (an attribute that comes before the one that the component names first)
+                if (want == 32) try std.testing.expect(n >= 32 and n < 36) else try std.testing.expectEqual(want, n);
+                seen += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 19), seen);
+    }
+}
+
+test "a control character in a source is Zig's to refuse, on its line, and stops nothing here" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{ "\x01", "\x017\x01", "\x0199999999999999999999999\x01", "\x01x\x01", "\x01-1\x01" }) |odd| {
+        errdefer std.debug.print("{x}\n", .{odd});
+        const src = try std.mem.replaceOwned(u8, a, "const lyn = @import(\"lyn\");\npub fn A(a: []const u8) lyn.Node {\n    return (<p title=\"?\">?\n    {// ?\n    a // ?\n    }</p>);\n}\nconst last = 1;\n", "?", odd);
+        const code = (try genOne(a, src)).files[0].code;
+        var it = std.mem.splitScalar(u8, code, '\n');
+        for (0..3) |_| _ = it.next();
+        try std.testing.expect(std.mem.endsWith(u8, it.next().?, try std.fmt.allocPrint(a, "((// {s}", .{odd})));
+        // (a comment at the end would take the brackets behind it with it)
+        try std.testing.expectEqualStrings("    a))})", it.next().?);
+        for (0..2) |_| _ = it.next();
+        try std.testing.expectEqualStrings("const last = 1;", it.next().?);
+    }
+}
+
+test "long markup takes no more time than its length" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const line = "    <p>one of very many lines like it</p>\n";
+    const lines = 20_000;
+    const src = try a.alloc(u8, line.len * lines);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..lines) |i| {
+        @memcpy(src[i * line.len ..][0..line.len], line);
+        try text.print(a, "\x01{d}\x01.{{}}, ", .{i * line.len + 4});
+    }
+    var p: Project = .{ .arena = a, .files = &.{} };
+    var fg: FileGen = .{ .p = &p, .file = 0, .src = src };
+    const clock = std.Io.Clock.awake;
+    const before = clock.now(std.testing.io);
+    try fg.replaceSite(.{ .start = 0, .end = src.len, .el = undefined }, text.items, null);
+    try std.testing.expect(@divTrunc(clock.now(std.testing.io).nanoseconds - before.nanoseconds, std.time.ns_per_ms) < 3000);
+    const out = fg.edits.items[0].text;
+    try std.testing.expectEqual(lines, std.mem.count(u8, out, ".{}, \n"));
+    try std.testing.expectEqual(lines, std.mem.count(u8, out, "\n"));
+}
+
 test "what the browser can't do is an error with its line, never code that does something else (DC-04, DC-05, DC-13)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4351,5 +4576,75 @@ test "lyn.call, lyn.fetch, navigate and a title from state as browser code" {
         const r = try generate(a, &.{.{ .path = "p.lynz", .rel = "pages/p.lynz", .src = bad }});
         try std.testing.expect(r.diagnostics.len > 0);
         try std.testing.expectEqualStrings(code_structure, r.diagnostics[0].code);
+    }
+}
+
+/// A page whose markup has `open` and `close` `n` times around a number, each on a line of its own.
+fn nested(a: std.mem.Allocator, state: bool, open: []const u8, close: []const u8, n: usize) ![]const u8 {
+    var src: std.ArrayList(u8) = .empty;
+    try src.print(a, "const lyn = @import(\"lyn\");\npub fn Box(of: lyn.Node) lyn.Node {{ return (<b>{{of}}</b>); }}\npub fn P() lyn.Node {{\n    {s}\n    return (<div>{{(\n", .{if (state) "var n = lyn.state(0);" else "const n = 1;"});
+    for (0..n) |_| try src.print(a, "{s}\n", .{open});
+    try src.appendSlice(a, "0");
+    for (0..n) |_| try src.appendSlice(a, close);
+    try src.appendSlice(a, ")}</div>);\n}\n");
+    return src.items;
+}
+
+test "markup may be nested two hundred deep, with the brackets of its code; more is one error, and never the end of the stack" {
+    const T = std.testing;
+    const Kind = struct { open: []const u8, close: []const u8, state: bool = false, levels: usize = 1 };
+    const ten: [10]u8 = @splat('(');
+    for ([_]Kind{
+        .{ .open = "<p>", .close = "</p>" },
+        .{ .open = "<>", .close = "</>" },
+        .{ .open = "<p>{", .close = "}</p>" },
+        .{ .open = "<Box of={", .close = "} />" },
+        .{ .open = "<p>{if (n > 0)", .close = " else null}</p>", .state = true },
+        .{ .open = "<p>{lyn.map(&[_]i64{ 1, 2 }, (x) =>", .close = ")}</p>", .levels = 2 },
+        .{ .open = "<p onClick={() => n += 1}>{" ++ ten, .close = "))))))))))}</p>", .state = true, .levels = 11 },
+    }) |k| {
+        var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        errdefer std.debug.print("{s}\n", .{k.open});
+        // (the <div> and the bracket around everything are two levels)
+        const most = (jsx.max_depth - 2) / k.levels;
+        for ([_]usize{ most, most + 1, 4000 }) |n| {
+            const r = try genOne(a, try nested(a, k.state, k.open, k.close, n));
+            errdefer std.debug.print("{d} levels: {d} problems\n{s}\n", .{ n, r.diagnostics.len, if (r.diagnostics.len > 0) r.diagnostics[0].message else "" });
+            try T.expectEqual(@as(usize, @intFromBool(n > most)), r.diagnostics.len);
+            if (n == most) continue;
+            try T.expectEqualStrings("LYNZ001", r.diagnostics[0].code);
+            try T.expectEqualStrings(jsx.too_deep, r.diagnostics[0].message);
+            try T.expectEqual(6 + most, r.diagnostics[0].line);
+        }
+    }
+}
+
+fn repeated(a: std.mem.Allocator, text: []const u8, n: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..n) |_| try out.appendSlice(a, text);
+    return out.items;
+}
+
+test "what counts as deep: elements in each other and code together, but no brackets in texts and comments" {
+    const T = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const half = jsx.max_depth / 2;
+    const all: [jsx.max_depth]u8 = @splat('(');
+    const elements = try std.fmt.allocPrint(a, "{s}{{(<i>x</i>)}}{s}", .{ try repeated(a, "<p>", half), try repeated(a, "</p>", half) });
+    for ([_]struct { []const u8, usize }{
+        .{ elements, 0 },
+        .{ try std.fmt.allocPrint(a, "{s}{{{s}<i>x</i>{s}}}{s}", .{ try repeated(a, "<p>", half), try repeated(a, "(", half), try repeated(a, ")", half), try repeated(a, "</p>", half) }), 1 },
+        .{ "<p>{if (std.mem.eql(u8, \"" ++ all ++ "\\\"(\", \"\")) <i>x</i> else null}</p>", 0 },
+        .{ "<p>{if (true) // " ++ all ++ "\n <i>x</i> else null}</p>", 0 },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const src = try std.fmt.allocPrint(a, "const lyn = @import(\"lyn\");\nconst std = @import(\"std\");\npub fn P() lyn.Node {{\n    return ({s});\n}}\n", .{c[0]});
+        var deep: usize = 0;
+        for ((try genOne(a, src)).diagnostics) |d| deep += @intFromBool(std.mem.eql(u8, d.message, jsx.too_deep));
+        try T.expectEqual(c[1], deep);
     }
 }

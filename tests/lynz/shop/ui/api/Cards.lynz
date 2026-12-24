@@ -1,0 +1,25 @@
+const lyn = @import("lyn");
+
+const Card = struct { id: i64, title: []const u8, n: i64 };
+
+//lyn:route GET /api/cards
+//lyn:auth
+//lyn:admin group=Cards type=table title="All cards" columns=title,n
+//lyn:field status label="Status" input=select options="open: Open, done: Done" help="Which ones" placeholder="any"
+pub fn cards(status: ?[]const u8, page: ?i64) !struct { items: []const Card } {
+    _ = .{ status, page };
+    return .{ .items = &.{ .{ .id = 1, .title = "One", .n = 5 }, .{ .id = 2, .title = "Two", .n = 7 } } };
+}
+
+//lyn:route POST /api/cards/import
+//lyn:auth admin
+//lyn:admin group=Cards type=import title="Import cards" columns=title,n
+pub fn import_cards(file: lyn.UploadedFile) !struct { imported: i64 } {
+    _ = file;
+    return .{ .imported = 0 };
+}
+
+//lyn:admin group=Reports type=stats title="Numbers" icon=chart groupOrder=3
+pub fn card_numbers() !struct { cards: i64, open: bool } {
+    return .{ .cards = 2, .open = true };
+}

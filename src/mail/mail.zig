@@ -11,6 +11,7 @@ const running = @import("../core/running.zig");
 const queue_mod = @import("../queue/queue.zig");
 const sync_mod = @import("../core/sync.zig");
 const env_mod = @import("../config/env.zig");
+const activity = @import("../dev/activity.zig");
 
 pub const Attachment = struct {
     filename: []const u8,
@@ -222,8 +223,10 @@ pub fn dotStuffAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
 /// What the server offers, from its answer to EHLO.
 const Offers = struct { starttls: bool = false, plain: bool = false, login: bool = false };
 
-/// Reads one (possibly multi-line) SMTP reply and returns its code.
-fn readReply(r: *std.Io.Reader, offers: ?*Offers) !u16 {
+const Reply = struct { code: u16, line: []const u8 };
+
+/// Reads one (possibly multi-line) SMTP reply: its code, and its last line as long as nothing more is read.
+fn readReply(r: *std.Io.Reader, offers: ?*Offers) !Reply {
     var lines: usize = 0;
     while (true) : (lines += 1) {
         if (lines > 64) return error.SmtpProtocolError;
@@ -243,19 +246,60 @@ fn readReply(r: *std.Io.Reader, offers: ?*Offers) !u16 {
             }
         };
         if (line.len > 3 and line[3] == '-') continue;
-        return code;
+        return .{ .code = code, .line = line };
     }
 }
+
+/// What is known of how a message went out, for Studio's list of mails: noted while it does, in room of its own, so that
+/// noting it never fails.
+const Note = struct {
+    room: [4096]u8 = undefined,
+    used: usize = 0,
+    list: [8]activity.Header = undefined,
+    count: usize = 0,
+    /// What the mail server or the service answered when it refused the message
+    said: []const u8 = "",
+
+    fn kept(self: *Note, text: []const u8) ?[]const u8 {
+        if (text.len > self.room.len - self.used) return null;
+        const out = self.room[self.used..][0..text.len];
+        @memcpy(out, text);
+        self.used += text.len;
+        return out;
+    }
+
+    /// The top headers of the message that goes out, without those that have a place of their own.
+    fn headersOf(self: *Note, mime: []const u8) void {
+        const shown = [_][]const u8{ "From", "To", "Reply-To", "Subject" };
+        var lines = std.mem.splitSequence(u8, mime, "\r\n");
+        while (lines.next()) |line| {
+            if (line.len == 0 or self.count == self.list.len) return;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (line[0] == ' ' or for (shown) |s| {
+                if (std.ascii.eqlIgnoreCase(s, line[0..colon])) break true;
+            } else false) continue; // (a long subject has several lines)
+            self.list[self.count] = .{ .name = self.kept(line[0..colon]) orelse return, .value = self.kept(std.mem.trim(u8, line[colon + 1 ..], " ")) orelse return };
+            self.count += 1;
+        }
+    }
+
+    fn refused(self: *Note, said: []const u8) void {
+        self.said = self.kept(said[0..@min(said.len, 600)]) orelse "";
+    }
+};
 
 const Wire = struct {
     r: *std.Io.Reader,
     w: *std.Io.Writer,
     conn: ?*outbound.Conn = null,
+    note: ?*Note = null,
 
     fn ask(self: Wire, offers: ?*Offers, ok_min: u16, ok_max: u16) !void {
         if (self.conn) |c| try c.flush() else try self.w.flush();
-        const code = try readReply(self.r, offers);
-        if (code < ok_min or code > ok_max) return error.SmtpRejected;
+        const reply = try readReply(self.r, offers);
+        if (reply.code >= ok_min and reply.code <= ok_max) return;
+        if (self.note) |n| n.refused(reply.line);
+        return error.SmtpRejected;
     }
 };
 
@@ -336,6 +380,17 @@ pub const SentRecord = struct {
     html_body: []u8,
     text_body: []u8,
 
+    fn of(allocator: std.mem.Allocator, msg: *const Message) !SentRecord {
+        var out: SentRecord = .{ .from = &.{}, .to = &.{}, .subject = &.{}, .html_body = &.{}, .text_body = &.{} };
+        errdefer out.deinit(allocator);
+        out.from = try allocator.dupe(u8, msg.from);
+        out.to = try allocator.dupe(u8, msg.to);
+        out.subject = try allocator.dupe(u8, msg.subject);
+        out.html_body = try allocator.dupe(u8, msg.html_body);
+        out.text_body = try allocator.dupe(u8, msg.text_body);
+        return out;
+    }
+
     pub fn deinit(self: *SentRecord, allocator: std.mem.Allocator) void {
         allocator.free(self.from);
         allocator.free(self.to);
@@ -375,6 +430,8 @@ pub const Mailer = struct {
     io: ?std.Io = null,
     mu: sync_mod.Mutex = .{},
     sent: std.ArrayList(SentRecord) = .empty,
+    /// The fake of a test: Studio's list of mails doesn't have what it is given
+    faked: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, transport: TransportKind) Mailer {
         return .{ .allocator = allocator, .transport = transport };
@@ -386,7 +443,28 @@ pub const Mailer = struct {
     }
 
     pub fn fake(allocator: std.mem.Allocator) Mailer {
-        return init(allocator, .array);
+        return .{ .allocator = allocator, .transport = .array, .faked = true };
+    }
+
+    /// `given` with the sender filled in, when it may be sent at all. Studio doesn't list one that is refused here.
+    fn checked(self: *const Mailer, given: Message) !Message {
+        var msg = given;
+        if (msg.from.len == 0) msg.from = self.default_from;
+        try msg.validateHeaders();
+        return msg;
+    }
+
+    /// When the message was handed over, for `keep`; null when nothing is kept.
+    fn handedOver(self: *const Mailer) ?i64 {
+        return if (self.faked) null else (running.activity() orelse return null).nowUs();
+    }
+
+    /// Has Studio's list of mails tell of a message that was handed to `transport`, before the app hears how it went.
+    fn keep(at: ?i64, transport: []const u8, msg: *const Message, note: *const Note, status: activity.Status, err: ?anyerror) void {
+        const store = running.activity() orelse return;
+        var buf: [700]u8 = undefined;
+        const why: ?[]const u8 = if (err) |e| (if (note.said.len > 0) std.fmt.bufPrint(&buf, "{s}: {s}", .{ @errorName(e), note.said }) catch note.said else @errorName(e)) else null;
+        store.addMail(msg, .{ .transport = transport, .status = status, .at_us = at orelse return, .failed = why, .headers = note.list[0..note.count] });
     }
 
     /// A mailer as the app's settings say: `MAIL_DRIVER` (log, smtp, resend, postmark, mailgun), `MAIL_FROM`, `SMTP_HOST`,
@@ -420,20 +498,15 @@ pub const Mailer = struct {
     }
 
     pub fn send(self: *Mailer, given: Message) !void {
-        var msg = given;
-        if (msg.from.len == 0) msg.from = self.default_from;
-        try msg.validateHeaders();
+        const msg = try self.checked(given);
+        const at = self.handedOver();
         switch (self.transport) {
             .array => {
+                var record: SentRecord = try .of(self.allocator, &msg);
+                errdefer record.deinit(self.allocator);
                 self.mu.lock();
                 defer self.mu.unlock();
-                try self.sent.append(self.allocator, .{
-                    .from = try self.allocator.dupe(u8, msg.from),
-                    .to = try self.allocator.dupe(u8, msg.to),
-                    .subject = try self.allocator.dupe(u8, msg.subject),
-                    .html_body = try self.allocator.dupe(u8, msg.html_body),
-                    .text_body = try self.allocator.dupe(u8, msg.text_body),
-                });
+                try self.sent.append(self.allocator, record);
             },
             .log => {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -441,16 +514,26 @@ pub const Mailer = struct {
                 // A visitor can choose the subject: no line breaks or terminal escapes in the log (H-40)
                 std.log.info("[Lyn Mail] To={s} Subject={s}", .{ security.logSafe(arena.allocator(), msg.to), security.logSafe(arena.allocator(), msg.subject) });
             },
-            .smtp => try self.sendSmtp(self.io orelse running.io orelse return error.NoIo, msg),
-            .resend, .postmark, .mailgun => try self.sendApi(self.io orelse running.io orelse return error.NoIo, msg),
+            .smtp => return self.sendSmtp(self.io orelse running.io orelse return error.NoIo, msg),
+            .resend, .postmark, .mailgun => return self.sendApi(self.io orelse running.io orelse return error.NoIo, msg),
         }
+        keep(at, if (self.transport == .array) "memory" else "log", &msg, &.{}, .logged, null);
     }
 
     /// Delivers over SMTP, with TLS as `smtp.tls` says, checking every reply. A password only goes to this machine or
     /// over TLS, whatever the setting.
     pub fn sendSmtp(self: *const Mailer, io: std.Io, given: Message) !void {
-        var msg = given;
-        if (msg.from.len == 0) msg.from = self.default_from;
+        const msg = try self.checked(given);
+        const at = self.handedOver();
+        var note: Note = .{};
+        self.smtpWith(io, msg, &note) catch |err| {
+            keep(at, "smtp", &msg, &note, .failed, err);
+            return err;
+        };
+        keep(at, "smtp", &msg, &note, .sent, null);
+    }
+
+    fn smtpWith(self: *const Mailer, io: std.Io, msg: Message, note: *Note) !void {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -460,24 +543,26 @@ pub const Mailer = struct {
         const from = try envelopeAddress(msg.from);
         const mime = try std.fmt.allocPrint(a, "Date: {s}\r\nMessage-ID: <{s}{s}>\r\n{s}", .{ try httpDate(a, running.secondsOf(io)), std.fmt.bytesToHex(id, .lower), from[std.mem.lastIndexOfScalar(u8, from, '@').?..], body });
 
+        note.headersOf(mime);
+
         const conn = try outbound.Conn.open(a, io, .{ .host = self.smtp.host, .port = self.smtp.port, .allow_private = true, .timeout_ms = self.smtp.timeout_ms });
         defer conn.close();
-        self.deliver(a, conn, msg, mime) catch |err| return if (conn.timedOut()) error.Timeout else err;
+        self.deliver(a, conn, msg, mime, note) catch |err| return if (conn.timedOut()) error.Timeout else err;
     }
 
-    fn deliver(self: *const Mailer, a: std.mem.Allocator, conn: *outbound.Conn, msg: Message, mime: []const u8) !void {
+    fn deliver(self: *const Mailer, a: std.mem.Allocator, conn: *outbound.Conn, msg: Message, mime: []const u8, note: *Note) !void {
         const cfg = self.smtp;
         const here = outbound.isLoopback(conn.peer);
         const implicit = cfg.tls == .implicit or (cfg.tls == .auto and cfg.port == 465);
         if (implicit) try conn.startTls(cfg.host);
-        var wire: Wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn };
+        var wire: Wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn, .note = note };
         var offers = try greet(wire, cfg, true);
         if (!implicit and cfg.tls != .none) {
             if (offers.starttls) {
                 try wire.w.writeAll("STARTTLS\r\n");
                 try wire.ask(null, 220, 220);
                 try conn.startTls(cfg.host);
-                wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn };
+                wire = .{ .r = conn.reader(), .w = conn.writer(), .conn = conn, .note = note };
                 // What was said before TLS may have been said by someone on the way
                 offers = try greet(wire, cfg, false);
             } else if (cfg.tls == .starttls or !here) return error.SmtpTlsNotOffered;
@@ -487,9 +572,17 @@ pub const Mailer = struct {
 
     /// Sends with the HTTP API of Resend, Postmark or Mailgun.
     pub fn sendApi(self: *const Mailer, io: std.Io, given: Message) !void {
-        var msg = given;
-        if (msg.from.len == 0) msg.from = self.default_from;
-        try msg.validateHeaders();
+        const msg = try self.checked(given);
+        const at = self.handedOver();
+        var note: Note = .{};
+        self.apiWith(io, msg, &note) catch |err| {
+            keep(at, @tagName(self.transport), &msg, &note, .failed, err);
+            return err;
+        };
+        keep(at, @tagName(self.transport), &msg, &note, .sent, null);
+    }
+
+    fn apiWith(self: *const Mailer, io: std.Io, msg: Message, note: *Note) !void {
         if (self.api_key.len == 0) return error.MissingMailApiKey;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -547,7 +640,9 @@ pub const Mailer = struct {
         }
         var res = try client.request(a, io, url, opts);
         if (!res.ok()) {
-            std.log.warn("{s} refused a message: {d} {s}", .{ @tagName(self.transport), res.status, security.logSafe(a, res.body[0..@min(res.body.len, 300)]) });
+            const said = res.body[0..@min(res.body.len, 300)];
+            std.log.warn("{s} refused a message: {d} {s}", .{ @tagName(self.transport), res.status, security.logSafe(a, said) });
+            note.refused(std.fmt.allocPrint(a, "{d} {s}", .{ res.status, said }) catch "");
             return error.MailRejected;
         }
     }
@@ -665,7 +760,11 @@ pub fn queue(allocator: std.mem.Allocator, given: Message, opts: queue_mod.Dispa
 }
 
 pub fn runQueued(job: *queue_mod.JobContext, q: Queued) !void {
-    const a = job.allocator;
+    try send(try messageOf(job.allocator, q));
+}
+
+/// The message that was handed to the queue. Its attachments are base64 there: a job is JSON, and they are any bytes.
+fn messageOf(a: std.mem.Allocator, q: Queued) !Message {
     const atts = try a.alloc(Attachment, q.attachments.len);
     for (atts, q.attachments) |*o, att| {
         const dec = std.base64.standard.Decoder;
@@ -673,7 +772,60 @@ pub fn runQueued(job: *queue_mod.JobContext, q: Queued) !void {
         try dec.decode(data, att.data);
         o.* = .{ .filename = att.filename, .content_type = att.content_type, .data = data };
     }
-    try send(.{ .from = q.from, .to = q.to, .subject = q.subject, .text_body = q.text, .html_body = q.html, .reply_to = q.reply_to, .attachments = atts });
+    return .{ .from = q.from, .to = q.to, .subject = q.subject, .text_body = q.text, .html_body = q.html, .reply_to = q.reply_to, .attachments = atts };
+}
+
+test "a queued message arrives as it was, whatever bytes its attachments have" {
+    const T = std.testing;
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(i);
+    const sent: Message = .{
+        .from = "a@b.c",
+        .to = "c@d.e",
+        .subject = "Caf\u{e9} \u{1f375}",
+        .text_body = "a\nb \"c\" </script> \xff",
+        .reply_to = "e@f.g",
+        .attachments = &.{ .{ .filename = "all.bin", .content_type = "application/octet-stream", .data = &bytes }, .{ .filename = "none.txt", .content_type = "text/plain", .data = "" } },
+    };
+    const Seen = struct {
+        var got: ?Message = null;
+        var keep: std.mem.Allocator = undefined;
+        fn run(_: *queue_mod.JobContext, q: Queued) !void {
+            got = try messageOf(keep, .{
+                .from = try keep.dupe(u8, q.from),
+                .to = try keep.dupe(u8, q.to),
+                .subject = try keep.dupe(u8, q.subject),
+                .text = try keep.dupe(u8, q.text),
+                .html = "",
+                .reply_to = try keep.dupe(u8, q.reply_to.?),
+                .attachments = try std.json.parseFromSliceLeaky(@FieldType(Queued, "attachments"), keep, try std.json.Stringify.valueAlloc(keep, q.attachments, .{}), .{}),
+            });
+        }
+    };
+    Seen.keep = a;
+    defer Seen.got = null;
+    var q = queue_mod.Queue.init(T.allocator);
+    defer q.deinit();
+    running.secret = "0123456789abcdef0123456789abcdef";
+    running.setQueue(&q);
+    defer {
+        running.setQueue(null);
+        running.secret = "";
+    }
+    try q.on(job_name, Seen.run);
+    try queue(T.allocator, sent, .{});
+    try T.expect(try q.workNext("default", running.nowSec() + 1));
+    const got = Seen.got.?;
+    try T.expectEqualStrings(sent.subject, got.subject);
+    try T.expectEqualStrings(sent.text_body, got.text_body);
+    try T.expectEqualStrings("e@f.g", got.reply_to.?);
+    try T.expectEqual(@as(usize, 2), got.attachments.len);
+    try T.expectEqualSlices(u8, &bytes, got.attachments[0].data);
+    try T.expectEqualStrings("", got.attachments[1].data);
+    try T.expectEqualStrings(try sent.buildMime(a), try got.buildMime(a));
 }
 
 test "subjects beyond ASCII, dates, and settings" {
@@ -782,5 +934,170 @@ test "one recipient field is one recipient (H-38)" {
         try std.testing.expectError(error.InvalidAddress, envelopeAddress(bad));
     }
     try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"Doe, Jane\" <j@example.com>"));
+    // An address in the quoted name is text: one receiver, the one in the brackets at the end
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"Jane <other@example.com>\" <j@example.com>"));
+    try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("\"other@example.com, Jane\" <j@example.com>"));
     try std.testing.expectEqualStrings("j@example.com", try envelopeAddress("Jane Doe <j@example.com>"));
+}
+
+/// For tests: a mail server that has its answers ready, one for each command, and keeps what it is told.
+const Script = struct {
+    server: std.Io.net.Server,
+    answers: []const []const u8,
+    heard: std.ArrayList(u8) = .empty,
+
+    fn listen(answers: []const []const u8) !Script {
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        return .{ .server = try addr.listen(std.testing.io, .{}), .answers = answers };
+    }
+
+    fn port(self: *const Script) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn run(self: *Script) void {
+        const io = std.testing.io;
+        const stream = self.server.accept(io) catch return;
+        defer stream.close(io);
+        var out: [512]u8 = undefined;
+        var w = stream.writer(io, &out);
+        var in: [8192]u8 = undefined;
+        var r = stream.reader(io, &in);
+        var body: usize = 0; // of an HTTP request
+        for (self.answers) |answer| {
+            w.interface.writeAll(answer) catch return;
+            w.interface.flush() catch return;
+            var data = false;
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch return;
+                self.heard.appendSlice(std.heap.smp_allocator, line) catch return;
+                if (std.ascii.startsWithIgnoreCase(line, "content-length: ")) body = std.fmt.parseInt(usize, std.mem.trim(u8, line[16..], "\r\n"), 10) catch 0;
+                if (std.mem.eql(u8, line, "DATA\r\n")) break;
+                data = data or std.mem.startsWith(u8, line, "Date: ") or std.mem.startsWith(u8, line, "POST ");
+                if (!data or std.mem.eql(u8, line, ".\r\n") or (body > 0 and std.mem.eql(u8, line, "\r\n"))) break;
+            }
+            if (body > 0) self.heard.appendSlice(std.heap.smp_allocator, r.interface.take(body) catch return) catch return;
+        }
+    }
+
+    fn deinit(self: *Script) void {
+        self.server.deinit(std.testing.io);
+        self.heard.deinit(std.heap.smp_allocator);
+    }
+};
+
+test "Studio's list has each message that was handed over: how, with what, and why it failed" {
+    const T = std.testing;
+    const io = T.io;
+    var tmp = T.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(T.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env = env_mod.Env.init(T.allocator);
+    defer env.deinit();
+    try env.parse("SMTP_PASSWORD=hunter22\n");
+    const store: activity.Store = .{ .allocator = std.heap.smp_allocator, .io = io, .dir = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "studio" }), .settings = .{ .env = &env } };
+    store.renew();
+    running.setActivity(&store);
+    defer running.setActivity(null);
+    const newest = struct {
+        fn f(s: *const activity.Store, al: std.mem.Allocator, count: usize) !activity.Mail {
+            const list = try s.mails(al);
+            try T.expectEqual(count, list.len);
+            return (try s.mail(al, list[0].id)).?;
+        }
+    }.f;
+
+    // A test's fake, and a message that no mailer would take: neither is kept
+    var fake = Mailer.fake(T.allocator);
+    defer fake.deinit();
+    try fake.send(.{ .to = "ann@x.example", .subject = "test" });
+    var m = Mailer.init(T.allocator, .log);
+    defer m.deinit();
+    m.io = io;
+    try T.expectError(error.InvalidAddress, m.send(.{ .to = "nobody", .subject = "refused" }));
+    try T.expectEqual(@as(usize, 0), (try store.mails(a)).len);
+
+    try m.send(.{ .to = "Ann <ann@x.example>", .subject = "written down", .text_body = "Hi", .reply_to = "help@x.example" });
+    var got = try newest(&store, a, 1);
+    try T.expect(got.status == .logged and got.@"error" == null and got.html == null and got.headers.len == 0);
+    try T.expectEqualStrings("log", got.transport);
+    try T.expectEqualStrings("noreply@lynjsx.com", got.from.?);
+    try T.expectEqualStrings("help@x.example", got.replyTo.?);
+    m.transport = .array;
+    try m.send(.{ .to = "ann@x.example", .subject = "in memory", .html_body = "<b>Hi</b>" });
+    got = try newest(&store, a, 2);
+    try T.expect(got.status == .logged and std.mem.eql(u8, got.transport, "memory") and std.mem.eql(u8, got.html.?, "<b>Hi</b>"));
+
+    // Taken by a mail server: with the headers that it was given, and not others made for the list
+    const long = "a subject that is longer than one line: \u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}\u{4f60}\u{597d}";
+    {
+        var server = try Script.listen(&.{ "220 hi\r\n", "250 ok\r\n", "250 ok\r\n", "250 ok\r\n", "354 go\r\n", "250 queued\r\n" });
+        defer server.deinit();
+        const thread = try std.Thread.spawn(.{}, Script.run, .{&server});
+        m.transport = .smtp;
+        m.smtp.port = server.port();
+        const sent = m.send(.{ .to = "ann@x.example", .subject = long, .text_body = "Hi" });
+        thread.join();
+        try sent;
+        got = try newest(&store, a, 3);
+        try T.expect(got.status == .sent and got.@"error" == null and got.headers.len == 4);
+        for (got.headers, [_][]const u8{ "Date", "Message-ID", "MIME-Version", "Content-Type" }) |h, name| {
+            try T.expectEqualStrings(name, h.name);
+            try T.expect(std.mem.indexOf(u8, server.heard.items, try std.fmt.allocPrint(a, "{s}: {s}\r\n", .{ h.name, h.value })) != null);
+        }
+        try T.expectEqualStrings(long, got.subject);
+    }
+    // Refused, in words that repeat a password
+    {
+        var server = try Script.listen(&.{ "220 hi\r\n", "250 ok\r\n", "250 ok\r\n", "550-5.1.1 no\r\n550 5.1.1 no such user, hunter22, smtp://app:S3cr/et@1@mail.x.example\r\n" });
+        defer server.deinit();
+        const thread = try std.Thread.spawn(.{}, Script.run, .{&server});
+        m.smtp.port = server.port();
+        const sent = m.send(.{ .to = "ann@x.example", .subject = "to nobody" });
+        thread.join();
+        try T.expectError(error.SmtpRejected, sent);
+        got = try newest(&store, a, 4);
+        try T.expectEqual(activity.Status.failed, got.status);
+        const dots = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+        try T.expectEqualStrings("SmtpRejected: 550 5.1.1 no such user, " ++ dots ++ ", smtp://" ++ dots ++ "@mail.x.example", got.@"error".?);
+    }
+    // Nobody is there any more
+    try T.expectError(error.ConnectionRefused, m.sendSmtp(io, .{ .to = "ann@x.example", .subject = "again" }));
+    got = try newest(&store, a, 5);
+    try T.expectEqualStrings("ConnectionRefused", got.@"error".?);
+    // A service with an HTTP API
+    m.transport = .postmark;
+    try T.expectError(error.MissingMailApiKey, m.send(.{ .to = "ann@x.example", .subject = "no key" }));
+    try T.expectEqualStrings("MissingMailApiKey", (try newest(&store, a, 6)).@"error".?);
+    m.api_key = "k-123";
+    for ([_][]const u8{ "HTTP/1.1 401 No\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"bad\":\"key\"}", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}" }, 7..) |answer, n| {
+        var server = try Script.listen(&.{ "", answer });
+        defer server.deinit();
+        const thread = try std.Thread.spawn(.{}, Script.run, .{&server});
+        m.api_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.port()});
+        const sent = m.send(.{ .to = "ann@x.example", .subject = "by API", .text_body = "Hi" });
+        thread.join();
+        if (n == 7) try T.expectError(error.MailRejected, sent) else try sent;
+        got = try newest(&store, a, n);
+        try T.expectEqualStrings("postmark", got.transport);
+        try T.expect(got.headers.len == 0);
+        if (n == 7) try T.expectEqualStrings("MailRejected: 401 {\"bad\":\"key\"}", got.@"error".?) else try T.expectEqual(activity.Status.sent, got.status);
+    }
+}
+
+test "headers that are too long, or too many, are left out of the list of mails, not half in it" {
+    const T = std.testing;
+    var note: Note = .{};
+    const long: [5000]u8 = @splat('x');
+    note.headersOf("From: a\r\nX-Long: " ++ long ++ "\r\nDate: now\r\n\r\nX-Body: no");
+    try T.expectEqual(@as(usize, 0), note.count);
+    note = .{};
+    note.headersOf("subject: a\r\n b: c\r\nX-1: 1\r\nno colon\r\nX-2:  2 \r\nX-3: 3\r\nX-4: 4\r\nX-5: 5\r\nX-6: 6\r\nX-7: 7\r\nX-8: 8\r\nX-9: 9\r\n\r\nX-Body: no");
+    try T.expectEqual(@as(usize, 8), note.count);
+    try T.expectEqualStrings("X-2", note.list[1].name);
+    try T.expectEqualStrings("2", note.list[1].value);
+    note.refused(long[0..700]);
+    try T.expectEqual(@as(usize, 600), note.said.len);
 }

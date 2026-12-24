@@ -15,7 +15,7 @@ In this guide you will learn:
 
 ## The Database of a `lynz` Project
 
-`DB_PATH=app.db` in `.env` opens it, and `lyn.db.default()` gives it to server functions, jobs and tasks:
+`"database": "database/app.sqlite"` in `lyn.json` names it (`DB_PATH` in the environment or `.env` can name another file; `sqlite:database/app.sqlite` is the same, and a database that isn't SQLite can't be named here), and `lyn.db.default()` gives it to server functions, jobs and tasks:
 
 ```zig
 const Post = struct { id: i64, title: []const u8, author: []const u8 };
@@ -31,19 +31,9 @@ pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
     const res = try q.orderBy("posts.id", "DESC").limit(20).get(allocator);
     return res.as(Post, allocator);
 }
-
-pub fn recentPosts(allocator: std.mem.Allocator, tag_ids: []const i64) ![]Post {
-    const ids = try allocator.alloc(lyn.db.Value, tag_ids.len);
-    for (tag_ids, ids) |t, *v| v.* = .{ .int = t };
-    var q = (try lyn.db.default()).table("posts");
-    defer q.deinit();
-    _ = q.select("posts.id, posts.title, users.email AS author");
-    _ = try q.join("users", "users.id", "=", "posts.user_id");
-    _ = try q.whereIn("posts.tag_id", ids);
-    const res = try q.orderBy("posts.id", "DESC").limit(20).get(allocator);
-    return res.as(Post, allocator);
-}
 ```
+
+The app also starts when the file can't be used, and says so: a page that needs the database is a `500` then, [Lyn Studio](studio.md) shows what is wrong, and each statement tries the file again. Once it is back, everything works without a restart. (A setup that makes its own tables needs the database: the app doesn't start without it.)
 
 `res.as(T, allocator)` makes structs of the rows; a column that is missing or has another type is an error. Column names and operators are checked and quoted, values are always bound: only `select(...)` is raw SQL.
 
@@ -70,7 +60,7 @@ pub fn postsJson(allocator: std.mem.Allocator) !lyn.Response {
 ### Migrations
 
 ```sql
--- migrations/20261219_090000_create_posts.sql
+-- database/migrations/20261219_090000_create_posts.sql
 -- up
 CREATE TABLE posts (
     id INTEGER PRIMARY KEY,
@@ -102,7 +92,7 @@ const lyn = @import("lyn");
 pub fn openAppDb(allocator: std.mem.Allocator) !lyn.db.Connection {
     // Third argument `wal = true` enables WAL mode + synchronous=NORMAL for disk DBs.
     // Pass ":memory:" with wal = false for fast in-memory unit tests.
-    return lyn.db.Connection.openSqlite(allocator, "app.db", true);
+    return lyn.db.Connection.openSqlite(allocator, "database/app.sqlite", true);
 }
 ```
 
@@ -119,13 +109,15 @@ defer conn.deinit();
 - `PRAGMA foreign_keys = ON;`
 - `PRAGMA journal_mode = WAL;` and `PRAGMA synchronous = NORMAL;` (whenever `wal == true` and path is not `":memory:"`).
 
+To put another file in the place of the database while the app runs, copy it beside the old one and then rename it (`cp backup.sqlite database/new.sqlite && mv database/new.sqlite database/app.sqlite`): each process opens the new file at its next use, makes Lyn's own tables there if they are missing, and saves the roles again that the app's setup made after `useUsers` (as at a start). A copy straight over the file (`cp backup.sqlite database/app.sqlite`) changes it under the app's hands: stop the app for that. To restore a backup with the app stopped, first remove the old `database/app.sqlite-wal` and `database/app.sqlite-shm`: SQLite would take them for the restored file's.
+
 > Building freestanding without C/SQLite? Pass `zig build -Dsqlite=false`. Calling `openSqlite` in that mode returns `error.SqliteDisabled` cleanly.
 
 ---
 
 ## Step 2: Schema DDL (`TableBuilder`) & Migrations (`Migrator`)
 
-You can define schemas either with SQL files in `migrations/` (above) or in Zig with `TableBuilder` + `Migrator`:
+You can define schemas either with SQL files in `database/migrations/` (above) or in Zig with `TableBuilder` + `Migrator`:
 
 ```zig
 const std = @import("std");
@@ -161,7 +153,7 @@ pub fn setupSchema(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !void
 
 ### CLI Migration Workflow
 
-Generate and apply the `.sql` files in `migrations/`, in the order of their names:
+Generate and apply the `.sql` files in `database/migrations/`, in the order of their names:
 
 ```bash
 ./bin/lynz make:migration create_courses code:string credits:int
@@ -358,9 +350,10 @@ Identifier quoting doubles any closing quote inside the name (`a"b` becomes `"a"
 
 ### Read/Write Hooks & Built-In Query Log
 
-- `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`.
+- `conn.setReadHook(hook, ctx)` fires on every `QueryBuilder.get()` with `{ .table, .id_filter }`. `id_filter` is set only when the query can read no other row: `where("id", 7)`, not `id > 7`, and not with an `orWhere` after it.
 - `conn.setWriteHook(hook, ctx)` fires on every `insertGetId`, `update`, `delete`, and `upsert` with `{ .table, .action, .row_id }` — this is how `LiveHub.bindDb(&conn)` automatically pushes live UI updates! Inside a transaction it fires after `COMMIT` (see Step 4).
-- `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`) for profiling and debugging.
+- `conn.query_log` retains the last **256** queries (`sql`, `arg_count`, `duration_us`, `err_msg`; of a statement the first 10,000 bytes) for profiling and debugging.
+- `lyn.db.explain(err)` is what an error of the database means, in SQLite's own words where it has any (`no such table: tasks`). Ask on the thread that got the error, before its next statement, and don't send the text to visitors.
 
 ---
 

@@ -11,8 +11,13 @@ const res_mod = @import("../http/response.zig");
 const runtime = @import("../runtime/embed.zig");
 const context_mod = @import("../core/context.zig");
 const queue_mod = @import("../queue/queue.zig");
+const mask = @import("../core/mask.zig");
+const whence = @import("../core/whence.zig");
+const running = @import("../core/running.zig");
+const db_mod = @import("../db/db.zig");
 
 pub const serve = @import("serve.zig");
+pub const once = @import("once.zig");
 
 const Node = node.Node;
 const Attr = node.Attr;
@@ -309,7 +314,11 @@ pub const RenderCtx = struct {
     title: ?[]const u8 = null,
     metas: std.ArrayList(page_mod.MetaTag) = .empty,
     in_layout: bool = false,
+    failure: ?*Failure = null,
 };
+
+/// The first component of a page that returned an error.
+pub const Failure = struct { component: []const u8 = "", err: ?anyerror = null };
 
 threadlocal var current: ?*RenderCtx = null;
 
@@ -502,8 +511,19 @@ fn isString(comptime T: type) bool {
 }
 
 /// A component of another component that returned an error: logged, and nothing is shown in its place.
-pub fn failed(name: []const u8, err: anyerror) Node {
-    std.log.err("<{s}> failed: {s}", .{ name, @errorName(err) });
+pub inline fn failed(name: []const u8, err: anyerror) Node {
+    // (inline: the way that the error came is known where it is caught)
+    return failedOn(name, err, @errorReturnTrace());
+}
+
+fn failedOn(name: []const u8, err: anyerror, way: ?*const std.builtin.StackTrace) Node {
+    if (current) |ctx| if (ctx.failure) |f| {
+        if (f.err == null) f.* = .{ .component = name, .err = err };
+        return node.empty();
+    };
+    var buf: [1024]u8 = undefined;
+    var few: std.heap.FixedBufferAllocator = .init(&buf);
+    std.log.err("<{s}> failed: {f}{s}", .{ name, db_mod.named(err), if (running.production) "" else whence.note(few.allocator(), way) });
     return node.empty();
 }
 
@@ -586,37 +606,18 @@ pub fn callRpc(comptime f: anytype, allocator: std.mem.Allocator, req: *Request,
     return rpcResult(allocator, @call(.auto, f, call_args));
 }
 
-/// Calls the function of an Admin Console panel: parameters by name from the panel's input (an object), or in order
-/// (an array). What it returns is the panel's JSON (a `[]const u8` is JSON already).
-pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, input: std.json.Value, comptime names: []const []const u8) ![]u8 {
-    const info = comptime fnInfo(f);
-    var call_args: std.meta.ArgsTuple(@TypeOf(f)) = undefined;
-    comptime var j: usize = 0;
-    inline for (info.param_types, 0..) |pt, i| {
-        const T = pt orelse @compileError("lyn: an admin function can't have generic parameters");
-        if (T == *Request) {
-            call_args[i] = req;
-        } else if (T == std.mem.Allocator) {
-            call_args[i] = allocator;
-        } else {
-            const v: ?std.json.Value = switch (input) {
-                .object => |o| o.get(names[i]),
-                .array => |arr| if (j < arr.items.len) arr.items[j] else null,
-                else => null,
-            };
-            if (v != null and v.? != .null) {
-                call_args[i] = try decodeArg(T, allocator, v.?);
-            } else if (comptime @typeInfo(T) == .optional) {
-                call_args[i] = null;
-            } else return error.InvalidArguments;
-            j += 1;
-        }
-    }
-    const r = @call(.auto, f, call_args);
-    const v = if (comptime @typeInfo(@TypeOf(r)) == .error_union) try r else r;
-    if (comptime isString(@TypeOf(v))) return allocator.dupe(u8, v);
-    if (@TypeOf(v) == void) return allocator.dupe(u8, "null");
-    return rpc.encodeValue(allocator, v);
+/// Calls a function that only the Admin Console calls, with its arguments in order. As an endpoint's, a `[]const u8` that
+/// it returns is JSON already.
+pub fn callAdmin(comptime f: anytype, allocator: std.mem.Allocator, req: *Request, args: std.json.Value) !rpc.RpcResult {
+    const R = Ret(f);
+    if (comptime !isString(R)) return callRpc(f, allocator, req, args);
+    const said = try callRpc(f, allocator, req, args);
+    if (said != .ok_json) return said;
+    defer allocator.free(said.ok_json);
+    const v = try std.json.parseFromSlice([]const u8, allocator, said.ok_json, .{});
+    defer v.deinit();
+    const json = std.json.validate(allocator, v.value) catch false;
+    return if (json) .{ .ok_json = try allocator.dupe(u8, v.value) } else rpc.okValue(allocator, v.value);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -643,8 +644,10 @@ pub const PageSetup = struct {
     /// What `lyn.context` starts with
     contexts: ?*const context_mod.ContextRegistry = null,
     csp_nonce_for: ?*const fn (req: *Request) ?[]const u8 = null,
-    /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser
+    /// The visitor's permissions as a JSON list, for `isAllowed(...)` in the browser: asked for when the page's browser code does
     grants_for: ?*const fn (setup_ctx: ?*anyopaque, req: *Request) ?[]const u8 = null,
+    /// Where a component that fails is told, for a page that isn't one without it (null: it is logged)
+    failure: ?*Failure = null,
 };
 
 /// Renders page component `render` into a whole document, with its layout, its islands' JavaScript and what of the
@@ -657,10 +660,12 @@ pub fn renderPage(setup: *const PageSetup, app_title: []const u8, status: u16, r
 pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16, layouts: []const Layout, render: PageFn, req: *Request) !Response {
     const a = req.allocator;
     if (setup.error_text) |et| if (et(setup.error_ctx, a)) |text| {
+        // (the title and the line breaks: a page that is open shows this over itself, see errorText() in runtime/hmr.js)
+        if (!security.mayReadErrors(req)) return Response.html(a, 500, "<!DOCTYPE html>\n<title>Lyn error</title>\n<h1>500 Internal Server Error</h1>\n<p>" ++ security.where_errors_are ++ "</p>\n");
         return Response.htmlOwned(a, 500, try errorPage(a, text));
     };
 
-    var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts };
+    var ctx: RenderCtx = .{ .allocator = a, .req = req, .contexts = setup.contexts, .failure = setup.failure };
     defer ctx.defs.deinit(a);
     defer ctx.metas.deinit(a);
     const prev = beginRender(&ctx);
@@ -698,7 +703,6 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
     pg.spa = setup.spa;
     pg.status = status;
     if (setup.csp_nonce_for) |f| pg.csp_nonce = f(req);
-    if (setup.grants_for) |f| pg.permissions_json = f(setup.setup_ctx, req);
     if (layouts.len > 0) pg.layout_name = names.items;
     if (setup.stylesheet_href) |href| {
         const link = try std.fmt.allocPrint(a, "<link rel=\"stylesheet\" href=\"{s}\">", .{href});
@@ -712,16 +716,22 @@ pub fn renderPageIn(setup: *const PageSetup, app_title: []const u8, status: u16,
         }
         for (d.helpers) |h| try pg.useHelper(h);
     }
+    // Only for browser code that asks: finding out takes the database, which other pages may not need
+    if (setup.grants_for) |f| for (pg.used_helpers.items) |h| {
+        if (std.mem.eql(u8, h, "isAllowed")) pg.permissions_json = f(setup.setup_ctx, req);
+    };
     const doc = try pg.renderDocument(a, html);
     return Response.htmlOwned(a, status, doc);
 }
 
-/// The development error page: what failed, escaped.
+/// The development error page: what failed, escaped, and without the passwords that an address or a setting in it has.
 pub fn errorPage(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Lyn error</title><meta name=\"lyn-hmr\" content=\"/_lyn/hmr\"></head><body style=\"font-family:ui-monospace,monospace;padding:24px\"><h1>Build failed</h1><pre>");
-    try node.escapeHtml(allocator, &out, text);
+    try node.escapeHtml(allocator, &out, try mask.secrets(arena.allocator(), .ofApp(), text));
     try out.appendSlice(allocator, "</pre><script src=\"/_lyn/lyn.js\"></script><script src=\"/_lyn/nav.js\"></script><script src=\"/_lyn/hmr.js\"></script></body></html>\n");
     return out.toOwnedSlice(allocator);
 }
@@ -741,6 +751,32 @@ test "values in markup are shown as the browser shows them (DC-16)" {
     try std.testing.expectEqual(@as(i64, 0), s);
     const t: []const u8 = state("x");
     try std.testing.expectEqualStrings("x", t);
+}
+
+test "a build that failed is shown to the developer at this computer alone, without the passwords in it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Build = struct {
+        fn said(_: ?*anyopaque, _: std.mem.Allocator) ?[]const u8 {
+            return "ui/pages/index.lynz:3:5: error: no answer from postgres://app:S3cr/et@1@db.example/shop\n    const shop = <b>;\n";
+        }
+        fn page(_: *Request) anyerror!Node {
+            return node.text("the page");
+        }
+    };
+    const setup: PageSetup = .{ .error_text = Build.said, .hot = true };
+    for ([_]struct { []const u8, ?[]const u8, bool }{ .{ "127.0.0.1", null, true }, .{ "192.0.2.7", null, false }, .{ "127.0.0.1", "192.0.2.7", false } }) |c| {
+        var req = try Request.init(a, "GET", "/");
+        req.remote_ip = c[0];
+        if (c[1]) |ip| try req.addHeader("X-Forwarded-For", ip);
+        const res = try renderPage(&setup, "Shop", 200, Build.page, &req);
+        try std.testing.expectEqual(@as(u16, 500), res.status);
+        try std.testing.expect(std.mem.indexOf(u8, res.body, "S3cr") == null and std.mem.indexOf(u8, res.body, "et@1") == null);
+        for ([_][]const u8{ "Build failed", "ui/pages/index.lynz:3:5", "postgres://" ++ mask.text ++ "@db.example/shop", "const shop = &lt;b&gt;;", "/_lyn/hmr.js" }) |part|
+            try std.testing.expectEqual(c[2], std.mem.indexOf(u8, res.body, part) != null);
+        try std.testing.expectEqual(!c[2], std.mem.indexOf(u8, res.body, security.where_errors_are) != null);
+    }
 }
 
 test "an island is its root element marked, then its state, escaped for a script element" {

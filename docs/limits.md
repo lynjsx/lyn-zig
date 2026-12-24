@@ -19,7 +19,7 @@ Honest engineering documentation tells you clearly what a framework does well **
 - **Current Limit**:
   - **SQLite3** runs natively out of the box via direct C ABI declarations (`src/db/db.zig`, linked via `-Dsqlite=true` default).
   - **PostgreSQL, MySQL, and SQL Server (`sqlsrv`)** are supported in the **SQL Dialect & QueryBuilder layer** (correct identifier quoting `"col"` / `` `col` `` / `[col]`, parameter placeholders `$1` / `?` / `@p1`, and `FOR UPDATE`), while direct pure-Zig TCP wire-protocol drivers for Postgres and MySQL are planned as optional future modules.
-- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. The processes of one app (`--split`, `queue:work`, replicas) share one database file, so they must run on the same machine. `CACHE_STORE=redis` and `S3Disk` work across machines; jobs, sessions, schedules and live channels don't, until there is a driver for a database server.
+- **Workaround**: For single-server apps, SQLite3 in WAL mode comfortably handles tens of thousands of reads per second and thousands of writes per second. The processes of one app (`--split`, `queue:work`, replicas) share one database file, so they must run on the same machine. A role, group or permission that one of them changes counts in the others at the next check, at most about two seconds later. `CACHE_STORE=redis` and `S3Disk` work across machines; jobs, sessions, schedules and live channels don't, until there is a driver for a database server.
 
 ---
 
@@ -86,6 +86,7 @@ Recursion and big inputs fail the one request, never the server. These are the l
 | What | Limit | Past it |
 | --- | --- | --- |
 | `lyn.node` tree depth in one render (elements, fragments, islands, gated content) | 1,000 levels (`lyn.node.max_render_depth`) | `error.RenderTooDeep`: a `500` for that request. 1,000 levels fit a server thread's 16 MiB stack, and the 8 MiB main thread, many times over; browsers stop nesting at 512 anyway. |
+| Markup in one component of a `.lynz` file: elements inside each other, the brackets of the code between them included | 200 levels | `lynz check` says `LYNZ001`: move a part of it into a component |
 | JSON request bodies (`req.parseJsonBody`, `POST /_lyn/rpc`) | 128 levels, 10,000 keys in one object, 1 MiB for RPC | `400` with `{"error": ...}` (also when an endpoint does `try req.parseJsonBody(...)`) |
 | JSON that isn't JSON (a syntax error, a duplicate key, a lone surrogate escape) | | `400 {"error":"Invalid JSON body"}` from endpoints, `400 {"error":"Invalid JSON RPC body"}` from RPC |
 | JSON written by `lyn.rpc.encodeValue` | 256 levels (`max_json_output_depth`, `std.json`'s own limit) | `error.JsonTooDeep` (`std.json` would panic) |
@@ -105,7 +106,6 @@ Recursion and big inputs fail the one request, never the server. These are the l
 | The visitor's cookies, address and headers in a `//lyn:service` function that runs in its own process | It gets only the user's id (`req.user_id`) and its arguments | Pass what it needs as arguments. |
 | `lyn.live(...)` with a server function that takes an allocator or a request | The build fails: it is called without arguments of that kind | Use `std.heap.smp_allocator` in it, or `lyn.call`. |
 | OpenID Connect discovery, WebAuthn | Only the four built-in OAuth providers, or an `OAuthProvider` whose addresses you fill in | |
-| The `pages` key of `lyn.json` | Ignored: pages are always `<sources>/pages/` | Keep pages in `ui/pages/`. |
 | Importing your own `.zig` files from a `.lynz` file by relative path | `lynz check` passes, the build fails with `unable to load` | Import them in the setup file and reach them as `@import("bootstrap")` ([Projects](projects.md#the-apps-setup-bootstrap)). |
 | `std.Io` as a parameter of server functions and endpoints | Not passed in | Use `lyn.running.io.?`. |
 
@@ -113,7 +113,7 @@ Recursion and big inputs fail the one request, never the server. These are the l
 
 ## Summary Comparison Table
 
-| Area | Available Today (`v0.7.2`) | Planned Roadmap |
+| Area | Available Today (`v0.8.0`) | Planned Roadmap |
 | --- | --- | --- |
 | Core SSR, Islands, RPC, SPA, HMR | Production-ready, leak-tested | More of Zig in the browser (section 9) |
 | SQLite3 WAL, Migrations, `ModelRepo` | Native C ABI, zero packages | Optional pure-Zig Postgres & MySQL TCP drivers |

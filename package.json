@@ -1,13 +1,14 @@
 {
   "name": "lyn-zig-runtime",
   "private": true,
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Only for working on Lyn-Zig itself: minifies the browser runtime (runtime/*.js) into runtime/dist, which is embedded into lynz with @embedFile. Apps that use Lyn-Zig don't need Node.",
   "type": "module",
   "scripts": {
     "build": "node runtime/build.mjs"
   },
   "devDependencies": {
+    "jsdom": "29.1.1",
     "terser": "5.51.4"
   }
 }

@@ -15,6 +15,7 @@ const Request = @import("../http/request.zig").Request;
 const Response = @import("../http/response.zig").Response;
 const security = @import("../http/security.zig");
 const project_mod = @import("../compiler/project.zig");
+const source_file = @import("../compiler/source_file.zig");
 
 pub const PATH = "/_lyn/hmr";
 pub const MAX_FILES: usize = 5000;
@@ -104,7 +105,7 @@ pub const Watcher = struct {
     css_dirs: std.ArrayList([]u8) = .empty,
     hashes: std.StringHashMapUnmanaged(CachedHash) = .empty,
     /// The files of the code folders that count
-    code_exts: []const []const u8 = &.{ ".lynz", ".zig" },
+    code_exts: []const []const u8 = &(source_file.endings ++ [_][]const u8{".zig"}),
 
     pub fn init(allocator: std.mem.Allocator, base_dir: []const u8) !Watcher {
         return .{
@@ -775,6 +776,18 @@ test "HMR watcher detects .lynz code edits and .css-only edits separately with e
     });
     try std.testing.expect(try hub.pollOnce(io, &snap));
     try std.testing.expect((try hub.currentErrorCopy(allocator)) == null);
+
+    // 6. The other extension is source too, a new name is a change, and a name that only looks like one isn't
+    for ([_]struct { []const u8, bool }{ .{ "/ui/Card.lzig", true }, .{ "/ui/Card.lzig.txt", false }, .{ "/ui/Card.lzig~", false } }) |c| {
+        const before = hub.last.code;
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try pathJoinTmp(allocator, tmp_root, c[0]), .data = "pub fn Card() lyn.Node { return (<b>x</b>); }\n" });
+        try std.testing.expectEqual(c[1], try hub.pollOnce(io, &snap));
+        try std.testing.expectEqual(c[1], !std.mem.eql(u8, &before, &hub.last.code));
+    }
+    const lzig = hub.last.code;
+    try std.Io.Dir.cwd().rename(try pathJoinTmp(allocator, tmp_root, "/ui/Card.lzig"), std.Io.Dir.cwd(), try pathJoinTmp(allocator, tmp_root, "/ui/Card.lynz"), io);
+    try std.testing.expect(try hub.pollOnce(io, &snap));
+    try std.testing.expect(!std.mem.eql(u8, &lzig, &hub.last.code));
 }
 
 test "HMR endpoint is local-only (H-01)" {

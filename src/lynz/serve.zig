@@ -3,6 +3,8 @@
 //! an `App` with Studio, the Admin Console, live channels and HMR, the project's `//lyn:` directives, and the
 //! project's own setup (`"bootstrap"` in lyn.json, see docs/projects.md).
 const std = @import("std");
+const files_mod = @import("../core/files.zig");
+const settings_mod = @import("../compiler/settings.zig");
 const lynz = @import("lynz.zig");
 const app_mod = @import("../http/app.zig");
 const server_mod = @import("../http/server.zig");
@@ -10,10 +12,15 @@ const req_mod = @import("../http/request.zig");
 const res_mod = @import("../http/response.zig");
 const rpc_mod = @import("../http/rpc.zig");
 const admin_mod = @import("../admin/admin.zig");
+const admin_schema = @import("../admin/schema.zig");
 const directives_mod = @import("../compiler/directives.zig");
 const project = @import("../compiler/project.zig");
 const hmr_mod = @import("../dev/hmr.zig");
 const studio_mod = @import("../dev/studio.zig");
+const activity_mod = @import("../dev/activity.zig");
+const tasks_mod = @import("../dev/tasks.zig");
+const people_mod = @import("../dev/people.zig");
+const codegen = @import("../compiler/codegen.zig");
 const perms_mod = @import("../auth/permissions.zig");
 const live_mod = @import("../live/live.zig");
 const queue_mod = @import("../queue/queue.zig");
@@ -24,6 +31,7 @@ const auth_mod = @import("../auth/auth.zig");
 const users_mod = @import("../auth/users.zig");
 const schedule_mod = @import("../schedule/schedule.zig");
 const running = @import("../core/running.zig");
+const whence = @import("../core/whence.zig");
 const sync_mod = @import("../core/sync.zig");
 const mail_mod = @import("../mail/mail.zig");
 const cache_mod = @import("../cache/cache.zig");
@@ -37,9 +45,9 @@ pub const Page = struct { symbol: []const u8, file: []const u8, render: lynz.Pag
 pub const EndpointFn = *const fn (req: *Request) anyerror!Response;
 pub const Endpoint = struct { symbol: []const u8, file: []const u8, handler: EndpointFn };
 pub const Rpc = struct { name: []const u8, handler: rpc_mod.RpcHandlerFn };
-pub const AdminFn = struct { symbol: []const u8, file: []const u8, handler: admin_mod.AdminInvokeFn };
+pub const AdminFn = @import("../admin/schema.zig").OwnFn;
 /// A `.lynz` file of the project, relative to the project folder ("ui/pages/index.lynz")
-pub const SourceFile = struct { path: []const u8, rel: []const u8, content: []const u8 };
+pub const SourceFile = whence.Source;
 
 /// What the project's setup function (`pub fn setup(s: *lyn.lynz.serve.Setup) !void` in the file named by
 /// `"bootstrap"` in lyn.json) gets, before the server starts: middlewares, jobs, scheduled tasks, users, live channels...
@@ -49,7 +57,8 @@ pub const Setup = struct {
     io: std.Io,
     app: *app_mod.App,
     env: *const env_mod.Env,
-    /// The database at `DB_PATH` (.env), open. Null without `DB_PATH`.
+    /// The app's database: the file that `DB_PATH` (.env) names, or else lyn.json's `database`. Null without them. When the
+    /// file can't be opened, each statement fails until it can (`db.isOpen()`).
     db: ?*db_mod.Connection,
     queue: *queue_mod.Queue,
     scheduler: *schedule_mod.Scheduler,
@@ -63,7 +72,7 @@ pub const Setup = struct {
     production: bool,
     host: *Host,
 
-    /// Makes `conn` the app's database instead of the one at `DB_PATH`: jobs, sessions, schedules and live channels are
+    /// Makes `conn` the app's database instead of the one that is open already: jobs, sessions, schedules and live channels are
     /// kept there. It must live as long as the app (allocate it with `s.allocator`).
     pub fn useDb(self: *Setup, conn: *db_mod.Connection) !void {
         try self.host.attachDb(conn);
@@ -75,13 +84,27 @@ pub const Setup = struct {
     /// about who may use the Admin Console.
     pub fn useUsers(self: *Setup, table: auth_mod.UserTable) !void {
         const conn = self.db orelse return error.NoDatabase;
-        try self.permissions.attachDb(conn);
-        try self.permissions.loadDb();
+        if (conn.isOpen()) {
+            try self.permissions.attachDb(conn);
+            try self.permissions.loadDb();
+        } else {
+            // The roles that the setup makes from here on are saved once the database is back (`Host.readRoles`)
+            self.host.roles_from = self.permissions.count();
+        }
+        try self.permissions.record();
         self.auth.users = table;
         self.app.authenticate = users_mod.authenticate;
         self.app.authenticate_ctx = self.auth;
     }
+
+    /// The app's accounts, when they are in no table that Studio finds by itself (`useUsers`, or a table `users`):
+    /// Account Impersonation and the Admin Console's quick sign-in list them. `list` gets an arena.
+    pub fn accounts(self: *Setup, list: people_mod.ListFn) void {
+        self.host.people.list = list;
+    }
 };
+
+pub const Account = people_mod.Account;
 
 pub const SetupFn = *const fn (s: *Setup) anyerror!void;
 
@@ -110,29 +133,74 @@ pub const ServeMode = struct {
     admin_password: ?[]const u8,
     admin_password_hash: ?[]const u8,
 
+    /// The first of the older names that is still used, and what it is called now.
+    old_name: ?[2][]const u8 = null,
+
+    /// `LYN_ENV` or `APP_ENV`, and its value, when that is no name that anybody knows: it counts as production.
+    unknown_stage: ?[2][]const u8 = null,
+    /// The line of `.env` that isn't UTF-8 text, when it is only for this that the app runs as in production
+    odd_line: ?usize = null,
+
     pub fn resolve(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env) ServeMode {
-        const lookup = struct {
-            fn f(e: ?*const std.process.Environ.Map, file: *const env_mod.Env, key: []const u8) ?[]const u8 {
-                if (e) |m| if (m.get(key)) |v| return v;
-                return file.get(key);
-            }
-        }.f;
-        const production = security.isProductionValue(lookup(environ, env, "LYN_ENV")) or
-            security.isProductionValue(lookup(environ, env, "APP_ENV"));
-        return .{
-            .production = production,
-            .secret = lookup(environ, env, "APP_SECRET"),
-            .admin_password = lookup(environ, env, "ADMIN_PASSWORD"),
-            .admin_password_hash = lookup(environ, env, "ADMIN_PASSWORD_HASH"),
+        var out: ServeMode = .{
+            .production = env.unreadable,
+            .secret = null,
+            .admin_password = null,
+            .admin_password_hash = null,
         };
+        for ([_][]const u8{ "LYN_ENV", "APP_ENV" }) |key| {
+            const v = lookupEnv(environ, env, key);
+            if (security.isProductionValue(v)) out.production = true;
+            if (security.isUnknownStage(v) and out.unknown_stage == null) out.unknown_stage = .{ key, std.mem.trim(u8, v.?, " \t\r\n") };
+        }
+        if (!out.production and env.odd_line > 0) {
+            out.production = true;
+            out.odd_line = env.odd_line;
+        }
+        out.secret = out.named(environ, env, "APP_KEY", "APP_SECRET");
+        out.admin_password = out.named(environ, env, "LYN_ADMIN_PASSWORD", "ADMIN_PASSWORD");
+        out.admin_password_hash = out.named(environ, env, "LYN_ADMIN_PASSWORD_HASH", "ADMIN_PASSWORD_HASH");
+        return out;
     }
 
-    /// Production refuses to start without a strong APP_SECRET.
+    /// A setting that lyn-zig called something else before. What the process was started with comes first, whatever the name.
+    fn named(self: *ServeMode, environ: ?*const std.process.Environ.Map, env: *const env_mod.Env, now: []const u8, before: []const u8) ?[]const u8 {
+        for ([_]?*const std.process.Environ.Map{ environ, null }) |from| for ([_][]const u8{ now, before }) |key| {
+            const v = (if (from) |m| m.get(key) else env.get(key)) orelse continue;
+            if (v.len == 0) continue;
+            if (key.ptr == before.ptr and self.old_name == null) self.old_name = .{ before, now };
+            return v;
+        };
+        return null;
+    }
+
+    /// Why this counts as production, when it may not have been meant so.
+    pub fn tellStage(self: *const ServeMode, out: *std.Io.Writer) !void {
+        if (self.unknown_stage) |s| {
+            try out.print("warning: {s}=", .{s[0]});
+            // (from outside, perhaps: no control characters, and not a whole file)
+            for (s[1][0..@min(s[1].len, 60)]) |c| try out.writeByte(if (std.ascii.isPrint(c)) c else '?');
+            try out.writeAll(" counts as production. Where you develop, write local, development or test.\n");
+        }
+        if (self.odd_line) |n| try out.print("warning: line {d} of .env isn't text in UTF-8, so the app runs as in production. Save the file as UTF-8.\n", .{n});
+    }
+
+    pub const weak_key = "APP_KEY must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n";
+
+    /// Production refuses to start without a strong APP_KEY.
     pub fn check(self: ServeMode) !void {
         if (!self.production) return;
         try security.requireSecret(self.secret orelse return error.WeakSecret);
     }
 };
+
+/// What there is to say about the settings, once: what lyn.json has wrong, and the older names and folders that are used.
+pub fn tellAboutSettings(cfg: *const project.ProjectConfig, mode: *const ServeMode, out: *std.Io.Writer) !void {
+    for (cfg.problems.items) |p| try out.print("{s}\n", .{p.message});
+    for (cfg.notices.items) |n| try out.print("{s}\n", .{n});
+    if (mode.old_name) |n| try out.print("{s} is now {s} (both work)\n", .{ n[0], n[1] });
+    try mode.tellStage(out);
+}
 
 /// The file `lynz serve` writes after each build: "ok <id>", or "error\n<what failed>". The app shows a failed build
 /// on its pages (with the HMR overlay) until a build succeeds and `lynz serve` starts the new app.
@@ -246,7 +314,8 @@ fn pageHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
     const ctx: *const PageCtx = @ptrCast(@alignCast(raw.?));
     return (if (ctx.layouts) |l| lynz.renderPageIn(ctx.setup, ctx.title, ctx.status, l, ctx.render, req) else lynz.renderPage(ctx.setup, ctx.title, ctx.status, ctx.render, req)) catch |err| switch (err) {
         error.MissingParam, error.InvalidParam => Response.html(req.allocator, 400, "<!DOCTYPE html>\n<title>Bad request</title><h1>400 Bad request</h1><p>A parameter of this page is missing or not valid.</p>\n"),
-        else => err,
+        // (`return`: else Zig forgets the way that the error came, see core/whence.zig)
+        else => return err,
     };
 }
 
@@ -256,25 +325,13 @@ fn endpointHandler(raw: ?*anyopaque, req: *Request) anyerror!Response {
     const ctx: *const EndpointCtx = @ptrCast(@alignCast(raw.?));
     return ctx.handler(req) catch |err| switch (err) {
         error.MissingParam, error.InvalidParam, error.MissingUpload => Response.jsonRaw(req.allocator, 400, "{\"error\":\"A parameter is missing or not valid\"}"),
-        else => err,
+        else => return err,
     };
 }
 
 fn streamHmr(raw_ctx: ?*anyopaque, io: std.Io, http_req: *std.http.Server.Request) anyerror!void {
     const hub: *hmr_mod.HmrHub = @ptrCast(@alignCast(raw_ctx.?));
     return hub.streamSse(io, http_req);
-}
-
-fn runtimeStatus(_: ?*anyopaque, allocator: std.mem.Allocator, _: *Request, _: std.json.Value) anyerror![]u8 {
-    return allocator.dupe(u8, "{\"engine\":\"lyn-zig\",\"healthy\":true}");
-}
-
-/// Who may pass `//lyn:auth` and `//lyn:permission` when the project's setup set no guard of its own: whoever may use
-/// the Admin Console (the admin password in production, any local request in development).
-pub fn adminGuard(raw: ?*anyopaque, req: *const Request, _: []const u8, auth_required: bool, ability: ?[]const u8, permission: ?[]const u8) bool {
-    if (!auth_required and ability == null and permission == null) return true;
-    const adm: *admin_mod.AdminPanel = @ptrCast(@alignCast(raw.?));
-    return adm.accessOf(req) != .none;
 }
 
 /// Puts the `//lyn:auth`, `//lyn:permission`, `//lyn:ratelimit` and `//lyn:middleware` directives of the project on its
@@ -347,15 +404,17 @@ pub const Routes = struct {
     allocator: std.mem.Allocator,
     pages: std.ArrayList(PageCtx) = .empty,
     endpoints: std.ArrayList(EndpointCtx) = .empty,
+    arena: std.heap.ArenaAllocator,
 
     pub fn deinit(self: *Routes) void {
+        self.arena.deinit();
         self.pages.deinit(self.allocator);
         self.endpoints.deinit(self.allocator);
     }
 };
 
 pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const Spec, scan: *const project.ProjectScan, setup: *const lynz.PageSetup, app_name: []const u8) !Routes {
-    var r: Routes = .{ .allocator = allocator };
+    var r: Routes = .{ .allocator = allocator, .arena = .init(allocator) };
     errdefer r.deinit();
     // (the routes point at these: no growing after this)
     try r.pages.ensureTotalCapacity(allocator, scan.routes.items.len + 1);
@@ -366,6 +425,11 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
                 if (std.mem.eql(u8, p.symbol, route.symbol) and std.mem.eql(u8, p.file, route.source_file)) break p;
             } else continue;
             r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = pg.render, .layouts = pg.layouts });
+            const around: []const []const u8 = if (pg.layouts) |list| blk: {
+                const names = try r.arena.allocator().alloc([]const u8, list.len);
+                for (list, names) |l, *n| n.* = l.name;
+                break :blk names;
+            } else if (spec.layout != null) &.{"Layout"} else &.{};
             try app.routes.add(.{
                 .method = route.method,
                 .pattern = route.path,
@@ -374,6 +438,7 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
                 .source_file = route.source_file,
                 .handler = pageHandler,
                 .ctx = &r.pages.items[r.pages.items.len - 1],
+                .layouts = around,
             });
         } else {
             const ep = for (spec.endpoints) |e| {
@@ -391,13 +456,28 @@ pub fn mountRoutes(allocator: std.mem.Allocator, app: *app_mod.App, spec: *const
             });
         }
     }
-    for (spec.rpcs) |f| try app.rpc.register(.{ .name = f.name, .handler = f.handler });
+    for (spec.rpcs) |f| try app.rpc.register(.{ .name = f.name, .handler = f.handler, .param_names = try paramNames(r.arena.allocator(), scan, f.name) });
     applyDirectives(app, scan);
     if (spec.not_found) |nf| {
         r.pages.appendAssumeCapacity(.{ .setup = setup, .title = app_name, .render = nf, .status = 404 });
         app.routes.setNotFound(pageHandler, &r.pages.items[r.pages.items.len - 1]);
     }
     return r;
+}
+
+/// The names of what a caller gives to a server function, in their order.
+fn paramNames(a: std.mem.Allocator, scan: *const project.ProjectScan, name: []const u8) !?[]const []const u8 {
+    for (scan.files.items) |f| for (f.functions.items) |x| {
+        if (x.is_component or !x.is_pub or !std.mem.eql(u8, x.name, name)) continue;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (try codegen.parseParams(a, x.params_raw)) |p| {
+            const t = std.mem.trim(u8, p.type_src, " \t\r\n");
+            if (std.mem.endsWith(u8, t, "Allocator") or std.mem.endsWith(u8, t, "Request")) continue;
+            try out.append(a, p.name);
+        }
+        return out.items;
+    };
+    return null;
 }
 
 /// The scan of the project an app was built from (its `.lynz` files are in it): what `run` puts on its routes.
@@ -414,6 +494,21 @@ fn lookupEnv(environ: ?*const std.process.Environ.Map, env: *const env_mod.Env, 
     return env.get(key);
 }
 
+/// The file of the app's database, in a folder that is there: `DB_PATH`, or else what lyn.json says. Null for none,
+/// and `error.NotSqlite`, which `out` was told about, for another kind of database.
+pub fn databaseFile(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const project.ProjectConfig, env_path: ?[]const u8, out: *std.Io.Writer) !?[]const u8 {
+    const named = cfg.databasePath(env_path) orelse return null;
+    const given = settings_mod.sqlitePath(named) catch |err| {
+        try out.print("{s}\n", .{try settings_mod.notSqlite(a, named)});
+        return err;
+    };
+    if (std.mem.startsWith(u8, given, ":memory:") or std.mem.startsWith(u8, given, "file:")) return given;
+    const path = if (std.fs.path.isAbsolute(given)) given else try std.fs.path.join(a, &.{ dir, given });
+    // (a new project has no database/ yet, and SQLite makes the file but not its folder)
+    if (std.fs.path.dirname(path)) |d| files_mod.makeFolder(io, d, .default_dir) catch {};
+    return path;
+}
+
 /// The app of a project, put together and not yet listening: what `run`, the queue worker, the scheduler and tests
 /// (`lyn.testing.start`) all begin with. One at a time in a process: `lyn.db.default()`, `lyn.queue.dispatch` and the
 /// like are about this one.
@@ -421,6 +516,8 @@ pub const Host = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     spec: *const Spec,
+    /// The project's folder
+    dir: []const u8,
     env: env_mod.Env,
     mode: ServeMode,
     production: bool,
@@ -439,7 +536,14 @@ pub const Host = struct {
     mailer: mail_mod.Mailer,
     cache: cache_mod.Cache,
     db: ?*db_mod.Connection = null,
+    people: people_mod.People = .{},
     own_db: ?db_mod.Connection = null,
+    /// Where the last mails and runs are kept for Studio
+    store: ?activity_mod.Store = null,
+    /// Of a database that was away during the setup: the roles that were made before `useUsers`, and after the setup
+    roles_from: ?perms_mod.Permissions.Count = null,
+    roles_to: perms_mod.Permissions.Count = .{},
+    set_up: std.atomic.Value(bool) = .init(false),
     split: ?split_mod.Split = null,
     stu: studio_mod.Studio,
     services: std.ArrayList([]const u8) = .empty,
@@ -455,20 +559,37 @@ pub const Host = struct {
         hot: bool = false,
         poll: bool = false,
         status_path: []const u8 = status_file,
-        /// The folder of migrations to apply to the database first (tests do).
-        migrate: ?[]const u8 = null,
+        /// Apply the project's migrations to the database first (tests do).
+        migrate: bool = false,
+        /// Another folder of migrations than the one that lyn.json names.
+        migrations: ?[]const u8 = null,
+        /// The project's folder: `.env`, `public/` and the database are in it.
+        dir: []const u8 = ".",
+        /// Say what lyn.json has wrong (`lynz serve` says it itself).
+        tell: bool = true,
+        /// The `lynz` that serves the app (`--lynz`): it makes the demos of Studio's Online Explorer
+        lynz: ?[]const u8 = null,
         /// Run only the functions of this `//lyn:service` (`--service`, `LYN_SERVICE`)
         service: ?[]const u8 = null,
+        /// Keep the last mails and the last runs of scheduled tasks for Studio, in development: the app's server and its
+        /// commands do, tests don't
+        keep: bool = false,
     };
 
     /// Null when the app can't start: the reason is in `out`.
     pub fn create(allocator: std.mem.Allocator, io: std.Io, spec: *const Spec, opts: Options, out: *std.Io.Writer) !?*Host {
         var env = env_mod.Env.init(allocator);
         errdefer env.deinit();
-        if (opts.env_text) |t| try env.parse(t) else try env.loadFile(io, ".env");
+        const env_path = try std.fs.path.join(allocator, &.{ opts.dir, ".env" });
+        defer allocator.free(env_path);
+        if (opts.env_text) |t| try env.parse(t) else if (!try env.loadOrTell(io, env_path, out)) {
+            env.deinit();
+            return null;
+        }
         const mode = ServeMode.resolve(opts.environ, &env);
         mode.check() catch {
-            try out.writeAll("APP_SECRET must be set to at least 32 random bytes in production (e.g. `openssl rand -hex 32`).\n");
+            if (opts.tell) try mode.tellStage(out);
+            try out.writeAll(ServeMode.weak_key);
             env.deinit();
             return null;
         };
@@ -476,6 +597,14 @@ pub const Host = struct {
 
         var scan = try scanOf(allocator, spec);
         errdefer scan.deinit();
+        try scan.config.findOldFolders(io, opts.dir);
+        if (opts.tell) try tellAboutSettings(&scan.config, &mode, out);
+        if (scan.config.fatal) {
+            try out.writeAll("Not starting: without what lyn.json says there, the app would run without its pages or its setup.\n");
+            scan.deinit();
+            env.deinit();
+            return null;
+        }
         if (production and scan.hasDirectiveErrors()) {
             const report = try project.formatDiagnostics(allocator, scan.diagnostics.items, .text);
             defer allocator.free(report);
@@ -486,7 +615,7 @@ pub const Host = struct {
             return null;
         }
 
-        // In development an app without a (long enough) APP_SECRET gets one for this run
+        // In development an app without a (long enough) APP_KEY gets one for this run
         const random_secret = try auth_mod.randomSecretHex(io);
         const given = mode.secret orelse "";
         var auth = try auth_mod.AuthManager.init(allocator, if (security.requireSecret(given)) |_| given else |_| &random_secret);
@@ -494,6 +623,8 @@ pub const Host = struct {
 
         const has_admin_pw = (mode.admin_password != null and mode.admin_password.?.len > 0) or
             (mode.admin_password_hash != null and mode.admin_password_hash.?.len > 0);
+        const cfg_arena = scan.config.arena.allocator();
+        const title = if (scan.config.name) |n| try std.fmt.allocPrint(cfg_arena, "{s} Admin", .{n}) else "Lyn Admin";
         const h = try allocator.create(Host);
         errdefer allocator.destroy(h);
         h.* = .{
@@ -512,8 +643,9 @@ pub const Host = struct {
             .status = .{ .io = io, .path = opts.status_path },
             .perms = perms_mod.Permissions.init(allocator),
             .auth = auth,
+            .dir = opts.dir,
             .adm = admin_mod.AdminPanel.init(allocator, .{
-                .title = "Lyn-Zig Admin",
+                .title = title,
                 .production = production,
                 .allow_loopback_dev = !production and !has_admin_pw,
                 .admin_password = mode.admin_password,
@@ -527,7 +659,7 @@ pub const Host = struct {
             .stu = undefined,
             .access = undefined,
             .pages = undefined,
-            .routes = .{ .allocator = allocator },
+            .routes = .{ .allocator = allocator, .arena = .init(allocator) },
         };
         h.stu = studio_mod.Studio.init(allocator, &h.app, &h.profiler);
         h.access = .{ .admin = &h.adm, .auth = &h.auth };
@@ -544,6 +676,18 @@ pub const Host = struct {
         running.setQueue(&h.queue);
         running.setLive(&h.live_hub);
         running.setAuth(&h.auth);
+        // (what went wrong is told with the statement that it came from)
+        const root = std.Io.Dir.cwd().realPathFileAlloc(io, opts.dir, cfg_arena) catch opts.dir;
+        _ = whence.use(.{ .root = root, .cache = scan.config.cache_dir, .sources = spec.sources });
+        if (opts.keep and !production) {
+            h.store = .{
+                .allocator = allocator,
+                .io = io,
+                .dir = try std.fs.path.join(cfg_arena, &.{ opts.dir, h.scan.config.cache_dir, "studio" }),
+                .settings = .{ .env = &h.env, .environ = opts.environ },
+            };
+            running.setActivity(&h.store.?);
+        }
         if (!try h.assemble(opts, out)) {
             h.destroy();
             return null;
@@ -552,6 +696,9 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        self.stu.deinit(); // (waits for a task that somebody started there)
+        running.setActivity(null);
+        _ = whence.use(null);
         running.env = null;
         running.environ = null;
         running.setMailer(null);
@@ -569,7 +716,6 @@ pub const Host = struct {
         self.queue.deinit();
         self.routes.deinit();
         if (self.pages.stylesheet_href) |x| self.allocator.free(x);
-        self.stu.deinit();
         self.services.deinit(self.allocator);
         self.adm.deinit();
         self.auth.deinit();
@@ -588,18 +734,80 @@ pub const Host = struct {
         return lookupEnv(environ, &self.env, key);
     }
 
-    /// The app's database from now on.
+    /// The app's database from now on. One that is away gets the tables for this once it can be opened.
     pub fn attachDb(self: *Host, conn: *db_mod.Connection) !void {
-        try self.queue.attachDb(conn);
-        try self.scheduler.attachDb(conn);
-        try self.auth.attachDb(conn);
-        try self.live_hub.useDb(conn);
+        if (conn.isOpen()) try self.makeTables(conn) else conn.whenOpen(isBack, self);
+        conn.whenReplaced(isReplaced, self);
+        self.queue.db = conn;
+        self.scheduler.db = conn;
+        self.auth.db = conn;
+        self.live_hub.shared = conn;
         // A page that follows "notes" with lyn.live is told when the app writes to the table notes
         for (self.live_hub.rules.items) |r| if (std.mem.indexOfScalar(u8, r.pattern, '*') == null) try self.live_hub.watch(r.pattern);
         self.live_hub.bindDb(conn);
         self.db = conn;
         self.stu.db = conn;
+        self.people.db = conn;
+        self.adm.sessions.db = conn;
+        self.stu.people = self.people;
+        self.adm.people = self.people;
         running.setDb(conn);
+    }
+
+    fn makeTables(self: *Host, conn: *db_mod.Connection) !void {
+        try self.queue.attachDb(conn);
+        try self.scheduler.attachDb(conn);
+        try self.auth.attachDb(conn);
+        try self.live_hub.useDb(conn);
+    }
+
+    fn isBack(raw: ?*anyopaque, conn: *db_mod.Connection) anyerror!void {
+        const self: *Host = @ptrCast(@alignCast(raw.?));
+        try self.makeTables(conn);
+        if (self.set_up.load(.acquire)) try self.readRoles(conn);
+    }
+
+    /// (The new file's roles are read by themselves: `Permissions.refresh`.)
+    fn isReplaced(raw: ?*anyopaque, conn: *db_mod.Connection) anyerror!void {
+        const self: *Host = @ptrCast(@alignCast(raw.?));
+        try self.makeTables(conn);
+        try self.perms.giveAgain();
+    }
+
+    /// What the Console changed stays, on top of what the setup has just said.
+    fn readRoles(self: *Host, conn: *db_mod.Connection) !void {
+        if (self.roles_from) |from| try self.perms.catchUp(conn, from, self.roles_to) else try self.perms.keepIn(conn);
+    }
+
+    /// The file that `DB_PATH` or lyn.json names. The app starts without it too, and says so: Studio then shows what is
+    /// wrong, and every statement tries the file again.
+    fn openOwnDb(self: *Host, path: []const u8, opts: Options, out: *std.Io.Writer) !bool {
+        if (db_mod.Connection.openSqlite(self.allocator, path, true)) |c| {
+            self.own_db = c;
+            const conn = &self.own_db.?;
+            if (opts.migrate) {
+                var m = db_mod.Migrator.init(self.allocator, conn);
+                defer m.deinit();
+                try m.addDir(self.io, opts.migrations orelse try std.fs.path.join(self.scan.config.arena.allocator(), &.{ self.dir, self.scan.config.migrations_dir }));
+                _ = m.migrate() catch |err| {
+                    const why = db_mod.explain(err);
+                    if (m.failed) |which| try out.print("the migration {s} failed: {s} ({s})\n", .{ which, why, @errorName(err) }) else try out.print("the migrations could not be run: {s} ({s})\n", .{ why, @errorName(err) });
+                    return false;
+                };
+            }
+            if (self.attachDb(conn)) |_| return true else |err| {
+                if (err == error.OutOfMemory) return err;
+                try out.print("warning: the database {s} can't be used: {s}\n", .{ path, db_mod.explain(err) });
+                conn.deinit();
+                self.own_db = null;
+            }
+        } else |err| {
+            if (err == error.OutOfMemory) return err;
+            try out.print("warning: the database {s} could not be opened: {s}\n", .{ path, db_mod.explain(err) });
+        }
+        self.own_db = try .openLater(self.allocator, path, true);
+        try self.attachDb(&self.own_db.?);
+        return true;
     }
 
     fn assemble(self: *Host, opts: Options, out: *std.Io.Writer) !bool {
@@ -609,14 +817,17 @@ pub const Host = struct {
         const app = &self.app;
         self.pages = .{};
         app.io = io;
-        app.base_dir = ".";
+        app.base_dir = self.dir;
         app.public_dir = scan.config.public_dir;
         app.spa = std.mem.eql(u8, scan.config.navigation, "spa");
         app.hot = self.hot;
         app.debug = !self.production;
         app.production = self.production;
-        app.on_request = studio_mod.Profiler.recordHook;
-        app.on_request_ctx = &self.profiler;
+        // Studio lists the requests, and there is no Studio in production: nothing is kept of them there
+        if (!self.production) {
+            app.on_request = studio_mod.Profiler.recordHook;
+            app.on_request_ctx = &self.profiler;
+        }
 
         if (running.setting("LYN_CA_FILE")) |p| if (outbound.extra_ca_file == null or !std.mem.eql(u8, outbound.extra_ca_file.?, p)) {
             outbound.extra_ca_file = try std.heap.smp_allocator.dupe(u8, p);
@@ -644,7 +855,7 @@ pub const Host = struct {
         // HMR: CSS in the public folder, and the status of the last build (`lynz serve` writes it)
         self.hmr_hub.poll_only = opts.poll;
         if (self.hot) {
-            var w = try hmr_mod.Watcher.init(allocator, ".");
+            var w = try hmr_mod.Watcher.init(allocator, self.dir);
             try w.addCodeDir(std.fs.path.dirname(opts.status_path) orelse ".");
             w.code_exts = &.{".txt"};
             try w.addCssDir(scan.config.public_dir);
@@ -662,26 +873,47 @@ pub const Host = struct {
 
         for (scan.files.items) |f| {
             for (f.permissions.items) |p| {
+                // (a key is asked for in many places, and one of them says what it is)
+                if (p.label == null and self.perms.defs.contains(p.key)) continue;
                 try self.perms.defineWithSource(p.key, p.label orelse p.key, p.group orelse "", p.description orelse "", p.source_kind);
             }
         }
+        try self.findServices();
         self.adm.io = io;
-        self.adm.permissions = &self.perms;
-        try self.mountPanels();
+        self.adm.attachAuth(&self.auth, &self.perms);
+        self.adm.app = app;
+        self.adm.scan = scan;
+        self.adm.opts.secret = self.auth.secret;
+        self.adm.opts.hosts = running.setting("LYN_ADMIN_HOSTS");
+        self.adm.opts.admin_user = running.setting("LYN_ADMIN_USER") orelse running.setting("LYN_ADMIN_EMAIL");
         app.mountAdmin("/_lyn/admin", admin_mod.AdminPanel.handleHttp, &self.adm);
 
         self.stu.env = &self.env;
         self.stu.live = &self.live_hub;
         self.stu.queue = &self.queue;
-        self.stu.project_dir = ".";
+        self.stu.scheduler = &self.scheduler;
+        self.stu.activity = if (self.store) |*x| x else null;
+        self.stu.cache = &self.cache;
+        self.stu.project_dir = self.dir;
         self.stu.io = io;
-        self.stu.files_count = scan.files.items.len;
-        self.stu.services = self.services.items;
+        self.stu.scan = scan;
+        self.stu.secret = self.auth.secret;
+        self.stu.names.allowed = running.setting("LYN_STUDIO_HOSTS");
+        self.stu.lynz = opts.lynz;
+        self.stu.environ = opts.environ;
+        self.people = .{ .auth = &self.auth, .permissions = &self.perms };
+        self.profiler.registry = &app.rpc;
+        self.profiler.who = studio_mod.whoIs;
+        self.profiler.who_ctx = &self.people;
+        if (!self.production) {
+            app.act_as = studio_mod.actAs;
+            app.act_as_ctx = &self.stu;
+        }
         if (!self.production) app.mountStudio(studio_mod.Studio.handleHttp, &self.stu);
 
-        const app_name = self.env.get("APP_NAME") orelse "Lyn-Zig App";
+        const app_name = self.env.get("APP_NAME") orelse scan.config.name orelse "Lyn-Zig App";
         self.pages = .{
-            .stylesheet_href = detectStylesheetHref(allocator, io, ".", scan.config.public_dir),
+            .stylesheet_href = detectStylesheetHref(allocator, io, self.dir, scan.config.public_dir),
             .spa = app.spa,
             .hot = self.hot,
             .layout = self.spec.layout,
@@ -695,26 +927,12 @@ pub const Host = struct {
         };
         self.routes = try mountRoutes(allocator, app, self.spec, scan, &self.pages, app_name);
         app.rpc.setGuard(Access.guard, &self.access);
+        self.adm.project_items = try admin_schema.itemsOf(self.adm.arena.allocator(), app, scan, self.spec.admin);
         if (!try self.joinSplit(opts.service orelse running.setting("LYN_SERVICE"), out)) return false;
         self.queue.setProgressListener(live_mod.LiveHub.jobProgress, &self.live_hub);
 
-        if (db_mod.sqlite_enabled) if (self.envValue(opts.environ, "DB_PATH")) |path| if (path.len > 0) {
-            if (db_mod.Connection.openSqlite(allocator, path, true)) |c| {
-                self.own_db = c;
-                if (opts.migrate) |dir| {
-                    var m = db_mod.Migrator.init(allocator, &self.own_db.?);
-                    defer m.deinit();
-                    try m.addDir(io, dir);
-                    _ = m.migrate() catch |err| {
-                        try out.print("the migration {s} failed: {s} ({s})\n", .{ m.failed orelse "?", self.own_db.?.lastError(), @errorName(err) });
-                        return false;
-                    };
-                }
-                self.attachDb(&self.own_db.?) catch |err| {
-                    try out.print("the database {s} (DB_PATH) can't be used: {s}\n", .{ path, @errorName(err) });
-                    return false;
-                };
-            } else |err| try out.print("warning: the database {s} (DB_PATH) could not be opened: {s}\n", .{ path, @errorName(err) });
+        if (db_mod.sqlite_enabled) if (databaseFile(scan.config.arena.allocator(), io, self.dir, &scan.config, self.envValue(opts.environ, "DB_PATH"), out) catch |err| if (err == error.NotSqlite) return false else return err) |path| {
+            if (!try self.openOwnDb(path, opts, out)) return false;
         };
 
         if (self.spec.setup) |f| {
@@ -736,17 +954,37 @@ pub const Host = struct {
                 .host = self,
             };
             f(&s) catch |err| {
-                try out.print("the project's setup failed: {s}\n", .{@errorName(err)});
+                try out.print("the project's setup failed: {s}\n", .{db_mod.explain(err)});
                 return false;
             };
         }
+        self.perms.endRecord();
+        if (self.db) |conn| {
+            self.roles_to = self.perms.count();
+            self.set_up.store(true, .release);
+            if (!conn.isOpen()) {
+                self.perms.db = conn; // (a change that can't be saved is an error from now on)
+            } else if (self.perms.db == null) self.readRoles(conn) catch |err| {
+                try out.print("the roles in the database can't be read: {s}\n", .{db_mod.explain(err)});
+                return false;
+            };
+        }
+        self.stu.people = self.people;
+        self.adm.people = self.people;
+        self.stu.split = if (self.split) |*x| x else null;
         // After the project's own rules: those come first
         try self.live_hub.channel("job:*", live_mod.LiveHub.jobGuard, null);
-        for (self.scheduler.tasks.items) |t| if (!(schedule_mod.CronExpression{ .expr = t.cron }).valid()) {
-            try out.print("the scheduled task \"{s}\" has no valid cron expression: \"{s}\" (minute hour day month weekday)\n", .{ t.name, t.cron });
-            return false;
-        };
+        // The others still run
+        try self.scheduler.tellBroken(out);
+        try self.tellUnknownMiddlewares(out);
         return true;
+    }
+
+    /// The compiler can't know the names: the setup defines them.
+    fn tellUnknownMiddlewares(self: *Host, out: *std.Io.Writer) !void {
+        for (self.scan.files.items) |f| for (f.functions.items) |x| for (x.directives.middlewares.items) |name| {
+            if (!self.app.named.knows(name)) try out.print("warning: {s}:{d} names the middleware \"{s}\", which the app's setup doesn't define (s.app.defineMiddleware): each request there fails\n", .{ f.source_path, x.line, name });
+        };
     }
 
     /// `--service` and `LYN_SPLIT_SERVICES`: this process is one of several (docs/microservices.md).
@@ -770,60 +1008,14 @@ pub const Host = struct {
         return true;
     }
 
-    /// Admin Console panels: functions with //lyn:admin
-    fn mountPanels(self: *Host) !void {
-        var panels: usize = 0;
-        for (self.scan.files.items) |f| {
-            for (f.functions.items) |fnm| {
-                if (fnm.is_component) {
-                    self.stu.components_count += 1;
-                    if (fnm.is_interactive) self.stu.interactive_count += 1;
-                }
-                if (fnm.directives.service) |sv| {
-                    const dup = for (self.services.items) |ex| {
-                        if (std.mem.eql(u8, ex, sv)) break true;
-                    } else false;
-                    if (!dup) try self.services.append(self.allocator, sv);
-                }
-                const ad = fnm.directives.admin orelse continue;
-                if (ad.hidden) continue;
-                const entry = for (self.spec.admin) |e| {
-                    if (std.mem.eql(u8, e.symbol, fnm.name) and std.mem.eql(u8, e.file, f.source_path)) break e;
-                } else continue;
-                const ptype = ad.panel_type orelse .table;
-                try self.adm.register(.{
-                    .id = fnm.name,
-                    .group = ad.group,
-                    .panel_type = ptype,
-                    .title = ad.title orelse fnm.name,
-                    .description = ad.description orelse "",
-                    .icon = ad.icon orelse "",
-                    .order = ad.order,
-                    .columns_csv = ad.columns,
-                    .confirm = ad.confirm,
-                    .danger = ad.danger,
-                    .ability = ad.ability,
-                    .submit_label = ad.submit_label orelse "",
-                    .auto_load = ad.auto_load orelse (ptype != .action and ptype != .import_csv),
-                    .kind = if (fnm.directives.route != null) "endpoint" else "admin_rpc",
-                    .method = if (fnm.directives.route) |rt| rt.method else "POST",
-                    .path = if (fnm.directives.route) |rt| rt.path else null,
-                    .fn_name = fnm.name,
-                    .source = f.source_path,
-                    .discovery = "directive",
-                    .handler = entry.handler,
-                });
-                panels += 1;
-            }
-        }
-        if (panels == 0) try self.adm.register(.{
-            .id = "sys_health",
-            .group = "System",
-            .panel_type = .stats,
-            .title = "Runtime Status",
-            .description = "Live Lyn-Zig server health",
-            .handler = runtimeStatus,
-        });
+    /// The `//lyn:service` names of the project.
+    fn findServices(self: *Host) !void {
+        for (self.scan.files.items) |f| for (f.functions.items) |fnm| {
+            const name = fnm.directives.service orelse continue;
+            for (self.services.items) |have| {
+                if (std.mem.eql(u8, have, name)) break;
+            } else try self.services.append(self.allocator, name);
+        };
     }
 
     fn workInBackground(self: *Host) void {
@@ -846,7 +1038,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
 
     if (std.mem.startsWith(u8, cmd, "queue:")) {
         if (h.db == null) {
-            try out.writeAll("This app has no database, so its jobs are in the memory of the server, which runs them itself.\nSet DB_PATH in .env to keep jobs on disk and run them with queue:work.\n");
+            try out.writeAll("This app has no database, so its jobs are in the memory of the server, which runs them itself.\nName one in lyn.json (\"database\": \"database/app.sqlite\") or with DB_PATH in .env to keep jobs on disk and run them with queue:work.\n");
             return 1;
         }
         const of: ?[]const u8 = flagValue(args, "--queue");
@@ -854,18 +1046,28 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
             var queues: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeScalar(u8, of orelse "default", ',');
             while (it.next()) |q| try queues.append(a, std.mem.trim(u8, q, " "));
-            const threads = std.fmt.parseInt(u16, flagValue(args, "--threads") orelse "1", 10) catch 1;
+            const asked = flagValue(args, "--threads") orelse "1";
+            const threads = for (asked) |c| {
+                if (!std.ascii.isDigit(c)) break 0;
+            } else std.fmt.parseInt(u16, asked, 10) catch 0;
+            if (threads == 0) {
+                try out.print("--threads takes the number of jobs at the same time, from 1 to 64, not \"{s}\"\n", .{asked});
+                return 1;
+            }
             const until_empty = hasFlag(args, "--stop-when-empty");
             if (h.queue.handlers.count() <= 1) try out.writeAll("warning: the app's setup registers no job handlers (s.queue.on(...)): every job will fail\n");
-            if (!until_empty) try out.print("Working on queue {s} ({d} job{s} at a time). Ctrl+C stops after the current one.\n", .{ of orelse "default", @max(1, threads), if (threads > 1) "s" else "" });
+            if (!until_empty) try out.print("Working on queue {s} ({d} job{s} at a time). Ctrl+C stops after the current one.\n", .{ of orelse "default", @min(threads, 64), if (threads > 1) "s" else "" });
             try out.flush();
             stopOnSignal(&h.stop);
-            const ran = try h.queue.runWorker(h.io, .{ .queues = queues.items, .stop_when_empty = until_empty, .threads = @min(threads, 64), .stop = &h.stop });
+            const ran = h.queue.runWorker(h.io, .{ .queues = queues.items, .stop_when_empty = until_empty, .threads = @min(threads, 64), .stop = &h.stop }) catch |err| {
+                try out.print("queue:work couldn't do its work: {s}\n", .{db_mod.explain(err)});
+                return 1;
+            };
             try out.print("Ran {d} job(s).\n", .{ran});
             return 0;
         }
         if (std.mem.eql(u8, cmd, "queue:status")) {
-            const st = h.queue.statsOf(of, now);
+            const st = try h.queue.countsOf(of, now);
             try out.print("Queue {s}: pending={d} delayed={d} running={d} completed={d} failed={d}\n", .{ of orelse "(all)", st.pending, st.delayed, st.running, st.completed, st.failed });
             return 0;
         }
@@ -886,7 +1088,7 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
                 return 1;
             }
             const retry = std.mem.eql(u8, cmd, "queue:retry");
-            const n = if (retry) h.queue.retryFailed(id, now) else try h.queue.forgetFailed(id);
+            const n = if (retry) try h.queue.runAgain(id, now) else try h.queue.forgetFailed(id);
             try out.print("{s} {d} failed job(s).\n", .{ if (retry) "Queued again" else "Deleted", n });
             return if (n == 0 and id != null) 1 else 0;
         }
@@ -911,13 +1113,26 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
                 return 1;
             }
             h.scheduler.finish(h.io);
+            runJobsInMemory(h);
+            if (h.scheduler.failures.load(.monotonic) > 0) {
+                try out.print("{s} failed: the log says why.\n", .{n});
+                return 1;
+            }
             try out.print("Ran {s}.\n", .{n});
             return 0;
         }
         const n = try h.scheduler.tick(h.io, now);
         h.scheduler.finish(h.io);
+        runJobsInMemory(h);
         try out.print("Ran {d} task(s) due this minute.\n", .{n});
-        return 0;
+        // (also when nothing was due: the next one would fail)
+        h.people.reach() catch |err| {
+            try out.print("the database can't be used: {s}\n", .{db_mod.explain(err)});
+            return 1;
+        };
+        const failed = h.scheduler.failures.load(.monotonic);
+        if (failed > 0) try out.print("{d} failed: the log says why.\n", .{failed});
+        return if (failed > 0) 1 else 0;
     }
     if (std.mem.eql(u8, cmd, "schedule:work")) {
         try out.print("Scheduler running {d} task(s). Ctrl+C stops it after the tasks that run.\n", .{h.scheduler.tasks.items.len});
@@ -928,6 +1143,41 @@ fn command(h: *Host, cmd: []const u8, args: []const []const u8, out: *std.Io.Wri
     }
     try out.print("unknown command: {s}\n", .{cmd});
     return 1;
+}
+
+/// Without a database, the jobs that a task queued are in this process, and nobody else runs them.
+fn runJobsInMemory(h: *Host) void {
+    if (h.db != null) return;
+    _ = h.queue.runWorker(h.io, .{ .stop_when_empty = true }) catch |err| std.log.err("the jobs of the task didn't run: {s}", .{@errorName(err)});
+}
+
+/// `schedule:run --studio=...`: the app's server has one task run here (`dev/tasks.zig`), and is told how it ended.
+fn runForStudio(allocator: std.mem.Allocator, io: std.Io, asked_for: []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
+    const asked = tasks_mod.Asked.parse(asked_for) orelse {
+        try out.writeAll("--studio is what Run now of Lyn Studio uses. To run a task by hand: lynz schedule:run <name>\n");
+        return 1;
+    };
+    const to = tasks_mod.takePipe();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const h = (Host.create(allocator, io, spec, .{ .environ = environ, .keep = true }, out) catch |err| blk: {
+        try out.print("the app doesn't start: {s}\n", .{db_mod.explain(err)});
+        break :blk null;
+    }) orelse {
+        try tasks_mod.report(arena.allocator(), io, to, .failed("The app doesn't start: the server's log says why"));
+        return 1;
+    };
+    defer h.destroy();
+    try tasks_mod.report(arena.allocator(), io, to, try tasks_mod.perform(arena.allocator(), io, &h.scheduler, &asked));
+    runJobsInMemory(h);
+    return 0;
+}
+
+/// The app's program, for a task in a process of its own. Null where the system doesn't say which it is.
+fn ownProgram(h: *Host) ?tasks_mod.Program {
+    // (the file may have been replaced since)
+    if (@import("builtin").os.tag == .linux) return .{ .path = "/proc/self/exe" };
+    return .{ .path = std.process.executablePathAlloc(h.io, h.scan.config.arena.allocator()) catch return null };
 }
 
 var signal_stop: ?*std.atomic.Value(bool) = null;
@@ -945,9 +1195,43 @@ fn stopOnSignal(stop: *std.atomic.Value(bool)) void {
     std.posix.sigaction(.INT, &act, null);
 }
 
+/// Answers requests until the end; or says why it can't.
+fn listen(srv: *server_mod.HttpServer, port: u16, out: *std.Io.Writer) !u8 {
+    srv.listenAndServe() catch |err| {
+        if (err != error.AddressInUse) return err;
+        try portInUse(port, out);
+        return 1;
+    };
+    return 0;
+}
+
+fn portInUse(port: u16, out: *std.Io.Writer) !void {
+    try out.print("Port {d} is in use by another program: end that one, or take another port with --port {d}, APP_PORT or \"port\" in lyn.json.\n", .{ port, if (port < 65535) port + 1 else 8080 });
+}
+
+/// Whether the app can have this port; says so if it can't. `lynz serve` asks before it builds the app.
+pub fn portIsFree(io: std.Io, host: []const u8, port: u16, out: *std.Io.Writer) !bool {
+    const addr = std.Io.net.IpAddress.parse(host, port) catch return true; // (the app says what is wrong with it)
+    var server = addr.listen(io, .{ .reuse_address = true }) catch |err| {
+        if (err != error.AddressInUse) return true;
+        try portInUse(port, out);
+        return false;
+    };
+    server.deinit(io);
+    // macOS lets one program have 127.0.0.1:port beside another one's 0.0.0.0:port: whoever answers there is asked too
+    if (addr != .ip4) return true;
+    const any = std.mem.eql(u8, &addr.ip4.bytes, &.{ 0, 0, 0, 0 });
+    const there: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = if (any) .{ 127, 0, 0, 1 } else addr.ip4.bytes, .port = port } };
+    var stream = there.connect(io, .{ .mode = .stream }) catch return true;
+    stream.close(io);
+    try portInUse(port, out);
+    return false;
+}
+
 pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, out: *std.Io.Writer, environ: ?*const std.process.Environ.Map, spec: *const Spec) !u8 {
     const cmd: ?[]const u8 = if (args.len > 0 and !std.mem.startsWith(u8, args[0], "--")) args[0] else null;
     const poll_mode = hasFlag(args, "--poll");
+    if (cmd) |c| if (std.mem.eql(u8, c, "schedule:run")) if (flagValue(args, tasks_mod.flag)) |x| return runForStudio(allocator, io, x, out, environ, spec);
     if (hasFlag(args, "--supervised")) {
         const t = try std.Thread.spawn(.{}, exitOnStdinEof, .{});
         t.detach();
@@ -958,16 +1242,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         .poll = poll_mode,
         .status_path = flagValue(args, "--status") orelse status_file,
         .service = flagValue(args, "--service"),
+        .tell = !hasFlag(args, "--supervised"),
+        .lynz = flagValue(args, "--lynz"),
+        .keep = true,
     }, out)) orelse return 1;
     defer h.destroy();
-    if (cmd) |c| return command(h, c, args[1..], out);
-
-    const host = flagValue(args, "--host") orelse "127.0.0.1";
-    const port_str = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT") orelse "8080";
-    const port = std.fmt.parseInt(u16, port_str, 10) catch {
-        try out.print("not a port: {s}\n", .{port_str});
+    if (cmd) |c| return command(h, c, args[1..], out) catch |err| {
+        if (!db_mod.isDatabaseError(err)) return err;
+        try out.print("the database can't be used: {s}\n", .{db_mod.explain(err)});
         return 1;
     };
+    if (h.store) |*store| {
+        store.renew();
+        store.tidy();
+    }
+    h.stu.tasks.program = ownProgram(h);
+    h.stu.tasks.environ = environ;
+
+    const host = flagValue(args, "--host") orelse "127.0.0.1";
+    const port_str: ?[]const u8 = flagValue(args, "--port") orelse h.envValue(environ, "APP_PORT");
+    const port = if (port_str) |p| std.fmt.parseInt(u16, p, 10) catch {
+        try out.print("not a port: {s}\n", .{p});
+        return 1;
+    } else h.scan.config.port;
     if (!h.production and !security.isLoopbackHost(host)) {
         try out.print("warning: the server is bound to {s}; Studio, HMR and the admin dev login only answer loopback requests\n", .{host});
     }
@@ -981,8 +1278,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
         try out.print("Service {s} listening on http://{s}:{d}: it answers the app's main process only\n", .{ h.split.?.mesh.self_service.?, host, port });
         try out.flush();
         var service_srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
-        try service_srv.listenAndServe();
-        return 0;
+        return listen(&service_srv, port, out);
     }
 
     const hmr_str = if (!h.hot) "off" else if (poll_mode) "poll (JSON /_lyn/hmr)" else "push (SSE /_lyn/hmr)";
@@ -997,6 +1293,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8, o
     try out.flush();
 
     var srv = server_mod.HttpServer.init(allocator, io, &h.app, .{ .host = host, .port = port });
-    try srv.listenAndServe();
-    return 0;
+    return listen(&srv, port, out);
+}
+
+test "a port of another program is told before anything is built, whichever address that program has" {
+    const T = std.testing;
+    const io = T.io;
+    for ([_][]const u8{ "0.0.0.0", "127.0.0.1" }) |theirs| for ([_][]const u8{ "0.0.0.0", "127.0.0.1" }) |ours| {
+        const addr = try std.Io.net.IpAddress.parse(theirs, 0);
+        var server = try addr.listen(io, .{});
+        const port = server.socket.address.ip4.port;
+        var said: std.Io.Writer.Allocating = .init(T.allocator);
+        defer said.deinit();
+        {
+            defer server.deinit(io);
+            try T.expect(!try portIsFree(io, ours, port, &said.writer));
+            try T.expect(std.mem.indexOf(u8, said.written(), "is in use by another program") != null);
+        }
+        said.clearRetainingCapacity();
+        try T.expect(try portIsFree(io, ours, port, &said.writer));
+        try T.expectEqualStrings("", said.written());
+    };
+    // An address that isn't one is the app's to explain
+    var said: std.Io.Writer.Allocating = .init(T.allocator);
+    defer said.deinit();
+    try T.expect(try portIsFree(io, "not an address", 1, &said.writer));
 }

@@ -1,112 +1,182 @@
-# Application Admin Console (`/_lyn/admin`) & Granular RBAC
+# Admin Console (`/_lyn/admin`) & Granular RBAC
 
-## What You'll Learn
-
-Most web frameworks force you to spend weeks building an internal admin panel and a role-based permissions system from scratch — or pull in heavy third-party packages. Lyn-Zig includes both natively in your compiled binary (`src/admin/admin.zig` and `src/auth/permissions.zig`) via `@embedFile("admin.html")` and `@embedFile("login.html")`.
+Lyn-Zig has an admin panel and a role-based permission system in your binary. The panel's pages are the same in every Lyn port; what is in it comes from your own functions.
 
 In this guide you will learn:
 
-1. The critical difference between **Lyn Studio (`/_lyn/studio`)** (development-only) and **Lyn Admin (`/_lyn/admin`)** (built for both development and production).
-2. How to expose any Zig endpoint or RPC in `/_lyn/admin` with a single `//lyn:admin` directive.
-3. All **9 typed renderers** (`stats`, `table`, `chart`, `log`, `detail`, `form`, `import`, `action`, `custom`), smart inference rules, and RFC-4180 CSV Import/Export.
-4. How `AdminPanel` enforces **fail-closed production security**, rate-limited logins, CSRF headers, and zero-CORS hardening.
-5. How **Granular RBAC & Permission Objects** work across JSX (`<button permission="key">`), `//lyn:permission`, `isAllowed` / `is_allowed`, 7 SQLite `lyn_*` tables, and the live `/_lyn/admin#rbac` console.
+1. How to put an endpoint or a server function in the Console with one `//lyn:admin` directive.
+2. The nine panel types, and which one a function gets without `type=`.
+3. Who can open it: at your computer, with a password, with the accounts of your app, or as your app decides.
+4. How Permission Objects, roles and user groups work in markup, on the server and in the Console's **Access Control** tab.
 
-### Plain-English Mental Model: Studio vs. Admin
-
-| Console | URL | Who Uses It | Environments |
+| Console | URL | Who uses it | Where |
 | --- | --- | --- | --- |
-| **Lyn Studio** | `/_lyn/studio` | Developers debugging SQL, profiler traces, routes, and `.env` | **Development localhost ONLY** (403 for non-local requests; off in production mode) |
-| **Lyn Admin** | `/_lyn/admin` | Operations, support staff, finance, and team admins | **Development AND Production** (fail-closed in production without auth) |
+| [Lyn Studio](studio.md) | `/_lyn/studio` | You, while you write the app: SQL, profiler, routes, `.env` | Development, at this computer only |
+| **Lyn Admin** | `/_lyn/admin` | Operations, support, finance, team admins | Development and production |
 
 ---
 
-## Step 1: Annotate Endpoints & RPCs with `//lyn:admin`
+## Step 1: `//lyn:admin`
 
-Add `//lyn:admin` (or `/// @admin`) above any endpoint or server function in `ui/api/` (or any `.lynz` file):
+Write `//lyn:admin` above an endpoint or a server function in any `.lynz` file:
 
 ```zig
-// ui/api/admin.lynz
+// ui/admin/members.lynz
+const std = @import("std");
 const lyn = @import("lyn");
 
-// 1. Auto-loading KPI metric cards
-//lyn:route GET /api/admin/kpis
-//lyn:admin group=Dashboard type=stats title="Workspace KPIs" order=1
-pub fn adminKpis() ![]const u8 {
-    return "{\"users\":42,\"openTickets\":7,\"healthy\":true}";
-}
+const Kpis = struct { members: i64, admins: i64, healthy: bool };
+const Member = struct { id: i64, name: []const u8, email: []const u8, role: []const u8 };
 
-// 2. Searchable, sortable, CSV-exportable table
-//lyn:route GET /api/admin/users
-//lyn:admin group=Users type=table title="All Users" order=1 columns=id,name,email,role
-pub fn listAdminUsers() ![]const u8 {
-    return "{\"items\":[{\"id\":1,\"name\":\"Ada Lovelace\",\"email\":\"ada@lynjsx.com\",\"role\":\"admin\"}]}";
-}
-
-// 3. Bulk RFC-4180 CSV Import with drag-and-drop, Paste CSV, and preview
-//lyn:route POST /api/admin/users/import
-//lyn:admin group=Users type=import title="Import Users CSV" order=2 columns=name,email,role
+// Cards with numbers, loaded when the tab opens
+//lyn:route GET /api/admin/workspace
+//lyn:admin group=Dashboard type=stats title="Workspace" order=1
 //lyn:auth admin
-//lyn:permission users.import label="Import Users CSV" group="Users"
-pub fn importAdminUsers(file: lyn.UploadedFile) ![]const u8 {
-    _ = file;
-    return "{\"imported\":0}";
+pub fn workspace() !Kpis {
+    const db = try lyn.db.default();
+    var all = db.table("users");
+    defer all.deinit();
+    var admins = db.table("users");
+    defer admins.deinit();
+    _ = try admins.where("role", .{ .text = "admin" });
+    return .{ .members = try all.count(), .admins = try admins.count(), .healthy = true };
 }
 
-// 4. Destructive operational action with confirmation prompt
-//lyn:route POST /api/admin/sessions/prune
-//lyn:admin group=Maintenance type=action title="Prune Expired Sessions" danger=true confirm="Prune expired sessions now?"
+// A table that can be searched, sorted and saved as CSV
+//lyn:route GET /api/admin/members
+//lyn:admin group="Users & Team" type=table title="Members" columns=id,name,email,role
 //lyn:auth admin
-pub fn pruneSessions() ![]const u8 {
-    return "{\"pruned\":12}";
+pub fn listMembers(allocator: std.mem.Allocator, search: ?[]const u8) ![]Member {
+    var q = (try lyn.db.default()).table("users");
+    defer q.deinit();
+    _ = q.select("id, name, email, role");
+    if (search) |text| _ = try q.whereOp("name", "LIKE", .{ .text = try std.fmt.allocPrint(allocator, "%{s}%", .{text}) });
+    const rows = try q.limit(100).get(allocator);
+    return rows.as(Member, allocator);
+}
+
+// A form: one input for each parameter, and //lyn:field says more about one
+//lyn:route POST /api/admin/members/role
+//lyn:admin group="Users & Team" type=form title="Change a role"
+//lyn:field role options="admin,member" help="Admins may use this console"
+//lyn:auth admin
+pub fn changeRole(id: i64, role: []const u8) !struct { ok: bool } {
+    _ = try (try lyn.db.default()).execute("UPDATE users SET role = ? WHERE id = ?", &.{ .{ .text = role }, .{ .int = id } });
+    return .{ .ok = true };
 }
 ```
 
-### All `//lyn:admin` Directive Keys (`src/compiler/directives.zig`)
+`//lyn:admin` puts a function in the Console. It does **not** protect the function's own address: write `//lyn:auth` or `//lyn:permission` above it too, or everybody can call `/api/admin/members` without the Console.
 
-| Option | Type / Default | Purpose |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| `group` | string (`"General"`) | Sidebar tab name grouping related panels (e.g. `Dashboard`, `Users`, `Billing`). |
-| `type` | one of 9 renderers | Explicit renderer type; inferred automatically if omitted. |
-| `title` | string (fn name) | Human-readable panel heading. |
-| `description` | string (`""`) | Subtitle shown under the panel title. |
-| `icon` | string (`""`) | Optional SVG icon key (Admin uses SVG-only icons, zero emojis). |
-| `order` | `i32` (`100`) | Sort priority within the group (lower numbers appear first). |
-| `columns` | comma-separated | Explicit column order for `table` and CSV `import` templates (`columns=id,name,email`). |
-| `confirm` | string (`null`) | Confirmation prompt text required before running an action. |
-| `danger` | `bool` (`false`) | Highlights destructive actions in red (auto-inferred for `DELETE` or `delete`/`purge`/`reset` names). |
-| `hidden` | `bool` (`false`) | Excludes the function from `/_lyn/admin` even if scanned. |
-| `ability` | string (`null`) | Specific auth gate or RBAC permission required to invoke this panel. An option the compiler does not know (such as `abilty=`) is the error `LYNZ011`. |
-| `submitLabel` / `submit_label` | string | Custom submit button text (e.g. `"Run Sync"`). |
-| `autoLoad` / `auto_load` | `bool` | Whether the panel fetches data immediately on tab open (defaults `false` for `action` and `import`). |
+| `group` | `General` | The tab in the sidebar |
+| `type` | [as below](#step-2-the-nine-panel-types) | How it is shown |
+| `title`, `description`, `icon` | the function's name, none | What the panel says. `icon` is a name such as `users`, `chart`, `upload` |
+| `order`, `groupOrder` | `100` | Lower numbers come first |
+| `columns` | those of the rows | The columns of a `table`, or of an `import`'s template: `columns=id,name,email` |
+| `confirm` | none | What to ask before it runs |
+| `danger` | `false` | Shows the button in red, and never runs by itself. Set for `DELETE` and names with `delete`, `purge`, `reset` and the like |
+| `submitLabel` | by the type | The button's text |
+| `autoLoad` | `true` for what only reads | Whether it runs when the tab opens |
+| `ability` | none | A permission or gate that the person needs too |
+| `hidden` | `false` | Not in the Console |
+
+A value with spaces needs quotes around it, and in them `\"` is a quote and `\\` a backslash (`title="The \"best\" teas"`). An option that the compiler doesn't know (`abilty=`) is the error `LYNZ011`. `//lyn:field <parameter>` takes `label`, `help`, `placeholder`, `options`, `input` (`textarea`, `password`, ...), `min`, `max`, `step` and `rows`.
+
+Functions that look like an administrator's are there without the directive: an endpoint under `/api/admin/` or `/admin/`, and a function whose name begins with `admin`. They run by themselves only for `GET`, and never when their name says `delete` or the like. `s.admin.opts.auto_discover = false;` in the setup turns this off.
+
+The Console's **Docs** tab has all of this with samples for your own version.
 
 ---
 
-## Step 2: All 9 Typed Renderers & Smart Inference
+## Step 2: The Nine Panel Types
 
-| Type | Default Button | Purpose & Built-In UI |
-| --- | --- | --- |
-| `stats` | `Fetch` | Auto-loading KPI metric cards for counts, totals, and health booleans. |
-| `table` | `Load` | Searchable, sortable data table with one-click CSV Export. |
-| `chart` | `Fetch` | Visual breakdown, bar, and series charts. |
-| `log` | `Load` | Chronological audit log and activity event feed. |
-| `detail` | `Fetch` | Key-value status, health, and configuration inspector. |
-| `form` | `Submit` | Auto-generated typed input form with validation feedback. |
-| `import` | `Import CSV` | Drag-and-drop file upload, Paste CSV area, downloadable template, and live preview (`POST /_lyn/admin/api/csv-preview`) powered by `lyn.admin.parseCsv` (RFC-4180 quoted fields and escaped `""`). |
-| `action` | `Run Action` | Operational trigger button with optional red danger styling and confirmation bar. |
-| `custom` | `Execute` | Custom rendered HTML or structured JSON panel. |
+| Type | What it shows |
+| --- | --- |
+| `stats` | A card for each number, text and yes/no |
+| `table` | Rows to search and sort, with CSV export |
+| `chart` | Bars and lines |
+| `log` | Events, newest first |
+| `detail` | Names and values |
+| `form` | An input for each parameter, and what the function answered |
+| `import` | A CSV file or pasted rows, with a template and a preview of five rows. The function gets the file as `lyn.UploadedFile`; `lyn.admin.parseCsv` reads it |
+| `action` | A button |
+| `custom` | HTML that you made, or JSON |
 
-If you omit `type=`, `directives.inferAdminType` automatically selects the best renderer from the function name, HTTP method, and parameters (`stats`/`kpi` -> `stats`, `audit`/`log` -> `log`, `chart`/`trend` -> `chart`, `health`/`status`/`get_` -> `detail`, `import_` or `UploadedFile` -> `import`, `GET`/`list_` -> `table`, `DELETE`/`prune_`/`reset_` -> `action`).
+Without `type=` the function's name, method and parameters decide: a `lyn.UploadedFile` or `import...` is an `import`; `delete`, `clear`, `run`, `trigger` and the like an `action`; a name that starts with `save`, `create`, `update`, `set`, `send`... a `form`, or an `action` without parameters; then `stats`/`kpi`, `log`/`audit`, `chart`/`trend`, `health`/`status`; `GET` and `list...` are a `table`.
 
 ---
 
-## Step 3: Mounting `AdminPanel` & Production Fail-Closed Security
+## Step 3: Who Can Open It
 
-`lynz serve` and `lynz build` apps already mount Lyn Admin at `/_lyn/admin` with the project's `//lyn:admin` panels (the setup gets it as `s.admin`). In a hand-written app, mount `AdminPanel` onto `lyn.App` yourself:
+`lynz serve` and `lynz build` mount the Console, and the setup gets it as `s.admin`. The first of these that applies decides:
+
+| What the app has | Who gets in |
+| --- | --- |
+| `s.admin.opts.guard` | Whom your function says yes to |
+| `s.admin.opts.ability`, with [users](auth-and-middleware.md#users-in-a-lynz-project) | Users of the app who have that ability |
+| `LYN_ADMIN_PASSWORD_HASH` or `LYN_ADMIN_PASSWORD` in the environment or `.env` | Who knows it. The user name is `LYN_ADMIN_USER` or `LYN_ADMIN_EMAIL`, or else `admin` |
+| `s.admin.opts.authenticate` | Whom your function signs in |
+| Users (`s.useUsers`) and none of the above | Users with the role `admin`, `super`, `superadmin`, `super_admin` or `owner`, or the permission `*`, by their own password |
+| Nothing | In development, you, at this computer. In production nobody: the Console answers `403` and says what to set |
+
+While the app's database can't be used, nobody comes in by an account, not even you at this computer: the pages answer `403` and the API `503`, and the reason is in the app's log. A guard, a password and `authenticate` go on. The Console then shows no roles, and Access Control answers with an error.
+
+In development, an app with users and none of the first four also offers **quick sign-in**: one click on an administrator's account. It works at this computer only, under the name `localhost`, `127.0.0.1` or `[::1]`, and is off as soon as there is a password, guard, ability or `authenticate`. Its sessions end then too, and at the first request from elsewhere. [What counts as this computer](studio.md#tunnels-and-proxies-in-front-of-lynz-serve), and what Lyn can't detect, is the same as for Studio.
+
+```zig
+// app/boot.zig
+const lyn = @import("lyn");
+
+pub fn setup(s: *lyn.lynz.serve.Setup) !void {
+    try s.useUsers(.{});
+    s.admin.opts.ability = "admin.access"; // give it to a role in Access Control
+}
+```
+
+### The password
+
+Keep a hash, not the password. `lyn.auth.hashPasswordDefault` makes one, `pbkdf2_sha256$600000$salt$key`; any test can print it:
+
+```zig
+// tests/hash.zig: LYN_ADMIN_PASSWORD_HASH for .env. Run it with: lynz test --filter "admin password"
+const std = @import("std");
+const lyn = @import("lyn");
+
+test "admin password" {
+    const hash = try lyn.auth.hashPasswordDefault(std.testing.allocator, std.testing.io, "the password I chose");
+    defer std.testing.allocator.free(hash);
+    std.debug.print("LYN_ADMIN_PASSWORD_HASH='{s}'\n", .{hash});
+}
+```
+
+Delete the file afterwards. In `.env`, put the hash in single quotes: it has `$` in it. `ADMIN_PASSWORD` and `ADMIN_PASSWORD_HASH`, the names before, still work.
+
+### Under which names
+
+In production the Console answers at every name that leads to your app. `LYN_ADMIN_HOSTS=admin.example.com` (more with commas between them), or `s.admin.opts.allowed_hosts`, keeps it to those. In development it answers at `localhost` and the computer's addresses; for a name such as `my-app.test` in `/etc/hosts`, add it to `LYN_ADMIN_HOSTS`.
+
+### What it guards against
+
+1. **Closed without a way in.** In production, an app that names nobody gets `403` with the reason, for the page and for every call.
+2. **Guessed passwords.** Ten attempts a minute from one address (an IPv6 /64 counts as one), and twenty in five minutes for one account from all addresses together; an address that signed in to the account lately isn't held up by the others. Then `429`, with `Retry-After`. A name that isn't there takes as long as a wrong password.
+3. **Copied cookies.** The cookie `_lyn_admin` (`HttpOnly`, `SameSite=Strict`, `Secure` in production or over HTTPS) is a random token whose hash the server keeps, in the app's database when there is one. A session lasts eight hours, ends with **Sign out**, and ends when the password changes or the account is deleted, deactivated or no longer an administrator's.
+4. **Other sites.** Every call needs the header `X-Lyn-Admin: 1` and must come from the Console's own page. Answers can't be framed, cached, or read by another site.
+5. **Panels keep their own guards.** `ability=`, `//lyn:auth`, `//lyn:permission`, `//lyn:ratelimit` and `//lyn:middleware` of the function count in the Console too. A panel that somebody may not use says so, and calling it answers `403`.
+6. **Access Control needs more than being let in.** A user who got in with `guard` or `ability` needs the permission `admin.rbac` to change roles, groups and permissions, and can hand out, change and take away only what they hold themselves (`s.admin.opts.rbac_ability` names another one). Nobody can delete the role `admin`.
+
+### In an app without `lynz`
+
+A hand-written `main.zig` makes the `AdminPanel` itself and registers its panels in code:
 
 ```zig
 const std = @import("std");
 const lyn = @import("lyn");
+
+fn kpis(_: ?*anyopaque, allocator: std.mem.Allocator, _: *lyn.Request, _: std.json.Value) anyerror![]u8 {
+    return allocator.dupe(u8, "{\"orders\":42,\"healthy\":true}");
+}
 
 pub fn mountAdminConsole(
     allocator: std.mem.Allocator,
@@ -117,57 +187,42 @@ pub fn mountAdminConsole(
     auth_mgr: *lyn.auth.AuthManager,
     perms: *lyn.permissions.Permissions,
     is_prod: bool,
-) void {
+) !void {
     adm.* = lyn.admin.AdminPanel.init(allocator, .{
         .title = "SprintFlow Admin",
-        .prefix = "/_lyn/admin",
         .production = is_prod,
-        .admin_password_hash = env.get("ADMIN_PASSWORD_HASH"),
-        .ability = "admin.access",
+        .admin_user = env.get("LYN_ADMIN_USER"),
+        .admin_password_hash = env.get("LYN_ADMIN_PASSWORD_HASH"),
+        .secret = env.getOr("APP_KEY", ""), // or sessions end with the process
         .allowed_hosts = if (is_prod) &.{"admin.example.com"} else &.{},
         .studio_url = if (is_prod) null else "/_lyn/studio",
     });
-    adm.io = io; // required: logins fail with error.AdminPanelIoRequired without it
-
-    adm.attachAuth(auth_mgr, perms);
+    adm.io = io; // for random tokens and the time: without it, signing in fails with error.AdminPanelIoRequired
+    adm.app = app; // shows what the app has
+    adm.attachAuth(auth_mgr, perms); // or panels with an ability are denied, and Access Control is empty
+    try adm.register(.{ .id = "kpis", .group = "Dashboard", .panel_type = .stats, .title = "Orders", .handler = kpis });
     app.mountAdmin("/_lyn/admin", lyn.admin.AdminPanel.handleHttp, adm);
 }
 ```
 
-Call it from `main` with `var adm: lyn.admin.AdminPanel = undefined;`, then `mountAdminConsole(gpa, io, &adm, &app, &env, &auth_mgr, &perms, is_prod);` and `defer adm.deinit();`. `lynz serve` does all of this for you: it reads `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH` from the environment (or `.env`) in production mode and sets `adm.io`.
-
-### Non-Negotiable Security Guarantees (`src/admin/admin.zig`)
-
-1. **Fail-Closed in Production**: When `production = true`, `AdminPanel.dispatch` checks `isConfiguredForProduction()`. If none of `guard`, `ability`, `admin_password`, or `admin_password_hash` are configured, every request to `/_lyn/admin` returns HTTP `403`.
-2. **Local-Only Dev Mode**: In development without explicit auth credentials, Admin only answers requests that really come from your own machine: the socket peer is loopback (`127.0.0.1`, `::1`), the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (this blocks DNS-rebinding tricks), no header says that a tunnel or proxy asks for somebody elsewhere ([which ones, and what can't be detected](studio.md#tunnels-and-proxies-in-front-of-lynz-serve)), and the request is not cross-site. `POST /_lyn/admin/api/dev-login` signs in without a password under the same conditions only: it is off when `production = true`, `allow_loopback_dev = false`, or a password, `guard` or `ability` is set. Its sessions work only from your machine and end when one of those is set.
-3. **Rate-Limited Login & Strict Cookies**: `POST /_lyn/admin/login` (and `/api/login`) only answers same-origin requests, and enforces **10 attempts per 60 seconds per address** (an IPv6 /64 network counts as one address) plus **60 per minute from all addresses together** (`AdminOptions.login_attempts_per_minute`, 0 turns it off). More get `429 Too Many Requests` until the minute is over; sessions that are already open keep working. It verifies PBKDF2 hashes with `lyn.auth.verifyPassword` (a plain `admin_password` is compared in constant time), and sets an `HttpOnly; SameSite=Strict` `_lyn_admin` cookie (`Max-Age=28800`, plus `Secure` in production or over HTTPS).
-4. **Real Server-Side Sessions**: The cookie holds a random 256-bit token (needs `adm.io`). The session lives on the server for **8 hours** (`lyn.admin.admin_session_ttl_sec`), expired sessions are pruned at each new login, and `POST /_lyn/admin/api/logout` (same-origin only) deletes the session on the server, so a copied cookie stops working too.
-5. **Item Abilities Fail Closed**: A panel with `ability=...` is denied (`403`) unless an `AuthManager` is attached (`adm.attachAuth`) and says yes. `register` does not read `//lyn:auth` or `//lyn:permission`: repeat the key in `.ability`, or call `adm.attachRpc(&app.rpc)`. Panels then also ask your `app.rpc.setGuard` guard about the signed-in user, with the requirements of the server function named in `.fn_name`.
-6. **Access Control Is Bound by Your Own Permissions**: A user let in by `.guard` or `.ability` needs the permission `admin.rbac` (`AdminOptions.rbac_ability`) to change roles, groups and permissions, and can only grant, edit or remove what they hold themselves. The admin password and local dev mode are not limited. The role `admin` can't be deleted.
-7. **Hardened Response Headers on Every Response**: `AdminPanel.handleHttp` strips `Access-Control-Allow-Origin` and `Access-Control-Allow-Credentials` and enforces:
-   - `X-Content-Type-Options: nosniff`
-   - `X-Frame-Options: DENY`
-   - `Content-Security-Policy: frame-ancestors 'none'`
-   - `Referrer-Policy: no-referrer`
-   - `Cache-Control: no-store`
-8. **CSRF & Origin Protection**: Every `/_lyn/admin/api/*` endpoint requires header `X-Lyn-Admin: 1` and passes `middleware.verifySameOrigin`.
-9. **Built-In Documentation Dock**: The embedded `/_lyn/admin` UI includes Dark/Light theme switching, contextual Tab Docs, and a fixed 9-guide Documentation dock for operators.
+`.fn_name` of `register` names a server function whose `//lyn:auth` and `//lyn:permission` count for the panel too; call `adm.attachRpc(&app.rpc)` for it.
 
 ---
 
-## Step 4: Granular RBAC & Permission Objects (`src/auth/permissions.zig`)
+## Step 4: Permission Objects, Roles and Groups
 
-**Permission Objects** are named capabilities (like `"tasks.view"`, `"tasks.delete"`, `"invoices.refund"`) that stay synchronized across your `.lynz` templates, your Zig server, your SQLite database, and the live **Access Control (`#rbac`)** tab inside `/_lyn/admin`.
+A **Permission Object** is a named thing that somebody may do (`tasks.view`, `tasks.delete`, `invoices.refund`). `lynz` finds them in your code, the server checks them, and the **Access Control** tab gives them to people.
 
-### Five Ways to Define & Check Permission Objects
+### Where they come from
 
-1. **JSX HTML Element**: `<button permission="tasks.delete" onClick={() => deleteTask(id)}>Delete</button>`
-2. **JSX Component Tag**: `<BillingPanel permission="billing.view" />`
-3. **Directive**: `//lyn:permission tasks.import label="Bulk Import Tasks" group="Tasks" description="Upload task CSVs"` above a page, endpoint or server function, which then needs the permission. `enforce=false` only lists the key.
-4. **Code Check (`isAllowed` / `is_allowed`)**: `isAllowed("tasks.create")` or `is_allowed("tasks.create")` in `.lynz` expressions and handlers (both camelCase `isAllowed` and snake_case `is_allowed` work identically in SSR and browser!).
-5. **Programmatic Registry**: `try perms.define("reports.export", "Export Reports", "Reports", "Download CSV reports");`
+1. **On an element**: `<button permission="tasks.delete" onClick={() => deleteTask(id)}>Delete</button>` is only in the page of who may.
+2. **On a component**: `<BillingPanel permission="billing.view" />`.
+3. **Above a function**: `//lyn:permission tasks.import label="Import tasks" group="Tasks" description="Upload task CSVs"` above a page, an endpoint or a server function, which then needs it. `enforce=false` only lists the key, which is also how a component without a route names one.
+4. **In an event handler**: `isAllowed("tasks.create")` (or `is_allowed`) in browser code, such as `onClick={() => { if (isAllowed("tasks.create")) open = true; }}`. It isn't for markup or the component's body, which run on the server: the compiler says so (`LYNZ013`). Use `permission=` there.
+5. **In the setup**: `try s.permissions.define("reports.export", "Export reports", "Reports", "Download CSV reports");`
+6. **In the Console**: Access Control can add its own.
 
-### Wildcards, OR Expressions & 7 Standard SQL Tables
+### In Zig, and the seven tables
 
 ```zig
 const std = @import("std");
@@ -217,78 +272,69 @@ pub fn setupRbac(allocator: std.mem.Allocator, conn: *lyn.db.Connection) !lyn.pe
 | `TABLE_GROUP_ROLES` | `lyn_group_roles` | Roles inherited by every member of a group. |
 | `TABLE_USER_ROLES` | `lyn_user_roles` | Direct roles assigned to individual users. |
 
-### SSR & Browser Hydration Parity
+### On the page and on the server
 
-1. **Server-Side Rendering**: `lyn.node.renderWithPermissions(allocator, tree, perms_ctx)` checks every element's `permission` attribute before writing its tag. Unauthorized elements are omitted completely, and `permission="..."` is **never leaked** into the rendered HTML DOM.
-2. **Browser Hydration**: Pass `try perms.effectivePermissionsJson(allocator, req.user_id)` into `pg.permissions_json`. `Page.renderDocument` writes `<meta name="lyn-permissions" content="[...]">`, which `__pe.zig.isAllowed` and `__pe.zig.is_allowed` read automatically.
-3. **Live Access Control Tab (`/_lyn/admin#rbac`)**: Create custom Permission Objects, edit Roles, manage User Groups and members, and test any user's effective access live via the built-in RBAC API:
+- An element or component with a `permission` that the visitor doesn't have isn't in the HTML at all, and the attribute itself is never sent.
+- `<meta name="lyn-permissions" content="[...]">` has what this visitor may do, for `isAllowed` in browser code (and a `permission` in markup that the browser renders again). Only the pages with such code carry it: the others don't look for it. In a hand-written app, `pg.permissions_json = try perms.effectivePermissionsJson(allocator, req.user_id);` writes it.
+- Changing that list in the browser shows a button, and no more: the server function or endpoint asks again, and answers `403`.
 
-| Admin API Endpoint | Method | Purpose |
-| --- | --- | --- |
-| `/_lyn/admin/api/schema` | `GET` | Lists groups, panel items, counts, and `rbacSummary`. |
-| `/_lyn/admin/api/invoke` | `POST` | Invokes an admin panel handler by `id` (enforcing `item.ability`). |
-| `/_lyn/admin/api/csv-preview` | `POST` | Parses RFC-4180 CSV text and returns row preview JSON (`413` above 100,000 rows or 1,000,000 cells, `error.CsvTooLarge` from `parseCsv`). |
-| `/_lyn/admin/api/rbac` | `GET` | Full RBAC snapshot (`permissions`, `roles`, `groups`, `users`). |
-| `/_lyn/admin/api/rbac/permissions` | `POST` / `DELETE` | Create or delete custom Permission Objects. |
-| `/_lyn/admin/api/rbac/roles` | `POST` / `DELETE` | Create, update permissions on, or delete Roles. |
-| `/_lyn/admin/api/rbac/groups` | `POST` / `DELETE` | Create, update roles/members on, or delete User Groups. |
-| `/_lyn/admin/api/rbac/inspect?userId=u1&check=tasks.delete` | `GET` | Inspect a user's groups, roles, effective permissions, and live check result. |
+### Access Control
+
+The tab lists users (up to those your app has), roles, groups and permissions, with where each permission was found; makes, changes and deletes roles, groups and own permissions; and tells for one user what they may do, and why. Changes are kept in the app's database (without one, until the app ends).
 
 ---
 
-## Where Does Each Line Run?
+## The API
 
-| Feature | Native Zig Server | Browser (`/admin` & Pages) |
-| --- | --- | --- |
-| `AdminPanel.handleHttp` & `apiInvoke` | Verifies auth, `X-Lyn-Admin: 1`, origin, host allowlist, and panel `ability`. | Renders the embedded Admin Console SPA (`admin.html`). |
-| `Permissions` (`allowed`, `effectivePermissions`) | Enforces SSR omission (`renderWithPermissions`), RPC guards, and SQL persistence. | Reads `<meta name="lyn-permissions">` for `isAllowed` / `is_allowed` UI controls. |
-| `parseCsv` | Parses RFC-4180 CSV bytes natively in Zig. | Displays drag-and-drop preview before submitting import. CSV Export puts a `'` before cells that a spreadsheet would run as a formula (`=`, `+`, `-`, `@`; plain numbers stay as they are). |
+The page gets its data from an API that is the same in every Lyn port. Every call needs the header `X-Lyn-Admin: 1`; those that change something are `POST` or `DELETE` with a JSON object.
 
-### What Reaches the Browser (Security)
+| Call | |
+| --- | --- |
+| `GET api/schema` | Groups, panels with their forms, counts, who is signed in |
+| `POST api/invoke` | `{"id": "rpc:...", "args": {...}}`: runs a panel's function. `{"ok": true, "result": ...}` |
+| `POST api/login`, `POST api/logout` | `{"email" or "username", "password"}` |
+| `POST api/dev-login` | `{"id": "1"}`: quick sign-in |
+| `GET api/docs` | The Docs tab |
+| `GET api/rbac` | Permissions, roles, groups, users |
+| `POST`/`DELETE api/rbac/permissions`, `api/rbac/roles`, `api/rbac/groups` | Change them |
+| `GET api/rbac/inspect?userId=7&check=tasks.delete` | What one user may do |
 
-- Unauthorized JSX elements with `permission="..."` never appear in the HTML source sent over the network.
-- Even if a malicious user edits `<meta name="lyn-permissions">` in browser DevTools to unhide a button, the actual Zig server function or endpoint **re-checks** `Permissions.allowed` via `//lyn:permission` / `rpc.setGuard` and returns HTTP `403 Forbidden`.
+A refused call answers `{"ok": false, "error": "..."}`.
 
 ---
 
 ## Common Mistakes & Troubleshooting
 
-### 1. Getting `403 {"error":"Lyn Admin is disabled in production..."}`
+### 1. `403` in production
 
-You set `.production = true` without configuring at least one of `.guard`, `.ability`, `.admin_password`, or `.admin_password_hash`.
+The app names nobody who may come in. Set `LYN_ADMIN_PASSWORD_HASH`, call `s.useUsers(...)`, or set `s.admin.opts.ability`, `guard` or `authenticate`.
 
-**Fix:** Hash an admin password using `lyn.auth.hashPasswordDefault`, store it in `ADMIN_PASSWORD_HASH`, and pass `.admin_password_hash = env.get("ADMIN_PASSWORD_HASH")`. With `lynz serve`, just set `ADMIN_PASSWORD_HASH` (or `ADMIN_PASSWORD`) in the environment.
+### 2. `403` in development from another device or through a tunnel
 
-### 2. Getting `403 {"error":"Missing X-Lyn-Admin header"}` in custom API tests
+Without a password the Console is for this computer. Open `http://localhost:8080/_lyn/admin`, or set `LYN_ADMIN_PASSWORD_HASH` to use it from elsewhere.
 
-All `/_lyn/admin/api/*` requests require the `X-Lyn-Admin: 1` header as a CSRF defense. Pass `.{ .name = "X-Lyn-Admin", .value = "1" }` in `AppTester.request`.
+### 3. `403 {"error": "Missing X-Lyn-Admin header"}` in tests
 
-### 3. Login fails with `error.AdminPanelIoRequired`
+Send `X-Lyn-Admin: 1` with every call under `/_lyn/admin/api/`.
 
-You built your own `AdminPanel` and forgot `adm.io = io;`. Admin needs `std.Io` to create random session tokens and read the clock.
+### 4. "This account isn't an administrator's"
 
-### 4. Admin says `403` in development when opened from another device or a tunnel
+The password was right, but the account's role isn't one of an administrator. Give it the role `admin`, or say with `s.admin.opts.ability` who may come in.
 
-Dev mode only trusts requests from your own machine. Open `http://127.0.0.1:8080/_lyn/admin` or `http://localhost:8080/_lyn/admin` locally, or configure a password (`admin_password_hash`) to use Admin from elsewhere.
+### 5. `LYNZ004: permission attribute cannot be empty`
 
-### 5. Empty `permission=""` attribute (`LYNZ004`)
-
-Writing `<button permission="">Delete</button>` triggers compile error `LYNZ004: permission attribute cannot be empty`.
-
-### 6. Forgetting `adm.attachAuth(&auth_mgr, &perms)`
-
-If `adm.permissions` is `null`, the `/_lyn/admin#rbac` tab shows empty lists and mutations return `400 {"error":"Permissions engine not attached"}`. Panels with `ability=...` are also denied, because nothing can check the ability. Always call `adm.attachAuth(&auth_mgr, &perms)` before serving.
+`<button permission="">` asks for nothing. Name a permission or leave the attribute out.
 
 ---
 
 ## Try It Yourself
 
-1. Start `./bin/lynz serve examples/taskboard --port 8080` and open `http://127.0.0.1:8080/_lyn/admin`.
-2. Open the **Tasks** tab, test **Import Tasks CSV** by pasting `title,priority,col` + a sample row, and click **All Tasks** to see your newly imported task in SQLite.
-3. Click the **Access Control (`#rbac`)** tab, inspect `dev-admin@localhost`, create a new role `"qa-reviewer"` with `"tasks.view"`, and test a live permission check.
+1. Start `./bin/lynz serve examples/taskboard --port 8080` and open `http://localhost:8080/_lyn/admin`.
+2. In **Tasks**, import a few tasks: paste `title,priority,col` and a row.
+3. In **Access Control**, make a role "QA reviewer" with `tasks.view`, and look at what a user with it may do.
 
 ## Next Steps
 
-- [Lyn Studio & Dev Error Page](studio.md) — explore the development-only companion dashboard at `/_lyn/studio`.
-- [Config, Validation, Auth, OAuth 2.0 & Middleware](auth-and-middleware.md) — connect `AuthManager` sessions and OAuth logins to your RBAC roles.
-- [Testing & Headless Browser E2E](testing.md) — test RBAC gating and Admin panels with `AppTester`.
+- [Lyn Studio](studio.md): the tools for development.
+- [Config, Validation, Auth & Middleware](auth-and-middleware.md): the app's users, sessions and OAuth.
+- [Testing](testing.md): test panels and permissions with `AppTester`.

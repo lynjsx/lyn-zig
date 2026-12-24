@@ -46,9 +46,31 @@ pub const Response = struct {
         if (!security.isSafeHeaderValue(value)) return error.InvalidHeaderValue;
     }
 
+    /// A header's own copy of its value. A `Location` is written in ASCII (`/caf\u{e9}` is `/caf%C3%A9`): on the way, or in
+    /// the browser, a byte outside it can be read as another character. Other values keep their bytes, UTF-8 as a rule.
+    fn valueCopy(self: *Response, name: []const u8, value: []const u8) ![]u8 {
+        var plain = value.len;
+        if (std.ascii.eqlIgnoreCase(name, "location")) for (value) |c| {
+            if (c >= 0x80) plain += 2;
+        };
+        if (plain == value.len) return self.allocator.dupe(u8, value);
+        const copy = try self.allocator.alloc(u8, plain);
+        var n: usize = 0;
+        for (value) |c| {
+            if (c >= 0x80) {
+                copy[n..][0..3].* = .{ '%', "0123456789ABCDEF"[c >> 4], "0123456789ABCDEF"[c & 15] };
+                n += 3;
+            } else {
+                copy[n] = c;
+                n += 1;
+            }
+        }
+        return copy;
+    }
+
     pub fn setHeader(self: *Response, name: []const u8, value: []const u8) !void {
         try checkHeader(name, value);
-        const vcopy = try self.allocator.dupe(u8, value);
+        const vcopy = try self.valueCopy(name, value);
         try self.owned_strings.append(self.allocator, vcopy);
         for (self.headers.items) |*h| {
             if (std.ascii.eqlIgnoreCase(h.name, name)) {
@@ -65,7 +87,7 @@ pub const Response = struct {
         try checkHeader(name, value);
         const ncopy = try self.allocator.dupe(u8, name);
         try self.owned_strings.append(self.allocator, ncopy);
-        const vcopy = try self.allocator.dupe(u8, value);
+        const vcopy = try self.valueCopy(name, value);
         try self.owned_strings.append(self.allocator, vcopy);
         try self.headers.append(self.allocator, .{ .name = ncopy, .value = vcopy });
     }
@@ -205,8 +227,10 @@ pub const Response = struct {
         return redirectExternal(allocator, location, status);
     }
 
-    /// Redirects to any URL the application chose (never pass user input here without an allow-list).
+    /// Redirects to any URL the application chose (never pass user input here without an allow-list). It has no control
+    /// characters: what a browser drops could make another address of it than the one that was checked.
     pub fn redirectExternal(allocator: std.mem.Allocator, location: []const u8, status: u16) !Response {
+        for (location) |c| if (c < 0x20 or c == 0x7f) return error.InvalidHeaderValue;
         var res = Response.init(allocator, if (status == 0) 302 else status);
         errdefer res.deinit();
         try res.setHeader("Location", location);
@@ -285,6 +309,40 @@ test "response refuses header splitting and off-site redirects (H-08, H-09)" {
     var ok = try Response.redirect(allocator, "/dashboard", 302);
     defer ok.deinit();
     try std.testing.expectEqualStrings("/dashboard", ok.getHeader("Location").?);
+    // A browser drops some of these, and "//evil.example" is left; no server or proxy on the way makes another path of it
+    for ([_][]const u8{ "\x00", "\t", "\r", "\n", "\r\n", "\x01", "\x0b", "\x1f", "\x7f", "\\" }) |c| {
+        for ([_][]const u8{ "/{s}/evil.example", "{s}//evil.example", "{s}/ok", "/ok{s}", "/ok?next={s}" }) |form| {
+            const at = try std.mem.replaceOwned(u8, allocator, form, "{s}", c);
+            defer allocator.free(at);
+            try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, at, 302));
+            if (c[0] != '\\') try std.testing.expectError(error.InvalidHeaderValue, Response.redirectExternal(allocator, at, 302));
+        }
+    }
+    for ([_][]const u8{ "", " //evil.example", " /ok", "ok", "?ok", "javascript:alert(1)", "/\\evil.example" }) |at| try std.testing.expectError(error.UnsafeRedirect, Response.redirect(allocator, at, 302));
+    for ([_][2][]const u8{
+        .{ "/", "/" },
+        .{ "/a//b", "/a//b" },
+        .{ "/a b", "/a b" },
+        .{ "/caf\u{e9}?x=//evil.example#y", "/caf%C3%A9?x=//evil.example#y" },
+        // Cut to one byte, these would be a line break and a slash
+        .{ "/\u{10d}\u{10a}", "/%C4%8D%C4%8A" },
+        .{ "/\u{12f}/other.example", "/%C4%AF/other.example" },
+        .{ "/\u{1f600}%20\xff", "/%F0%9F%98%80%20%FF" },
+    }) |c| {
+        var res = try Response.redirect(allocator, c[0], 0);
+        defer res.deinit();
+        try std.testing.expectEqualStrings(c[1], res.getHeader("location").?);
+        try std.testing.expectEqual(@as(u16, 302), res.status);
+        // The same for an app that writes the header itself; what isn't an address stays as it is
+        var own = Response.init(allocator, 303);
+        defer own.deinit();
+        try own.setHeader("location", c[0]);
+        try std.testing.expectEqualStrings(c[1], own.getHeader("Location").?);
+        try own.addHeader("LOCATION", c[0]);
+        try std.testing.expectEqualStrings(c[1], own.headers.items[1].value);
+        try own.setHeader("X-Title", c[0]);
+        try std.testing.expectEqualStrings(c[0], own.getHeader("X-Title").?);
+    }
 
     var res = Response.init(allocator, 200);
     defer res.deinit();

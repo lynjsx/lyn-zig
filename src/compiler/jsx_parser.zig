@@ -85,13 +85,20 @@ pub const ParseError = error{
     UnterminatedExpr,
     MismatchedClosingTag,
     InvalidAttribute,
+    TooDeep,
     OutOfMemory,
 };
+
+/// How many elements may be inside each other, those in `{...}` and the brackets of its code included: far more than a
+/// page has, and few enough for the stack of everything that goes down into markup.
+pub const max_depth = 200;
+pub const too_deep = "This markup is nested too deeply: move a part of it into a component";
 
 pub const JsxParser = struct {
     allocator: std.mem.Allocator,
     source: []const u8,
     pos: usize,
+    depth: usize = 0,
     file: []const u8 = "<source>",
     last_error_msg: ?[]const u8 = null,
     last_error_loc: SourceLoc = .{},
@@ -137,6 +144,9 @@ pub const JsxParser = struct {
         if (self.pos >= self.source.len or self.source[self.pos] != '<') {
             return self.fail(error.ExpectedTagOpen, "Expected '<' to start JSX element");
         }
+        self.depth += 1;
+        defer self.depth -= 1;
+        if (self.depth > max_depth) return self.fail(error.TooDeep, too_deep);
 
         const start_loc = locAt(self.source, self.pos);
         self.pos += 1; // consume '<'
@@ -374,6 +384,88 @@ pub const JsxParser = struct {
         return self.fail(error.UnterminatedExpr, "Unterminated '{...}' expression in JSX");
     }
 };
+
+/// The outermost elements in `source[pos..end]`, one after the other: an expression's, or a whole file's. What can't be
+/// read is passed over, the compiler reports it (LYNZ001).
+pub const Markup = struct {
+    arena: std.mem.Allocator,
+    source: []const u8,
+    pos: usize = 0,
+    end: usize,
+    /// The elements and brackets around what is at `pos`
+    depth: usize = 0,
+
+    const Error = error{ OutOfMemory, TooDeep };
+
+    /// (With `error.TooDeep`, `pos` is where the element is that has too many around it.)
+    pub fn next(self: *Markup) Error!?*JsxElement {
+        const src = self.source;
+        while (self.pos < self.end) {
+            const c = src[self.pos];
+            if (c == '"' or c == '\'') {
+                self.pos += 1;
+                while (self.pos < self.end and src[self.pos] != c and src[self.pos] != '\n') self.pos += if (src[self.pos] == '\\') 2 else 1;
+            } else if (c == '/' and self.pos + 1 < self.end and src[self.pos + 1] == '/') {
+                while (self.pos < self.end and src[self.pos] != '\n') self.pos += 1;
+                continue;
+            } else if (c == '<' and looksLikeJsxStart(src, self.pos)) {
+                var p = JsxParser.init(self.arena, src, self.pos, "");
+                p.depth = self.depth;
+                if (p.parseElement()) |el| {
+                    self.pos = @max(el.end_offset, self.pos + 1);
+                    return el;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.TooDeep => {
+                        self.pos = p.pos;
+                        return error.TooDeep;
+                    },
+                    else => {},
+                }
+            } else switch (c) {
+                '(', '[', '{' => self.depth += 1,
+                ')', ']', '}' => self.depth -|= 1,
+                else => {},
+            }
+            self.pos += 1;
+        }
+        return null;
+    }
+
+    /// Those of an expression, which is a part of `source`.
+    pub fn in(self: Markup, expr: []const u8) Markup {
+        const at = @intFromPtr(expr.ptr) - @intFromPtr(self.source.ptr);
+        return .{ .arena = self.arena, .source = self.source, .pos = at, .end = at + expr.len };
+    }
+};
+
+/// Where the first element is that has `max_depth` others and brackets around it, if one has. (The parser counts only the
+/// elements that are directly in each other: to it, what is in braces is text.)
+pub fn tooDeep(arena: std.mem.Allocator, source: []const u8, el: *const JsxElement) error{OutOfMemory}!?SourceLoc {
+    const at = try deeperThan(.{ .arena = arena, .source = source, .end = source.len }, el, 0) orelse return null;
+    return JsxParser.locAt(source, at);
+}
+
+fn deeperThan(all: Markup, el: *const JsxElement, around: usize) error{OutOfMemory}!?usize {
+    if (around >= max_depth) return el.start_loc.offset;
+    for (el.attrs.items) |at| if (at.value == .expr) if (try deeperIn(all, at.value.expr, around + 1)) |found| return found;
+    for (el.children.items) |ch| switch (ch) {
+        .text => {},
+        .element => |e| if (try deeperThan(all, e, around + 1)) |found| return found,
+        .expr => |x| if (try deeperIn(all, x, around + 1)) |found| return found,
+    };
+    return null;
+}
+
+fn deeperIn(all: Markup, expr: []const u8, around: usize) error{OutOfMemory}!?usize {
+    var it = all.in(expr);
+    it.depth = around;
+    while (it.next() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return it.pos,
+    }) |el| if (try deeperThan(all, el, it.depth)) |found| return found;
+    return null;
+}
 
 fn isTagNameChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
