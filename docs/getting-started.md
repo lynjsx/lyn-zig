@@ -64,7 +64,7 @@ The `export` counts for this terminal. To keep the command, put that line, with 
 Expected output:
 
 ```text
-lynz v0.8.0 (Zig 0.17.1)
+lynz v0.9.0 (Zig 0.17.1)
 ```
 
 What just happened?

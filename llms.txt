@@ -1,6 +1,6 @@
-# Lyn Zig (.lynz · v0.8.0)
+# Lyn Zig (.lynz · v0.9.0)
 
-> Version: v0.8.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
+> Version: v0.9.0 · Canonical: https://lynjsx.com/zig/llms.txt · Umbrella: https://lynjsx.com/llms.txt
 > Systems-grade speed meets full-stack JSX ergonomics. Lyn-Zig is a zero-dependency full-stack Zig 0.17+ framework for interactive web apps: components are typed Zig functions returning `lyn.Node` with JSX in `.lynz` files. Static components ship 0 bytes of JS; the compiler translates the Zig of interactive islands to minimal JavaScript on top of an embedded runtime (`@embedFile`); Zig server functions called from event handlers become typed RPC endpoints at `POST /_lyn/rpc` automatically. `lynz serve` turns a project into one Zig program (`.lyn-cache/app/`: one generated `.zig` per `.lynz`, built with `zig build` against the lyn-zig checkout or `LYN_ZIG_ROOT`) and rebuilds it on save; `lynz build` writes it to `dist/app`. Zero external Zig package dependencies; Node.js is not required.
 
 ## Verification Loop
